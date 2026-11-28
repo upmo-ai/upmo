@@ -1549,6 +1549,20 @@ func editorGateTestKeys(t *testing.T) editorjwt.Keys {
 	return keys
 }
 
+func assertEditorConnTokenEmpty(t *testing.T, d *Driver, id string) {
+	t.Helper()
+	d.mu.Lock()
+	b, ok := d.boxes[id]
+	token := ""
+	if ok {
+		token = b.editorConnToken
+	}
+	d.mu.Unlock()
+	if token != "" {
+		t.Fatalf("editorConnToken = %q, want empty", token)
+	}
+}
+
 func assertEditorMetadataLacksRawToken(t *testing.T, ed client.ContainerCreateOptions, raw string) {
 	t.Helper()
 	if ed.Config == nil {
@@ -1697,9 +1711,7 @@ func TestStartEditorKeepsRawTokenOutOfContainerMetadata(t *testing.T) {
 	if err := d.StopEditor(ctx, box.ID); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := d.EditorRoute(ctx, box.ID); err == nil {
-		t.Fatal("expected route failure after stop")
-	}
+	assertEditorConnTokenEmpty(t, d, box.ID)
 
 	d2, f2, _ := setupEditor(t)
 	box2 := create(t, d2)
@@ -1710,6 +1722,37 @@ func TestStartEditorKeepsRawTokenOutOfContainerMetadata(t *testing.T) {
 	c2, ok := f2.containers[editorContainerName(box2.ID)]
 	if ok && !c2.removed {
 		t.Fatal("editor container not cleaned up after copy failure")
+	}
+
+	d3, _, c3 := setupEditor(t)
+	box3 := create(t, d3)
+	if _, err := d3.StartEditor(ctx, box3.ID, "Working"); err != nil {
+		t.Fatal(err)
+	}
+	d3.mu.Lock()
+	if d3.boxes[box3.ID].editorConnToken == "" {
+		t.Fatal("editorConnToken empty while editor running")
+	}
+	d3.mu.Unlock()
+	c3.add(runtime.EditorIdle)
+	if n, err := d3.Sweep(ctx); err != nil || n != 1 {
+		t.Fatalf("sweep idle editor = %d %v", n, err)
+	}
+	assertEditorConnTokenEmpty(t, d3, box3.ID)
+
+	d4, _, _ := setupEditor(t)
+	box4 := create(t, d4)
+	if _, err := d4.StartEditor(ctx, box4.ID, "Working"); err != nil {
+		t.Fatal(err)
+	}
+	if err := d4.Destroy(ctx, box4.ID); err != nil {
+		t.Fatal(err)
+	}
+	d4.mu.Lock()
+	_, still := d4.boxes[box4.ID]
+	d4.mu.Unlock()
+	if still {
+		t.Fatal("box still held after destroy")
 	}
 }
 
