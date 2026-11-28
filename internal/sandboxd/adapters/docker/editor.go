@@ -1,10 +1,12 @@
 package docker
 
 import (
+	"archive/tar"
+	"bytes"
 	"context"
 	"crypto/rand"
 	"crypto/sha256"
-	"encoding/base64"
+	"encoding/hex"
 	"errors"
 	"fmt"
 	"net/netip"
@@ -12,6 +14,7 @@ import (
 	"slices"
 	"strconv"
 	"strings"
+	"time"
 
 	cerrdefs "github.com/containerd/errdefs"
 	"github.com/moby/moby/api/types/container"
@@ -28,6 +31,7 @@ const (
 	labelEditor      = "ai.upmo.editor"
 	labelEditorToken = "ai.upmo.editor-tkn" //nolint:gosec // label key name, not a credential
 	editorListenPort = 3000
+	editorTokenPath  = "/tmp/upmo-editor-token"
 )
 
 // StartEditor starts the code editor beside a live sandbox.
@@ -82,7 +86,7 @@ func (d *Driver) StartEditor(ctx context.Context, id, status string) (runtime.En
 	labels := map[string]string{
 		labelSandbox:               id,
 		labelEditor:                "1",
-		labelEditorToken:           connToken,
+		labelEditorToken:           editorTokenHash(connToken),
 		runtime.EditorTouchedLabel: runtime.FormatEditorTouched(d.now()),
 	}
 	readOnly := mountRule.Mode == runtime.ModeReadOnly
@@ -98,7 +102,7 @@ func (d *Driver) StartEditor(ctx context.Context, id, status string) (runtime.En
 			Cmd: []string{
 				"--host", "0.0.0.0",
 				"--port", strconv.Itoa(editorListenPort),
-				"--connection-token", connToken,
+				"--connection-token-file", editorTokenPath,
 				"--default-folder", ScratchDir,
 			},
 		},
@@ -124,6 +128,15 @@ func (d *Driver) StartEditor(ctx context.Context, id, status string) (runtime.En
 		_ = d.removeEditor(ctx, id)
 		return runtime.Endpoint{}, fmt.Errorf("docker: create editor: %w", err)
 	}
+	tarBuf, err := editorConnTokenTar(connToken, d.now().UTC())
+	if err != nil {
+		_ = d.removeEditor(ctx, id)
+		return runtime.Endpoint{}, fmt.Errorf("docker: editor token file: %w", err)
+	}
+	if _, err := d.api.CopyToContainer(ctx, editorContainerName(id), copyOptions("/tmp", &tarBuf)); err != nil {
+		_ = d.removeEditor(ctx, id)
+		return runtime.Endpoint{}, fmt.Errorf("docker: copy editor token: %w", err)
+	}
 	if _, err := d.api.ContainerStart(ctx, editorContainerName(id), client.ContainerStartOptions{}); err != nil {
 		_ = d.removeEditor(ctx, id)
 		return runtime.Endpoint{}, fmt.Errorf("docker: start editor: %w", err)
@@ -148,6 +161,7 @@ func (d *Driver) StartEditor(ctx context.Context, id, status string) (runtime.En
 		b.editorIP = netip.MustParseAddr(ip)
 		b.editorSecret = sha256.Sum256(proxySecret)
 		b.editorLease = b.nextLease
+		b.editorConnToken = connToken
 		b.editorCtx = ctxLease
 		b.editorCancel = cancelLease
 		d.boxes[id] = b
@@ -168,6 +182,12 @@ func (d *Driver) StopEditor(ctx context.Context, id string) error {
 	if err := d.removeEditor(ctx, id); err != nil {
 		return err
 	}
+	d.mu.Lock()
+	if b, ok := d.boxes[id]; ok {
+		b.editorConnToken = ""
+		d.boxes[id] = b
+	}
+	d.mu.Unlock()
 	return revokeErr
 }
 
@@ -220,6 +240,11 @@ func (d *Driver) touchEditor(ctx context.Context, sandboxID string) error {
 	})
 }
 
+// TouchEditor updates the editor idle-touch label.
+func (d *Driver) TouchEditor(ctx context.Context, sandboxID string) error {
+	return d.touchEditor(ctx, sandboxID)
+}
+
 func (d *Driver) sweepIdleEditors(ctx context.Context) (int, error) {
 	list, err := d.api.ContainerList(ctx, client.ContainerListOptions{
 		All:     true,
@@ -260,9 +285,42 @@ func (d *Driver) sweepIdleEditors(ctx context.Context) (int, error) {
 			errs = append(errs, err)
 			continue
 		}
+		d.mu.Lock()
+		if b, ok := d.boxes[sandboxID]; ok {
+			b.editorConnToken = ""
+			d.boxes[sandboxID] = b
+		}
+		d.mu.Unlock()
 		removed++
 	}
 	return removed, errors.Join(errs...)
+}
+
+func editorTokenHash(token string) string {
+	sum := sha256.Sum256([]byte(token))
+	return hex.EncodeToString(sum[:])
+}
+
+func editorConnTokenTar(token string, now time.Time) (bytes.Buffer, error) {
+	var buf bytes.Buffer
+	tw := tar.NewWriter(&buf)
+	data := []byte(token)
+	if err := tw.WriteHeader(&tar.Header{
+		Typeflag: tar.TypeReg,
+		Name:     "upmo-editor-token",
+		Mode:     0o444,
+		Size:     int64(len(data)),
+		ModTime:  now,
+	}); err != nil {
+		return buf, err
+	}
+	if _, err := tw.Write(data); err != nil {
+		return buf, err
+	}
+	if err := tw.Close(); err != nil {
+		return buf, err
+	}
+	return buf, nil
 }
 
 func newEditorConnectionToken() (string, error) {
@@ -270,5 +328,5 @@ func newEditorConnectionToken() (string, error) {
 	if _, err := rand.Read(b); err != nil {
 		return "", err
 	}
-	return base64.RawURLEncoding.EncodeToString(b), nil
+	return strings.ToUpper(hex.EncodeToString(b)), nil
 }

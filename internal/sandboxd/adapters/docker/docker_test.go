@@ -15,10 +15,14 @@ import (
 	"iter"
 	"log/slog"
 	"net"
+	"net/http"
+	"net/http/httptest"
 	"net/netip"
 	"net/url"
 	"os"
+	"path"
 	"reflect"
+	"regexp"
 	"slices"
 	"strconv"
 	"strings"
@@ -34,7 +38,11 @@ import (
 	"github.com/moby/moby/api/types/network"
 	"github.com/moby/moby/client"
 
+	"github.com/google/uuid"
+
+	"github.com/upmo-ai/upmo/internal/platform/editorjwt"
 	"github.com/upmo-ai/upmo/internal/runtime"
+	"github.com/upmo-ai/upmo/internal/sandboxd/editorgate"
 	"github.com/upmo-ai/upmo/internal/sandboxd/egress"
 )
 
@@ -52,6 +60,9 @@ type fake struct {
 	volumes []string
 	execs   []client.ExecCreateOptions
 	copied  []client.CopyToContainerOptions
+	copyTo  []string
+	ops     []string
+	copyErr error
 	files   map[string][]byte
 	listed  []container.Summary
 
@@ -193,6 +204,7 @@ func (f *fake) ContainerCreate(_ context.Context, opts client.ContainerCreateOpt
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	f.created = append(f.created, opts)
+	f.ops = append(f.ops, "create:"+opts.Name)
 	hostPort := 0
 	if opts.HostConfig != nil && len(opts.HostConfig.PortBindings) > 0 {
 		f.nextHostPort++
@@ -228,6 +240,7 @@ func (f *fake) ContainerCreate(_ context.Context, opts client.ContainerCreateOpt
 func (f *fake) ContainerStart(_ context.Context, id string, _ client.ContainerStartOptions) (client.ContainerStartResult, error) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
+	f.ops = append(f.ops, "start:"+id)
 	f.started = append(f.started, id)
 	if c, ok := f.containers[id]; ok {
 		c.started = true
@@ -415,13 +428,22 @@ func (f *fake) ExecInspect(context.Context, string, client.ExecInspectOptions) (
 	return client.ExecInspectResult{ExitCode: f.exit}, nil
 }
 
-func (f *fake) CopyToContainer(_ context.Context, _ string, opts client.CopyToContainerOptions) (client.CopyToContainerResult, error) {
+func (f *fake) CopyToContainer(_ context.Context, container string, opts client.CopyToContainerOptions) (client.CopyToContainerResult, error) {
 	raw, err := io.ReadAll(opts.Content)
 	if err != nil {
 		return client.CopyToContainerResult{}, err
 	}
 	f.mu.Lock()
 	defer f.mu.Unlock()
+	if f.copyErr != nil {
+		return client.CopyToContainerResult{}, f.copyErr
+	}
+	c, ok := f.containers[container]
+	if !ok || c.removed {
+		return client.CopyToContainerResult{}, cerrdefs.ErrNotFound
+	}
+	f.ops = append(f.ops, "copy:"+container)
+	f.copyTo = append(f.copyTo, container)
 	dir := copyDir(opts)
 	if dir == "/missing/" {
 		return client.CopyToContainerResult{}, cerrdefs.ErrNotFound
@@ -438,7 +460,7 @@ func (f *fake) CopyToContainer(_ context.Context, _ string, opts client.CopyToCo
 			return client.CopyToContainerResult{}, err
 		}
 		data, _ := io.ReadAll(tr)
-		f.files[dir+hdr.Name] = data
+		f.files[path.Join(dir, hdr.Name)] = data
 	}
 	return client.CopyToContainerResult{}, nil
 }
@@ -1232,10 +1254,13 @@ func TestStartEditorMountsScratchAndRefusesSecond(t *testing.T) {
 	if len(editor.HostConfig.PortBindings) != 0 || string(editor.HostConfig.NetworkMode) != sandboxNetworkName(box.ID) {
 		t.Fatalf("network = %q ports = %v", editor.HostConfig.NetworkMode, editor.HostConfig.PortBindings)
 	}
-	if editor.Config.Labels[labelEditorToken] == "" {
-		t.Fatal("missing connection token label")
+	if !isLowerHex64(editor.Config.Labels[labelEditorToken]) {
+		t.Fatalf("token label = %q", editor.Config.Labels[labelEditorToken])
 	}
-	if !slices.Contains(editor.Config.Cmd, "--connection-token") {
+	if !slices.Contains(editor.Config.Cmd, "--connection-token-file") || !slices.Contains(editor.Config.Cmd, editorTokenPath) {
+		t.Fatalf("cmd = %v", editor.Config.Cmd)
+	}
+	if slices.Contains(editor.Config.Cmd, "--connection-token") || slices.Contains(editor.Config.Cmd, "--without-connection-token") {
 		t.Fatalf("cmd = %v", editor.Config.Cmd)
 	}
 	ep2, err := d.StartEditor(ctx, box.ID, "Working")
@@ -1279,7 +1304,10 @@ func TestStartEditorUsesDefaultImage(t *testing.T) {
 	if !slices.Equal(f.pulled, []string{DefaultEditorImage}) {
 		t.Fatalf("pulled = %v, want %s", f.pulled, DefaultEditorImage)
 	}
-	if !slices.Contains(ed.Config.Cmd, "--connection-token") || slices.Contains(ed.Config.Cmd, "--without-connection-token") {
+	if !slices.Contains(ed.Config.Cmd, "--connection-token-file") || !slices.Contains(ed.Config.Cmd, editorTokenPath) {
+		t.Fatalf("cmd = %v", ed.Config.Cmd)
+	}
+	if slices.Contains(ed.Config.Cmd, "--connection-token") || slices.Contains(ed.Config.Cmd, "--without-connection-token") {
 		t.Fatalf("cmd = %v", ed.Config.Cmd)
 	}
 }
@@ -1302,12 +1330,23 @@ func TestStartEditorKeepsConnectionToken(t *testing.T) {
 		t.Fatal(err)
 	}
 	first := f.containers[editorContainerName(box.ID)].labels[labelEditorToken]
+	firstRoute, err := d.EditorRoute(ctx, box.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
 	if _, err := d.StartEditor(ctx, box.ID, "Working"); err != nil {
 		t.Fatal(err)
 	}
 	second := f.containers[editorContainerName(box.ID)].labels[labelEditorToken]
 	if first == "" || first != second {
-		t.Fatalf("token = %q -> %q", first, second)
+		t.Fatalf("token label = %q -> %q", first, second)
+	}
+	secondRoute, err := d.EditorRoute(ctx, box.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if firstRoute.ConnToken != secondRoute.ConnToken {
+		t.Fatalf("conn token changed")
 	}
 }
 
@@ -1497,4 +1536,188 @@ func TestEditorGalleryEgress(t *testing.T) {
 	if _, _, ok := d.Egress(eid); ok {
 		t.Fatal("editor egress after stop")
 	}
+}
+
+var upperHexConnToken = regexp.MustCompile(`^[0-9A-F]{64}$`)
+
+func editorGateTestKeys(t *testing.T) editorjwt.Keys {
+	t.Helper()
+	keys, err := editorjwt.ParseKeys(editorjwt.KeyPrefix+base64.RawStdEncoding.EncodeToString(bytes.Repeat([]byte{'e'}, 32)), "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	return keys
+}
+
+func assertEditorMetadataLacksRawToken(t *testing.T, ed client.ContainerCreateOptions, raw string) {
+	t.Helper()
+	if ed.Config == nil {
+		t.Fatal("missing config")
+	}
+	for k, v := range ed.Config.Labels {
+		if strings.Contains(v, raw) {
+			t.Fatalf("label %q contains raw token", k)
+		}
+	}
+	for _, e := range ed.Config.Env {
+		if strings.Contains(e, raw) {
+			t.Fatalf("env contains raw token: %q", e)
+		}
+	}
+	for _, c := range ed.Config.Cmd {
+		if strings.Contains(c, raw) {
+			t.Fatalf("cmd arg contains raw token: %q", c)
+		}
+	}
+}
+
+func TestStartEditorKeepsRawTokenOutOfContainerMetadata(t *testing.T) {
+	d, f, _ := setupEditor(t)
+	box := create(t, d)
+	ctx := context.Background()
+	if _, err := d.StartEditor(ctx, box.ID, "Working"); err != nil {
+		t.Fatal(err)
+	}
+	name := editorContainerName(box.ID)
+	route, err := d.EditorRoute(ctx, box.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !upperHexConnToken.MatchString(route.ConnToken) {
+		t.Fatalf("conn token = %q", route.ConnToken)
+	}
+	wantHash := editorTokenHash(route.ConnToken)
+	if f.containers[name].labels[labelEditorToken] != wantHash {
+		t.Fatalf("label hash = %q want %q", f.containers[name].labels[labelEditorToken], wantHash)
+	}
+	ed := f.containers[name].opts
+	assertEditorMetadataLacksRawToken(t, ed, route.ConnToken)
+	if got := f.files["/tmp/upmo-editor-token"]; string(got) != route.ConnToken {
+		t.Fatalf("copied token = %q", got)
+	}
+	if len(f.copyTo) == 0 || f.copyTo[len(f.copyTo)-1] != name {
+		t.Fatalf("copy targets = %v", f.copyTo)
+	}
+	var createI, copyI, startI = -1, -1, -1
+	for i, op := range f.ops {
+		switch op {
+		case "create:" + name:
+			createI = i
+		case "copy:" + name:
+			copyI = i
+		case "start:" + name:
+			startI = i
+		}
+	}
+	if createI < 0 || copyI < 0 || startI < 0 || !(createI < copyI && copyI < startI) {
+		t.Fatalf("ops = %v", f.ops)
+	}
+	rawCopy, err := io.ReadAll(f.copied[len(f.copied)-1].Content)
+	if err != nil {
+		t.Fatal(err)
+	}
+	tr := tar.NewReader(bytes.NewReader(rawCopy))
+	hdr, err := tr.Next()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if hdr.Name != "upmo-editor-token" || hdr.Mode != 0o444 {
+		t.Fatalf("tar header = %+v", hdr)
+	}
+
+	if err := d.Pause(ctx, box.ID); err != nil {
+		t.Fatal(err)
+	}
+	pausedRoute, err := d.EditorRoute(ctx, box.ID)
+	if err != nil || pausedRoute.ConnToken != route.ConnToken {
+		t.Fatalf("after pause route = %+v err %v", pausedRoute, err)
+	}
+
+	wrongHash := strings.Repeat("a", 64)
+	if err := f.ContainerSetLabels(ctx, name, map[string]string{labelEditorToken: wrongHash}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := d.EditorRoute(ctx, box.ID); err == nil || !strings.Contains(err.Error(), "mismatch") {
+		t.Fatalf("wrong hash err = %v", err)
+	}
+	if err := f.ContainerSetLabels(ctx, name, map[string]string{labelEditorToken: route.ConnToken}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := d.EditorRoute(ctx, box.ID); err == nil {
+		t.Fatalf("raw label err = %v", err)
+	}
+	if err := f.ContainerSetLabels(ctx, name, map[string]string{labelEditorToken: ""}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := d.EditorRoute(ctx, box.ID); err == nil || !strings.Contains(err.Error(), "missing") {
+		t.Fatalf("empty label err = %v", err)
+	}
+	if err := f.ContainerSetLabels(ctx, name, map[string]string{labelEditorToken: wantHash}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := d.EditorRoute(ctx, box.ID); err != nil {
+		t.Fatal(err)
+	}
+
+	lis, err := net.Listen("tcp", "127.0.0.1:"+strconv.Itoa(editorListenPort))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = lis.Close() }()
+	up := httptest.NewUnstartedServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Query().Get("tkn") != route.ConnToken {
+			t.Errorf("tkn = %q want raw conn token", r.URL.Query().Get("tkn"))
+		}
+		if r.URL.Query().Get("tkn") == wantHash {
+			t.Fatal("proxied hash instead of raw token")
+		}
+		w.WriteHeader(http.StatusOK)
+	}))
+	up.Listener = lis
+	up.Start()
+	defer up.Close()
+	f.mu.Lock()
+	c := f.containers[name]
+	c.networkIP = "127.0.0.1"
+	f.containers[name] = c
+	f.mu.Unlock()
+
+	keys := editorGateTestKeys(t)
+	now := time.Unix(1_700_000_000, 0)
+	task := spec().Task
+	jwt := signEditorJWT(t, keys, uuid.NewString(), task, uuid.NewString(), now)
+	req := httptest.NewRequest(http.MethodGet, "/e/"+box.ID+"/ws", nil)
+	req.Header.Set("Authorization", "Bearer "+jwt)
+	rec := httptest.NewRecorder()
+	editorgate.Handler{Book: d, Keys: keys, Now: func() time.Time { return now }}.ServeHTTP(rec, req)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("gate status = %d", rec.Code)
+	}
+
+	if err := d.StopEditor(ctx, box.ID); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := d.EditorRoute(ctx, box.ID); err == nil {
+		t.Fatal("expected route failure after stop")
+	}
+
+	d2, f2, _ := setupEditor(t)
+	box2 := create(t, d2)
+	f2.copyErr = errors.New("injected copy failure")
+	if _, err := d2.StartEditor(ctx, box2.ID, "Working"); err == nil {
+		t.Fatal("expected start error")
+	}
+	c2, ok := f2.containers[editorContainerName(box2.ID)]
+	if ok && !c2.removed {
+		t.Fatal("editor container not cleaned up after copy failure")
+	}
+}
+
+func signEditorJWT(t *testing.T, keys editorjwt.Keys, user, task, session string, now time.Time) string {
+	t.Helper()
+	tok, err := keys.Sign(user, task, session, now)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return tok
 }
