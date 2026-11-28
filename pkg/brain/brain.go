@@ -44,6 +44,8 @@ import (
 	"github.com/upmo-ai/upmo/internal/platform/trustfence"
 	"github.com/upmo-ai/upmo/internal/runtime"
 	"github.com/upmo-ai/upmo/internal/tasks"
+	taskgateway "github.com/upmo-ai/upmo/internal/tasks/adapters/gateway"
+	taskpostgres "github.com/upmo-ai/upmo/internal/tasks/adapters/postgres"
 )
 
 // BuildInfo holds compile-time build metadata for the brain server.
@@ -382,6 +384,9 @@ func applyConfigDefaults(cfg Config) Config {
 	}
 	if cfg.ChatWorkers < 1 {
 		cfg.ChatWorkers = 8
+	}
+	if cfg.TaskWorkers < 1 {
+		cfg.TaskWorkers = tasks.DefaultTaskWorkers
 	}
 	if cfg.SessionIdle <= 0 {
 		cfg.SessionIdle = identity.IdleTimeout
@@ -737,6 +742,14 @@ func New(ctx context.Context, cfg Config, opts ...Option) (*App, error) {
 			cleanupPools()
 			return nil, fmt.Errorf("brain: chat reply worker: %w", err)
 		}
+		taskTurns, err := taskgateway.Open(cfg.GatewayURL, cfg.GatewayKey)
+		if err != nil {
+			cleanupPools()
+			return nil, fmt.Errorf("brain: task gateway: %w", err)
+		}
+		tasks.AddRunWorker(workers, &taskpostgres.TaskRunWorker{
+			Store: tasks.NewStore(pool, runner, lazy), Gateway: taskTurns, Agents: agentStore, DefaultRoute: cfg.ChatRoute,
+		})
 	}
 	for _, fn := range o.extraWorkers {
 		fn(workers, deps)
@@ -750,6 +763,7 @@ func New(ctx context.Context, cfg Config, opts ...Option) (*App, error) {
 	work, err := jobs.Open(pool,
 		jobs.WithWorkers(workers),
 		jobs.WithQueue(chat.ReplyQueue, cfg.ChatWorkers),
+		jobs.WithQueue(tasks.RunQueue, cfg.TaskWorkers),
 		jobs.WithPeriodic(periodic...),
 		jobs.WithMetrics(reg),
 	)

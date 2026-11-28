@@ -40,6 +40,14 @@ const (
 	DefaultContextWindow = domain.DefaultContextWindow
 )
 
+// PlanMetered is the gateway plan kind billed per token.
+const PlanMetered = domain.PlanMetered
+
+// ReserveEstimate estimates the maximum cost reserved before a model call.
+func ReserveEstimate(plan string, estimateRate int64, inputBytes, maxOutputTokens int) int64 {
+	return domain.ReserveEstimate(plan, estimateRate, inputBytes, maxOutputTokens)
+}
+
 // ProviderCaller is the provider settings caller passed to composition ports.
 type ProviderCaller = app.Caller
 

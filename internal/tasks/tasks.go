@@ -54,7 +54,18 @@ type (
 	Input        = domain.Input
 	EditorSigner = app.EditorSigner
 	EditorTokens = app.EditorTokens
+	RunJobArgs   = app.RunJobArgs
+	TaskRunner   = app.TaskRunner
+	WakeBook     = app.WakeBook
 )
+
+const (
+	RunQueue           = app.RunQueue
+	DefaultTaskWorkers = app.DefaultTaskWorkers
+	MaxSnoozes         = app.MaxSnoozes
+)
+
+var AddRunWorker = app.AddRunWorker
 
 // Open is the task transition input kind that opens a new task.
 const Open = domain.Open
@@ -71,6 +82,10 @@ func OpenTask(ctx context.Context, book Book, boxes Sandboxes, access Access, op
 // ApplyTransition validates the caller and applies one task transition.
 func ApplyTransition(ctx context.Context, book Book, access Access, taskID string, input Input) (Task, error) {
 	return app.ApplyTransition(ctx, book, access, taskID, input)
+}
+
+func WakeTask(ctx context.Context, book WakeBook, access Access, taskID string) error {
+	return app.WakeTask(ctx, book, access, taskID)
 }
 
 // ListTasks validates the caller and returns visible tasks newest update first.

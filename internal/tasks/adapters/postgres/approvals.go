@@ -166,6 +166,9 @@ func (s Store) DecideWithInput(ctx context.Context, access app.Access, approvalI
 	}); err != nil {
 		return app.Approval{}, err
 	}
+	if err := enqueueTaskRunIfRunnableTx(ctx, tx, s.Enqueuer, taskID); err != nil {
+		return app.Approval{}, err
+	}
 	if kind == domain.Deny {
 		switch reason {
 		case domain.ReasonAsk, domain.ReasonExpired, domain.ReasonTrifecta, domain.ReasonWriteguard:

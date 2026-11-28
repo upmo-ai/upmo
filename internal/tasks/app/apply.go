@@ -49,6 +49,20 @@ type Book interface {
 	Record(ctx context.Context, access Access, taskID string, checks []domain.Check, inputs map[int]string) (bool, error)
 }
 
+type WakeBook interface {
+	Wake(ctx context.Context, access Access, taskID string) error
+}
+
+func WakeTask(ctx context.Context, book WakeBook, access Access, taskID string) error {
+	if _, err := uuid.Parse(access.UserID); err != nil || access.Allow == "" {
+		return ErrAccess
+	}
+	if _, err := uuid.Parse(taskID); err != nil {
+		return ErrTask
+	}
+	return book.Wake(ctx, access, taskID)
+}
+
 // ApplyTransition validates the caller and delegates one transition.
 func ApplyTransition(ctx context.Context, book Book, access Access, taskID string, input domain.Input) (Task, error) {
 	if _, err := uuid.Parse(access.UserID); err != nil || access.Allow == "" {

@@ -76,6 +76,11 @@ func (s Store) Fund(ctx context.Context, access app.Access, taskID string, budge
 	}); err != nil {
 		return err
 	}
+	if runnerOwned && paused && !nextPaused {
+		if err := enqueueTaskRunIfRunnableTx(ctx, tx, s.Enqueuer, taskID); err != nil {
+			return err
+		}
+	}
 	return tx.Commit(ctx)
 }
 

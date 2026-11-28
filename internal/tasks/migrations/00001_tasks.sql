@@ -253,10 +253,12 @@ CREATE TABLE tasks.runs (
   state text NOT NULL,
   turn_seq integer NOT NULL DEFAULT 0,
   msg_seq integer NOT NULL DEFAULT 0,
+  snoozes integer NOT NULL DEFAULT 0,
   created_at timestamptz NOT NULL DEFAULT now(),
   CONSTRAINT runs_state_check CHECK (state IN ('queued', 'admitted', 'ended')),
   CONSTRAINT runs_turn_seq_check CHECK (turn_seq >= 0),
-  CONSTRAINT runs_msg_seq_check CHECK (msg_seq >= 0)
+  CONSTRAINT runs_msg_seq_check CHECK (msg_seq >= 0),
+  CONSTRAINT runs_snoozes_check CHECK (snoozes >= 0)
 );
 
 CREATE TABLE tasks.run_events (
@@ -1905,7 +1907,7 @@ GRANT UPDATE (state, decided_at) ON tasks.approvals TO upmo_runner;
 GRANT SELECT, INSERT ON tasks.task_events TO upmo_runner;
 GRANT SELECT, INSERT ON tasks.chat_events TO upmo_runner;
 GRANT SELECT ON tasks.runs TO upmo_runner;
-GRANT UPDATE (turn_seq, msg_seq) ON tasks.runs TO upmo_runner;
+GRANT UPDATE (turn_seq, msg_seq, snoozes) ON tasks.runs TO upmo_runner;
 GRANT SELECT, INSERT ON tasks.settlements TO upmo_runner;
 GRANT SELECT, INSERT, UPDATE (history, updated_at) ON tasks.run_history TO upmo_runner;
 

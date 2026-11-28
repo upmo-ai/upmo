@@ -33,6 +33,7 @@ Each process gets only the keys it signs or checks. A key for another service, o
 | `UPMO_WORKER_LISTEN_ADDR` | `:8090` | The `upmo worker` internal listener. It serves `/api/v1/provision/*` and the key service at `/internal/keys/*`. Never publish it on the host. |
 | `UPMO_WORKER_URL` | required for brain and gateway | The worker's key service, for brain, gateway and sandboxd. Brain asks it to wrap each password hash's data key and to check every password, so password sign-in, step-up and set answer "try again" while it is down. It must be https in production; development allows http on loopback or one DNS label. The process's own worker key is required with it, and the worker must answer at start. Brain and gateway stop without it. Sandboxd may leave it unset until its proxy opens credentials; then it has no worker client. |
 | `UPMO_LISTEN_ADDR` | `:8080` (`sandboxd`: `:8083`; `compose.yml` sets gateway to `:8082`) | Listen address. |
+| `UPMO_TASK_WORKERS` | `4` | Maximum task turns running at once in one brain process; must be positive. |
 | `UPMO_PROXY_ADDR`, `UPMO_EDITOR_ADDR` | `:3128`, `:8084` | `sandboxd` egress proxy and editor addresses. |
 | `UPMO_SANDBOX_DRIVER` | `auto` | `auto`, `docker`, `kubernetes` or `stub`. |
 | `UPMO_METRICS_ADDR` | unset | `[host]:port` for a separate listener that serves Prometheus metrics at `GET /metrics`. When unset, no metrics listener runs. Must differ from `UPMO_LISTEN_ADDR` (and, for `sandboxd`, `UPMO_PROXY_ADDR` and `UPMO_EDITOR_ADDR`). Bind it to loopback or an internal network only. |

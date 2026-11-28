@@ -875,8 +875,8 @@ func TestRunnerGrantMap(t *testing.T) {
 	want["tasks.approvals"] = rolePrivs{Table: []string{"INSERT", "SELECT"}, Select: approvalCols, Insert: approvalCols, Update: []string{"decided_at", "state"}}
 	eventCols := []string{"actor", "at", "from_status", "id", "input", "seq", "task_id", "to_status"}
 	want["tasks.task_events"] = rolePrivs{Table: []string{"INSERT", "SELECT"}, Select: eventCols, Insert: eventCols}
-	runCols := []string{"created_at", "id", "msg_seq", "state", "task_id", "turn_seq"}
-	want["tasks.runs"] = rolePrivs{Table: []string{"SELECT"}, Select: runCols, Update: []string{"msg_seq", "turn_seq"}}
+	runCols := []string{"created_at", "id", "msg_seq", "snoozes", "state", "task_id", "turn_seq"}
+	want["tasks.runs"] = rolePrivs{Table: []string{"SELECT"}, Select: runCols, Update: []string{"msg_seq", "snoozes", "turn_seq"}}
 	runHistoryCols := []string{"history", "run_id", "updated_at"}
 	want["tasks.run_history"] = rolePrivs{Table: []string{"INSERT", "SELECT"}, Select: runHistoryCols, Insert: runHistoryCols, Update: []string{"history", "updated_at"}}
 	settlementCols := []string{"amount", "at", "claim_token", "task_id"}
@@ -887,6 +887,8 @@ func TestRunnerGrantMap(t *testing.T) {
 	}
 	chatEventCols := []string{"at", "body", "id", "seq", "task_id"}
 	want["tasks.chat_events"] = rolePrivs{Table: []string{"INSERT", "SELECT"}, Select: chatEventCols, Insert: chatEventCols}
+	riverJobCols := []string{"args", "attempt", "attempted_at", "attempted_by", "created_at", "errors", "finalized_at", "id", "kind", "max_attempts", "metadata", "priority", "queue", "scheduled_at", "state", "tags", "unique_key", "unique_states"}
+	want["platform.river_job"] = rolePrivs{Table: []string{"INSERT", "SELECT"}, Select: riverJobCols, Insert: riverJobCols}
 	compareGrantMap(t, "upmo_runner", got, want)
 
 	runner := pgtest.Login(t, owner, "upmo_runner")
@@ -905,6 +907,11 @@ func TestRunnerGrantMap(t *testing.T) {
 		`SELECT * FROM gateway.credentials`,
 		`SELECT proxy_secret_hash FROM runtime.task_sandboxes`,
 		`SELECT * FROM tasks.goose_db_version`,
+		`UPDATE platform.river_job SET state = 'cancelled' WHERE false`,
+		`DELETE FROM platform.river_job WHERE false`,
+		`SELECT * FROM platform.river_migration`,
+		`SELECT * FROM platform.river_leader`,
+		`SELECT * FROM platform.outbox`,
 	} {
 		if _, err := runner.Exec(ctx, stmt); pgCode(err) != "42501" {
 			t.Errorf("runner %q = %v, want 42501", stmt, err)

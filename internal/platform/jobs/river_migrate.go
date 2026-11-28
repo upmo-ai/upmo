@@ -38,6 +38,9 @@ GRANT USAGE, SELECT ON ALL SEQUENCES IN SCHEMA platform TO upmo_app;
 ALTER DEFAULT PRIVILEGES IN SCHEMA platform GRANT USAGE, SELECT ON SEQUENCES TO upmo_app;
 REVOKE ALL ON platform.goose_db_version FROM upmo_app;
 REVOKE ALL ON platform.river_migration FROM upmo_app;
+GRANT USAGE ON SCHEMA platform TO upmo_runner;
+GRANT SELECT, INSERT ON platform.river_job TO upmo_runner;
+GRANT USAGE, SELECT ON SEQUENCE platform.river_job_id_seq TO upmo_runner;
 `); err != nil {
 		return fmt.Errorf("river grants: %w", err)
 	}

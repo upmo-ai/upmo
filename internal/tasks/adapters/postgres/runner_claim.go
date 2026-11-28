@@ -373,7 +373,8 @@ func (s Store) SettleTx(ctx context.Context, tx pgx.Tx, taskID, runID, token str
 	tag, err := tx.Exec(ctx, `
 		UPDATE tasks.runs
 		SET turn_seq = turn_seq + 1,
-		    msg_seq = msg_seq + $3
+		    msg_seq = msg_seq + $3,
+		    snoozes = 0
 		WHERE id = $1::uuid AND task_id = $2::uuid`, runID, taskID, msgs)
 	if err != nil {
 		return fmt.Errorf("tasks: advance turn_seq: %w", err)
