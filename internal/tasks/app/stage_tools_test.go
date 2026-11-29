@@ -2,6 +2,7 @@ package app
 
 import (
 	"encoding/json"
+	"errors"
 	"testing"
 
 	"github.com/upmo-ai/upmo/internal/platform/agentloop"
@@ -18,8 +19,9 @@ func TestStageToolsValidateStageVerdictAndNeutralizeText(t *testing.T) {
 		t.Fatalf("accepted plan = %+v", plan)
 	}
 	input.Units[0].Criteria[0].Kind = domain.CheckCommand
-	if _, _, err := AcceptSubmitPlan(input, domain.FlowLight, nil); err == nil {
-		t.Fatal("model command criterion accepted")
+	input.Units[0].Criteria[0].Target = "go test ./..."
+	if _, _, err := AcceptSubmitPlan(input, domain.FlowLight, nil); !errors.Is(err, domain.ErrPlan) {
+		t.Fatalf("unlocked model command criterion err=%v, want domain.ErrPlan", err)
 	}
 	locked := domain.Criterion{Text: "run command", Kind: domain.CheckCommand, Source: domain.SourcePerson, Target: "go test ./..."}
 	input.Units[0].Criteria[0] = locked

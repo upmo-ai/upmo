@@ -194,7 +194,7 @@ func TestTaskRunPlanUsesStoredFlowImpactAndDigest(t *testing.T) {
 	})
 	t.Run("task done is rejected during planning", func(t *testing.T) {
 		owner, store, task, run, _ := setupRunnerTask(t, domain.DefaultBudget, domain.Planning)
-		reply := `{"done":{"model":"fake","input_tokens":10,"output_tokens":2,"cost_micro_usd":100,"tool_calls":[{"id":"done","name":"task_done","arguments":{"summary":"complete"}}]}}`
+		reply := `{"done":{"model":"fake","input_tokens":10,"output_tokens":2,"cost_micro_usd":100,"tool_calls":[{"id":"done","name":"task_done","arguments":{"summary":"Complete this task","detail":"Planning is not a completion stage."}}]}}`
 		worker, closeServer := taskRunnerForReply(t, store, reply)
 		defer closeServer()
 		if err := worker.RunTaskTurn(context.Background(), taskJob(task, run, 1, time.Now())); err != nil {
@@ -202,6 +202,28 @@ func TestTaskRunPlanUsesStoredFlowImpactAndDigest(t *testing.T) {
 		}
 		if taskStatus(t, owner, task.ID) != string(domain.Planning) {
 			t.Fatal("task_done changed Planning task")
+		}
+		var history []byte
+		if err := owner.QueryRow(context.Background(), `SELECT history FROM tasks.run_history WHERE run_id=$1::uuid`, run.ID).Scan(&history); err != nil {
+			t.Fatal(err)
+		}
+		var messages []struct {
+			Role     string `json:"role"`
+			Text     string `json:"text"`
+			ToolName string `json:"tool_name"`
+			IsError  bool   `json:"is_error"`
+		}
+		if err := json.Unmarshal(history, &messages); err != nil {
+			t.Fatal(err)
+		}
+		found := false
+		for _, message := range messages {
+			if message.Role == "tool" && message.ToolName == "task_done" {
+				found = message.IsError && message.Text == "task_done is only available while working"
+			}
+		}
+		if !found {
+			t.Fatalf("task_done result missing exact wrong-stage error: %s", history)
 		}
 	})
 	t.Run("plain text is not a completion tool", func(t *testing.T) {

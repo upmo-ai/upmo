@@ -34,11 +34,12 @@ const behaviorAgentID = "018f3b2c-7a10-7c4a-8e11-aaaaaaaaaa03"
 type behaviorAgents struct {
 	enabled bool
 	denied  bool
+	canUse  bool
 	err     error
 }
 
 func (a behaviorAgents) GetAgent(context.Context, agentapp.Access, string) (agentapp.Agent, error) {
-	return agentapp.Agent{ID: behaviorAgentID, Name: "Runner", Enabled: a.enabled, Share: agentapp.AgentShare{CanUse: a.enabled && !a.denied}}, a.err
+	return agentapp.Agent{ID: behaviorAgentID, Name: "Runner", Enabled: a.enabled, Share: agentapp.AgentShare{CanUse: a.canUse || a.enabled && !a.denied}}, a.err
 }
 
 func setupRunnerTask(t *testing.T, budget int64, status domain.Status) (*pgxpool.Pool, postgres.Store, taskapp.Task, taskapp.Run, string) {
@@ -160,12 +161,12 @@ func TestTaskRunSnoozeCapAndBusyBounds(t *testing.T) {
 const taskpostgresBusySnooze = 30 * time.Second
 
 func TestTaskRunFailClosedAndReserveAndLimitReached(t *testing.T) {
-	t.Run("disabled agent", func(t *testing.T) {
+	t.Run("disabled_agent", func(t *testing.T) {
 		owner, store, task, run, _ := setupRunnerTask(t, 1_000_000, domain.Planning)
 		var calls atomic.Int32
 		client, closeServer := openTaskGateway(t, http.HandlerFunc(func(http.ResponseWriter, *http.Request) { calls.Add(1) }))
 		defer closeServer()
-		worker := postgres.TaskRunWorker{Store: store, Gateway: client, Agents: behaviorAgents{enabled: false}}
+		worker := postgres.TaskRunWorker{Store: store, Gateway: client, Agents: behaviorAgents{canUse: true}}
 		if err := worker.RunTaskTurn(context.Background(), taskJob(task, run, 1, time.Now())); err != nil {
 			t.Fatal(err)
 		}
