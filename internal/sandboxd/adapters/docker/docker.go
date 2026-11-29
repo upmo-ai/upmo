@@ -169,23 +169,24 @@ type Driver struct {
 }
 
 type box struct {
-	spec         runtime.Spec
-	expires      time.Time
-	paused       bool
-	network      string
-	ip           netip.Addr
-	secret       [32]byte
-	lease        uint64
-	nextLease    uint64
-	ctx          context.Context
-	cancel       context.CancelFunc
-	inFlight     int
-	editorIP     netip.Addr
-	editorSecret [32]byte
-	editorLease  uint64
-	editorCtx    context.Context
-	editorCancel context.CancelFunc
-	editorFlight int
+	spec            runtime.Spec
+	expires         time.Time
+	paused          bool
+	network         string
+	ip              netip.Addr
+	secret          [32]byte
+	lease           uint64
+	nextLease       uint64
+	ctx             context.Context
+	cancel          context.CancelFunc
+	inFlight        int
+	editorIP        netip.Addr
+	editorSecret    [32]byte
+	editorLease     uint64
+	editorConnToken string
+	editorCtx       context.Context
+	editorCancel    context.CancelFunc
+	editorFlight    int
 }
 
 var _ runtime.SandboxProvider = (*Driver)(nil)
@@ -849,6 +850,12 @@ func (d *Driver) ActiveSeats() int {
 // remove force-removes the container with its anonymous volumes, then the
 // named scratch volume. Either already gone is not an error.
 func (d *Driver) remove(ctx context.Context, id string) error {
+	d.mu.Lock()
+	if b, ok := d.boxes[id]; ok {
+		b.editorConnToken = ""
+		d.boxes[id] = b
+	}
+	d.mu.Unlock()
 	if err := d.removeEditor(ctx, id); err != nil {
 		return err
 	}
