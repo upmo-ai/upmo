@@ -127,7 +127,7 @@ func (c Client) Complete(ctx context.Context, req Request) (Done, error) {
 	if err != nil {
 		return Done{}, err
 	}
-	defer res.Body.Close()
+	defer func() { _ = res.Body.Close() }()
 	if res.StatusCode != http.StatusOK {
 		message, _ := io.ReadAll(io.LimitReader(res.Body, 512))
 		class := "caller"

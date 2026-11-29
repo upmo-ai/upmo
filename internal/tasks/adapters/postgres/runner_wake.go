@@ -14,6 +14,9 @@ import (
 )
 
 func (s Store) Wake(ctx context.Context, access app.Access, taskID string) error {
+	if !hasPermission(access.Allow, "task:edit") {
+		return app.ErrAccess
+	}
 	tx, err := s.begin(ctx, access)
 	if err != nil {
 		return err
@@ -56,8 +59,12 @@ func (s Store) Wake(ctx context.Context, access app.Access, taskID string) error
 		}
 		return err
 	}
-	if _, err := tx.Exec(ctx, `UPDATE tasks.tasks SET paused=false,updated_at=now() WHERE id=$1::uuid`, taskID); err != nil {
+	tag, err := tx.Exec(ctx, `UPDATE tasks.tasks SET paused=false,updated_at=now() WHERE id=$1::uuid`, taskID)
+	if err != nil {
 		return err
+	}
+	if tag.RowsAffected() != 1 {
+		return app.ErrAccess
 	}
 	if err := audit.Record(ctx, tx, audit.Event{Action: audit.TaskUpdate, Outcome: audit.Success, TargetID: taskID, Changes: audit.Changes{
 		Fields: []string{"paused"}, Values: map[string]audit.Change{"paused": {From: true, To: false}},

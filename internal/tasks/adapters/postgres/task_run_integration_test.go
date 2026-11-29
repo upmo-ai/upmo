@@ -31,7 +31,7 @@ import (
 type taskRunAgents struct{ id string }
 
 func (a taskRunAgents) GetAgent(_ context.Context, _ agentapp.Access, id string) (agentapp.Agent, error) {
-	return agentapp.Agent{ID: a.id, Name: "Tracer", Enabled: true, PlanApproval: "never"}, nil
+	return agentapp.Agent{ID: a.id, Name: "Tracer", Enabled: true, PlanApproval: "never", Share: agentapp.AgentShare{CanUse: true}}, nil
 }
 
 func TestTaskRunPlanningWorkingVerifying(t *testing.T) {
@@ -54,6 +54,14 @@ func TestTaskRunPlanningWorkingVerifying(t *testing.T) {
 	}
 	run, err := taskapp.Admit(ctx, store, ownerAccess, task.ID, "")
 	if err != nil {
+		t.Fatal(err)
+	}
+	listener, err := owner.Acquire(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer listener.Release()
+	if _, err := listener.Exec(ctx, `LISTEN "platform.river_insert"`); err != nil {
 		t.Fatal(err)
 	}
 	var callCount atomic.Int32
@@ -113,6 +121,18 @@ func TestTaskRunPlanningWorkingVerifying(t *testing.T) {
 		t.Fatal(err)
 	}
 	waitForTaskStatus(t, owner, task.ID, domain.Verifying)
+	for i := 0; i < 2; i++ {
+		notifyCtx, cancel := context.WithTimeout(ctx, 2*time.Second)
+		notification, err := listener.Conn().WaitForNotification(notifyCtx)
+		cancel()
+		var payload map[string]string
+		if err == nil {
+			err = json.Unmarshal([]byte(notification.Payload), &payload)
+		}
+		if err != nil || payload["queue"] != taskapp.RunQueue {
+			t.Fatalf("river insert notification %d = %#v, err=%v", i+1, notification, err)
+		}
+	}
 	if got := callCount.Load(); got != 2 {
 		t.Fatalf("gateway calls = %d, want 2", got)
 	}

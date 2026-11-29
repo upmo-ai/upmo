@@ -21,9 +21,12 @@ type TaskModelMeta struct {
 }
 
 // ResolveTaskModel resolves the route or pin with the task owner's gateway access.
-func ResolveTaskModel(ctx context.Context, pool *pgxpool.Pool, userID string, teams []string, routeName, pinProvider, pinModel string) (TaskModelMeta, error) {
+func ResolveTaskModel(ctx context.Context, pool *pgxpool.Pool, userID string, teams []string, teamID, routeName, pinProvider, pinModel string) (TaskModelMeta, error) {
 	if pool == nil || userID == "" {
 		return TaskModelMeta{}, fmt.Errorf("gateway: task model access")
+	}
+	if routeName == "" {
+		routeName = "chat"
 	}
 	store := postgres.Store{Pool: pool}
 	if pinProvider != "" || pinModel != "" {
@@ -39,23 +42,24 @@ func ResolveTaskModel(ctx context.Context, pool *pgxpool.Pool, userID string, te
 		}
 		return taskModelMeta(ctx, store, routeName, pinProvider, pinModel, account.Provider, account.PlanKind)
 	}
-	if routeName == "" {
-		routeName = "chat"
-	}
-	route, err := store.ByNameFor(ctx, routeName, domain.Principal{User: userID})
+	route, err := store.ByNameFor(ctx, routeName, domain.Principal{User: userID, TeamID: teamID, TeamIDs: append([]string{}, teams...)})
 	if err != nil {
 		return TaskModelMeta{}, err
 	}
-	for _, link := range route.Links {
+	links, err := route.LinksForUser(userID, teams)
+	if err != nil {
+		return TaskModelMeta{}, err
+	}
+	for _, link := range links {
 		if link.Account.Disabled {
 			continue
 		}
-		return taskModelMeta(ctx, store, routeName, "", "", link.Account.Provider, link.Account.PlanKind)
+		return taskModelMeta(ctx, store, routeName, "", "", link.Account.Provider, link.Account.PlanKind, link.Model)
 	}
 	return TaskModelMeta{}, fmt.Errorf("gateway: task route has no usable link")
 }
 
-func taskModelMeta(ctx context.Context, store postgres.Store, route, provider, model, vendor, plan string) (TaskModelMeta, error) {
+func taskModelMeta(ctx context.Context, store postgres.Store, route, provider, model, vendor, plan string, catalogModel ...string) (TaskModelMeta, error) {
 	rate, ok, err := store.HighestRate(ctx, vendor)
 	if err != nil {
 		return TaskModelMeta{}, err
@@ -64,6 +68,9 @@ func taskModelMeta(ctx context.Context, store postgres.Store, route, provider, m
 		rate = domain.ReserveHoldMicroUSDPerMTok
 	}
 	window := DefaultContextWindow
+	if model == "" && len(catalogModel) > 0 {
+		model = catalogModel[0]
+	}
 	if model != "" {
 		price, _, err := store.Price(ctx, vendor, model)
 		if err != nil {
@@ -73,5 +80,9 @@ func taskModelMeta(ctx context.Context, store postgres.Store, route, provider, m
 			window = price.ContextWindow
 		}
 	}
-	return TaskModelMeta{Route: route, PinProvider: provider, PinModel: model, PlanKind: plan, EstimateRate: rate, ContextWindow: window}, nil
+	pinModel := model
+	if provider == "" {
+		pinModel = ""
+	}
+	return TaskModelMeta{Route: route, PinProvider: provider, PinModel: pinModel, PlanKind: plan, EstimateRate: rate, ContextWindow: window}, nil
 }

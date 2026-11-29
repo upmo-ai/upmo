@@ -5,6 +5,7 @@ import (
 	"time"
 
 	"github.com/riverqueue/river"
+	"github.com/riverqueue/river/rivertype"
 )
 
 const (
@@ -24,7 +25,7 @@ type RunJobArgs struct {
 func (RunJobArgs) Kind() string { return "task_run" }
 
 func (RunJobArgs) InsertOpts() river.InsertOpts {
-	return river.InsertOpts{Queue: RunQueue, MaxAttempts: RunMaxAttempts, UniqueOpts: river.UniqueOpts{ByArgs: true}}
+	return river.InsertOpts{Queue: RunQueue, MaxAttempts: RunMaxAttempts, UniqueOpts: river.UniqueOpts{ByArgs: true, ByState: []rivertype.JobState{rivertype.JobStateAvailable, rivertype.JobStatePending, rivertype.JobStateRunning, rivertype.JobStateRetryable, rivertype.JobStateScheduled}}}
 }
 
 type TaskRunner interface {

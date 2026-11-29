@@ -44,6 +44,22 @@ func TestRunnerWakeAndFundEnqueue(t *testing.T) {
 			t.Fatalf("wake seq 1 jobs=%d, want 1", got)
 		}
 	})
+	t.Run("owner without edit cannot wake", func(t *testing.T) {
+		owner, store, task, _, _ := setupRunnerTask(t, domain.DefaultBudget, domain.Planning)
+		if _, err := owner.Exec(ctx, `UPDATE tasks.tasks SET paused=true WHERE id=$1::uuid`, task.ID); err != nil {
+			t.Fatal(err)
+		}
+		access := taskapp.Access{UserID: ownerUser, Allow: "task:view"}
+		if err := taskapp.WakeTask(ctx, store, access, task.ID); !errors.Is(err, taskapp.ErrAccess) {
+			t.Fatalf("view-only wake=%v, want ErrAccess", err)
+		}
+		if taskInt(t, owner, `SELECT count(*) FROM audit.pending WHERE action='task.update' AND target_id=$1 AND changes::text LIKE '%paused%'`, task.ID) != 0 {
+			t.Fatal("view-only wake wrote an audit update")
+		}
+		if taskInt(t, owner, `SELECT count(*) FROM platform.river_job WHERE kind='task_run' AND args->>'task_id'=$1`, task.ID) != 0 {
+			t.Fatal("view-only wake enqueued a task")
+		}
+	})
 	t.Run("fund clears pause and enqueues", func(t *testing.T) {
 		owner, store, task, _, _ := setupRunnerTask(t, domain.DefaultBudget, domain.Planning)
 		workers := river.NewWorkers()

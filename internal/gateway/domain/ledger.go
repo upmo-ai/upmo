@@ -93,6 +93,7 @@ func ValidSource(source string) bool {
 // route and account access to a single team.
 type Principal struct {
 	User         string
+	TeamIDs      []string
 	Agent        string
 	Run          string
 	Parent       string

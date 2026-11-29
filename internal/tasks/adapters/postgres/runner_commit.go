@@ -41,16 +41,16 @@ func (s TaskTurnStore) CommitSettledRunnerTurn(ctx context.Context, commit agent
 	scope.UserTeams = liveTeams
 	var result RunnerCommitResult
 	err = s.Store.NarrowedRunnerTx(ctx, scope, func(tx pgx.Tx) error {
-		var owner, status, planApproval, flow, claim string
+		var owner, status, planApproval, flow, claim, planDigest string
 		var runnerOwned, tainted, privateRead bool
 		var budget, held, spent int64
 		var planRaw []byte
 		if err := tx.QueryRow(ctx, `
 			SELECT owner_user_id::text, status, runner_owned, tainted, private_read,
-			       budget, held, spent, plan_approval, flow, plan, COALESCE(claim_token::text, '')
+			       budget, held, spent, plan_approval, flow, plan, plan_digest, COALESCE(claim_token::text, '')
 			FROM tasks.tasks WHERE id = $1::uuid FOR UPDATE`, commit.ObjectID).Scan(
 			&owner, &status, &runnerOwned, &tainted, &privateRead, &budget, &held, &spent,
-			&planApproval, &flow, &planRaw, &claim); err != nil {
+			&planApproval, &flow, &planRaw, &planDigest, &claim); err != nil {
 			if errors.Is(err, pgx.ErrNoRows) {
 				return app.ErrGone
 			}
@@ -77,7 +77,7 @@ func (s TaskTurnStore) CommitSettledRunnerTurn(ctx context.Context, commit agent
 				return err
 			}
 		}
-		if err := applyRunnerStageTools(ctx, tx, commit, userID, domain.Status(status), planRaw, domain.Flow(flow), planApproval, spent, held, budget, tainted || commit.Exposure.Tainted); err != nil {
+		if err := applyRunnerStageTools(ctx, tx, commit, userID, domain.Status(status), planRaw, domain.Flow(flow), planApproval, planDigest, spent, held, budget, tainted || commit.Exposure.Tainted); err != nil {
 			return err
 		}
 		if commit.Hold != nil {
@@ -125,8 +125,14 @@ func (s TaskTurnStore) CommitSettledRunnerTurn(ctx context.Context, commit agent
 			return fmt.Errorf("tasks: build next runner uniqueness: %w", err)
 		}
 		// Match River's partial unique index while keeping the runner's INSERT-only grant.
-		if _, err := tx.Exec(ctx, `INSERT INTO platform.river_job (args, kind, max_attempts, queue, unique_key, unique_states) VALUES ($1::jsonb, $2, $3, $4, $5, $6::integer::bit(8)) ON CONFLICT (unique_key) WHERE unique_key IS NOT NULL AND unique_states IS NOT NULL AND platform.river_job_state_in_bitmask(unique_states, state) DO NOTHING`, encoded, args.Kind(), app.RunMaxAttempts, app.RunQueue, uniqueKey, uniqueStates); err != nil {
+		tag, err := tx.Exec(ctx, `INSERT INTO platform.river_job (args, kind, max_attempts, queue, unique_key, unique_states) VALUES ($1::jsonb, $2, $3, $4, $5, $6::integer::bit(8)) ON CONFLICT (unique_key) WHERE unique_key IS NOT NULL AND unique_states IS NOT NULL AND platform.river_job_state_in_bitmask(unique_states, state) DO NOTHING`, encoded, args.Kind(), app.RunMaxAttempts, app.RunQueue, uniqueKey, uniqueStates)
+		if err != nil {
 			return fmt.Errorf("tasks: enqueue next runner turn: %w", err)
+		}
+		if tag.RowsAffected() == 1 {
+			if _, err := tx.Exec(ctx, `SELECT pg_notify('platform.river_insert', '{"queue":"task_run"}')`); err != nil {
+				return fmt.Errorf("tasks: notify task runner: %w", err)
+			}
 		}
 		return nil
 	})
@@ -161,8 +167,11 @@ func applyRunnerFailure(ctx context.Context, tx pgx.Tx, taskID string, status do
 	if err := insertTaskEvent(ctx, tx, taskID, effect, "core"); err != nil {
 		return err
 	}
-	if _, err := tx.Exec(ctx, `UPDATE tasks.tasks SET status=$2, cause=$3, updated_at=now() WHERE id=$1::uuid`, taskID, string(next), cause); err != nil {
+	if _, err := tx.Exec(ctx, `UPDATE tasks.tasks SET status=$2, cause=$3, claim_token=NULL, lease_until=NULL, reserved=0, updated_at=now() WHERE id=$1::uuid`, taskID, string(next), cause); err != nil {
 		return fmt.Errorf("tasks: fail runner stage: %w", err)
+	}
+	if _, err := tx.Exec(ctx, `UPDATE tasks.approvals SET state='closed', decided_at=now() WHERE task_id=$1::uuid AND state='pending'`, taskID); err != nil {
+		return fmt.Errorf("tasks: close approvals on runner failure: %w", err)
 	}
 	return nil
 }
@@ -177,14 +186,14 @@ func taskRunUnique(args app.RunJobArgs) ([]byte, byte, error) {
 		return nil, 0, err
 	}
 	key := sha256.Sum256([]byte("&kind=" + args.Kind() + "&args=" + string(uniqueArgs)))
-	states := uniquestates.UniqueStatesToBitmask(rivertype.UniqueOptsByStateDefault())
+	states := uniquestates.UniqueStatesToBitmask([]rivertype.JobState{rivertype.JobStateAvailable, rivertype.JobStatePending, rivertype.JobStateRunning, rivertype.JobStateRetryable, rivertype.JobStateScheduled})
 	return key[:], states, nil
 }
 
 func uuidOK(value string) bool           { _, err := uuid.Parse(value); return err == nil && len(value) == 36 }
 func stringsJoin(values []string) string { return strings.Join(values, ",") }
 
-func applyRunnerStageTools(ctx context.Context, tx pgx.Tx, commit agentloop.TurnCommit, userID string, status domain.Status, planRaw []byte, flow domain.Flow, planApproval string, spent, held, budget int64, tainted bool) error {
+func applyRunnerStageTools(ctx context.Context, tx pgx.Tx, commit agentloop.TurnCommit, userID string, status domain.Status, planRaw []byte, flow domain.Flow, planApproval, planDigest string, spent, held, budget int64, tainted bool) error {
 	results := make(map[string]bool)
 	for _, msg := range commit.Messages {
 		if msg.Role == agentloop.RoleTool {
@@ -214,7 +223,7 @@ func applyRunnerStageTools(ctx context.Context, tx pgx.Tx, commit agentloop.Turn
 					return fmt.Errorf("tasks: parse plan tool: %w", err)
 				}
 				var locked []domain.Criterion
-				first := len(planRaw) == 0
+				first := planDigest == ""
 				if !first {
 					var current domain.TaskPlan
 					if err := json.Unmarshal(planRaw, &current); err != nil {
@@ -228,7 +237,7 @@ func applyRunnerStageTools(ctx context.Context, tx pgx.Tx, commit agentloop.Turn
 						}
 					}
 				}
-				plan, digest, err := app.AcceptSubmitPlan(input, locked)
+				plan, digest, err := app.AcceptSubmitPlan(input, flow, locked)
 				if err != nil {
 					return fmt.Errorf("tasks: accept plan: %w", err)
 				}
@@ -236,10 +245,10 @@ func applyRunnerStageTools(ctx context.Context, tx pgx.Tx, commit agentloop.Turn
 				if err != nil {
 					return err
 				}
-				if _, err := tx.Exec(ctx, `UPDATE tasks.tasks SET plan = $2::jsonb, plan_digest = $3, updated_at = now() WHERE id = $1::uuid`, commit.ObjectID, encoded, digest); err != nil {
+				if _, err := tx.Exec(ctx, `UPDATE tasks.tasks SET plan = $2::jsonb, plan_digest = $3, passes = false, updated_at = now() WHERE id = $1::uuid`, commit.ObjectID, encoded, digest); err != nil {
 					return fmt.Errorf("tasks: save plan: %w", err)
 				}
-				needsPerson := domain.PlanNeedsPerson(domain.PlanApproval(planApproval), domain.Facts{FirstPlan: first, Tainted: tainted, OverBudget: budget > 0 && spent >= budget-held})
+				needsPerson := domain.PlanNeedsPerson(domain.PlanApproval(planApproval), domain.Facts{HasImpact: input.HasImpact, Tainted: tainted, OverBudget: budget > 0 && spent >= budget-held, DigestChanged: planDigest != "" && planDigest != digest, FirstPlan: first})
 				kind := domain.Advance
 				if needsPerson {
 					kind = domain.AskPlan
@@ -248,7 +257,7 @@ func applyRunnerStageTools(ctx context.Context, tx pgx.Tx, commit agentloop.Turn
 					return err
 				}
 				if needsPerson {
-					if _, err := tx.Exec(ctx, `INSERT INTO tasks.approvals (task_id,user_id,tool,reason,action,from_status) VALUES ($1::uuid,$2::uuid,'submit_plan','plan',$3,'Planning')`, commit.ObjectID, userID, "Review the proposed plan"); err != nil {
+					if _, err := tx.Exec(ctx, `INSERT INTO tasks.approvals (task_id,user_id,tool,reason,action,from_status) VALUES ($1::uuid,$2::uuid,'submit_plan','plan',$3,'Planning')`, commit.ObjectID, userID, plan.Units[0].Title); err != nil {
 						return fmt.Errorf("tasks: request plan approval: %w", err)
 					}
 				}

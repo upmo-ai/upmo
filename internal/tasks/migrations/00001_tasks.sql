@@ -976,6 +976,9 @@ BEGIN
   IF NOT NEW.paused OR OLD.paused THEN
     RETURN NEW;
   END IF;
+  IF current_setting('upmo.pause_reason', true) = 'limit_reached' THEN
+    RETURN NEW;
+  END IF;
   notice_task := COALESCE(NEW.parent_id, NEW.id);
   prev := current_setting('upmo.escrow_probe', true);
   IF prev IS NULL OR prev = '' THEN
@@ -1118,7 +1121,7 @@ GRANT SELECT, INSERT ON tasks.task_events TO upmo_app;
 GRANT SELECT, INSERT ON tasks.chat_events TO upmo_app;
 GRANT SELECT ON tasks.checks TO upmo_app;
 REVOKE INSERT, UPDATE, DELETE ON tasks.checks FROM upmo_app;
-GRANT SELECT ON tasks.runs TO upmo_app;
+GRANT SELECT (created_at, id, msg_seq, state, task_id, turn_seq) ON tasks.runs TO upmo_app;
 GRANT INSERT (id, task_id, state, created_at) ON tasks.runs TO upmo_app;
 GRANT UPDATE (state) ON tasks.runs TO upmo_app;
 GRANT SELECT, INSERT ON tasks.run_events TO upmo_app;

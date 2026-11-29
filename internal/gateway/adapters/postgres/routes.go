@@ -100,9 +100,13 @@ func (s Store) ByNameFor(ctx context.Context, name string, who domain.Principal)
 			ORDER BY installed DESC, id
 			LIMIT 1`, name).Scan(&routeID, &r.Name, &cap, &decision)
 	} else {
-		teams, terr := s.TeamsOf(ctx, who.User)
-		if terr != nil {
-			return domain.Route{}, terr
+		teams := who.TeamIDs
+		if teams == nil {
+			var terr error
+			teams, terr = s.TeamsOf(ctx, who.User)
+			if terr != nil {
+				return domain.Route{}, terr
+			}
 		}
 		if who.TeamID != "" {
 			if slices.Contains(teams, who.TeamID) {

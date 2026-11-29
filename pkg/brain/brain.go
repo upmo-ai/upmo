@@ -44,8 +44,6 @@ import (
 	"github.com/upmo-ai/upmo/internal/platform/trustfence"
 	"github.com/upmo-ai/upmo/internal/runtime"
 	"github.com/upmo-ai/upmo/internal/tasks"
-	taskgateway "github.com/upmo-ai/upmo/internal/tasks/adapters/gateway"
-	taskpostgres "github.com/upmo-ai/upmo/internal/tasks/adapters/postgres"
 )
 
 // BuildInfo holds compile-time build metadata for the brain server.
@@ -742,14 +740,12 @@ func New(ctx context.Context, cfg Config, opts ...Option) (*App, error) {
 			cleanupPools()
 			return nil, fmt.Errorf("brain: chat reply worker: %w", err)
 		}
-		taskTurns, err := taskgateway.Open(cfg.GatewayURL, cfg.GatewayKey)
+		taskWorker, err := tasks.OpenRunWorker(cfg.GatewayURL, cfg.GatewayKey, tasks.NewStore(pool, runner, lazy), agentStore, cfg.ChatRoute)
 		if err != nil {
 			cleanupPools()
 			return nil, fmt.Errorf("brain: task gateway: %w", err)
 		}
-		tasks.AddRunWorker(workers, &taskpostgres.TaskRunWorker{
-			Store: tasks.NewStore(pool, runner, lazy), Gateway: taskTurns, Agents: agentStore, DefaultRoute: cfg.ChatRoute,
-		})
+		tasks.AddRunWorker(workers, taskWorker)
 	}
 	for _, fn := range o.extraWorkers {
 		fn(workers, deps)

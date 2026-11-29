@@ -7,6 +7,7 @@ import (
 	"context"
 	"encoding/base64"
 	"encoding/json"
+	"fmt"
 	"io"
 	"log/slog"
 	"net/http"
@@ -21,6 +22,7 @@ import (
 
 	"github.com/riverqueue/river"
 
+	"github.com/upmo-ai/upmo/internal/agents"
 	"github.com/upmo-ai/upmo/internal/gateway"
 	"github.com/upmo-ai/upmo/internal/gateway/domain"
 	"github.com/upmo-ai/upmo/internal/identity"
@@ -87,10 +89,28 @@ func TestBrainRegistersTaskRunWorker(t *testing.T) {
 	if _, err := owner.Exec(ctx, `INSERT INTO identity.users(id,email,email_hash,email_hash_key_id,name,role_id,joined_at) VALUES($1::uuid,'task-runner@example.test',sha256('task-runner@example.test'::bytea),'test','Task Runner',(SELECT id FROM identity.roles WHERE key='owner'),now())`, userID); err != nil {
 		t.Fatal(err)
 	}
+	var accountID, routeID string
+	if err := owner.QueryRow(ctx, `INSERT INTO gateway.provider_accounts(owner_user_id,visibility,team_ids,name,provider,adapter,credential_ref,plan_kind,house,status) VALUES($1::uuid,'everyone','{}'::uuid[],'task-runner','openai','fake','task_runner_key','subscription',false,'Connected') RETURNING id::text`, userID).Scan(&accountID); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := owner.Exec(ctx, `INSERT INTO gateway.provider_models(account_id,model,position) VALUES($1::uuid,'task-model',1)`, accountID); err != nil {
+		t.Fatal(err)
+	}
+	if err := owner.QueryRow(ctx, `INSERT INTO gateway.routes(name,capability,installed) VALUES('test','chat',true) RETURNING id::text`).Scan(&routeID); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := owner.Exec(ctx, `INSERT INTO gateway.route_links(route_id,position,provider_account_id,model) VALUES($1::uuid,1,$2::uuid,'task-model')`, routeID, accountID); err != nil {
+		t.Fatal(err)
+	}
 	var calls atomic.Int32
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
-		calls.Add(1)
-		http.Error(w, "agent should fail closed before gateway", http.StatusInternalServerError)
+		call := calls.Add(1)
+		w.Header().Set("Content-Type", "application/x-ndjson")
+		if call == 1 {
+			_, _ = fmt.Fprintln(w, `{"done":{"model":"fake","input_tokens":10,"output_tokens":2,"cost_micro_usd":null,"tool_calls":[{"id":"plan","name":"submit_plan","arguments":{"units":[{"unit":1,"title":"Plan","criteria":[{"criterion":1,"text":"Review source data","kind":"rule"}] }]}}]}}`)
+			return
+		}
+		_, _ = fmt.Fprintln(w, `{"done":{"model":"fake","input_tokens":10,"output_tokens":2,"cost_micro_usd":null,"tool_calls":[{"id":"done","name":"task_done","arguments":{"summary":"complete"}}]}}`)
 	}))
 	defer server.Close()
 	secret := "upmo_svc_gateway_" + base64.RawStdEncoding.EncodeToString(bytes.Repeat([]byte{'g'}, 32))
@@ -107,6 +127,13 @@ func TestBrainRegistersTaskRunWorker(t *testing.T) {
 	defer brain.Close()
 	store := taskpostgres.Store{Pool: brain.deps.App, Runner: brain.runner, Enqueuer: brain.deps.Jobs}
 	access := taskapp.Access{UserID: userID, Allow: "task:create,task:view,task:edit,task:share,task:delete"}
+	agentStore := agents.NewStore(brain.deps.App)
+	agent, err := agents.CreateAgent(ctx, agentStore, nil, agents.Access{UserID: userID, Allow: "agent:create,agent:view,agent:edit"}, agents.AgentFields{
+		Name: "Task runner agent", Enabled: true, DefaultRoute: "test", PlanApproval: "never", Visibility: agents.VisibilityPrivate,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
 	task, err := taskapp.ApplyTransition(ctx, store, access, "", taskdomain.Input{Kind: taskdomain.Open, Goal: "Run task"})
 	if err != nil {
 		t.Fatal(err)
@@ -114,7 +141,7 @@ func TestBrainRegistersTaskRunWorker(t *testing.T) {
 	if _, err := taskapp.ApplyTransition(ctx, store, access, task.ID, taskdomain.Input{Kind: taskdomain.Plan}); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := owner.Exec(ctx, `UPDATE tasks.tasks SET runner_owned=true,agent_id=NULL WHERE id=$1::uuid`, task.ID); err != nil {
+	if _, err := owner.Exec(ctx, `UPDATE tasks.tasks SET runner_owned=true,agent_id=$2::uuid,flow='light',plan_approval='never' WHERE id=$1::uuid`, task.ID, agent.ID); err != nil {
 		t.Fatal(err)
 	}
 	run, err := taskapp.Admit(ctx, store, access, task.ID, "")
@@ -140,9 +167,9 @@ func TestBrainRegistersTaskRunWorker(t *testing.T) {
 		if err := owner.QueryRow(ctx, `SELECT status FROM tasks.tasks WHERE id=$1::uuid`, task.ID).Scan(&status); err != nil {
 			t.Fatal(err)
 		}
-		if status == string(taskdomain.Failed) {
-			if calls.Load() != 0 {
-				t.Fatalf("gateway calls=%d, want zero for null agent", calls.Load())
+		if status == string(taskdomain.Verifying) {
+			if calls.Load() != 2 {
+				t.Fatalf("gateway calls=%d, want two task turns", calls.Load())
 			}
 			return
 		}

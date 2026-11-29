@@ -635,7 +635,6 @@ func TestMigrateCommandAppliesAllSchemasAndAgents(t *testing.T) {
 		},
 		"tasks.run_history": {},
 		"tasks.runs": {
-			Table:  []string{"SELECT"},
 			Select: []string{"created_at", "id", "msg_seq", "state", "task_id", "turn_seq"},
 			Insert: []string{"created_at", "id", "state", "task_id"},
 			Update: []string{"state"},
@@ -907,7 +906,7 @@ func TestRunnerGrantMap(t *testing.T) {
 		`SELECT * FROM gateway.credentials`,
 		`SELECT proxy_secret_hash FROM runtime.task_sandboxes`,
 		`SELECT * FROM tasks.goose_db_version`,
-		`UPDATE platform.river_job SET state = 'cancelled' WHERE false`,
+		`UPDATE platform.river_job SET state = DEFAULT WHERE false`,
 		`DELETE FROM platform.river_job WHERE false`,
 		`SELECT * FROM platform.river_migration`,
 		`SELECT * FROM platform.river_leader`,
@@ -1016,6 +1015,9 @@ func TestRunnerGrantMap(t *testing.T) {
 	app := pgtest.AppLogin(t, owner)
 	if _, err := app.Exec(ctx, `UPDATE tasks.tasks SET spent = 1`); pgCode(err) != "42501" {
 		t.Fatalf("app UPDATE tasks.tasks.spent = %v, want 42501", err)
+	}
+	if _, err := app.Exec(ctx, `SELECT snoozes FROM tasks.runs WHERE false`); pgCode(err) != "42501" {
+		t.Fatalf("app SELECT tasks.runs.snoozes = %v, want 42501", err)
 	}
 }
 

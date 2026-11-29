@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"log/slog"
 	"math"
 	"strings"
 	"time"
@@ -12,9 +13,10 @@ import (
 	"github.com/jackc/pgx/v5"
 	"github.com/riverqueue/river"
 
-	agentapp "github.com/upmo-ai/upmo/internal/agents/app"
+	"github.com/upmo-ai/upmo/internal/agents"
 	gatewayapi "github.com/upmo-ai/upmo/internal/gateway"
 	"github.com/upmo-ai/upmo/internal/platform/agentloop"
+	"github.com/upmo-ai/upmo/internal/platform/audit"
 	taskgateway "github.com/upmo-ai/upmo/internal/tasks/adapters/gateway"
 	"github.com/upmo-ai/upmo/internal/tasks/app"
 	"github.com/upmo-ai/upmo/internal/tasks/domain"
@@ -27,7 +29,7 @@ const (
 )
 
 type TaskRunAgentLookup interface {
-	GetAgent(context.Context, agentapp.Access, string) (agentapp.Agent, error)
+	GetAgent(context.Context, agents.Access, string) (agents.Agent, error)
 }
 
 type TaskRunWorker struct {
@@ -35,14 +37,14 @@ type TaskRunWorker struct {
 	Gateway      taskgateway.Client
 	Agents       TaskRunAgentLookup
 	DefaultRoute string
-	ResolveModel func(context.Context, string, agentapp.Agent, []string) (gatewayapi.TaskModelMeta, error)
+	ResolveModel func(context.Context, string, agents.Agent, []string) (gatewayapi.TaskModelMeta, error)
 }
 
 type taskRunSnapshot struct {
-	AgentID, TeamID, Goal, Flow, PlanApproval, Status string
-	Budget, Spent, Held                               int64
-	Plan                                              []byte
-	Tainted, Paused                                   bool
+	AgentID, TeamID, Goal, Flow, PlanApproval, Status, Visibility string
+	Budget, Spent, Held                                           int64
+	Plan                                                          []byte
+	Tainted, Paused                                               bool
 }
 
 func (w TaskRunWorker) RunTaskTurn(ctx context.Context, job *river.Job[app.RunJobArgs]) error {
@@ -74,7 +76,7 @@ func (w TaskRunWorker) RunTaskTurn(ctx context.Context, job *river.Job[app.RunJo
 	}
 	access.Allow = strings.Join(allow, ",")
 	access.Teams = "{" + strings.Join(teams, ",") + "}"
-	snapshot, err := w.loadTask(ctx, access, args, claim.Status)
+	snapshot, err := w.loadTask(ctx, access, args, claim.Status, teams)
 	if err != nil {
 		w.release(ctx, access, args.TaskID, claim.Token)
 		return err
@@ -82,8 +84,8 @@ func (w TaskRunWorker) RunTaskTurn(ctx context.Context, job *river.Job[app.RunJo
 	if snapshot.AgentID == "" || w.Agents == nil {
 		return w.failAndRelease(ctx, access, args.TaskID, claim.Token, domain.CauseAccess)
 	}
-	agent, err := w.Agents.GetAgent(ctx, agentapp.Access{UserID: args.UserID, Allow: access.Allow, Teams: access.Teams}, snapshot.AgentID)
-	if err != nil || !agent.Enabled {
+	agent, err := w.Agents.GetAgent(ctx, agents.Access{UserID: args.UserID, Allow: access.Allow, Teams: access.Teams}, snapshot.AgentID)
+	if err != nil || !agent.Share.CanUse || !agent.Enabled {
 		return w.failAndRelease(ctx, access, args.TaskID, claim.Token, domain.CauseAccess)
 	}
 	var meta gatewayapi.TaskModelMeta
@@ -94,7 +96,7 @@ func (w TaskRunWorker) RunTaskTurn(ctx context.Context, job *river.Job[app.RunJo
 		if route == "" && agent.DefaultModelProvider == "" && agent.DefaultModelID == "" {
 			route = w.DefaultRoute
 		}
-		meta, err = gatewayapi.ResolveTaskModel(ctx, w.Store.Pool, args.UserID, teams, route, agent.DefaultModelProvider, agent.DefaultModelID)
+		meta, err = gatewayapi.ResolveTaskModel(ctx, w.Store.Pool, args.UserID, teams, snapshot.TeamID, route, agent.DefaultModelProvider, agent.DefaultModelID)
 	}
 	if err != nil || strings.TrimSpace(meta.Route) == "" {
 		return w.failAndRelease(ctx, access, args.TaskID, claim.Token, domain.CauseUnknown)
@@ -114,7 +116,7 @@ func (w TaskRunWorker) RunTaskTurn(ctx context.Context, job *river.Job[app.RunJo
 			}
 		}
 	}
-	tools, handlers := app.StageTools(claim.Status, locked)
+	tools, handlers := app.StageTools(claim.Status, domain.Flow(snapshot.Flow), locked)
 	history, err := w.Store.LoadHistory(ctx, access, args.TaskID, args.RunID)
 	if err != nil {
 		w.release(ctx, access, args.TaskID, claim.Token)
@@ -130,12 +132,12 @@ func (w TaskRunWorker) RunTaskTurn(ctx context.Context, job *river.Job[app.RunJo
 	model.ModelMeta.PinProvider = meta.PinProvider
 	model.ModelMeta.PinModel = meta.PinModel
 	model.ModelMeta.ContextWindow = meta.ContextWindow
-	modelAccess := agentloop.AccessScope{UserID: args.UserID, Allow: access.Allow, UserTeams: teams, ObjectID: args.TaskID}
+	modelAccess := agentloop.AccessScope{UserID: args.UserID, Allow: access.Allow, UserTeams: teams, ObjectID: args.TaskID, ObjectVisibility: agentloop.Visibility(snapshot.Visibility), VisibilityTeamID: snapshot.TeamID}
 	turnStore := TaskTurnStore{Store: w.Store, Scope: modelAccess, ClaimToken: claim.Token}
 	// SettleTx applies the task budget after the stage effect is committed.
 	run := &agentloop.RunState{
 		RunID: args.RunID, ObjectID: args.TaskID, ObjectType: "task", UserID: args.UserID, AgentID: agent.ID,
-		Access: modelAccess, Budgeted: true, BudgetMicroUSD: math.MaxInt64, SpentMicroUSD: snapshot.Spent,
+		Access: modelAccess, Budgeted: meta.PlanKind == gatewayapi.PlanMetered, BudgetMicroUSD: math.MaxInt64, SpentMicroUSD: snapshot.Spent,
 		Paused: snapshot.Paused, Exposure: agentloop.ExposureState{Tainted: claim.Tainted, PrivateRead: claim.PrivateRead},
 		Catalog: agentloop.NewToolCatalog(tools, nil), Seq: claim.MsgSeq,
 	}
@@ -144,19 +146,24 @@ func (w TaskRunWorker) RunTaskTurn(ctx context.Context, job *river.Job[app.RunJo
 		Model: reserveModel, Executor: agentloop.DefaultExecutor{Direct: handlers}, TurnStore: turnStore,
 		WritePolicy:   taskStageWritePolicy{},
 		ContextWindow: meta.ContextWindow, MaxToolCallsPerRound: 1,
-		FallbackCostMicroUSD: gatewayapi.ReserveEstimate(meta.PlanKind, meta.EstimateRate, len(system)+len(snapshot.Goal), 4096),
+		FallbackCostMicroUSD: taskFallbackCost(meta, system, history, tools),
 	}
 	_, err = engine.RunTurn(ctx, run, history, system)
 	if err == nil {
 		return nil
 	}
-	if ctx.Err() != nil {
+	if paidCost > 0 {
+		w.settleOrphan(ctx, access, args.TaskID, claim.Token, paidCost)
+	}
+	if errors.Is(err, app.ErrFenced) {
+		return nil
+	}
+	if errors.Is(ctx.Err(), context.Canceled) {
 		w.release(ctx, access, args.TaskID, claim.Token)
 		return ctx.Err()
 	}
-	if errors.Is(err, app.ErrFenced) {
-		w.settleOrphan(ctx, access, args.TaskID, claim.Token, paidCost)
-		return nil
+	if errors.Is(ctx.Err(), context.DeadlineExceeded) || errors.Is(err, context.DeadlineExceeded) {
+		return w.snoozeOrFail(ctx, access, args, claim.Token)
 	}
 	if errors.Is(err, app.ErrReserve) {
 		w.release(ctx, access, args.TaskID, claim.Token)
@@ -226,7 +233,9 @@ func (m reserveBeforeCall) Complete(ctx context.Context, req agentloop.PromptReq
 }
 
 func (w TaskRunWorker) snoozeOrFail(ctx context.Context, access app.Access, args app.RunJobArgs, token string) error {
-	count, err := w.Store.RecordSnooze(ctx, access, args.TaskID, args.RunID, token)
+	cleanup, cancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
+	defer cancel()
+	count, err := w.Store.RecordSnooze(cleanup, access, args.TaskID, args.RunID, token)
 	if err != nil {
 		if errors.Is(err, app.ErrFenced) {
 			return nil
@@ -234,18 +243,23 @@ func (w TaskRunWorker) snoozeOrFail(ctx context.Context, access app.Access, args
 		return err
 	}
 	if count > app.MaxSnoozes {
-		return w.fail(ctx, access, args.TaskID, domain.CauseUnknown)
+		return nil
 	}
 	return river.JobSnooze(time.Duration(10<<(count-1)) * time.Second)
 }
 
 func (w TaskRunWorker) failAndRelease(ctx context.Context, access app.Access, taskID, token, cause string) error {
-	w.release(ctx, access, taskID, token)
-	return w.fail(ctx, access, taskID, cause)
+	cleanup, cancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
+	defer cancel()
+	err := w.fail(cleanup, access, taskID, token, cause)
+	if errors.Is(err, app.ErrFenced) {
+		return nil
+	}
+	return err
 }
 
-func (w TaskRunWorker) fail(ctx context.Context, access app.Access, taskID, cause string) error {
-	return w.Store.FailRunner(ctx, access, taskID, cause)
+func (w TaskRunWorker) fail(ctx context.Context, access app.Access, taskID, token, cause string) error {
+	return w.Store.FailRunner(ctx, access, taskID, token, cause)
 }
 
 func (w TaskRunWorker) release(ctx context.Context, access app.Access, taskID, token string) {
@@ -260,17 +274,34 @@ func (w TaskRunWorker) settleOrphan(ctx context.Context, access app.Access, task
 	}
 	cleanup, cancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
 	defer cancel()
-	if err := w.Store.SettleOrphan(cleanup, access, taskID, token, cost); err != nil && !errors.Is(err, app.ErrAlready) {
-		return
+	if err := w.Store.SettleOrphan(audit.WithRunner(cleanup, audit.CredentialRun), access, taskID, token, cost); err != nil && !errors.Is(err, app.ErrAlready) {
+		slog.Error("tasks: settle orphan runner spend", "task_id", taskID, "error", err)
 	}
 }
 
-func (w TaskRunWorker) loadTask(ctx context.Context, access app.Access, args app.RunJobArgs, status domain.Status) (taskRunSnapshot, error) {
-	scope := agentloop.AccessScope{UserID: args.UserID, Allow: access.Allow, ObjectID: args.TaskID}
+func taskFallbackCost(meta gatewayapi.TaskModelMeta, system string, history []agentloop.Message, tools []agentloop.ToolDef) int64 {
+	if meta.PlanKind != gatewayapi.PlanMetered {
+		return 0
+	}
+	inputBytes := len(system)
+	for _, tool := range tools {
+		inputBytes += len(tool.Name) + len(tool.Description) + len(tool.Schema)
+	}
+	for _, message := range history {
+		inputBytes += len(message.Text)
+		for _, call := range message.ToolCalls {
+			inputBytes += len(call.Name) + len(call.Arguments)
+		}
+	}
+	return gatewayapi.ReserveEstimate(meta.PlanKind, meta.EstimateRate, inputBytes, 4096)
+}
+
+func (w TaskRunWorker) loadTask(ctx context.Context, access app.Access, args app.RunJobArgs, status domain.Status, teams []string) (taskRunSnapshot, error) {
+	scope := agentloop.AccessScope{UserID: args.UserID, Allow: access.Allow, UserTeams: teams, ObjectID: args.TaskID}
 	var out taskRunSnapshot
 	err := w.Store.NarrowedTx(ctx, scope, func(tx pgx.Tx) error {
-		err := tx.QueryRow(ctx, `SELECT COALESCE(agent_id::text,''), COALESCE(visibility_team_id::text,''), goal, flow, plan_approval, status, budget, spent, held, plan, tainted, paused FROM tasks.tasks WHERE id=$1::uuid`, args.TaskID).Scan(
-			&out.AgentID, &out.TeamID, &out.Goal, &out.Flow, &out.PlanApproval, &out.Status, &out.Budget, &out.Spent, &out.Held, &out.Plan, &out.Tainted, &out.Paused)
+		err := tx.QueryRow(ctx, `SELECT COALESCE(agent_id::text,''), COALESCE(visibility_team_id::text,''), goal, flow, plan_approval, status, budget, spent, held, plan, tainted, paused, visibility FROM tasks.tasks WHERE id=$1::uuid`, args.TaskID).Scan(
+			&out.AgentID, &out.TeamID, &out.Goal, &out.Flow, &out.PlanApproval, &out.Status, &out.Budget, &out.Spent, &out.Held, &out.Plan, &out.Tainted, &out.Paused, &out.Visibility)
 		if err != nil {
 			return err
 		}

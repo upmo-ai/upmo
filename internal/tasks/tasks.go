@@ -14,6 +14,7 @@ import (
 	"github.com/riverqueue/river"
 
 	"github.com/upmo-ai/upmo/internal/platform/jobs"
+	"github.com/upmo-ai/upmo/internal/tasks/adapters/gateway"
 	httpapi "github.com/upmo-ai/upmo/internal/tasks/adapters/http"
 	"github.com/upmo-ai/upmo/internal/tasks/adapters/postgres"
 	"github.com/upmo-ai/upmo/internal/tasks/app"
@@ -64,6 +65,20 @@ const (
 	DefaultTaskWorkers = app.DefaultTaskWorkers
 	MaxSnoozes         = app.MaxSnoozes
 )
+
+// RunAgentLookup finds an agent using the task owner's access.
+type RunAgentLookup = postgres.TaskRunAgentLookup
+
+// OpenRunWorker creates a task runner backed by the signed gateway client.
+func OpenRunWorker(baseURL, serviceKey string, store Store, agentLookup RunAgentLookup, defaultRoute string) (TaskRunner, error) {
+	client, err := gateway.Open(baseURL, serviceKey)
+	if err != nil {
+		return nil, err
+	}
+	return &postgres.TaskRunWorker{
+		Store: store, Gateway: client, Agents: agentLookup, DefaultRoute: defaultRoute,
+	}, nil
+}
 
 var AddRunWorker = app.AddRunWorker
 
