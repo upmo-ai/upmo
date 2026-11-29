@@ -31,7 +31,7 @@ const (
 	labelEditor      = "ai.upmo.editor"
 	labelEditorToken = "ai.upmo.editor-tkn" //nolint:gosec // label key name, not a credential
 	editorListenPort = 3000
-	editorTokenPath  = "/tmp/upmo-editor-token"
+	editorTokenPath  = "/tmp/upmo-editor-token" //nolint:gosec // fixed path to the container token file
 )
 
 // StartEditor starts the code editor beside a live sandbox.

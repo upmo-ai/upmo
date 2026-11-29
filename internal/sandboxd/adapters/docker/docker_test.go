@@ -51,20 +51,21 @@ import (
 type fake struct {
 	mu sync.Mutex
 
-	images  map[string]bool
-	pulled  []string
-	created []client.ContainerCreateOptions
-	started []string
-	stopped []string
-	removed []string
-	volumes []string
-	execs   []client.ExecCreateOptions
-	copied  []client.CopyToContainerOptions
-	copyTo  []string
-	ops     []string
-	copyErr error
-	files   map[string][]byte
-	listed  []container.Summary
+	images    map[string]bool
+	pulled    []string
+	created   []client.ContainerCreateOptions
+	started   []string
+	stopped   []string
+	removed   []string
+	volumes   []string
+	execs     []client.ExecCreateOptions
+	copied    []client.CopyToContainerOptions
+	copyTo    []string
+	ops       []string
+	copyErr   error
+	removeErr map[string]error
+	files     map[string][]byte
+	listed    []container.Summary
 
 	// networks maps a network name to whether it is internal.
 	networks          map[string]bool
@@ -259,6 +260,9 @@ func (f *fake) ContainerStop(_ context.Context, id string, _ client.ContainerSto
 func (f *fake) ContainerRemove(_ context.Context, id string, opts client.ContainerRemoveOptions) (client.ContainerRemoveResult, error) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
+	if err := f.removeErr[id]; err != nil {
+		return client.ContainerRemoveResult{}, err
+	}
 	if !opts.Force {
 		return client.ContainerRemoveResult{}, errors.New("remove without force")
 	}
@@ -460,7 +464,7 @@ func (f *fake) CopyToContainer(_ context.Context, container string, opts client.
 			return client.CopyToContainerResult{}, err
 		}
 		data, _ := io.ReadAll(tr)
-		f.files[path.Join(dir, hdr.Name)] = data
+		f.files[path.Join(dir, hdr.Name)] = data //nolint:gosec // the fake records tar contents in memory
 	}
 	return client.CopyToContainerResult{}, nil
 }
@@ -1623,7 +1627,7 @@ func TestStartEditorKeepsRawTokenOutOfContainerMetadata(t *testing.T) {
 			startI = i
 		}
 	}
-	if createI < 0 || copyI < 0 || startI < 0 || !(createI < copyI && copyI < startI) {
+	if createI < 0 || copyI < 0 || startI < 0 || createI >= copyI || copyI >= startI {
 		t.Fatalf("ops = %v", f.ops)
 	}
 	rawCopy, err := io.ReadAll(f.copied[len(f.copied)-1].Content)
@@ -1753,6 +1757,35 @@ func TestStartEditorKeepsRawTokenOutOfContainerMetadata(t *testing.T) {
 	d4.mu.Unlock()
 	if still {
 		t.Fatal("box still held after destroy")
+	}
+
+	d5, f5, _ := setupEditor(t)
+	box5 := create(t, d5)
+	if _, err := d5.StartEditor(ctx, box5.ID, "Working"); err != nil {
+		t.Fatal(err)
+	}
+	d5.mu.Lock()
+	if d5.boxes[box5.ID].editorConnToken == "" {
+		t.Fatal("editorConnToken empty while editor running")
+	}
+	d5.mu.Unlock()
+	sandboxName := containerName(box5.ID)
+	f5.removeErr = map[string]error{sandboxName: errors.New("injected sandbox remove failure")}
+	if err := d5.Destroy(ctx, box5.ID); err == nil {
+		t.Fatal("expected destroy to fail on sandbox remove")
+	}
+	d5.mu.Lock()
+	b5, ok := d5.boxes[box5.ID]
+	tokenAfterFailedDestroy := ""
+	if ok {
+		tokenAfterFailedDestroy = b5.editorConnToken
+	}
+	d5.mu.Unlock()
+	if !ok {
+		t.Fatal("destroyFailedClearEditorConnToken: box forgotten after failed remove")
+	}
+	if tokenAfterFailedDestroy != "" {
+		t.Fatalf("destroyFailedClearEditorConnToken: editorConnToken = %q", tokenAfterFailedDestroy)
 	}
 }
 
