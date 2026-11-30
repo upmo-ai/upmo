@@ -14,6 +14,7 @@ import (
 	"github.com/riverqueue/river"
 
 	"github.com/upmo-ai/upmo/internal/platform/jobs"
+	"github.com/upmo-ai/upmo/internal/tasks/adapters/gateway"
 	httpapi "github.com/upmo-ai/upmo/internal/tasks/adapters/http"
 	"github.com/upmo-ai/upmo/internal/tasks/adapters/postgres"
 	"github.com/upmo-ai/upmo/internal/tasks/app"
@@ -54,7 +55,32 @@ type (
 	Input        = domain.Input
 	EditorSigner = app.EditorSigner
 	EditorTokens = app.EditorTokens
+	RunJobArgs   = app.RunJobArgs
+	TaskRunner   = app.TaskRunner
+	WakeBook     = app.WakeBook
 )
+
+const (
+	RunQueue           = app.RunQueue
+	DefaultTaskWorkers = app.DefaultTaskWorkers
+	MaxSnoozes         = app.MaxSnoozes
+)
+
+// RunAgentLookup finds an agent using the task owner's access.
+type RunAgentLookup = postgres.TaskRunAgentLookup
+
+// OpenRunWorker creates a task runner backed by the signed gateway client.
+func OpenRunWorker(baseURL, serviceKey string, store Store, agentLookup RunAgentLookup, defaultRoute string) (TaskRunner, error) {
+	client, err := gateway.Open(baseURL, serviceKey)
+	if err != nil {
+		return nil, err
+	}
+	return &postgres.TaskRunWorker{
+		Store: store, Gateway: client, Agents: agentLookup, DefaultRoute: defaultRoute,
+	}, nil
+}
+
+var AddRunWorker = app.AddRunWorker
 
 // Open is the task transition input kind that opens a new task.
 const Open = domain.Open
@@ -71,6 +97,10 @@ func OpenTask(ctx context.Context, book Book, boxes Sandboxes, access Access, op
 // ApplyTransition validates the caller and applies one task transition.
 func ApplyTransition(ctx context.Context, book Book, access Access, taskID string, input Input) (Task, error) {
 	return app.ApplyTransition(ctx, book, access, taskID, input)
+}
+
+func WakeTask(ctx context.Context, book WakeBook, access Access, taskID string) error {
+	return app.WakeTask(ctx, book, access, taskID)
 }
 
 // ListTasks validates the caller and returns visible tasks newest update first.

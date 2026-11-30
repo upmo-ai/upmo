@@ -253,10 +253,12 @@ CREATE TABLE tasks.runs (
   state text NOT NULL,
   turn_seq integer NOT NULL DEFAULT 0,
   msg_seq integer NOT NULL DEFAULT 0,
+  snoozes integer NOT NULL DEFAULT 0,
   created_at timestamptz NOT NULL DEFAULT now(),
   CONSTRAINT runs_state_check CHECK (state IN ('queued', 'admitted', 'ended')),
   CONSTRAINT runs_turn_seq_check CHECK (turn_seq >= 0),
-  CONSTRAINT runs_msg_seq_check CHECK (msg_seq >= 0)
+  CONSTRAINT runs_msg_seq_check CHECK (msg_seq >= 0),
+  CONSTRAINT runs_snoozes_check CHECK (snoozes >= 0)
 );
 
 CREATE TABLE tasks.run_events (
@@ -974,6 +976,9 @@ BEGIN
   IF NOT NEW.paused OR OLD.paused THEN
     RETURN NEW;
   END IF;
+  IF current_setting('upmo.pause_reason', true) = 'limit_reached' THEN
+    RETURN NEW;
+  END IF;
   notice_task := COALESCE(NEW.parent_id, NEW.id);
   prev := current_setting('upmo.escrow_probe', true);
   IF prev IS NULL OR prev = '' THEN
@@ -1116,7 +1121,7 @@ GRANT SELECT, INSERT ON tasks.task_events TO upmo_app;
 GRANT SELECT, INSERT ON tasks.chat_events TO upmo_app;
 GRANT SELECT ON tasks.checks TO upmo_app;
 REVOKE INSERT, UPDATE, DELETE ON tasks.checks FROM upmo_app;
-GRANT SELECT ON tasks.runs TO upmo_app;
+GRANT SELECT (created_at, id, msg_seq, state, task_id, turn_seq) ON tasks.runs TO upmo_app;
 GRANT INSERT (id, task_id, state, created_at) ON tasks.runs TO upmo_app;
 GRANT UPDATE (state) ON tasks.runs TO upmo_app;
 GRANT SELECT, INSERT ON tasks.run_events TO upmo_app;
@@ -1905,7 +1910,7 @@ GRANT UPDATE (state, decided_at) ON tasks.approvals TO upmo_runner;
 GRANT SELECT, INSERT ON tasks.task_events TO upmo_runner;
 GRANT SELECT, INSERT ON tasks.chat_events TO upmo_runner;
 GRANT SELECT ON tasks.runs TO upmo_runner;
-GRANT UPDATE (turn_seq, msg_seq) ON tasks.runs TO upmo_runner;
+GRANT UPDATE (turn_seq, msg_seq, snoozes) ON tasks.runs TO upmo_runner;
 GRANT SELECT, INSERT ON tasks.settlements TO upmo_runner;
 GRANT SELECT, INSERT, UPDATE (history, updated_at) ON tasks.run_history TO upmo_runner;
 

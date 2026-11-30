@@ -133,6 +133,8 @@ type Config struct {
 	// ChatWorkers is how many chat replies stream at once in one process
 	// (UPMO_CHAT_WORKERS). 8 by default.
 	ChatWorkers int
+	// TaskWorkers is how many task turns run at once in one process (UPMO_TASK_WORKERS).
+	TaskWorkers int
 	// SandboxdURL is the sandbox process (UPMO_SANDBOXD_URL). Empty until brain calls it.
 	SandboxdURL string
 	// MarkitdownURL is the conversion sidecar (UPMO_MARKITDOWN_URL). Empty
@@ -297,6 +299,7 @@ func loadWith(lookup func(string) (string, bool), refusal string, brain bool, db
 		LogLevel:           "info",
 		ChatRoute:          "chat",
 		ChatWorkers:        8,
+		TaskWorkers:        4,
 		SessionIdle:        24 * time.Hour,
 		SessionMaxAge:      14 * 24 * time.Hour,
 		AuditRetentionDays: 365,
@@ -418,6 +421,13 @@ func loadWith(lookup func(string) (string, bool), refusal string, brain bool, db
 			return Config{}, fmt.Errorf("config: UPMO_CHAT_WORKERS must be a positive number")
 		}
 		cfg.ChatWorkers = n
+	}
+	if v, ok := lookup("UPMO_TASK_WORKERS"); ok && v != "" {
+		n, err := strconv.Atoi(v)
+		if err != nil || n < 1 {
+			return Config{}, fmt.Errorf("config: UPMO_TASK_WORKERS must be a positive number")
+		}
+		cfg.TaskWorkers = n
 	}
 	if v, ok := lookup("UPMO_AUDIT_RETENTION_DAYS"); ok && v != "" {
 		n, err := strconv.Atoi(v)

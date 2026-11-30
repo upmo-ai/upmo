@@ -165,21 +165,27 @@ func TestLoadChatRouteAndWorkers(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if cfg.ChatRoute != "chat" || cfg.ChatWorkers != 8 {
-		t.Fatalf("defaults = %q %d", cfg.ChatRoute, cfg.ChatWorkers)
+	if cfg.ChatRoute != "chat" || cfg.ChatWorkers != 8 || cfg.TaskWorkers != 4 {
+		t.Fatalf("defaults = %q chat=%d task=%d", cfg.ChatRoute, cfg.ChatWorkers, cfg.TaskWorkers)
 	}
 	base["UPMO_CHAT_ROUTE"] = " draft "
 	base["UPMO_CHAT_WORKERS"] = "3"
+	base["UPMO_TASK_WORKERS"] = "2"
 	cfg, err = load(lookupFrom(base))
 	if err != nil {
 		t.Fatal(err)
 	}
-	if cfg.ChatRoute != "draft" || cfg.ChatWorkers != 3 {
-		t.Fatalf("set = %q %d", cfg.ChatRoute, cfg.ChatWorkers)
+	if cfg.ChatRoute != "draft" || cfg.ChatWorkers != 3 || cfg.TaskWorkers != 2 {
+		t.Fatalf("set = %q chat=%d task=%d", cfg.ChatRoute, cfg.ChatWorkers, cfg.TaskWorkers)
 	}
 	base["UPMO_CHAT_WORKERS"] = "0"
 	if _, err := load(lookupFrom(base)); err == nil {
 		t.Fatal("zero workers")
+	}
+	base["UPMO_CHAT_WORKERS"] = "3"
+	base["UPMO_TASK_WORKERS"] = "0"
+	if _, err := load(lookupFrom(base)); err == nil {
+		t.Fatal("zero task workers")
 	}
 }
 

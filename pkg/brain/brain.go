@@ -383,6 +383,9 @@ func applyConfigDefaults(cfg Config) Config {
 	if cfg.ChatWorkers < 1 {
 		cfg.ChatWorkers = 8
 	}
+	if cfg.TaskWorkers < 1 {
+		cfg.TaskWorkers = tasks.DefaultTaskWorkers
+	}
 	if cfg.SessionIdle <= 0 {
 		cfg.SessionIdle = identity.IdleTimeout
 	}
@@ -737,6 +740,12 @@ func New(ctx context.Context, cfg Config, opts ...Option) (*App, error) {
 			cleanupPools()
 			return nil, fmt.Errorf("brain: chat reply worker: %w", err)
 		}
+		taskWorker, err := tasks.OpenRunWorker(cfg.GatewayURL, cfg.GatewayKey, tasks.NewStore(pool, runner, lazy), agentStore, cfg.ChatRoute)
+		if err != nil {
+			cleanupPools()
+			return nil, fmt.Errorf("brain: task gateway: %w", err)
+		}
+		tasks.AddRunWorker(workers, taskWorker)
 	}
 	for _, fn := range o.extraWorkers {
 		fn(workers, deps)
@@ -750,6 +759,7 @@ func New(ctx context.Context, cfg Config, opts ...Option) (*App, error) {
 	work, err := jobs.Open(pool,
 		jobs.WithWorkers(workers),
 		jobs.WithQueue(chat.ReplyQueue, cfg.ChatWorkers),
+		jobs.WithQueue(tasks.RunQueue, cfg.TaskWorkers),
 		jobs.WithPeriodic(periodic...),
 		jobs.WithMetrics(reg),
 	)

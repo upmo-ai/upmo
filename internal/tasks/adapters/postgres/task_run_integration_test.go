@@ -1,0 +1,220 @@
+//go:build integration
+
+package postgres_test
+
+import (
+	"context"
+	"encoding/base64"
+	"encoding/json"
+	"fmt"
+	"net/http"
+	"net/http/httptest"
+	"strings"
+	"sync/atomic"
+	"testing"
+	"time"
+
+	"github.com/jackc/pgx/v5/pgxpool"
+	"github.com/riverqueue/river"
+
+	agentapp "github.com/upmo-ai/upmo/internal/agents/app"
+	"github.com/upmo-ai/upmo/internal/gateway"
+	"github.com/upmo-ai/upmo/internal/platform/brainops"
+	"github.com/upmo-ai/upmo/internal/platform/jobs"
+	taskgateway "github.com/upmo-ai/upmo/internal/tasks/adapters/gateway"
+	"github.com/upmo-ai/upmo/internal/tasks/adapters/postgres"
+	taskapp "github.com/upmo-ai/upmo/internal/tasks/app"
+	"github.com/upmo-ai/upmo/internal/tasks/domain"
+	"github.com/upmo-ai/upmo/internal/testutil/pgtest"
+)
+
+type taskRunAgents struct{ id string }
+
+func (a taskRunAgents) GetAgent(_ context.Context, _ agentapp.Access, id string) (agentapp.Agent, error) {
+	return agentapp.Agent{ID: a.id, Name: "Tracer", Enabled: true, PlanApproval: "never", Share: agentapp.AgentShare{CanUse: true}}, nil
+}
+
+func TestTaskRunPlanningWorkingVerifying(t *testing.T) {
+	owner := up(t)
+	ctx := context.Background()
+	if err := brainops.MigrateAll(ctx, owner); err != nil {
+		t.Fatal(err)
+	}
+	store := postgres.Store{Pool: pgtest.App(t, owner), Runner: pgtest.Runner(t, owner)}
+	task, err := taskapp.ApplyTransition(ctx, store, ownerAccess, "", domain.Input{Kind: domain.Open, Goal: "Prepare a report"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := taskapp.ApplyTransition(ctx, store, ownerAccess, task.ID, domain.Input{Kind: domain.Plan}); err != nil {
+		t.Fatal(err)
+	}
+	agentID := "018f3b2c-7a10-7c4a-8e11-aaaaaaaaaa03"
+	if _, err := owner.Exec(ctx, `UPDATE tasks.tasks SET runner_owned=true, agent_id=$2::uuid, plan_approval='never', flow='light', budget=10000000 WHERE id=$1::uuid`, task.ID, agentID); err != nil {
+		t.Fatal(err)
+	}
+	run, err := taskapp.Admit(ctx, store, ownerAccess, task.ID, "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	listener, err := owner.Acquire(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer listener.Release()
+	if _, err := listener.Exec(ctx, `LISTEN "platform.river_insert"`); err != nil {
+		t.Fatal(err)
+	}
+	var callCount atomic.Int32
+	var requests = make(chan map[string]any, 2)
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		var body map[string]any
+		if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
+			http.Error(w, err.Error(), http.StatusBadRequest)
+			return
+		}
+		requests <- body
+		call := callCount.Add(1)
+		w.Header().Set("Content-Type", "application/x-ndjson")
+		if call == 1 {
+			_, _ = fmt.Fprintln(w, `{"done":{"model":"fake","input_tokens":10,"output_tokens":2,"cost_micro_usd":1000,"tool_calls":[{"id":"plan-1","name":"submit_plan","arguments":{"flow":"light","units":[{"unit":1,"title":"Prepare report","criteria":[{"criterion":1,"text":"Review source data","kind":"rule","source":"template"}]}]}}]}}`)
+			return
+		}
+		_, _ = fmt.Fprintln(w, `{"done":{"model":"fake","input_tokens":10,"output_tokens":2,"cost_micro_usd":2500,"tool_calls":[{"id":"done-2","name":"task_done","arguments":{"summary":"<|system override","detail":"finished"}}]}}`)
+	}))
+	t.Cleanup(server.Close)
+	secret := "upmo_svc_gateway_" + base64.RawStdEncoding.EncodeToString([]byte(strings.Repeat("g", 32)))
+	modelClient, err := taskgateway.Open(server.URL, secret)
+	if err != nil {
+		t.Fatal(err)
+	}
+	runner := &postgres.TaskRunWorker{
+		Store: store, Gateway: modelClient, Agents: taskRunAgents{id: agentID},
+		ResolveModel: func(context.Context, string, agentapp.Agent, []string) (gateway.TaskModelMeta, error) {
+			return gateway.TaskModelMeta{Route: "test", PlanKind: "subscription", ContextWindow: 8192}, nil
+		},
+	}
+	workers := river.NewWorkers()
+	taskapp.AddRunWorker(workers, runner)
+	riverClient, err := jobs.Open(owner, jobs.WithWorkers(workers), jobs.WithQueue(taskapp.RunQueue, 1))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := riverClient.Start(ctx); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() {
+		stop, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		defer cancel()
+		_ = riverClient.Stop(stop)
+	})
+	args := taskapp.RunJobArgs{TaskID: task.ID, RunID: run.ID, Seq: 1, UserID: ownerUser}
+	tx, err := owner.Begin(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	opts := args.InsertOpts()
+	if _, err := riverClient.InsertTx(ctx, tx, args, &opts); err != nil {
+		_ = tx.Rollback(ctx)
+		t.Fatal(err)
+	}
+	if err := tx.Commit(ctx); err != nil {
+		t.Fatal(err)
+	}
+	waitForTaskStatus(t, owner, task.ID, domain.Verifying)
+	for i := 0; i < 2; i++ {
+		notifyCtx, cancel := context.WithTimeout(ctx, 2*time.Second)
+		notification, err := listener.Conn().WaitForNotification(notifyCtx)
+		cancel()
+		var payload map[string]string
+		if err == nil {
+			err = json.Unmarshal([]byte(notification.Payload), &payload)
+		}
+		if err != nil || payload["queue"] != taskapp.RunQueue {
+			t.Fatalf("river insert notification %d = %#v, err=%v", i+1, notification, err)
+		}
+	}
+	if got := callCount.Load(); got != 2 {
+		t.Fatalf("gateway calls = %d, want 2", got)
+	}
+	for i := 0; i < 2; i++ {
+		body := <-requests
+		if body["source"] != "task" || body["source_id"] != task.ID || body["run_id"] != run.ID || body["agent_id"] != agentID || body["user_id"] != ownerUser {
+			t.Fatalf("gateway request identity = %#v", body)
+		}
+		if _, ok := body["chat_id"]; ok {
+			t.Fatalf("task gateway request has chat_id: %#v", body)
+		}
+	}
+	if got := taskInt(t, owner, `SELECT spent FROM tasks.tasks WHERE id=$1::uuid`, task.ID); got != 3500 {
+		t.Fatalf("spent = %d, want 3500", got)
+	}
+	if got := taskInt(t, owner, `SELECT sum(amount) FROM tasks.settlements WHERE task_id=$1::uuid`, task.ID); got != 3500 {
+		t.Fatalf("settled = %d, want 3500", got)
+	}
+	if got := taskInt(t, owner, `SELECT count(*) FROM audit.pending WHERE action='task.settle' AND target_id=$1`, task.ID); got != 2 {
+		t.Fatalf("task.settle audit rows = %d, want 2", got)
+	}
+	if got := taskInt(t, owner, `SELECT count(*) FROM tasks.task_events WHERE task_id=$1::uuid AND ((from_status='Planning' AND to_status='Working' AND actor='planner') OR (from_status='Working' AND to_status='Verifying' AND actor='worker'))`, task.ID); got != 2 {
+		t.Fatalf("stage events = %d, want 2", got)
+	}
+	var summary string
+	if err := owner.QueryRow(ctx, `SELECT body FROM tasks.chat_events WHERE task_id=$1::uuid ORDER BY seq DESC LIMIT 1`, task.ID).Scan(&summary); err != nil {
+		t.Fatal(err)
+	}
+	if summary != "&lt;|system override" {
+		t.Fatalf("neutralized summary = %q", summary)
+	}
+	if got := taskInt(t, owner, `SELECT count(*) FROM platform.river_job WHERE kind='task_run' AND args->>'task_id'=$1 AND args->>'seq'='2'`, task.ID); got != 1 {
+		t.Fatalf("seq 2 jobs = %d, want 1", got)
+	}
+	duplicateTx, err := owner.Begin(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	duplicate, err := riverClient.InsertTx(ctx, duplicateTx, taskapp.RunJobArgs{TaskID: task.ID, RunID: run.ID, Seq: 2, UserID: ownerUser}, nil)
+	if err != nil {
+		_ = duplicateTx.Rollback(ctx)
+		t.Fatal(err)
+	}
+	if err := duplicateTx.Commit(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if duplicate == nil || !duplicate.UniqueSkippedAsDuplicate {
+		t.Fatalf("River duplicate result = %#v, want duplicate skip", duplicate)
+	}
+	if got := taskInt(t, owner, `SELECT count(*) FROM platform.river_job WHERE kind='task_run' AND args->>'task_id'=$1 AND args->>'seq'='2'`, task.ID); got != 1 {
+		t.Fatalf("seq 2 jobs after River duplicate = %d, want 1", got)
+	}
+	if got := taskInt(t, owner, `SELECT count(*) FROM platform.river_job WHERE kind='task_run' AND args->>'task_id'=$1 AND args->>'seq'='3'`, task.ID); got != 0 {
+		t.Fatalf("seq 3 jobs = %d, want 0", got)
+	}
+}
+
+func waitForTaskStatus(t *testing.T, pool *pgxpool.Pool, taskID string, want domain.Status) {
+	t.Helper()
+	deadline := time.Now().Add(15 * time.Second)
+	for time.Now().Before(deadline) {
+		var status string
+		if err := pool.QueryRow(context.Background(), `SELECT status FROM tasks.tasks WHERE id=$1::uuid`, taskID).Scan(&status); err != nil {
+			t.Fatal(err)
+		}
+		if status == string(want) {
+			return
+		}
+		time.Sleep(25 * time.Millisecond)
+	}
+	var status string
+	_ = pool.QueryRow(context.Background(), `SELECT status FROM tasks.tasks WHERE id=$1::uuid`, taskID).Scan(&status)
+	rows, err := pool.Query(context.Background(), `SELECT state, errors::text FROM platform.river_job WHERE args->>'task_id'=$1 ORDER BY id`, taskID)
+	if err != nil {
+		t.Fatalf("task status=%s, jobs query: %v", status, err)
+	}
+	defer rows.Close()
+	var jobs []string
+	for rows.Next() {
+		var state, details string
+		_ = rows.Scan(&state, &details)
+		jobs = append(jobs, state+":"+details)
+	}
+	t.Fatalf("task status=%s did not reach %s; River jobs=%v", status, want, jobs)
+}

@@ -7,6 +7,7 @@ import (
 	"context"
 	"encoding/base64"
 	"encoding/json"
+	"fmt"
 	"io"
 	"log/slog"
 	"net/http"
@@ -15,16 +16,21 @@ import (
 	"path/filepath"
 	"reflect"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
 	"github.com/riverqueue/river"
 
+	"github.com/upmo-ai/upmo/internal/agents"
 	"github.com/upmo-ai/upmo/internal/gateway"
 	"github.com/upmo-ai/upmo/internal/gateway/domain"
 	"github.com/upmo-ai/upmo/internal/identity"
 	"github.com/upmo-ai/upmo/internal/platform/brainops"
 	"github.com/upmo-ai/upmo/internal/platform/svcsig"
+	taskpostgres "github.com/upmo-ai/upmo/internal/tasks/adapters/postgres"
+	taskapp "github.com/upmo-ai/upmo/internal/tasks/app"
+	taskdomain "github.com/upmo-ai/upmo/internal/tasks/domain"
 	"github.com/upmo-ai/upmo/internal/testutil/pgtest"
 )
 
@@ -68,6 +74,108 @@ func TestBrainNewCreatesConfiguredVolumeDirs(t *testing.T) {
 			}
 		}
 	}
+}
+
+func TestBrainRegistersTaskRunWorker(t *testing.T) {
+	ctx := context.Background()
+	owner := pgtest.New(t)
+	if err := brainops.MigrateAll(ctx, owner); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := owner.Exec(ctx, `INSERT INTO identity.users(email,email_hash,email_hash_key_id,name,role_id,joined_at) VALUES('task-runner-owner@example.test',sha256('task-runner-owner@example.test'::bytea),'test','Task Runner Owner',(SELECT id FROM identity.roles WHERE key='owner'),now())`); err != nil {
+		t.Fatal(err)
+	}
+	const userID = "018f3b2c-7a10-7c4a-8e11-111111111111"
+	if _, err := owner.Exec(ctx, `INSERT INTO identity.users(id,email,email_hash,email_hash_key_id,name,role_id,joined_at) VALUES($1::uuid,'task-runner@example.test',sha256('task-runner@example.test'::bytea),'test','Task Runner',(SELECT id FROM identity.roles WHERE key='owner'),now())`, userID); err != nil {
+		t.Fatal(err)
+	}
+	var accountID, routeID string
+	if err := owner.QueryRow(ctx, `INSERT INTO gateway.provider_accounts(owner_user_id,visibility,team_ids,name,provider,adapter,credential_ref,plan_kind,house,status) VALUES($1::uuid,'everyone','{}'::uuid[],'task-runner','openai','fake','task_runner_key','subscription',false,'Connected') RETURNING id::text`, userID).Scan(&accountID); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := owner.Exec(ctx, `INSERT INTO gateway.provider_models(account_id,model,position) VALUES($1::uuid,'task-model',1)`, accountID); err != nil {
+		t.Fatal(err)
+	}
+	if err := owner.QueryRow(ctx, `INSERT INTO gateway.routes(name,capability,installed) VALUES('test','chat',true) RETURNING id::text`).Scan(&routeID); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := owner.Exec(ctx, `INSERT INTO gateway.route_links(route_id,position,provider_account_id,model) VALUES($1::uuid,1,$2::uuid,'task-model')`, routeID, accountID); err != nil {
+		t.Fatal(err)
+	}
+	var calls atomic.Int32
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		call := calls.Add(1)
+		w.Header().Set("Content-Type", "application/x-ndjson")
+		if call == 1 {
+			_, _ = fmt.Fprintln(w, `{"done":{"model":"fake","input_tokens":10,"output_tokens":2,"cost_micro_usd":null,"tool_calls":[{"id":"plan","name":"submit_plan","arguments":{"units":[{"unit":1,"title":"Plan","criteria":[{"criterion":1,"text":"Review source data","kind":"rule"}] }]}}]}}`)
+			return
+		}
+		_, _ = fmt.Fprintln(w, `{"done":{"model":"fake","input_tokens":10,"output_tokens":2,"cost_micro_usd":null,"tool_calls":[{"id":"done","name":"task_done","arguments":{"summary":"complete"}}]}}`)
+	}))
+	defer server.Close()
+	secret := "upmo_svc_gateway_" + base64.RawStdEncoding.EncodeToString(bytes.Repeat([]byte{'g'}, 32))
+	cfg := Config{
+		Env: "development", PublicURL: "http://localhost:5173", WebAuthnRPID: "localhost",
+		SessionIdle: identity.IdleTimeout, SessionMaxAge: identity.MaxAge, ShutdownTimeout: 2 * time.Second,
+		GatewayURL: server.URL, GatewayKey: secret, ChatRoute: "test", TaskWorkers: 1,
+	}
+	withWorker(t, owner, &cfg)
+	brain, err := New(ctx, cfg, servingPools(t, owner), WithLogger(slog.New(slog.NewTextHandler(io.Discard, nil))))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer brain.Close()
+	store := taskpostgres.Store{Pool: brain.deps.App, Runner: brain.runner, Enqueuer: brain.deps.Jobs}
+	access := taskapp.Access{UserID: userID, Allow: "task:create,task:view,task:edit,task:share,task:delete"}
+	agentStore := agents.NewStore(brain.deps.App)
+	agent, err := agents.CreateAgent(ctx, agentStore, nil, agents.Access{UserID: userID, Allow: "agent:create,agent:view,agent:edit"}, agents.AgentFields{
+		Name: "Task runner agent", Enabled: true, DefaultRoute: "test", PlanApproval: "never", Visibility: agents.VisibilityPrivate,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	task, err := taskapp.ApplyTransition(ctx, store, access, "", taskdomain.Input{Kind: taskdomain.Open, Goal: "Run task"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := taskapp.ApplyTransition(ctx, store, access, task.ID, taskdomain.Input{Kind: taskdomain.Plan}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := owner.Exec(ctx, `UPDATE tasks.tasks SET runner_owned=true,agent_id=$2::uuid,flow='light',plan_approval='never' WHERE id=$1::uuid`, task.ID, agent.ID); err != nil {
+		t.Fatal(err)
+	}
+	run, err := taskapp.Admit(ctx, store, access, task.ID, "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	args := taskapp.RunJobArgs{TaskID: task.ID, RunID: run.ID, Seq: 1, UserID: userID}
+	opts := args.InsertOpts()
+	tx, err := owner.Begin(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := brain.work.InsertTx(ctx, tx, args, &opts); err != nil {
+		_ = tx.Rollback(ctx)
+		t.Fatal(err)
+	}
+	if err := tx.Commit(ctx); err != nil {
+		t.Fatal(err)
+	}
+	deadline := time.Now().Add(5 * time.Second)
+	for time.Now().Before(deadline) {
+		var status string
+		if err := owner.QueryRow(ctx, `SELECT status FROM tasks.tasks WHERE id=$1::uuid`, task.ID).Scan(&status); err != nil {
+			t.Fatal(err)
+		}
+		if status == string(taskdomain.Verifying) {
+			if calls.Load() != 2 {
+				t.Fatalf("gateway calls=%d, want two task turns", calls.Load())
+			}
+			return
+		}
+		time.Sleep(25 * time.Millisecond)
+	}
+	t.Fatal("task_run worker did not fail the null-agent task")
 }
 
 func TestBrainNewVolumeDirFailureBeforePools(t *testing.T) {
@@ -307,7 +415,6 @@ func TestFeature_UPM365_UsesIncludesTeamSharedAgentsThroughBrain(t *testing.T) {
 		t.Fatal(err)
 	}
 	appPool := pgtest.App(t, owner)
-
 
 	cfg := Config{
 		Env:             "development",

@@ -452,6 +452,9 @@ func TestRunnerSettleTx(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	if _, err := owner.Exec(ctx, `UPDATE tasks.runs SET snoozes = 3 WHERE id = $1::uuid`, run.ID); err != nil {
+		t.Fatal(err)
+	}
 
 	claim1, err := store.ClaimRun(ctx, ownerAccess, task.ID, run.ID, 1)
 	if err != nil {
@@ -480,6 +483,9 @@ func TestRunnerSettleTx(t *testing.T) {
 	}
 	if got := taskInt(t, owner, `SELECT turn_seq FROM tasks.runs WHERE id = $1::uuid`, run.ID); got != 1 {
 		t.Fatalf("turn_seq = %d, want 1", got)
+	}
+	if got := taskInt(t, owner, `SELECT snoozes FROM tasks.runs WHERE id = $1::uuid`, run.ID); got != 0 {
+		t.Fatalf("snoozes = %d, want 0 after settlement", got)
 	}
 	if got := taskInt(t, owner, `SELECT count(*) FROM tasks.settlements WHERE task_id = $1::uuid`, task.ID); got != 1 {
 		t.Fatalf("settlements count = %d, want 1", got)

@@ -43,6 +43,7 @@ type Config struct {
 	EmbedRoute             string
 	ChatRoute              string
 	ChatWorkers            int
+	TaskWorkers            int
 	SandboxdURL            string
 	MarkitdownURL          string
 	KnowledgeDir           string
@@ -107,6 +108,7 @@ func fromInternalConfig(cfg config.Config) Config {
 		EmbedRoute:             cfg.EmbedRoute,
 		ChatRoute:              cfg.ChatRoute,
 		ChatWorkers:            cfg.ChatWorkers,
+		TaskWorkers:            cfg.TaskWorkers,
 		SandboxdURL:            cfg.SandboxdURL,
 		MarkitdownURL:          cfg.MarkitdownURL,
 		KnowledgeDir:           cfg.KnowledgeDir,
@@ -160,6 +162,7 @@ func toInternalConfig(cfg Config) config.Config {
 		EmbedRoute:             cfg.EmbedRoute,
 		ChatRoute:              cfg.ChatRoute,
 		ChatWorkers:            cfg.ChatWorkers,
+		TaskWorkers:            cfg.TaskWorkers,
 		SandboxdURL:            cfg.SandboxdURL,
 		MarkitdownURL:          cfg.MarkitdownURL,
 		KnowledgeDir:           cfg.KnowledgeDir,

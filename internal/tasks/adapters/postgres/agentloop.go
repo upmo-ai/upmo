@@ -246,6 +246,7 @@ type TaskTurnStore struct {
 	Store       Store
 	Scope       agentloop.AccessScope
 	EnqueueNext func(ctx context.Context, tx pgx.Tx, commit agentloop.TurnCommit) error
+	ClaimToken  string
 }
 
 type RunnerCommitResult struct {
@@ -352,6 +353,10 @@ func (s TaskTurnStore) CommitRunnerTurn(ctx context.Context, commit agentloop.Tu
 
 // CommitTurnAndEnqueue persists tx3 atomically under narrowed RLS.
 func (s TaskTurnStore) CommitTurnAndEnqueue(ctx context.Context, commit agentloop.TurnCommit) error {
+	if s.ClaimToken != "" {
+		_, err := s.CommitSettledRunnerTurn(ctx, commit)
+		return err
+	}
 	return s.Store.NarrowedRunnerTx(ctx, s.Scope, func(tx pgx.Tx) error {
 		var owner, status string
 		var currentTainted, currentPaused, currentPrivate bool

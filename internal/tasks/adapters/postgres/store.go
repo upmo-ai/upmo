@@ -55,6 +55,11 @@ func (s Store) Transition(ctx context.Context, access app.Access, taskID string,
 			return app.Task{}, err
 		}
 	}
+	if input.Kind == domain.Resume {
+		if err := enqueueTaskRunIfRunnableTx(ctx, tx, s.Enqueuer, task.ID); err != nil {
+			return app.Task{}, err
+		}
+	}
 	if err := tx.Commit(ctx); err != nil {
 		return app.Task{}, err
 	}
@@ -456,7 +461,8 @@ func stepLocked(ctx context.Context, tx pgx.Tx, callerID, actor, taskID string, 
 	if runnerOwned && input.Kind == domain.Resume && ownerID != callerID {
 		return app.Task{}, domain.Effect{}, app.ErrAccess
 	}
-	if runnerOwned && isManualRunnerRefused(input.Kind) {
+	planDecision := (input.Kind == domain.Approve || input.Kind == domain.Deny) && input.Reason == domain.ReasonPlan
+	if runnerOwned && isManualRunnerRefused(input.Kind) && !planDecision {
 		return app.Task{}, domain.Effect{}, app.ErrRunnerOwned
 	}
 	if input.Kind == domain.Resume {
