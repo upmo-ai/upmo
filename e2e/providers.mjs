@@ -218,9 +218,9 @@ try {
     await button("Continue").click();
     await page.getByText(/Models & Pricing for Google Vertex AI/).waitFor();
 
-    await page.getByPlaceholder("e.g. my-org/fine-tuned-model").fill("google/gemini-2.5-flash");
+    await page.getByPlaceholder("e.g. my-org/fine-tuned-model").fill("google/gemini-3.5-flash");
     await button("Add").click();
-    const geminiRow = page.getByRole("checkbox", { name: "Select google/gemini-2.5-flash" }).locator("xpath=ancestor::tr");
+    const geminiRow = page.getByRole("checkbox", { name: "Select google/gemini-3.5-flash" }).locator("xpath=ancestor::tr");
     await geminiRow.getByText("models.dev", { exact: true }).waitFor();
 
     await button("Connect provider").click();
@@ -228,14 +228,14 @@ try {
     const vertexCard = page.locator('[data-testid^="provider-card-"]').filter({ hasText: vertexName });
     await vertexCard.waitFor();
     await vertexCard.getByText("Google Vertex AI", { exact: true }).waitFor();
-    await vertexCard.getByText("google/gemini-2.5-flash", { exact: true }).waitFor();
+    await vertexCard.getByText("google/gemini-3.5-flash", { exact: true }).waitFor();
 
     // Reload and verify the saved account, model ID, adapter, and key hint persisted in Postgres.
     await page.unroute("**/api/providers/test");
     await openProviders();
     await vertexCard.waitFor();
     await vertexCard.getByText("Google Vertex AI", { exact: true }).waitFor();
-    await vertexCard.getByText("google/gemini-2.5-flash", { exact: true }).waitFor();
+    await vertexCard.getByText("google/gemini-3.5-flash", { exact: true }).waitFor();
 
     // Edit screen shows the key_hint derived from private_key_id and leaves the JSON textarea blank.
     await vertexCard.getByRole("button", { name: "Edit" }).click();
@@ -251,7 +251,7 @@ try {
     const vertexAcct = (await (await page.request.get(pageUrl("/api/providers"))).json()).find(
       (account) => account.name === vertexName,
     );
-    if (!vertexAcct || vertexAcct.adapter !== "vertex" || vertexAcct.key_hint !== "9988" || !vertexAcct.models.includes("google/gemini-2.5-flash")) {
+    if (!vertexAcct || vertexAcct.adapter !== "vertex" || vertexAcct.key_hint !== "9988" || !vertexAcct.models.includes("google/gemini-3.5-flash")) {
       throw new Error(`unexpected saved vertex account: ${JSON.stringify(vertexAcct)}`);
     }
     const del = await page.request.delete(pageUrl(`/api/providers/${vertexAcct.id}`));
