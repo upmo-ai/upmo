@@ -196,7 +196,6 @@ type openRequest struct {
 	AutoRun json.RawMessage `json:"auto_run"`
 	AgentID json.RawMessage `json:"agent_id"`
 	Budget  json.RawMessage `json:"budget"`
-	Tainted bool            `json:"tainted"`
 }
 
 func (h Handler) open(w http.ResponseWriter, r *http.Request) {
