@@ -418,6 +418,9 @@ BEGIN
     INTO run_owner
   FROM tasks.tasks AS task
   WHERE task.id = NEW.task_id;
+  IF run_owner IS NOT NULL THEN
+    PERFORM pg_advisory_xact_lock(hashtextextended(run_owner::text, 0::bigint));
+  END IF;
   SELECT count(*)
     INTO admitted_count
   FROM tasks.runs AS run
@@ -1751,6 +1754,40 @@ CREATE TRIGGER approvals_decide_once
   FOR EACH ROW
   EXECUTE FUNCTION tasks.decide_once();
 
+-- +goose StatementBegin
+CREATE FUNCTION tasks.approvals_owner_decides()
+RETURNS trigger
+LANGUAGE plpgsql
+SECURITY DEFINER
+SET search_path = pg_catalog
+AS $$
+DECLARE
+  task_owner uuid;
+  is_runner boolean;
+  caller_id uuid;
+BEGIN
+  SELECT task.owner_user_id, task.runner_owned
+    INTO task_owner, is_runner
+  FROM tasks.tasks AS task
+  WHERE task.id = NEW.task_id;
+  IF NOT COALESCE(is_runner, false) THEN
+    RETURN NEW;
+  END IF;
+  caller_id := NULLIF(pg_catalog.current_setting('upmo.user_id', true), '')::uuid;
+  IF caller_id IS DISTINCT FROM task_owner
+     AND NOT (OLD.state = 'pending' AND NEW.state = 'closed') THEN
+    RAISE EXCEPTION 'tasks: owner decides';
+  END IF;
+  RETURN NEW;
+END;
+$$;
+-- +goose StatementEnd
+
+CREATE TRIGGER approvals_owner_decides
+  BEFORE UPDATE ON tasks.approvals
+  FOR EACH ROW
+  EXECUTE FUNCTION tasks.approvals_owner_decides();
+
 GRANT SELECT, INSERT ON tasks.approvals TO upmo_app;
 GRANT UPDATE (state, decided_at, answer) ON tasks.approvals TO upmo_app;
 
@@ -2187,6 +2224,8 @@ DROP TABLE IF EXISTS tasks.settlements;
 DROP TABLE IF EXISTS tasks.action_logs;
 DROP TABLE IF EXISTS tasks.turns;
 DROP TABLE IF EXISTS tasks.findings;
+DROP TRIGGER IF EXISTS approvals_owner_decides ON tasks.approvals;
+DROP FUNCTION IF EXISTS tasks.approvals_owner_decides();
 DROP TRIGGER IF EXISTS approvals_decide_once ON tasks.approvals;
 DROP FUNCTION IF EXISTS tasks.decide_once();
 DROP TABLE IF EXISTS tasks.approvals;

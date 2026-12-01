@@ -15,10 +15,13 @@ import (
 
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgxpool"
+	"github.com/riverqueue/river"
+	"github.com/riverqueue/river/rivertype"
 
 	"github.com/upmo-ai/upmo/internal/identity"
 	"github.com/upmo-ai/upmo/internal/platform/audit"
 	"github.com/upmo-ai/upmo/internal/platform/httpserver"
+	"github.com/upmo-ai/upmo/internal/platform/jobs"
 	"github.com/upmo-ai/upmo/internal/platform/migrate"
 	"github.com/upmo-ai/upmo/internal/runtime"
 	"github.com/upmo-ai/upmo/internal/tasks"
@@ -784,4 +787,74 @@ func serveWithAudit(t *testing.T, mux *http.ServeMux, app *pgxpool.Pool) http.Ha
 	t.Helper()
 	log := slog.New(slog.NewTextHandler(io.Discard, nil))
 	return audit.Middleware(audit.Routes(), mux, app, "brain", nil, log)(httpserver.Protect(mux))
+}
+
+type stubTaskEnqueuer struct{}
+
+func (stubTaskEnqueuer) InsertTx(context.Context, pgx.Tx, river.JobArgs, *river.InsertOpts) (*rivertype.JobInsertResult, error) {
+	return &rivertype.JobInsertResult{}, nil
+}
+
+func TestAutoRunAuditPersistsSafeFields(t *testing.T) {
+	owner := pgtest.New(t)
+	ctx := context.Background()
+	if err := audit.Up(ctx, owner); err != nil {
+		t.Fatal(err)
+	}
+	if err := migrate.Up(ctx, owner, jobs.Schema, jobs.Migrations()); err != nil {
+		t.Fatal(err)
+	}
+	if err := migrate.Up(ctx, owner, identity.Schema, identity.Migrations()); err != nil {
+		t.Fatal(err)
+	}
+	if err := migrate.Up(ctx, owner, tasks.Schema, tasks.Migrations()); err != nil {
+		t.Fatal(err)
+	}
+	appPool := pgtest.App(t, owner)
+	sealed := newSealer(t, owner)
+	store := tasks.NewStore(appPool, pgtest.Runner(t, owner), stubTaskEnqueuer{})
+
+	const (
+		agentID    = "018f3b2c-7a10-7c4a-8e11-aaaaaaaaaa88"
+		openKey    = "018f3b2c-7a10-7c4a-8e11-bbbbbbbbbb88"
+		openDigest = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+	)
+	res, err := store.OpenAuto(ctx, taskAccess, tasks.AutoOpenInput{
+		Goal:       "Audit auto-run create",
+		AgentID:    agentID,
+		Budget:     domain.DefaultBudget,
+		OpenKey:    openKey,
+		OpenDigest: openDigest,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	rows := sealed()
+	var raw string
+	var found bool
+	for _, row := range rows {
+		if row.Action == audit.TaskCreate && row.TargetID == res.Task.ID {
+			raw = changesJSON(t, row)
+			found = true
+			break
+		}
+	}
+	if !found {
+		t.Fatalf("missing task.create audit event in %v", actions(rows))
+	}
+	var changes struct {
+		Fields []string `json:"fields"`
+		Values map[string]struct {
+			To any `json:"to"`
+		} `json:"values"`
+	}
+	if err := json.Unmarshal([]byte(raw), &changes); err != nil {
+		t.Fatalf("unmarshal changes %s: %v", raw, err)
+	}
+	if got := changes.Values["runner_owned"].To; got != true {
+		t.Fatalf("task.create changes runner_owned = %#v (%s), want true", got, raw)
+	}
+	if got := changes.Values["agent_id"].To; got != agentID {
+		t.Fatalf("task.create changes agent_id = %#v (%s), want %s", got, raw, agentID)
+	}
 }

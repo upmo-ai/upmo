@@ -27,6 +27,8 @@ var (
 	ErrIdempotencyConflict = errors.New("tasks: idempotency key reused")
 	// ErrAgentUnusable means the requested agent does not exist, is disabled, or cannot be used by the caller.
 	ErrAgentUnusable = errors.New("tasks: agent not usable")
+	// ErrApprovalOwner means only the owner may decide an approval on a runner-owned task.
+	ErrApprovalOwner = errors.New("tasks: only the owner decides this task")
 )
 
 // AutoOpenInput holds the normalized inputs for opening a runner-owned task.

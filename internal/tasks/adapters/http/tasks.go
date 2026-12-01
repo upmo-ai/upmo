@@ -196,6 +196,7 @@ type openRequest struct {
 	AutoRun json.RawMessage `json:"auto_run"`
 	AgentID json.RawMessage `json:"agent_id"`
 	Budget  json.RawMessage `json:"budget"`
+	Tainted bool            `json:"tainted"`
 }
 
 func (h Handler) open(w http.ResponseWriter, r *http.Request) {
@@ -561,6 +562,8 @@ func refuse(w http.ResponseWriter, err error) bool {
 		writeError(w, http.StatusBadRequest, "the repository must be owner/name or an https URL")
 	case errors.Is(err, app.ErrAccess):
 		writeError(w, http.StatusForbidden, "unauthorized")
+	case errors.Is(err, app.ErrApprovalOwner):
+		writeError(w, http.StatusForbidden, "only the owner decides this task")
 	case errors.Is(err, app.ErrGone):
 		writeError(w, http.StatusNotFound, "no such task")
 	case errors.Is(err, app.ErrRunnerOwned):

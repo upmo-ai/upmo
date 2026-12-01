@@ -14,7 +14,9 @@ import (
 	"net/http/httptest"
 	"reflect"
 	"strings"
+	"sync"
 	"testing"
+	"time"
 
 	"github.com/google/uuid"
 	"github.com/jackc/pgx/v5"
@@ -29,6 +31,7 @@ import (
 	httpapi "github.com/upmo-ai/upmo/internal/tasks/adapters/http"
 	"github.com/upmo-ai/upmo/internal/tasks/adapters/postgres"
 	"github.com/upmo-ai/upmo/internal/tasks/app"
+	"github.com/upmo-ai/upmo/internal/tasks/domain"
 	"github.com/upmo-ai/upmo/internal/testutil/pgtest"
 )
 
@@ -533,5 +536,658 @@ func TestAutoRunIdempotenceReplay(t *testing.T) {
 	}
 	if createAudit != 1 || runAudit != 1 || unrecordedAudit != 0 || auditAfterReplay != auditBeforeReplay {
 		t.Fatalf("audit counts create=%d run=%d unrecorded=%d before=%d after=%d, want 1/1/0/equal", createAudit, runAudit, unrecordedAudit, auditBeforeReplay, auditAfterReplay)
+	}
+}
+
+func newAutoRunTestHTTP(t *testing.T, owner, appPool *pgxpool.Pool, enq jobs.Enqueuer, usable func(context.Context, string, string) (bool, error), caller *app.Access) http.Handler {
+	t.Helper()
+	store := postgres.Store{Pool: appPool, Runner: pgtest.Runner(t, owner), Enqueuer: enq}
+	mux := http.NewServeMux()
+	httpapi.Handler{
+		Book:                 store,
+		AutoOpen:             store,
+		List:                 store,
+		View:                 store,
+		Approvals:            store,
+		StepUp:               func(*http.Request) bool { return true },
+		TaskWorkerRegistered: func() bool { return true },
+		AgentUsable:          usable,
+		Access: func(r *http.Request) (app.Access, bool) {
+			a := ownerAccess
+			if caller != nil {
+				a = *caller
+			}
+			audit.WithActor(r.Context(), audit.Actor{Type: "user", ID: a.UserID, CredentialType: "session"})
+			return a, true
+		},
+	}.Mount(mux, nil)
+	return audit.Middleware(audit.Routes(), mux, appPool, "brain", nil, slog.New(slog.NewTextHandler(io.Discard, nil)))(mux)
+}
+
+func TestAutoRunIdempotenceAndSlotConcurrency(t *testing.T) {
+	owner := up(t)
+	ctx := context.Background()
+	if err := brainops.MigrateAll(ctx, owner); err != nil {
+		t.Fatal(err)
+	}
+	appPool := pgtest.App(t, owner)
+	workers := river.NewWorkers()
+	app.AddRunWorker(workers, wakeTestRunner{})
+	riverClient, err := jobs.Open(appPool, jobs.WithWorkers(workers))
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	var agentEnabled = true
+	served := newAutoRunTestHTTP(t, owner, appPool, riverClient, func(context.Context, string, string) (bool, error) {
+		return agentEnabled, nil
+	}, nil)
+
+	const agentA = "018f3b2c-7a10-7c4a-8e11-aaaaaaaaaa11"
+	const agentB = "018f3b2c-7a10-7c4a-8e11-aaaaaaaaaa12"
+	key1 := uuid.NewString()
+
+	post := func(body, key string) *httptest.ResponseRecorder {
+		req := httptest.NewRequest(http.MethodPost, "/api/tasks", strings.NewReader(body))
+		req.Header.Set("Idempotency-Key", key)
+		rec := httptest.NewRecorder()
+		served.ServeHTTP(rec, req)
+		return rec
+	}
+
+	// 1. Open once, then reuse key with different goal / agent_id / budget -> 409.
+	rec1 := post(`{"goal":"Original goal","auto_run":true,"agent_id":"`+agentA+`","budget":2000000}`, key1)
+	if rec1.Code != http.StatusCreated {
+		t.Fatalf("first open = %d %s, want 201", rec1.Code, rec1.Body.String())
+	}
+	var firstJSON map[string]any
+	if err := json.Unmarshal(rec1.Body.Bytes(), &firstJSON); err != nil {
+		t.Fatal(err)
+	}
+	for _, mismatch := range []struct {
+		name string
+		body string
+	}{
+		{name: "different goal", body: `{"goal":"Changed goal","auto_run":true,"agent_id":"` + agentA + `","budget":2000000}`},
+		{name: "different agent_id", body: `{"goal":"Original goal","auto_run":true,"agent_id":"` + agentB + `","budget":2000000}`},
+		{name: "different budget", body: `{"goal":"Original goal","auto_run":true,"agent_id":"` + agentA + `","budget":3000000}`},
+	} {
+		rec := post(mismatch.body, key1)
+		if rec.Code != http.StatusConflict || !strings.Contains(rec.Body.String(), `"idempotency key reused"`) {
+			t.Fatalf("%s: got %d %s, want 409 idempotency key reused", mismatch.name, rec.Code, rec.Body.String())
+		}
+	}
+	if got := taskInt(t, owner, `SELECT count(*) FROM tasks.tasks WHERE owner_user_id = $1::uuid`, ownerUser); got != 1 {
+		t.Fatalf("tasks after mismatches = %d, want 1", got)
+	}
+
+	// 2. Replay after agent was disabled -> still 200 with equal JSON.
+	agentEnabled = false
+	replayDisabled := post(`{"goal":"Original goal","auto_run":true,"agent_id":"`+agentA+`","budget":2000000}`, key1)
+	if replayDisabled.Code != http.StatusOK {
+		t.Fatalf("replay after disable = %d %s, want 200", replayDisabled.Code, replayDisabled.Body.String())
+	}
+	var replayJSON map[string]any
+	if err := json.Unmarshal(replayDisabled.Body.Bytes(), &replayJSON); err != nil {
+		t.Fatal(err)
+	}
+	if !reflect.DeepEqual(firstJSON, replayJSON) {
+		t.Fatalf("replay after disable JSON differs:\nfirst:  %#v\nsecond: %#v", firstJSON, replayJSON)
+	}
+	agentEnabled = true
+
+	// 3. Concurrent same-key opens (forced interleave via advisory lock before commit) -> one 201, one 200, one task.
+	raceSameKey := uuid.NewString()
+	lockTx, err := owner.Begin(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := lockTx.Exec(ctx, `SELECT pg_advisory_xact_lock(hashtextextended($1::text, 0::bigint))`, ownerUser); err != nil {
+		t.Fatal(err)
+	}
+	var wg sync.WaitGroup
+	recs := make([]*httptest.ResponseRecorder, 2)
+	for i := range 2 {
+		wg.Add(1)
+		go func(idx int) {
+			defer wg.Done()
+			recs[idx] = post(`{"goal":"Same key race","auto_run":true,"agent_id":"`+agentA+`"}`, raceSameKey)
+		}(i)
+	}
+	waitForAdvisoryWaiters(t, owner, 2)
+	if err := lockTx.Rollback(ctx); err != nil {
+		t.Fatal(err)
+	}
+	wg.Wait()
+
+	var codes [2]int
+	codes[0], codes[1] = recs[0].Code, recs[1].Code
+	if !((codes[0] == http.StatusCreated && codes[1] == http.StatusOK) || (codes[0] == http.StatusOK && codes[1] == http.StatusCreated)) {
+		t.Fatalf("same-key race codes = %v (%s / %s), want one 201 and one 200", codes, recs[0].Body.String(), recs[1].Body.String())
+	}
+	var raceJSON0, raceJSON1 map[string]any
+	if err := json.Unmarshal(recs[0].Body.Bytes(), &raceJSON0); err != nil {
+		t.Fatal(err)
+	}
+	if err := json.Unmarshal(recs[1].Body.Bytes(), &raceJSON1); err != nil {
+		t.Fatal(err)
+	}
+	if !reflect.DeepEqual(raceJSON0, raceJSON1) {
+		t.Fatalf("same-key race JSON differs:\n0: %#v\n1: %#v", raceJSON0, raceJSON1)
+	}
+	if got := taskInt(t, owner, `SELECT count(*) FROM tasks.tasks WHERE open_key = $1::uuid`, raceSameKey); got != 1 {
+		t.Fatalf("same-key race tasks = %d, want 1", got)
+	}
+
+	// 4. Two concurrent opens with distinct keys when 1 slot is left (owner already has 2 admitted? Wait: reset or test on fresh state!).
+	// Wait: ownerUser currently has 2 admitted runs (key1 + raceSameKey). Let's test 1-slot race on a clean owner or end one run?
+	// No: otherUser has 0 admitted runs! Let's use otherUser with 1 admitted run first, then race 2 distinct keys!
+	otherOpenAccess := app.Access{UserID: otherUser, Allow: ownerAccess.Allow}
+	otherServed := newAutoRunTestHTTP(t, owner, appPool, riverClient, func(context.Context, string, string) (bool, error) {
+		return true, nil
+	}, &otherOpenAccess)
+	postOther := func(body, key string) *httptest.ResponseRecorder {
+		req := httptest.NewRequest(http.MethodPost, "/api/tasks", strings.NewReader(body))
+		req.Header.Set("Idempotency-Key", key)
+		rec := httptest.NewRecorder()
+		otherServed.ServeHTTP(rec, req)
+		return rec
+	}
+	if r := postOther(`{"goal":"Slot 1","auto_run":true,"agent_id":"`+agentA+`"}`, uuid.NewString()); r.Code != http.StatusCreated {
+		t.Fatalf("slot 1 open = %d %s", r.Code, r.Body.String())
+	}
+
+	lockTx2, err := owner.Begin(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := lockTx2.Exec(ctx, `SELECT pg_advisory_xact_lock(hashtextextended($1::text, 0::bigint))`, otherUser); err != nil {
+		t.Fatal(err)
+	}
+	slotRecs := make([]*httptest.ResponseRecorder, 2)
+	slotKeys := []string{uuid.NewString(), uuid.NewString()}
+	var wgSlots sync.WaitGroup
+	for i := range 2 {
+		wgSlots.Add(1)
+		go func(idx int) {
+			defer wgSlots.Done()
+			slotRecs[idx] = postOther(`{"goal":"Last slot race","auto_run":true,"agent_id":"`+agentA+`"}`, slotKeys[idx])
+		}(i)
+	}
+	waitForAdvisoryWaiters(t, owner, 2)
+	if err := lockTx2.Rollback(ctx); err != nil {
+		t.Fatal(err)
+	}
+	wgSlots.Wait()
+
+	states := map[string]int{}
+	for i := range 2 {
+		if slotRecs[i].Code != http.StatusCreated {
+			t.Fatalf("distinct race %d status = %d %s, want 201", i, slotRecs[i].Code, slotRecs[i].Body.String())
+		}
+		var body map[string]any
+		if err := json.Unmarshal(slotRecs[i].Body.Bytes(), &body); err != nil {
+			t.Fatal(err)
+		}
+		s, _ := body["run_state"].(string)
+		states[s]++
+	}
+	if states["admitted"] != 1 || states["queued"] != 1 {
+		t.Fatalf("distinct last-slot race run_states = %#v, want 1 admitted and 1 queued", states)
+	}
+
+	// 5. Direct SQL concurrent two-admission test (proves cap_run's own advisory lock serializes SQL admissions).
+	const thirdUser = "018f3b2c-7a10-7c4a-8e11-444444444444"
+	thirdAccess := app.Access{UserID: thirdUser, Allow: ownerAccess.Allow}
+	store := postgres.Store{Pool: appPool, Runner: pgtest.Runner(t, owner)}
+	var manualIDs [3]string
+	for i := range 3 {
+		task, err := store.Transition(ctx, thirdAccess, "", domain.Input{Kind: domain.Open, Goal: "SQL cap race"})
+		if err != nil {
+			t.Fatal(err)
+		}
+		manualIDs[i] = task.ID
+	}
+	if _, err := store.Admit(ctx, thirdAccess, manualIDs[0], ""); err != nil {
+		t.Fatal(err)
+	}
+
+	beginAppTx := func() pgx.Tx {
+		tx, err := appPool.Begin(ctx)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, err := tx.Exec(ctx, `
+			SELECT set_config('upmo.user_id', $1, true),
+			       set_config('upmo.allow', $2, true),
+			       set_config('upmo.teams', '{}', true),
+			       set_config('upmo.shared_view', '{}', true),
+			       set_config('upmo.shared_edit', '{}', true)`,
+			thirdUser, thirdAccess.Allow); err != nil {
+			t.Fatal(err)
+		}
+		return tx
+	}
+
+	tx1 := beginAppTx()
+	tx2 := beginAppTx()
+	defer func() { _ = tx1.Rollback(ctx) }()
+	defer func() { _ = tx2.Rollback(ctx) }()
+
+	tx1Inserted := make(chan struct{})
+	releaseTx1 := make(chan struct{})
+	tx2Inserted := make(chan error, 1)
+	tx1Err := make(chan error, 1)
+	tx2Err := make(chan error, 1)
+
+	go func() {
+		var runID string
+		err := tx1.QueryRow(ctx, `INSERT INTO tasks.runs (task_id, state) VALUES ($1::uuid, 'admitted') RETURNING id::text`, manualIDs[1]).Scan(&runID)
+		close(tx1Inserted)
+		if err != nil {
+			tx1Err <- err
+			return
+		}
+		<-releaseTx1
+		if _, err := tx1.Exec(ctx, `INSERT INTO tasks.run_events (run_id, seq, from_state, to_state, input) VALUES ($1::uuid, 1, '', 'admitted', 'admit')`, runID); err != nil {
+			tx1Err <- err
+			return
+		}
+		tx1Err <- tx1.Commit(ctx)
+	}()
+
+	<-tx1Inserted
+	go func() {
+		var runID string
+		err := tx2.QueryRow(ctx, `INSERT INTO tasks.runs (task_id, state) VALUES ($1::uuid, 'admitted') RETURNING id::text`, manualIDs[2]).Scan(&runID)
+		tx2Inserted <- err
+		if err != nil {
+			tx2Err <- err
+			return
+		}
+		if _, err := tx2.Exec(ctx, `INSERT INTO tasks.run_events (run_id, seq, from_state, to_state, input) VALUES ($1::uuid, 1, '', 'admitted', 'admit')`, runID); err != nil {
+			tx2Err <- err
+			return
+		}
+		tx2Err <- tx2.Commit(ctx)
+	}()
+
+	// Either tx2 immediately finished its INSERT (meaning cap_run had no advisory lock!) or it blocks in pg_locks.
+	deadline := time.Now().Add(time.Second)
+	for time.Now().Before(deadline) {
+		select {
+		case err := <-tx2Inserted:
+			close(releaseTx1)
+			<-tx1Err
+			tx2CommitErr := <-tx2Err
+			t.Fatalf("direct SQL second admission did not wait on cap_run advisory lock (insertErr=%v, commitErr=%v)", err, tx2CommitErr)
+		default:
+		}
+		var waiting int
+		if err := owner.QueryRow(ctx, `SELECT count(*) FROM pg_locks WHERE locktype = 'advisory' AND NOT granted`).Scan(&waiting); err != nil {
+			t.Fatal(err)
+		}
+		if waiting >= 1 {
+			break
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
+	close(releaseTx1)
+	if err := <-tx1Err; err != nil {
+		t.Fatalf("tx1 commit = %v", err)
+	}
+	if err := <-tx2Err; err == nil || !strings.Contains(err.Error(), "tasks: cap") {
+		t.Fatalf("tx2 err = %v, want tasks: cap", err)
+	}
+	if got := taskInt(t, owner, `
+		SELECT count(*) FROM tasks.runs AS r
+		JOIN tasks.tasks AS t ON t.id = r.task_id
+		WHERE t.owner_user_id = $1::uuid AND r.state = 'admitted'`, thirdUser); got != 2 {
+		t.Fatalf("admitted count = %d, want 2", got)
+	}
+}
+
+func waitForAdvisoryWaiters(t *testing.T, owner *pgxpool.Pool, want int) {
+	t.Helper()
+	ctx := context.Background()
+	deadline := time.Now().Add(2 * time.Second)
+	for time.Now().Before(deadline) {
+		var waiting int
+		if err := owner.QueryRow(ctx, `SELECT count(*) FROM pg_locks WHERE locktype = 'advisory' AND NOT granted`).Scan(&waiting); err != nil {
+			t.Fatal(err)
+		}
+		if waiting >= want {
+			return
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
+	t.Fatalf("timed out waiting for %d advisory lock waiters", want)
+}
+
+func openAutoTaskInNeedsApproval(t *testing.T, owner, appPool *pgxpool.Pool, enq jobs.Enqueuer, goal string) (taskID, approvalID string) {
+	t.Helper()
+	ctx := context.Background()
+	store := postgres.Store{Pool: appPool, Runner: pgtest.Runner(t, owner), Enqueuer: enq}
+	const agentID = "018f3b2c-7a10-7c4a-8e11-aaaaaaaaaa21"
+	res, err := store.OpenAuto(ctx, ownerAccess, app.AutoOpenInput{
+		Goal:       goal,
+		AgentID:    agentID,
+		Budget:     domain.DefaultBudget,
+		OpenKey:    uuid.NewString(),
+		OpenDigest: strings.Repeat("d", 64),
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	taskID = res.Task.ID
+	var runID string
+	if err := owner.QueryRow(ctx, `SELECT id::text FROM tasks.runs WHERE task_id = $1::uuid`, taskID).Scan(&runID); err != nil {
+		t.Fatal(err)
+	}
+	reply := `{"done":{"model":"fake","input_tokens":10,"output_tokens":2,"cost_micro_usd":100,"tool_calls":[{"id":"plan-1","name":"submit_plan","arguments":{"units":[{"unit":1,"title":"Plan","criteria":[{"criterion":1,"text":"Check input","kind":"rule"},{"criterion":2,"text":"Verify output","kind":"rule"}]}]}}]}}`
+	worker, closeServer := taskRunnerForReply(t, store, reply)
+	defer closeServer()
+	if err := worker.RunTaskTurn(ctx, taskJob(app.Task{ID: taskID, Status: domain.Planning, Goal: goal}, app.Run{ID: runID, TaskID: taskID, State: domain.RunAdmitted}, 1, time.Now())); err != nil {
+		t.Fatal(err)
+	}
+	if err := owner.QueryRow(ctx, `SELECT id::text FROM tasks.approvals WHERE task_id = $1::uuid AND state = 'pending'`, taskID).Scan(&approvalID); err != nil {
+		t.Fatal(err)
+	}
+	return taskID, approvalID
+}
+
+func TestAutoRunPlanDecisionsOwnerOnly(t *testing.T) {
+	owner := up(t)
+	ctx := context.Background()
+	if err := brainops.MigrateAll(ctx, owner); err != nil {
+		t.Fatal(err)
+	}
+	appPool := pgtest.App(t, owner)
+	workers := river.NewWorkers()
+	app.AddRunWorker(workers, wakeTestRunner{})
+	riverClient, err := jobs.Open(appPool, jobs.WithWorkers(workers))
+	if err != nil {
+		t.Fatal(err)
+	}
+	store := postgres.Store{Pool: appPool, Runner: pgtest.Runner(t, owner), Enqueuer: riverClient}
+
+	taskID, approvalID := openAutoTaskInNeedsApproval(t, owner, appPool, riverClient, "Owner plan decision")
+	editor := app.Access{
+		UserID: otherUser, Allow: otherAccess.Allow,
+		SharedView: "{" + taskID + "}", SharedEdit: "{" + taskID + "}",
+	}
+
+	// 1. Go owner check must run BEFORE taking FOR UPDATE OF approval.
+	lockTx, err := owner.Begin(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := lockTx.Exec(ctx, `SELECT 1 FROM tasks.approvals WHERE id = $1::uuid FOR UPDATE`, approvalID); err != nil {
+		t.Fatal(err)
+	}
+	fastCtx, cancel := context.WithTimeout(ctx, 200*time.Millisecond)
+	_, decErr := store.Decide(fastCtx, editor, approvalID, domain.Approve)
+	cancel()
+	if !errors.Is(decErr, app.ErrApprovalOwner) {
+		_ = lockTx.Rollback(ctx)
+		t.Fatalf("editor Decide while approval locked = %v, want app.ErrApprovalOwner before row lock", decErr)
+	}
+	if err := lockTx.Rollback(ctx); err != nil {
+		t.Fatal(err)
+	}
+
+	// 2. HTTP shared editor approve and deny -> 403 "only the owner decides this task", approval still pending.
+	caller := editor
+	served := newAutoRunTestHTTP(t, owner, appPool, riverClient, func(context.Context, string, string) (bool, error) { return true, nil }, &caller)
+	for _, action := range []string{"approve", "deny"} {
+		req := httptest.NewRequest(http.MethodPost, "/api/approvals/"+approvalID+"/"+action, strings.NewReader(`{}`))
+		rec := httptest.NewRecorder()
+		served.ServeHTTP(rec, req)
+		if rec.Code != http.StatusForbidden || !strings.Contains(rec.Body.String(), `"only the owner decides this task"`) {
+			t.Fatalf("editor %s = %d %s, want 403 only the owner decides this task", action, rec.Code, rec.Body.String())
+		}
+	}
+	var state string
+	if err := owner.QueryRow(ctx, `SELECT state FROM tasks.approvals WHERE id = $1::uuid`, approvalID).Scan(&state); err != nil || state != "pending" {
+		t.Fatalf("approval state = %q (%v), want pending", state, err)
+	}
+
+	// 3. Invisible caller -> 404.
+	caller = otherAccess
+	req404 := httptest.NewRequest(http.MethodPost, "/api/approvals/"+approvalID+"/approve", strings.NewReader(`{}`))
+	rec404 := httptest.NewRecorder()
+	served.ServeHTTP(rec404, req404)
+	if rec404.Code != http.StatusNotFound {
+		t.Fatalf("invisible approve = %d %s, want 404", rec404.Code, rec404.Body.String())
+	}
+
+	// 4. Owner approve -> 200 and continues existing admitted run (next task_run job enqueued).
+	caller = ownerAccess
+	jobsBefore := taskInt(t, owner, `SELECT count(*) FROM platform.river_job WHERE kind = 'task_run' AND args->>'task_id' = $1`, taskID)
+	reqOK := httptest.NewRequest(http.MethodPost, "/api/approvals/"+approvalID+"/approve", strings.NewReader(`{}`))
+	recOK := httptest.NewRecorder()
+	served.ServeHTTP(recOK, reqOK)
+	if recOK.Code != http.StatusOK {
+		t.Fatalf("owner approve = %d %s, want 200", recOK.Code, recOK.Body.String())
+	}
+	if got := taskStatus(t, owner, taskID); got != string(domain.Working) {
+		t.Fatalf("status after owner approve = %s, want Working", got)
+	}
+	jobsAfter := taskInt(t, owner, `SELECT count(*) FROM platform.river_job WHERE kind = 'task_run' AND args->>'task_id' = $1`, taskID)
+	if jobsAfter != jobsBefore+1 {
+		t.Fatalf("river jobs before=%d after=%d, want +1", jobsBefore, jobsAfter)
+	}
+}
+
+func TestAutoRunApprovalOwnerTriggerDirectSQL(t *testing.T) {
+	owner := up(t)
+	ctx := context.Background()
+	if err := brainops.MigrateAll(ctx, owner); err != nil {
+		t.Fatal(err)
+	}
+	appPool := pgtest.App(t, owner)
+	workers := river.NewWorkers()
+	app.AddRunWorker(workers, wakeTestRunner{})
+	riverClient, err := jobs.Open(appPool, jobs.WithWorkers(workers))
+	if err != nil {
+		t.Fatal(err)
+	}
+	store := postgres.Store{Pool: appPool, Runner: pgtest.Runner(t, owner)}
+
+	taskID, approvalID := openAutoTaskInNeedsApproval(t, owner, appPool, riverClient, "Trigger owner approval check")
+	editor := app.Access{
+		UserID: otherUser, Allow: otherAccess.Allow,
+		SharedView: "{" + taskID + "}", SharedEdit: "{" + taskID + "}",
+	}
+
+	// Direct upmo_app UPDATE as shared editor to 'approved' or 'denied' -> refused by trigger.
+	for _, targetState := range []string{"approved", "denied"} {
+		asRole(t, owner, "upmo_app", editor, false, func(tx pgx.Tx) {
+			_, err := tx.Exec(ctx, `UPDATE tasks.approvals SET state = $2, decided_at = now() WHERE id = $1::uuid`, approvalID, targetState)
+			var pgErr *pgconn.PgError
+			if !errors.As(err, &pgErr) || pgErr.Code != "P0001" || pgErr.Message != "tasks: owner decides" {
+				t.Fatalf("direct SQL %s update err = %v, want P0001 tasks: owner decides", targetState, err)
+			}
+		})
+	}
+
+	// Editor Fail still moves the task to Failed and closes the approval.
+	if _, err := store.Transition(ctx, editor, taskID, domain.Input{Kind: domain.Fail}); err != nil {
+		t.Fatalf("editor Fail = %v", err)
+	}
+	if got := taskStatus(t, owner, taskID); got != string(domain.Failed) {
+		t.Fatalf("status after editor Fail = %s, want Failed", got)
+	}
+	var state string
+	if err := owner.QueryRow(ctx, `SELECT state FROM tasks.approvals WHERE id = $1::uuid`, approvalID).Scan(&state); err != nil || state != "closed" {
+		t.Fatalf("approval state after editor Fail = %q (%v), want closed", state, err)
+	}
+}
+
+func TestAutoRunTaskJSONFields(t *testing.T) {
+	owner := up(t)
+	ctx := context.Background()
+	if err := brainops.MigrateAll(ctx, owner); err != nil {
+		t.Fatal(err)
+	}
+	appPool := pgtest.App(t, owner)
+	workers := river.NewWorkers()
+	app.AddRunWorker(workers, wakeTestRunner{})
+	riverClient, err := jobs.Open(appPool, jobs.WithWorkers(workers))
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	caller := ownerAccess
+	served := newAutoRunTestHTTP(t, owner, appPool, riverClient, func(context.Context, string, string) (bool, error) { return true, nil }, &caller)
+
+	const agentID = "018f3b2c-7a10-7c4a-8e11-aaaaaaaaaa31"
+	reqAuto := httptest.NewRequest(http.MethodPost, "/api/tasks", strings.NewReader(`{"goal":"JSON auto","auto_run":true,"agent_id":"`+agentID+`"}`))
+	reqAuto.Header.Set("Idempotency-Key", uuid.NewString())
+	recAuto := httptest.NewRecorder()
+	served.ServeHTTP(recAuto, reqAuto)
+	if recAuto.Code != http.StatusCreated {
+		t.Fatalf("open auto = %d %s", recAuto.Code, recAuto.Body.String())
+	}
+	var autoMap map[string]any
+	if err := json.Unmarshal(recAuto.Body.Bytes(), &autoMap); err != nil {
+		t.Fatal(err)
+	}
+	autoID, _ := autoMap["id"].(string)
+
+	reqManual := httptest.NewRequest(http.MethodPost, "/api/tasks", strings.NewReader(`{"goal":"JSON manual"}`))
+	recManual := httptest.NewRecorder()
+	served.ServeHTTP(recManual, reqManual)
+	if recManual.Code != http.StatusCreated {
+		t.Fatalf("open manual = %d %s", recManual.Code, recManual.Body.String())
+	}
+	var manualMap map[string]any
+	if err := json.Unmarshal(recManual.Body.Bytes(), &manualMap); err != nil {
+		t.Fatal(err)
+	}
+	manualID, _ := manualMap["id"].(string)
+
+	assertFields := func(label string, m map[string]any, wantRunner bool, wantAgent, wantRunState any, wantControl bool) {
+		t.Helper()
+		if m["runner_owned"] != wantRunner || m["agent_id"] != wantAgent || m["run_state"] != wantRunState || m["can_control"] != wantControl {
+			t.Fatalf("%s fields = (runner_owned=%#v, agent_id=%#v, run_state=%#v, can_control=%#v), want (%v, %v, %v, %v)",
+				label, m["runner_owned"], m["agent_id"], m["run_state"], m["can_control"],
+				wantRunner, wantAgent, wantRunState, wantControl)
+		}
+	}
+
+	// Owner list + view for auto-run and manual tasks.
+	caller = ownerAccess
+	recListOwner := httptest.NewRecorder()
+	served.ServeHTTP(recListOwner, httptest.NewRequest(http.MethodGet, "/api/tasks", nil))
+	if recListOwner.Code != http.StatusOK {
+		t.Fatalf("owner list = %d %s", recListOwner.Code, recListOwner.Body.String())
+	}
+	var listOwner []map[string]any
+	if err := json.Unmarshal(recListOwner.Body.Bytes(), &listOwner); err != nil {
+		t.Fatal(err)
+	}
+	byID := map[string]map[string]any{}
+	for _, item := range listOwner {
+		id, _ := item["id"].(string)
+		byID[id] = item
+	}
+	assertFields("owner list auto", byID[autoID], true, agentID, "admitted", true)
+	assertFields("owner list manual", byID[manualID], false, nil, nil, true)
+
+	for _, tc := range []struct {
+		id           string
+		label        string
+		wantRunner   bool
+		wantAgent    any
+		wantRunState any
+	}{
+		{id: autoID, label: "owner view auto", wantRunner: true, wantAgent: agentID, wantRunState: "admitted"},
+		{id: manualID, label: "owner view manual", wantRunner: false, wantAgent: nil, wantRunState: nil},
+	} {
+		recView := httptest.NewRecorder()
+		served.ServeHTTP(recView, httptest.NewRequest(http.MethodGet, "/api/tasks/"+tc.id, nil))
+		if recView.Code != http.StatusOK {
+			t.Fatalf("%s = %d %s", tc.label, recView.Code, recView.Body.String())
+		}
+		var got map[string]any
+		if err := json.Unmarshal(recView.Body.Bytes(), &got); err != nil {
+			t.Fatal(err)
+		}
+		assertFields(tc.label, got, tc.wantRunner, tc.wantAgent, tc.wantRunState, true)
+	}
+
+	// Shared editor list + view for auto-run task -> can_control false.
+	caller = app.Access{
+		UserID: otherUser, Allow: otherAccess.Allow,
+		SharedView: "{" + autoID + "}", SharedEdit: "{" + autoID + "}",
+	}
+	recListEditor := httptest.NewRecorder()
+	served.ServeHTTP(recListEditor, httptest.NewRequest(http.MethodGet, "/api/tasks", nil))
+	if recListEditor.Code != http.StatusOK {
+		t.Fatalf("editor list = %d %s", recListEditor.Code, recListEditor.Body.String())
+	}
+	var listEditor []map[string]any
+	if err := json.Unmarshal(recListEditor.Body.Bytes(), &listEditor); err != nil {
+		t.Fatal(err)
+	}
+	if len(listEditor) != 1 || listEditor[0]["id"] != autoID {
+		t.Fatalf("editor list = %#v, want single task %s", listEditor, autoID)
+	}
+	assertFields("editor list auto", listEditor[0], true, agentID, "admitted", false)
+
+	recViewEditor := httptest.NewRecorder()
+	served.ServeHTTP(recViewEditor, httptest.NewRequest(http.MethodGet, "/api/tasks/"+autoID, nil))
+	if recViewEditor.Code != http.StatusOK {
+		t.Fatalf("editor view = %d %s", recViewEditor.Code, recViewEditor.Body.String())
+	}
+	var viewEditor map[string]any
+	if err := json.Unmarshal(recViewEditor.Body.Bytes(), &viewEditor); err != nil {
+		t.Fatal(err)
+	}
+	assertFields("editor view auto", viewEditor, true, agentID, "admitted", false)
+}
+
+func TestAutoRunIgnoresCallerExposureAndPlanFields(t *testing.T) {
+	owner := up(t)
+	ctx := context.Background()
+	if err := brainops.MigrateAll(ctx, owner); err != nil {
+		t.Fatal(err)
+	}
+	appPool := pgtest.App(t, owner)
+	workers := river.NewWorkers()
+	app.AddRunWorker(workers, wakeTestRunner{})
+	riverClient, err := jobs.Open(appPool, jobs.WithWorkers(workers))
+	if err != nil {
+		t.Fatal(err)
+	}
+	served := newAutoRunTestHTTP(t, owner, appPool, riverClient, func(context.Context, string, string) (bool, error) { return true, nil }, nil)
+
+	const agentID = "018f3b2c-7a10-7c4a-8e11-aaaaaaaaaa41"
+	body := `{"goal":"Ignore exposure","auto_run":true,"agent_id":"` + agentID + `","tainted":true,"private_read":true,"plan":{"units":[]},"plan_approval":"never","owner_user_id":"` + otherUser + `","status":"Done"}`
+	req := httptest.NewRequest(http.MethodPost, "/api/tasks", strings.NewReader(body))
+	req.Header.Set("Idempotency-Key", uuid.NewString())
+	rec := httptest.NewRecorder()
+	served.ServeHTTP(rec, req)
+	if rec.Code != http.StatusCreated {
+		t.Fatalf("open = %d %s, want 201", rec.Code, rec.Body.String())
+	}
+	var got map[string]any
+	if err := json.Unmarshal(rec.Body.Bytes(), &got); err != nil {
+		t.Fatal(err)
+	}
+	taskID, _ := got["id"].(string)
+
+	var tainted, privateRead, planIsNull bool
+	var planApproval, storedOwner, status string
+	if err := owner.QueryRow(ctx, `
+		SELECT tainted, private_read, plan IS NULL, plan_approval, owner_user_id::text, status
+		FROM tasks.tasks
+		WHERE id = $1::uuid`, taskID).Scan(&tainted, &privateRead, &planIsNull, &planApproval, &storedOwner, &status); err != nil {
+		t.Fatal(err)
+	}
+	if tainted || privateRead || !planIsNull || planApproval != "risky" || storedOwner != ownerUser || status != "Planning" {
+		t.Fatalf("row = (tainted=%t, private_read=%t, planNull=%t, plan_approval=%q, owner=%s, status=%q), want (false, false, true, risky, %s, Planning)",
+			tainted, privateRead, planIsNull, planApproval, storedOwner, status, ownerUser)
 	}
 }

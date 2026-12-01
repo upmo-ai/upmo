@@ -18,9 +18,10 @@ import (
 // the one for RAISE, and decidedRefusal the line the decide_once trigger
 // raises.
 const (
-	uniqueViolation = "23505"
-	raiseException  = "P0001"
-	decidedRefusal  = "tasks: approval"
+	uniqueViolation     = "23505"
+	raiseException      = "P0001"
+	decidedRefusal      = "tasks: approval"
+	ownerDecidesRefusal = "tasks: owner decides"
 )
 
 // Request pauses the task through the same step the other transitions use and
@@ -103,16 +104,21 @@ func (s Store) DecideWithInput(ctx context.Context, access app.Access, approvalI
 	}
 	defer func() { _ = tx.Rollback(ctx) }()
 
-	var taskID string
+	var taskID, ownerID string
+	var runnerOwned bool
 	err = tx.QueryRow(ctx, `
-		SELECT task_id::text
-		FROM tasks.approvals
-		WHERE id = $1::uuid`, approvalID).Scan(&taskID)
+		SELECT approval.task_id::text, task.owner_user_id::text, task.runner_owned
+		FROM tasks.approvals AS approval
+		JOIN tasks.tasks AS task ON task.id = approval.task_id
+		WHERE approval.id = $1::uuid`, approvalID).Scan(&taskID, &ownerID, &runnerOwned)
 	if errors.Is(err, pgx.ErrNoRows) {
 		return app.Approval{}, app.ErrNoApproval
 	}
 	if err != nil {
 		return app.Approval{}, fmt.Errorf("tasks: approval: %w", err)
+	}
+	if runnerOwned && ownerID != access.UserID {
+		return app.Approval{}, app.ErrApprovalOwner
 	}
 	if _, err := tx.Exec(ctx, `
 		SELECT 1 FROM tasks.tasks WHERE id = $1::uuid FOR UPDATE`, taskID); err != nil {
@@ -152,8 +158,13 @@ func (s Store) DecideWithInput(ctx context.Context, access app.Access, approvalI
 	}
 	tag, err := tx.Exec(ctx, answerSQL, answerArgs...)
 	var pgErr *pgconn.PgError
-	if errors.As(err, &pgErr) && pgErr.Code == raiseException && pgErr.Message == decidedRefusal {
-		return app.Approval{}, domain.ErrDecided
+	if errors.As(err, &pgErr) && pgErr.Code == raiseException {
+		switch pgErr.Message {
+		case decidedRefusal:
+			return app.Approval{}, domain.ErrDecided
+		case ownerDecidesRefusal:
+			return app.Approval{}, app.ErrApprovalOwner
+		}
 	}
 	if err != nil {
 		return app.Approval{}, fmt.Errorf("tasks: decide: %w", err)
