@@ -105,7 +105,8 @@ try {
       { timeout: 30_000 },
     );
     await page.goto(pageUrl("/chat"), { waitUntil: "domcontentloaded", timeout: 30_000 });
-    await accounts;
+    // The body too: the picker groups models only once the list has been read.
+    await (await accounts).finished();
     await heading("Chat").waitFor();
     const pill = page.getByRole("button", { name: /Agent, route and model:/ });
     await pill.click();

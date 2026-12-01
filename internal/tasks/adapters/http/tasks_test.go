@@ -653,6 +653,17 @@ func TestAutoRunOpenInputValidation(t *testing.T) {
 			t.Fatalf("OpenAuto calls = %d, want 0", autoNoStep.calls)
 		}
 
+		// Input errors answer before step-up: a repo or an unknown tool class above default gets 400, not 403.
+		for _, body := range []string{
+			`{"goal":"Big repo","auto_run":true,"agent_id":"` + validAgent + `","budget":3000000,"repo":"upmo-ai/upmo"}`,
+			`{"goal":"Big repo","auto_run":true,"agent_id":"` + validAgent + `","budget":3000000,"repo":"upmo-ai/upmo","tool_classes":["bogus"]}`,
+		} {
+			rec := post(hNoStep, body, validKey)
+			if rec.Code != http.StatusBadRequest || strings.TrimSpace(rec.Body.String()) != `{"error":"auto_run cannot use a sandbox yet"}` {
+				t.Fatalf("%s without step-up = %d %s, want 400 sandbox", body, rec.Code, rec.Body.String())
+			}
+		}
+
 		// At default without step-up -> 201.
 		recDefault := post(hNoStep, atDefaultBody, validKey)
 		if recDefault.Code != http.StatusCreated {

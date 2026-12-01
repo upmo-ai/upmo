@@ -341,7 +341,7 @@ func TestAutoRunAgentUsabilityAtOpen(t *testing.T) {
 			if rec.Code != http.StatusBadRequest {
 				t.Fatalf("%s: status = %d %s, want 400", tc.name, rec.Code, rec.Body.String())
 			}
-			if !strings.Contains(rec.Body.String(), `"agent not usable"`) {
+			if strings.TrimSpace(rec.Body.String()) != `{"error":"agent not usable"}` {
 				t.Fatalf("%s: body = %s, want agent not usable", tc.name, rec.Body.String())
 			}
 			var count int

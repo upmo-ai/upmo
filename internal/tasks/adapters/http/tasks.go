@@ -295,10 +295,11 @@ func (h Handler) openAuto(w http.ResponseWriter, r *http.Request, access app.Acc
 		writeJSON(w, http.StatusOK, taskBody(existing))
 		return
 	}
-	if budget > domain.DefaultBudget && !h.stepUp(w, r) {
+	// Any repo needs a sandbox, so even a malformed one gets the sandbox answer.
+	if input.Repo != "" {
+		writeError(w, http.StatusBadRequest, "auto_run cannot use a sandbox yet")
 		return
 	}
-
 	classes := make([]runtime.Class, 0, len(input.Classes))
 	for _, c := range input.Classes {
 		classes = append(classes, runtime.Class(c))
@@ -310,6 +311,10 @@ func (h Handler) openAuto(w http.ResponseWriter, r *http.Request, access app.Acc
 	}
 	if needs {
 		writeError(w, http.StatusBadRequest, "auto_run cannot use a sandbox yet")
+		return
+	}
+	// Input errors answer before step-up; only a valid open above the default budget asks for it.
+	if budget > domain.DefaultBudget && !h.stepUp(w, r) {
 		return
 	}
 	if h.TaskWorkerRegistered == nil || !h.TaskWorkerRegistered() || h.AgentUsable == nil {
