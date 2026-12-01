@@ -16,7 +16,6 @@ import (
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgxpool"
 	"github.com/riverqueue/river"
-	"github.com/riverqueue/river/rivertype"
 
 	"github.com/upmo-ai/upmo/internal/identity"
 	"github.com/upmo-ai/upmo/internal/platform/audit"
@@ -789,10 +788,10 @@ func serveWithAudit(t *testing.T, mux *http.ServeMux, app *pgxpool.Pool) http.Ha
 	return audit.Middleware(audit.Routes(), mux, app, "brain", nil, log)(httpserver.Protect(mux))
 }
 
-type stubTaskEnqueuer struct{}
+type auditTaskRunner struct{}
 
-func (stubTaskEnqueuer) InsertTx(context.Context, pgx.Tx, river.JobArgs, *river.InsertOpts) (*rivertype.JobInsertResult, error) {
-	return &rivertype.JobInsertResult{}, nil
+func (auditTaskRunner) RunTaskTurn(context.Context, *river.Job[app.RunJobArgs]) error {
+	return nil
 }
 
 func TestAutoRunAuditPersistsSafeFields(t *testing.T) {
@@ -801,18 +800,24 @@ func TestAutoRunAuditPersistsSafeFields(t *testing.T) {
 	if err := audit.Up(ctx, owner); err != nil {
 		t.Fatal(err)
 	}
-	if err := migrate.Up(ctx, owner, jobs.Schema, jobs.Migrations()); err != nil {
+	if err := migrate.Up(ctx, owner, identity.Schema, identity.Migrations()); err != nil {
 		t.Fatal(err)
 	}
-	if err := migrate.Up(ctx, owner, identity.Schema, identity.Migrations()); err != nil {
+	if err := jobs.Up(ctx, owner); err != nil {
 		t.Fatal(err)
 	}
 	if err := migrate.Up(ctx, owner, tasks.Schema, tasks.Migrations()); err != nil {
 		t.Fatal(err)
 	}
 	appPool := pgtest.App(t, owner)
+	workers := river.NewWorkers()
+	app.AddRunWorker(workers, auditTaskRunner{})
+	riverClient, err := jobs.Open(appPool, jobs.WithWorkers(workers))
+	if err != nil {
+		t.Fatal(err)
+	}
 	sealed := newSealer(t, owner)
-	store := tasks.NewStore(appPool, pgtest.Runner(t, owner), stubTaskEnqueuer{})
+	store := tasks.NewStore(appPool, pgtest.Runner(t, owner), riverClient)
 
 	const (
 		agentID    = "018f3b2c-7a10-7c4a-8e11-aaaaaaaaaa88"

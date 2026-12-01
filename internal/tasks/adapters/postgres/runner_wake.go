@@ -130,8 +130,8 @@ func enqueueTaskRunTx(ctx context.Context, tx pgx.Tx, enqueuer jobs.Enqueuer, ta
 		}
 		return fmt.Errorf("tasks: enqueue runnable task: %w", err)
 	}
-	if mustEnqueue && (res == nil || res.UniqueSkippedAsDuplicate) {
-		return fmt.Errorf("%w: duplicate task run job", app.ErrRunnerUnavailable)
+	if mustEnqueue && (res == nil || res.Job == nil || res.UniqueSkippedAsDuplicate) {
+		return fmt.Errorf("%w: unconfirmed task run job", app.ErrRunnerUnavailable)
 	}
 	return nil
 }

@@ -269,6 +269,8 @@ CREATE TABLE tasks.runs (
   CONSTRAINT runs_snoozes_check CHECK (snoozes >= 0)
 );
 
+CREATE INDEX runs_task_idx ON tasks.runs (task_id, created_at DESC, id DESC);
+
 CREATE TABLE tasks.run_events (
   id uuid PRIMARY KEY DEFAULT uuidv7(),
   run_id uuid NOT NULL REFERENCES tasks.runs (id),
@@ -405,6 +407,7 @@ CREATE POLICY run_events_insert ON tasks.run_events
 CREATE FUNCTION tasks.cap_run()
 RETURNS trigger
 LANGUAGE plpgsql
+SECURITY DEFINER
 SET search_path = pg_catalog
 AS $$
 DECLARE
@@ -2286,6 +2289,7 @@ DROP FUNCTION IF EXISTS tasks.follow();
 DROP FUNCTION IF EXISTS tasks.runner_born();
 DROP FUNCTION IF EXISTS tasks.born();
 DROP TABLE IF EXISTS tasks.run_events;
+DROP INDEX IF EXISTS tasks.runs_task_idx;
 DROP TABLE IF EXISTS tasks.runs;
 DROP TABLE IF EXISTS tasks.checks;
 DROP TABLE IF EXISTS tasks.chat_events;

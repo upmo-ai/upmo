@@ -469,9 +469,13 @@ func TestStepFundRefusesZeroNullAndOmittedAmount(t *testing.T) {
 type fakeAutoOpener struct {
 	calls  int
 	inputs []app.AutoOpenInput
+	lookup func(context.Context, app.Access, string) (bool, string, app.TaskView, error)
 }
 
-func (f *fakeAutoOpener) LookupOpenKey(context.Context, app.Access, string) (bool, string, app.TaskView, error) {
+func (f *fakeAutoOpener) LookupOpenKey(ctx context.Context, access app.Access, key string) (bool, string, app.TaskView, error) {
+	if f.lookup != nil {
+		return f.lookup(ctx, access, key)
+	}
 	return false, "", app.TaskView{}, nil
 }
 
@@ -501,22 +505,27 @@ func TestAutoRunOpenInputValidation(t *testing.T) {
 	const validAgent = "018f3b2c-7a10-7c4a-8e11-aaaaaaaaaaaa"
 	const validKey = "018f3b2c-7a10-7c4a-8e11-bbbbbbbbbbbb"
 
-	newHandler := func() (*fakeBook, *fakeAutoOpener, http.Handler) {
+	newHandlerWith := func(stepUp bool, lookup func(context.Context, app.Access, string) (bool, string, app.TaskView, error)) (*fakeBook, *fakeAutoOpener, http.Handler) {
 		book := &fakeBook{}
-		auto := &fakeAutoOpener{}
+		auto := &fakeAutoOpener{lookup: lookup}
+		allowedAgents := map[string]bool{validAgent: true}
 		mux := http.NewServeMux()
 		Handler{
 			Book:                 book,
 			AutoOpen:             auto,
 			List:                 book,
 			View:                 book,
+			StepUp:               func(*http.Request) bool { return stepUp },
 			TaskWorkerRegistered: func() bool { return true },
-			AgentUsable:          func(context.Context, string, string) (bool, error) { return true, nil },
+			AgentUsable:          func(_ context.Context, _, agentID string) (bool, error) { return allowedAgents[agentID], nil },
 			Access: func(*http.Request) (app.Access, bool) {
 				return app.Access{UserID: "6f1c2a3b-4d5e-4f60-8a7b-9c0d1e2f3a4b", Allow: "task:create,task:view,task:edit"}, true
 			},
 		}.Mount(mux, nil)
 		return book, auto, mux
+	}
+	newHandler := func() (*fakeBook, *fakeAutoOpener, http.Handler) {
+		return newHandlerWith(true, nil)
 	}
 
 	post := func(h http.Handler, body, key string) *httptest.ResponseRecorder {
@@ -549,6 +558,11 @@ func TestAutoRunOpenInputValidation(t *testing.T) {
 		{name: "budget above max", body: `{"goal":"Run","auto_run":true,"agent_id":"` + validAgent + `","budget":1000000001}`, key: validKey, want: "budget out of range"},
 		{name: "budget string", body: `{"goal":"Run","auto_run":true,"agent_id":"` + validAgent + `","budget":"100"}`, key: validKey, want: "budget out of range"},
 		{name: "repo set with auto_run", body: `{"goal":"Run","auto_run":true,"agent_id":"` + validAgent + `","repo":"upmo-ai/upmo"}`, key: validKey, want: "auto_run cannot use a sandbox yet"},
+		{name: "malformed repo with auto_run", body: `{"goal":"Run","auto_run":true,"agent_id":"` + validAgent + `","repo":"not a valid repo"}`, key: validKey, want: "auto_run cannot use a sandbox yet"},
+		{name: "insecure repo url with auto_run", body: `{"goal":"Run","auto_run":true,"agent_id":"` + validAgent + `","repo":"http://example.test/repo"}`, key: validKey, want: "auto_run cannot use a sandbox yet"},
+		{name: "nul in manual goal", body: `{"goal":"Run\u0000task"}`, key: "", want: "the task input was refused"},
+		{name: "nul in auto_run goal", body: `{"goal":"Run\u0000task","auto_run":true,"agent_id":"` + validAgent + `"}`, key: validKey, want: "the task input was refused"},
+		{name: "agent not usable", body: `{"goal":"Run","auto_run":true,"agent_id":"018f3b2c-7a10-7c4a-8e11-cccccccccccc"}`, key: validKey, want: "agent not usable"},
 		{name: "tool_classes shell with auto_run", body: `{"goal":"Run","auto_run":true,"agent_id":"` + validAgent + `","tool_classes":["shell"]}`, key: validKey, want: "auto_run cannot use a sandbox yet"},
 		{name: "tool_classes file with auto_run", body: `{"goal":"Run","auto_run":true,"agent_id":"` + validAgent + `","tool_classes":["file"]}`, key: validKey, want: "auto_run cannot use a sandbox yet"},
 		{name: "agent_id on manual absent", body: `{"goal":"Run","agent_id":"` + validAgent + `"}`, key: "", want: "agent_id needs auto_run"},
@@ -622,6 +636,44 @@ func TestAutoRunOpenInputValidation(t *testing.T) {
 			if !reflect.DeepEqual(got, want) {
 				t.Fatalf("manual JSON = %#v, want %#v", got, want)
 			}
+		}
+	})
+
+	t.Run("step-up required only above default budget on fresh open", func(t *testing.T) {
+		aboveBody := `{"goal":"Big budget","auto_run":true,"agent_id":"` + validAgent + `","budget":3000000}`
+		atDefaultBody := `{"goal":"Default budget","auto_run":true,"agent_id":"` + validAgent + `","budget":2000000}`
+
+		// Above default without step-up -> 403 and writer not called.
+		_, autoNoStep, hNoStep := newHandlerWith(false, nil)
+		rec403 := post(hNoStep, aboveBody, validKey)
+		if rec403.Code != http.StatusForbidden || strings.TrimSpace(rec403.Body.String()) != `{"error":"sign in again"}` {
+			t.Fatalf("above default without step-up = %d %s, want 403 sign in again", rec403.Code, rec403.Body.String())
+		}
+		if autoNoStep.calls != 0 {
+			t.Fatalf("OpenAuto calls = %d, want 0", autoNoStep.calls)
+		}
+
+		// At default without step-up -> 201.
+		recDefault := post(hNoStep, atDefaultBody, validKey)
+		if recDefault.Code != http.StatusCreated {
+			t.Fatalf("at default without step-up = %d %s, want 201", recDefault.Code, recDefault.Body.String())
+		}
+
+		// Replay of above-default open without step-up -> 200 without calling OpenAuto.
+		digest, err := canonicalAutoOpenDigest("Big budget", validAgent, 3_000_000)
+		if err != nil {
+			t.Fatal(err)
+		}
+		_, autoReplay, hReplay := newHandlerWith(false, func(context.Context, app.Access, string) (bool, string, app.TaskView, error) {
+			return true, digest, app.TaskView{TaskSummary: app.TaskSummary{
+				ID: taskID, Title: "Big budget", State: domain.Planning, Status: domain.ShownWorking,
+				Phase: domain.Planning, BudgetMicroUSD: 3_000_000, RunnerOwned: true, AgentID: validAgent,
+				RunState: domain.RunAdmitted, CanControl: true,
+			}}, nil
+		})
+		recReplay := post(hReplay, aboveBody, validKey)
+		if recReplay.Code != http.StatusOK || autoReplay.calls != 0 {
+			t.Fatalf("replay above default without step-up = %d calls=%d body=%s", recReplay.Code, autoReplay.calls, recReplay.Body.String())
 		}
 	})
 }

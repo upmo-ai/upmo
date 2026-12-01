@@ -215,6 +215,10 @@ func (h Handler) open(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusBadRequest, autoErr)
 		return
 	}
+	if strings.ContainsRune(*input.Goal, 0) {
+		writeError(w, http.StatusBadRequest, "the task input was refused")
+		return
+	}
 	hasAgent := hasJSONValue(input.AgentID)
 	hasBudget := hasJSONValue(input.Budget)
 	if !autoRun {
@@ -291,6 +295,9 @@ func (h Handler) openAuto(w http.ResponseWriter, r *http.Request, access app.Acc
 		writeJSON(w, http.StatusOK, taskBody(existing))
 		return
 	}
+	if budget > domain.DefaultBudget && !h.stepUp(w, r) {
+		return
+	}
 
 	classes := make([]runtime.Class, 0, len(input.Classes))
 	for _, c := range input.Classes {
@@ -298,10 +305,6 @@ func (h Handler) openAuto(w http.ResponseWriter, r *http.Request, access app.Acc
 	}
 	needs, err := runtime.NeedsSandbox(input.Repo, classes)
 	if err != nil {
-		refuse(w, fmt.Errorf("%w: %w", domain.ErrInput, err))
-		return
-	}
-	if _, err := runtime.CloneURL(input.Repo); err != nil {
 		refuse(w, fmt.Errorf("%w: %w", domain.ErrInput, err))
 		return
 	}
