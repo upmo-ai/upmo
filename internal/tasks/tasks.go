@@ -40,24 +40,27 @@ func Migrations() fs.FS {
 // Handler opens and moves tasks for a signed-in person. Access is who asks,
 // and Store keeps tasks in the tasks schema.
 type (
-	Handler      = httpapi.Handler
-	Access       = app.Access
-	Store        = postgres.Store
-	Book         = app.Book
-	Lister       = app.Lister
-	TemplateBook = app.TemplateBook
-	Automations  = app.Automations
-	Sandboxes    = app.Sandboxes
-	Opening      = app.Opening
-	Task         = app.Task
-	TaskSummary  = app.TaskSummary
-	Template     = domain.Template
-	Input        = domain.Input
-	EditorSigner = app.EditorSigner
-	EditorTokens = app.EditorTokens
-	RunJobArgs   = app.RunJobArgs
-	TaskRunner   = app.TaskRunner
-	WakeBook     = app.WakeBook
+	Handler        = httpapi.Handler
+	Access         = app.Access
+	Store          = postgres.Store
+	Book           = app.Book
+	AutoOpener     = app.AutoOpener
+	AutoOpenInput  = app.AutoOpenInput
+	AutoOpenResult = app.AutoOpenResult
+	Lister         = app.Lister
+	TemplateBook   = app.TemplateBook
+	Automations    = app.Automations
+	Sandboxes      = app.Sandboxes
+	Opening        = app.Opening
+	Task           = app.Task
+	TaskSummary    = app.TaskSummary
+	Template       = domain.Template
+	Input          = domain.Input
+	EditorSigner   = app.EditorSigner
+	EditorTokens   = app.EditorTokens
+	RunJobArgs     = app.RunJobArgs
+	TaskRunner     = app.TaskRunner
+	WakeBook       = app.WakeBook
 )
 
 const (

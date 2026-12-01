@@ -2,12 +2,20 @@
 package httpapi
 
 import (
+	"bytes"
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"net/http"
+	"strconv"
 	"strings"
 	"time"
+	"unicode/utf8"
+
+	"github.com/google/uuid"
 
 	"github.com/upmo-ai/upmo/internal/platform/audit"
 	"github.com/upmo-ai/upmo/internal/platform/editorjwt"
@@ -68,6 +76,16 @@ type Handler struct {
 	// StepUp reports whether the person behind r may make a sensitive
 	// change: sharing, approving, opening an editor or funding. Nil refuses.
 	StepUp func(r *http.Request) bool
+	// AutoOpen opens a runner-owned task with idempotency, run admission, and
+	// confirmed first-turn enqueue. Nil falls back to Book when Book implements
+	// app.AutoOpener.
+	AutoOpen app.AutoOpener
+	// TaskWorkerRegistered reports whether the task_run worker is registered in
+	// this process. Nil or false refuses auto_run with 503.
+	TaskWorkerRegistered func() bool
+	// AgentUsable checks whether the caller may use agentID. Nil refuses
+	// auto_run with 503.
+	AgentUsable func(ctx context.Context, userID, agentID string) (bool, error)
 }
 
 // Mount registers the task routes. guard runs first.
@@ -171,6 +189,15 @@ func (h Handler) get(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusOK, taskBody(task))
 }
 
+type openRequest struct {
+	Goal    *string         `json:"goal"`
+	Repo    string          `json:"repo"`
+	Classes []string        `json:"tool_classes"`
+	AutoRun json.RawMessage `json:"auto_run"`
+	AgentID json.RawMessage `json:"agent_id"`
+	Budget  json.RawMessage `json:"budget"`
+}
+
 func (h Handler) open(w http.ResponseWriter, r *http.Request) {
 	access, ok := h.person(w, r)
 	if !ok {
@@ -178,31 +205,229 @@ func (h Handler) open(w http.ResponseWriter, r *http.Request) {
 	}
 	// repo and tool_classes are optional. Either can make the task need a
 	// sandbox.
-	var input struct {
-		Goal    *string  `json:"goal"`
-		Repo    string   `json:"repo"`
-		Classes []string `json:"tool_classes"`
-	}
+	var input openRequest
 	if json.NewDecoder(r.Body).Decode(&input) != nil || input.Goal == nil {
 		writeError(w, http.StatusBadRequest, "a task needs a goal")
 		return
 	}
-	task, err := app.OpenTask(r.Context(), h.Book, h.Sandboxes, access, app.Opening{
-		Goal:    *input.Goal,
-		Repo:    input.Repo,
-		Classes: input.Classes,
-	})
-	if errors.Is(err, app.ErrSandbox) && task.ID != "" {
-		// The task opened, then its sandbox failed and it was moved to Failed.
-		body := taskJSON(task)
-		body["error"] = "the task sandbox could not start"
-		writeJSON(w, http.StatusServiceUnavailable, body)
+	autoRun, autoErr := parseAutoRunFlag(input.AutoRun)
+	if autoErr != "" {
+		writeError(w, http.StatusBadRequest, autoErr)
 		return
 	}
+	hasAgent := hasJSONValue(input.AgentID)
+	hasBudget := hasJSONValue(input.Budget)
+	if !autoRun {
+		if hasAgent {
+			writeError(w, http.StatusBadRequest, "agent_id needs auto_run")
+			return
+		}
+		if hasBudget {
+			writeError(w, http.StatusBadRequest, "budget needs auto_run")
+			return
+		}
+		task, err := app.OpenTask(r.Context(), h.Book, h.Sandboxes, access, app.Opening{
+			Goal:    *input.Goal,
+			Repo:    input.Repo,
+			Classes: input.Classes,
+		})
+		if errors.Is(err, app.ErrSandbox) && task.ID != "" {
+			// The task opened, then its sandbox failed and it was moved to Failed.
+			body := taskJSON(task)
+			body["error"] = "the task sandbox could not start"
+			writeJSON(w, http.StatusServiceUnavailable, body)
+			return
+		}
+		if refuse(w, err) {
+			return
+		}
+		writeJSON(w, http.StatusCreated, taskJSON(task))
+		return
+	}
+	h.openAuto(w, r, access, input)
+}
+
+func (h Handler) openAuto(w http.ResponseWriter, r *http.Request, access app.Access, input openRequest) {
+	goal := strings.TrimSpace(*input.Goal)
+	if goal == "" || utf8.RuneCountInString(goal) > domain.GoalRunes {
+		writeError(w, http.StatusBadRequest, "the task input was refused")
+		return
+	}
+	agentID, errMsg := parseAutoAgentID(input.AgentID)
+	if errMsg != "" {
+		writeError(w, http.StatusBadRequest, errMsg)
+		return
+	}
+	budget, errMsg := parseAutoBudget(input.Budget)
+	if errMsg != "" {
+		writeError(w, http.StatusBadRequest, errMsg)
+		return
+	}
+	openKey, errMsg := parseIdempotencyKey(r.Header.Get("Idempotency-Key"))
+	if errMsg != "" {
+		writeError(w, http.StatusBadRequest, errMsg)
+		return
+	}
+	digest, err := canonicalAutoOpenDigest(goal, agentID, budget)
+	if err != nil {
+		writeError(w, http.StatusInternalServerError, "task")
+		return
+	}
+	opener := h.autoOpener()
+	if opener == nil {
+		writeError(w, http.StatusServiceUnavailable, "task runner unavailable")
+		return
+	}
+	found, existingDigest, existing, err := opener.LookupOpenKey(r.Context(), access, openKey)
 	if refuse(w, err) {
 		return
 	}
-	writeJSON(w, http.StatusCreated, taskJSON(task))
+	if found {
+		if existingDigest != digest {
+			writeError(w, http.StatusConflict, "idempotency key reused")
+			return
+		}
+		audit.NoChange(r.Context())
+		writeJSON(w, http.StatusOK, taskBody(existing))
+		return
+	}
+
+	classes := make([]runtime.Class, 0, len(input.Classes))
+	for _, c := range input.Classes {
+		classes = append(classes, runtime.Class(c))
+	}
+	needs, err := runtime.NeedsSandbox(input.Repo, classes)
+	if err != nil {
+		refuse(w, fmt.Errorf("%w: %w", domain.ErrInput, err))
+		return
+	}
+	if _, err := runtime.CloneURL(input.Repo); err != nil {
+		refuse(w, fmt.Errorf("%w: %w", domain.ErrInput, err))
+		return
+	}
+	if needs {
+		writeError(w, http.StatusBadRequest, "auto_run cannot use a sandbox yet")
+		return
+	}
+	if h.TaskWorkerRegistered == nil || !h.TaskWorkerRegistered() || h.AgentUsable == nil {
+		writeError(w, http.StatusServiceUnavailable, "task runner unavailable")
+		return
+	}
+	usable, err := h.AgentUsable(r.Context(), access.UserID, agentID)
+	if err != nil {
+		writeError(w, http.StatusServiceUnavailable, "task runner unavailable")
+		return
+	}
+	if !usable {
+		writeError(w, http.StatusBadRequest, "agent not usable")
+		return
+	}
+
+	res, err := opener.OpenAuto(r.Context(), access, app.AutoOpenInput{
+		Goal:       goal,
+		AgentID:    agentID,
+		Budget:     budget,
+		OpenKey:    openKey,
+		OpenDigest: digest,
+	})
+	if refuse(w, err) {
+		return
+	}
+	if res.Replayed {
+		audit.NoChange(r.Context())
+		writeJSON(w, http.StatusOK, taskBody(res.Task))
+		return
+	}
+	writeJSON(w, http.StatusCreated, taskBody(res.Task))
+}
+
+func (h Handler) autoOpener() app.AutoOpener {
+	if h.AutoOpen != nil {
+		return h.AutoOpen
+	}
+	opener, ok := h.Book.(app.AutoOpener)
+	if !ok {
+		return nil
+	}
+	return opener
+}
+
+func hasJSONValue(raw json.RawMessage) bool {
+	trimmed := bytes.TrimSpace(raw)
+	return len(trimmed) > 0 && !bytes.Equal(trimmed, []byte("null"))
+}
+
+func parseAutoRunFlag(raw json.RawMessage) (bool, string) {
+	trimmed := bytes.TrimSpace(raw)
+	if len(trimmed) == 0 || bytes.Equal(trimmed, []byte("null")) || bytes.Equal(trimmed, []byte("false")) {
+		return false, ""
+	}
+	if bytes.Equal(trimmed, []byte("true")) {
+		return true, ""
+	}
+	return false, "auto_run must be a boolean"
+}
+
+func parseAutoAgentID(raw json.RawMessage) (string, string) {
+	if !hasJSONValue(raw) {
+		return "", "auto_run needs agent_id"
+	}
+	var s string
+	if json.Unmarshal(bytes.TrimSpace(raw), &s) != nil {
+		return "", "agent_id must be a uuid"
+	}
+	s = strings.TrimSpace(s)
+	if s == "" {
+		return "", "auto_run needs agent_id"
+	}
+	parsed, err := uuid.Parse(s)
+	if err != nil {
+		return "", "agent_id must be a uuid"
+	}
+	return parsed.String(), ""
+}
+
+func parseAutoBudget(raw json.RawMessage) (int64, string) {
+	if !hasJSONValue(raw) {
+		return domain.DefaultBudget, ""
+	}
+	val, err := strconv.ParseInt(string(bytes.TrimSpace(raw)), 10, 64)
+	if err != nil || val < 1 || val > domain.TemplateBudgetMax {
+		return 0, "budget out of range"
+	}
+	return val, ""
+}
+
+func parseIdempotencyKey(raw string) (string, string) {
+	trimmed := strings.TrimSpace(raw)
+	if trimmed == "" {
+		return "", "auto_run needs an Idempotency-Key"
+	}
+	parsed, err := uuid.Parse(trimmed)
+	if err != nil {
+		return "", "Idempotency-Key must be a uuid"
+	}
+	return parsed.String(), ""
+}
+
+func canonicalAutoOpenDigest(goal, agentID string, budget int64) (string, error) {
+	payload := struct {
+		AutoRun bool   `json:"auto_run"`
+		Goal    string `json:"goal"`
+		AgentID string `json:"agent_id"`
+		Budget  int64  `json:"budget"`
+	}{
+		AutoRun: true,
+		Goal:    goal,
+		AgentID: agentID,
+		Budget:  budget,
+	}
+	encoded, err := json.Marshal(payload)
+	if err != nil {
+		return "", err
+	}
+	sum := sha256.Sum256(encoded)
+	return hex.EncodeToString(sum[:]), nil
 }
 
 func (h Handler) step(w http.ResponseWriter, r *http.Request) {
@@ -340,6 +565,12 @@ func refuse(w http.ResponseWriter, err error) bool {
 		writeError(w, http.StatusNotFound, "no such task")
 	case errors.Is(err, app.ErrRunnerOwned):
 		writeError(w, http.StatusConflict, "the task is owned by a runner")
+	case errors.Is(err, app.ErrRunnerUnavailable):
+		writeError(w, http.StatusServiceUnavailable, "task runner unavailable")
+	case errors.Is(err, app.ErrIdempotencyConflict):
+		writeError(w, http.StatusConflict, "idempotency key reused")
+	case errors.Is(err, app.ErrAgentUnusable):
+		writeError(w, http.StatusBadRequest, "agent not usable")
 	case errors.Is(err, app.ErrPreparing):
 		writeError(w, http.StatusNotFound, "no progress")
 	case errors.Is(err, app.ErrNoApproval):

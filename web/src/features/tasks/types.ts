@@ -127,6 +127,10 @@ export interface Task {
   artifacts?: TaskArtifact[];
   events?: TaskEvent[];
   preparing?: Preparing;
+  runner_owned?: boolean;
+  agent_id?: string | null;
+  run_state?: "queued" | "admitted" | "ended" | null;
+  can_control?: boolean;
 }
 
 export const pendingResult = "The final result shows up here when the task is done.";

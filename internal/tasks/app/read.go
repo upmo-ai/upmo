@@ -18,6 +18,10 @@ type TaskSummary struct {
 	SpentMicroUSD  int64
 	BudgetMicroUSD int64
 	UpdatedAt      time.Time
+	RunnerOwned    bool
+	AgentID        string
+	RunState       domain.RunState
+	CanControl     bool
 }
 
 // TaskView is the read model of one task for the person who can see it.

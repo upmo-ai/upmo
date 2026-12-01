@@ -8,13 +8,17 @@ import (
 
 // summaryJSON is a task in a list, and the head of a task in full.
 type summaryJSON struct {
-	ID             string `json:"id"`
-	Title          string `json:"title"`
-	Status         string `json:"status"`
-	Phase          string `json:"phase"`
-	SpentMicroUSD  int64  `json:"spent_micro_usd"`
-	BudgetMicroUSD int64  `json:"budget_micro_usd"`
-	UpdatedAt      string `json:"updated_at"`
+	ID             string  `json:"id"`
+	Title          string  `json:"title"`
+	Status         string  `json:"status"`
+	Phase          string  `json:"phase"`
+	SpentMicroUSD  int64   `json:"spent_micro_usd"`
+	BudgetMicroUSD int64   `json:"budget_micro_usd"`
+	UpdatedAt      string  `json:"updated_at"`
+	RunnerOwned    bool    `json:"runner_owned"`
+	AgentID        *string `json:"agent_id"`
+	RunState       *string `json:"run_state"`
+	CanControl     bool    `json:"can_control"`
 }
 
 // taskViewJSON is one task in full.
@@ -41,6 +45,16 @@ type eventJSON struct {
 }
 
 func summaryBody(task app.TaskSummary) summaryJSON {
+	var agentID *string
+	if task.AgentID != "" {
+		v := task.AgentID
+		agentID = &v
+	}
+	var runState *string
+	if task.RunState != "" {
+		v := string(task.RunState)
+		runState = &v
+	}
 	return summaryJSON{
 		ID:             task.ID,
 		Title:          task.Title,
@@ -49,6 +63,10 @@ func summaryBody(task app.TaskSummary) summaryJSON {
 		SpentMicroUSD:  task.SpentMicroUSD,
 		BudgetMicroUSD: task.BudgetMicroUSD,
 		UpdatedAt:      task.UpdatedAt.UTC().Format(time.RFC3339Nano),
+		RunnerOwned:    task.RunnerOwned,
+		AgentID:        agentID,
+		RunState:       runState,
+		CanControl:     task.CanControl,
 	}
 }
 
