@@ -5,7 +5,9 @@ import (
 	"errors"
 	"fmt"
 
+	"github.com/google/uuid"
 	"github.com/jackc/pgx/v5"
+	"github.com/jackc/pgx/v5/pgconn"
 	"github.com/jackc/pgx/v5/pgxpool"
 
 	"github.com/upmo-ai/upmo/internal/platform/audit"
@@ -74,42 +76,204 @@ func (s Store) Admit(ctx context.Context, access app.Access, taskID, runID strin
 	}
 	defer func() { _ = tx.Rollback(ctx) }()
 
-	if _, err := tx.Exec(
-		ctx,
-		`SELECT pg_advisory_xact_lock(hashtextextended($1::text, 0::bigint))`,
-		access.UserID,
-	); err != nil {
-		return app.Run{}, fmt.Errorf("tasks: admission lock: %w", err)
+	if err := lockOwnerAdmission(ctx, tx, access.UserID); err != nil {
+		return app.Run{}, err
 	}
 
 	var run app.Run
 	var prior domain.RunState
 	if runID == "" {
-		run, err = insertRun(ctx, tx, access.UserID, taskID)
+		run, err = admitNewRunTx(ctx, tx, access.UserID, taskID)
+		if err != nil {
+			return app.Run{}, err
+		}
 	} else {
 		run, prior, err = admitRunLocked(ctx, tx, access.UserID, runID)
-	}
-	if err != nil {
-		return app.Run{}, err
-	}
-	// A run already admitted changed nothing, so it records nothing.
-	if runID == "" || prior != run.State {
-		if err := audit.Record(audit.WithRunner(ctx, audit.CredentialRun), tx, audit.Event{
-			Action:   audit.TaskRun,
-			Outcome:  audit.Success,
-			TargetID: run.ID,
-			Changes: audit.Changes{
-				Fields: []string{"state"},
-				Values: map[string]audit.Change{"state": {From: string(prior), To: string(run.State)}},
-			},
-		}); err != nil {
+		if err != nil {
 			return app.Run{}, err
+		}
+		// A run already admitted changed nothing, so it records nothing.
+		if prior != run.State {
+			if err := recordTaskRunAudit(ctx, tx, run.ID, prior, run.State); err != nil {
+				return app.Run{}, err
+			}
 		}
 	}
 	if err := tx.Commit(ctx); err != nil {
 		return app.Run{}, err
 	}
 	return run, nil
+}
+
+func lockOwnerAdmission(ctx context.Context, tx pgx.Tx, userID string) error {
+	if _, err := tx.Exec(
+		ctx,
+		`SELECT pg_advisory_xact_lock(hashtextextended($1::text, 0::bigint))`,
+		userID,
+	); err != nil {
+		return fmt.Errorf("tasks: admission lock: %w", err)
+	}
+	return nil
+}
+
+func admitNewRunTx(ctx context.Context, tx pgx.Tx, userID, taskID string) (app.Run, error) {
+	run, err := insertRun(ctx, tx, userID, taskID)
+	if err != nil {
+		return app.Run{}, err
+	}
+	if err := recordTaskRunAudit(ctx, tx, run.ID, "", run.State); err != nil {
+		return app.Run{}, err
+	}
+	return run, nil
+}
+
+func recordTaskRunAudit(ctx context.Context, tx pgx.Tx, runID string, from, to domain.RunState) error {
+	return audit.Record(audit.WithRunner(ctx, audit.CredentialRun), tx, audit.Event{
+		Action:   audit.TaskRun,
+		Outcome:  audit.Success,
+		TargetID: runID,
+		Changes: audit.Changes{
+			Fields: []string{"state"},
+			Values: map[string]audit.Change{"state": {From: string(from), To: string(to)}},
+		},
+	})
+}
+
+// LookupOpenKey checks whether the owner has already opened a task with openKey.
+func (s Store) LookupOpenKey(ctx context.Context, access app.Access, openKey string) (bool, string, app.TaskView, error) {
+	if _, err := uuid.Parse(access.UserID); err != nil || access.Allow == "" {
+		return false, "", app.TaskView{}, app.ErrAccess
+	}
+	if _, err := uuid.Parse(openKey); err != nil {
+		return false, "", app.TaskView{}, app.ErrTask
+	}
+	tx, err := s.beginWith(ctx, access, pgx.TxOptions{IsoLevel: pgx.RepeatableRead, AccessMode: pgx.ReadOnly})
+	if err != nil {
+		return false, "", app.TaskView{}, err
+	}
+	defer func() { _ = tx.Rollback(ctx) }()
+
+	var taskID, digest string
+	err = tx.QueryRow(ctx, `
+		SELECT id::text, open_digest
+		FROM tasks.tasks
+		WHERE owner_user_id = $1::uuid AND open_key = $2::uuid`,
+		access.UserID, openKey).Scan(&taskID, &digest)
+	if errors.Is(err, pgx.ErrNoRows) {
+		return false, "", app.TaskView{}, nil
+	}
+	if err != nil {
+		return false, "", app.TaskView{}, fmt.Errorf("tasks: lookup open key: %w", err)
+	}
+	view, err := viewTaskTx(ctx, tx, access.UserID, taskID)
+	if err != nil {
+		return false, "", app.TaskView{}, err
+	}
+	if err := tx.Commit(ctx); err != nil {
+		return false, "", app.TaskView{}, err
+	}
+	return true, digest, view, nil
+}
+
+// OpenAuto opens a runner-owned task in Planning, admits or queues its first
+// run, records audit events, and confirms enqueue of the first job in one
+// transaction. On concurrent same-key collision, it replays or reports conflict.
+func (s Store) OpenAuto(ctx context.Context, access app.Access, in app.AutoOpenInput) (app.AutoOpenResult, error) {
+	if _, err := uuid.Parse(access.UserID); err != nil || access.Allow == "" {
+		return app.AutoOpenResult{}, app.ErrAccess
+	}
+	if _, err := uuid.Parse(in.AgentID); err != nil {
+		return app.AutoOpenResult{}, domain.ErrInput
+	}
+	if _, err := uuid.Parse(in.OpenKey); err != nil {
+		return app.AutoOpenResult{}, domain.ErrInput
+	}
+	if in.Budget < 1 || in.Budget > domain.TemplateBudgetMax {
+		return app.AutoOpenResult{}, domain.ErrBudget
+	}
+	if s.Enqueuer == nil {
+		return app.AutoOpenResult{}, app.ErrRunnerUnavailable
+	}
+	next, effect, err := domain.Step("", domain.Input{Kind: domain.Open, Goal: in.Goal, To: domain.Planning})
+	if err != nil {
+		return app.AutoOpenResult{}, err
+	}
+
+	tx, err := s.begin(ctx, access)
+	if err != nil {
+		return app.AutoOpenResult{}, err
+	}
+	defer func() { _ = tx.Rollback(ctx) }()
+
+	if err := lockOwnerAdmission(ctx, tx, access.UserID); err != nil {
+		return app.AutoOpenResult{}, err
+	}
+
+	var id string
+	err = tx.QueryRow(ctx, `
+		INSERT INTO tasks.tasks (
+			owner_user_id, visibility, goal, status, allow, budget,
+			runner_owned, agent_id, open_key, open_digest
+		)
+		VALUES ($1::uuid, 'private', $2, $3, $4, $5, true, $6::uuid, $7::uuid, $8)
+		RETURNING id::text`,
+		access.UserID, effect.Goal, string(next), access.Allow, in.Budget,
+		in.AgentID, in.OpenKey, in.OpenDigest).Scan(&id)
+	var pgErr *pgconn.PgError
+	if errors.As(err, &pgErr) && pgErr.Code == uniqueViolation && pgErr.ConstraintName == "tasks_open_key_idx" {
+		_ = tx.Rollback(ctx)
+		found, digest, view, lookupErr := s.LookupOpenKey(ctx, access, in.OpenKey)
+		if lookupErr != nil {
+			return app.AutoOpenResult{}, lookupErr
+		}
+		if !found {
+			return app.AutoOpenResult{}, app.ErrRunnerUnavailable
+		}
+		if digest != in.OpenDigest {
+			return app.AutoOpenResult{}, app.ErrIdempotencyConflict
+		}
+		return app.AutoOpenResult{Task: view, Replayed: true}, nil
+	}
+	if errors.As(err, &pgErr) && pgErr.Code == "42501" {
+		return app.AutoOpenResult{}, app.ErrAccess
+	}
+	if err != nil {
+		return app.AutoOpenResult{}, fmt.Errorf("tasks: open auto: %w", err)
+	}
+	if err := insertTaskEvent(ctx, tx, id, effect, "person"); err != nil {
+		return app.AutoOpenResult{}, err
+	}
+	run, err := admitNewRunTx(ctx, tx, access.UserID, id)
+	if err != nil {
+		return app.AutoOpenResult{}, err
+	}
+	if err := audit.Record(ctx, tx, audit.Event{
+		Action:   audit.TaskCreate,
+		Outcome:  audit.Success,
+		TargetID: id,
+		Changes: audit.Changes{
+			Fields: []string{"runner_owned", "agent_id"},
+			Values: map[string]audit.Change{
+				"runner_owned": {To: true},
+				"agent_id":     {To: in.AgentID},
+			},
+		},
+	}); err != nil {
+		return app.AutoOpenResult{}, err
+	}
+	if run.State == domain.RunAdmitted {
+		if err := enqueueTaskRunConfirmedTx(ctx, tx, s.Enqueuer, id); err != nil {
+			return app.AutoOpenResult{}, err
+		}
+	}
+	view, err := viewTaskTx(ctx, tx, access.UserID, id)
+	if err != nil {
+		return app.AutoOpenResult{}, err
+	}
+	if err := tx.Commit(ctx); err != nil {
+		return app.AutoOpenResult{}, fmt.Errorf("tasks: commit open auto: %w", err)
+	}
+	return app.AutoOpenResult{Task: view, Replayed: false}, nil
 }
 
 // End ends a queued or admitted run.

@@ -406,6 +406,10 @@ func TestRunnerOwnedControlsAreOwnerOnly(t *testing.T) {
 	if swept, err := app.Sweep(ctx, store, ownerAccess); err != nil || len(swept) != 1 || swept[0].ID != runs[2].ID || swept[0].State != domain.RunAdmitted {
 		t.Fatalf("owner Sweep = %+v %v, want queued runner-owned run admitted", swept, err)
 	}
+	// Free one owner slot so the shared manual Admit below stays within the owner's cap of 2.
+	if _, err := app.EndRun(ctx, store, ownerAccess, runs[1].ID); err != nil {
+		t.Fatalf("owner End second runner-owned run = %v", err)
+	}
 	manual := reach(t, store, "Shared manual controls", domain.NeedsApproval)
 	manualEditor := app.Access{UserID: otherUser, Allow: otherAccess.Allow,
 		SharedView: "{" + manual.ID + "}", SharedEdit: "{" + manual.ID + "}"}

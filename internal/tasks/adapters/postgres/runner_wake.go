@@ -80,7 +80,18 @@ func (s Store) Wake(ctx context.Context, access app.Access, taskID string) error
 }
 
 func enqueueTaskRunIfRunnableTx(ctx context.Context, tx pgx.Tx, enqueuer jobs.Enqueuer, taskID string) error {
+	return enqueueTaskRunTx(ctx, tx, enqueuer, taskID, false)
+}
+
+func enqueueTaskRunConfirmedTx(ctx context.Context, tx pgx.Tx, enqueuer jobs.Enqueuer, taskID string) error {
+	return enqueueTaskRunTx(ctx, tx, enqueuer, taskID, true)
+}
+
+func enqueueTaskRunTx(ctx context.Context, tx pgx.Tx, enqueuer jobs.Enqueuer, taskID string, mustEnqueue bool) error {
 	if enqueuer == nil {
+		if mustEnqueue {
+			return app.ErrRunnerUnavailable
+		}
 		return nil
 	}
 	var owner, runID string
@@ -91,23 +102,36 @@ func enqueueTaskRunIfRunnableTx(ctx context.Context, tx pgx.Tx, enqueuer jobs.En
 	err := tx.QueryRow(ctx, `
 		SELECT task.owner_user_id::text,task.runner_owned,task.status,task.paused,task.reserved,task.budget,task.held,task.spent,
 		       EXISTS(SELECT 1 FROM tasks.approvals WHERE task_id=task.id AND state='pending'),
-	       run.id::text,run.turn_seq+1
+		       run.id::text,run.turn_seq+1
 		FROM tasks.tasks AS task
 		JOIN LATERAL (SELECT id,turn_seq FROM tasks.runs WHERE task_id=task.id AND state='admitted' ORDER BY created_at DESC,id DESC LIMIT 1) AS run ON true
 		WHERE task.id=$1::uuid`, taskID).Scan(&owner, &runnerOwned, &status, &paused, &reserved, &budget, &held, &spent, &pending, &runID, &seq)
 	if errors.Is(err, pgx.ErrNoRows) {
+		if mustEnqueue {
+			return app.ErrRunnerUnavailable
+		}
 		return nil
 	}
 	if err != nil {
 		return fmt.Errorf("tasks: read runnable wake: %w", err)
 	}
 	if !runnerOwned || (domain.Status(status) != domain.Planning && domain.Status(status) != domain.Working) || paused || reserved != 0 || pending || spent >= budget-held {
+		if mustEnqueue {
+			return app.ErrRunnerUnavailable
+		}
 		return nil
 	}
 	args := app.RunJobArgs{TaskID: taskID, RunID: runID, Seq: seq, UserID: owner}
 	opts := args.InsertOpts()
-	if _, err := enqueuer.InsertTx(ctx, tx, args, &opts); err != nil {
+	res, err := enqueuer.InsertTx(ctx, tx, args, &opts)
+	if err != nil {
+		if mustEnqueue {
+			return fmt.Errorf("%w: %w", app.ErrRunnerUnavailable, err)
+		}
 		return fmt.Errorf("tasks: enqueue runnable task: %w", err)
+	}
+	if mustEnqueue && (res == nil || res.Job == nil || res.UniqueSkippedAsDuplicate) {
+		return fmt.Errorf("%w: unconfirmed task run job", app.ErrRunnerUnavailable)
 	}
 	return nil
 }

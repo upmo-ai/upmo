@@ -21,7 +21,36 @@ var (
 	ErrRunnerOwned = errors.New("tasks: runner owned")
 	// ErrEnqueueHook means the runner turn store has no next-turn hook.
 	ErrEnqueueHook = errors.New("tasks: enqueue hook required")
+	// ErrRunnerUnavailable means auto_run cannot start because no task runner is ready or enqueue failed.
+	ErrRunnerUnavailable = errors.New("tasks: runner unavailable")
+	// ErrIdempotencyConflict means an Idempotency-Key was reused with a different payload.
+	ErrIdempotencyConflict = errors.New("tasks: idempotency key reused")
+	// ErrAgentUnusable means the requested agent does not exist, is disabled, or cannot be used by the caller.
+	ErrAgentUnusable = errors.New("tasks: agent not usable")
+	// ErrApprovalOwner means only the owner may decide an approval on a runner-owned task.
+	ErrApprovalOwner = errors.New("tasks: only the owner decides this task")
 )
+
+// AutoOpenInput holds the normalized inputs for opening a runner-owned task.
+type AutoOpenInput struct {
+	Goal       string
+	AgentID    string
+	Budget     int64
+	OpenKey    string
+	OpenDigest string
+}
+
+// AutoOpenResult is the full task view returned by OpenAuto and whether it was an idempotent replay.
+type AutoOpenResult struct {
+	Task     TaskView
+	Replayed bool
+}
+
+// AutoOpener opens a runner-owned task atomically with its first run and job.
+type AutoOpener interface {
+	LookupOpenKey(ctx context.Context, access Access, openKey string) (found bool, digest string, task TaskView, err error)
+	OpenAuto(ctx context.Context, access Access, in AutoOpenInput) (AutoOpenResult, error)
+}
 
 // Access is the person and the allow list for this transaction.
 // The database still decides what those permissions can see.

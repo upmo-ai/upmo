@@ -92,6 +92,7 @@ func TestListReturnsTasks(t *testing.T) {
 	want := map[string]any{
 		"id": taskID, "title": "File the receipts", "status": "Working", "phase": "Verifying",
 		"spent_micro_usd": float64(120_000), "budget_micro_usd": float64(500_000), "updated_at": "2026-11-07T09:30:00Z",
+		"runner_owned": false, "agent_id": nil, "run_state": nil, "can_control": false,
 	}
 	if len(got) != 1 || !reflect.DeepEqual(got[0], want) {
 		t.Fatalf("tasks = %#v", got)
@@ -142,6 +143,7 @@ func TestGetReturnsATask(t *testing.T) {
 	want := map[string]any{
 		"id": taskID, "title": "File the receipts", "status": "Needs approval", "phase": "Working",
 		"spent_micro_usd": float64(120_000), "budget_micro_usd": float64(500_000), "updated_at": "2026-11-07T09:30:00Z",
+		"runner_owned": false, "agent_id": nil, "run_state": nil, "can_control": false,
 		"result": "All filed", "detail": "parent_canceled",
 		"subtasks": []any{map[string]any{"id": "sub-1", "title": "Sort the mail", "status": "Done"}},
 		"events": []any{map[string]any{
@@ -462,4 +464,227 @@ func TestStepFundRefusesZeroNullAndOmittedAmount(t *testing.T) {
 			}
 		})
 	}
+}
+
+type fakeAutoOpener struct {
+	calls  int
+	inputs []app.AutoOpenInput
+	lookup func(context.Context, app.Access, string) (bool, string, app.TaskView, error)
+}
+
+func (f *fakeAutoOpener) LookupOpenKey(ctx context.Context, access app.Access, key string) (bool, string, app.TaskView, error) {
+	if f.lookup != nil {
+		return f.lookup(ctx, access, key)
+	}
+	return false, "", app.TaskView{}, nil
+}
+
+func (f *fakeAutoOpener) OpenAuto(_ context.Context, _ app.Access, in app.AutoOpenInput) (app.AutoOpenResult, error) {
+	f.calls++
+	f.inputs = append(f.inputs, in)
+	return app.AutoOpenResult{
+		Task: app.TaskView{
+			TaskSummary: app.TaskSummary{
+				ID:             taskID,
+				Title:          in.Goal,
+				State:          domain.Planning,
+				Status:         domain.ShownWorking,
+				Phase:          domain.Planning,
+				BudgetMicroUSD: in.Budget,
+				UpdatedAt:      time.Date(2026, 12, 1, 12, 0, 0, 0, time.UTC),
+				RunnerOwned:    true,
+				AgentID:        in.AgentID,
+				RunState:       domain.RunAdmitted,
+				CanControl:     true,
+			},
+		},
+	}, nil
+}
+
+func TestAutoRunOpenInputValidation(t *testing.T) {
+	const validAgent = "018f3b2c-7a10-7c4a-8e11-aaaaaaaaaaaa"
+	const validKey = "018f3b2c-7a10-7c4a-8e11-bbbbbbbbbbbb"
+
+	newHandlerWith := func(stepUp bool, lookup func(context.Context, app.Access, string) (bool, string, app.TaskView, error)) (*fakeBook, *fakeAutoOpener, http.Handler) {
+		book := &fakeBook{}
+		auto := &fakeAutoOpener{lookup: lookup}
+		allowedAgents := map[string]bool{validAgent: true}
+		mux := http.NewServeMux()
+		Handler{
+			Book:                 book,
+			AutoOpen:             auto,
+			List:                 book,
+			View:                 book,
+			StepUp:               func(*http.Request) bool { return stepUp },
+			TaskWorkerRegistered: func() bool { return true },
+			AgentUsable:          func(_ context.Context, _, agentID string) (bool, error) { return allowedAgents[agentID], nil },
+			Access: func(*http.Request) (app.Access, bool) {
+				return app.Access{UserID: "6f1c2a3b-4d5e-4f60-8a7b-9c0d1e2f3a4b", Allow: "task:create,task:view,task:edit"}, true
+			},
+		}.Mount(mux, nil)
+		return book, auto, mux
+	}
+	newHandler := func() (*fakeBook, *fakeAutoOpener, http.Handler) {
+		return newHandlerWith(true, nil)
+	}
+
+	post := func(h http.Handler, body, key string) *httptest.ResponseRecorder {
+		req := httptest.NewRequest(http.MethodPost, "/api/tasks", strings.NewReader(body))
+		if key != "" {
+			req.Header.Set("Idempotency-Key", key)
+		}
+		rec := httptest.NewRecorder()
+		h.ServeHTTP(rec, req)
+		return rec
+	}
+
+	badCases := []struct {
+		name string
+		body string
+		key  string
+		want string
+	}{
+		{name: "auto_run string true", body: `{"goal":"Run","auto_run":"true","agent_id":"` + validAgent + `"}`, key: validKey, want: "auto_run must be a boolean"},
+		{name: "auto_run int 1", body: `{"goal":"Run","auto_run":1,"agent_id":"` + validAgent + `"}`, key: validKey, want: "auto_run must be a boolean"},
+		{name: "agent_id missing", body: `{"goal":"Run","auto_run":true}`, key: validKey, want: "auto_run needs agent_id"},
+		{name: "agent_id null", body: `{"goal":"Run","auto_run":true,"agent_id":null}`, key: validKey, want: "auto_run needs agent_id"},
+		{name: "agent_id empty", body: `{"goal":"Run","auto_run":true,"agent_id":""}`, key: validKey, want: "auto_run needs agent_id"},
+		{name: "agent_id malformed", body: `{"goal":"Run","auto_run":true,"agent_id":"x"}`, key: validKey, want: "agent_id must be a uuid"},
+		{name: "idempotency key missing", body: `{"goal":"Run","auto_run":true,"agent_id":"` + validAgent + `"}`, key: "", want: "auto_run needs an Idempotency-Key"},
+		{name: "idempotency key malformed", body: `{"goal":"Run","auto_run":true,"agent_id":"` + validAgent + `"}`, key: "x", want: "Idempotency-Key must be a uuid"},
+		{name: "budget zero", body: `{"goal":"Run","auto_run":true,"agent_id":"` + validAgent + `","budget":0}`, key: validKey, want: "budget out of range"},
+		{name: "budget negative", body: `{"goal":"Run","auto_run":true,"agent_id":"` + validAgent + `","budget":-1}`, key: validKey, want: "budget out of range"},
+		{name: "budget float", body: `{"goal":"Run","auto_run":true,"agent_id":"` + validAgent + `","budget":1.5}`, key: validKey, want: "budget out of range"},
+		{name: "budget above max", body: `{"goal":"Run","auto_run":true,"agent_id":"` + validAgent + `","budget":1000000001}`, key: validKey, want: "budget out of range"},
+		{name: "budget string", body: `{"goal":"Run","auto_run":true,"agent_id":"` + validAgent + `","budget":"100"}`, key: validKey, want: "budget out of range"},
+		{name: "repo set with auto_run", body: `{"goal":"Run","auto_run":true,"agent_id":"` + validAgent + `","repo":"upmo-ai/upmo"}`, key: validKey, want: "auto_run cannot use a sandbox yet"},
+		{name: "malformed repo with auto_run", body: `{"goal":"Run","auto_run":true,"agent_id":"` + validAgent + `","repo":"not a valid repo"}`, key: validKey, want: "auto_run cannot use a sandbox yet"},
+		{name: "insecure repo url with auto_run", body: `{"goal":"Run","auto_run":true,"agent_id":"` + validAgent + `","repo":"http://example.test/repo"}`, key: validKey, want: "auto_run cannot use a sandbox yet"},
+		{name: "nul in manual goal", body: `{"goal":"Run\u0000task"}`, key: "", want: "the task input was refused"},
+		{name: "nul in auto_run goal", body: `{"goal":"Run\u0000task","auto_run":true,"agent_id":"` + validAgent + `"}`, key: validKey, want: "the task input was refused"},
+		{name: "agent not usable", body: `{"goal":"Run","auto_run":true,"agent_id":"018f3b2c-7a10-7c4a-8e11-cccccccccccc"}`, key: validKey, want: "agent not usable"},
+		{name: "tool_classes shell with auto_run", body: `{"goal":"Run","auto_run":true,"agent_id":"` + validAgent + `","tool_classes":["shell"]}`, key: validKey, want: "auto_run cannot use a sandbox yet"},
+		{name: "tool_classes file with auto_run", body: `{"goal":"Run","auto_run":true,"agent_id":"` + validAgent + `","tool_classes":["file"]}`, key: validKey, want: "auto_run cannot use a sandbox yet"},
+		{name: "agent_id on manual absent", body: `{"goal":"Run","agent_id":"` + validAgent + `"}`, key: "", want: "agent_id needs auto_run"},
+		{name: "agent_id on manual false", body: `{"goal":"Run","auto_run":false,"agent_id":"` + validAgent + `"}`, key: "", want: "agent_id needs auto_run"},
+		{name: "budget on manual absent", body: `{"goal":"Run","budget":1000}`, key: "", want: "budget needs auto_run"},
+		{name: "budget on manual false", body: `{"goal":"Run","auto_run":false,"budget":1000}`, key: "", want: "budget needs auto_run"},
+	}
+
+	for _, tc := range badCases {
+		t.Run(tc.name, func(t *testing.T) {
+			book, auto, h := newHandler()
+			rec := post(h, tc.body, tc.key)
+			if rec.Code != http.StatusBadRequest {
+				t.Fatalf("status = %d body %s, want 400", rec.Code, rec.Body.String())
+			}
+			var got map[string]string
+			if err := json.Unmarshal(rec.Body.Bytes(), &got); err != nil {
+				t.Fatal(err)
+			}
+			if got["error"] != tc.want {
+				t.Fatalf("error = %q, want %q", got["error"], tc.want)
+			}
+			if book.calls != 0 || auto.calls != 0 {
+				t.Fatalf("writer called: book=%d auto=%d", book.calls, auto.calls)
+			}
+		})
+	}
+
+	// Null budget defaults to 2_000_000; min (1) and max (1_000_000_000) and non-sandbox tool classes succeed.
+	t.Run("budget null uses default and bounds accepted", func(t *testing.T) {
+		_, auto, h := newHandler()
+		for _, tc := range []struct {
+			body       string
+			wantBudget int64
+		}{
+			{body: `{"goal":"Default budget","auto_run":true,"agent_id":"` + validAgent + `","budget":null}`, wantBudget: domain.DefaultBudget},
+			{body: `{"goal":"Min budget","auto_run":true,"agent_id":"` + validAgent + `","budget":1,"tool_classes":["connector","web"]}`, wantBudget: 1},
+			{body: `{"goal":"Max budget","auto_run":true,"agent_id":"` + validAgent + `","budget":1000000000}`, wantBudget: domain.TemplateBudgetMax},
+		} {
+			rec := post(h, tc.body, validKey)
+			if rec.Code != http.StatusCreated {
+				t.Fatalf("body %s -> %d %s", tc.body, rec.Code, rec.Body.String())
+			}
+			last := auto.inputs[len(auto.inputs)-1]
+			if last.Budget != tc.wantBudget {
+				t.Fatalf("effective budget = %d, want %d", last.Budget, tc.wantBudget)
+			}
+		}
+	})
+
+	// Manual open with absent/null/false auto_run (and null agent_id/budget, ignored Idempotency-Key) keeps exact manual JSON.
+	t.Run("manual response unchanged", func(t *testing.T) {
+		for _, body := range []string{
+			`{"goal":"Manual task"}`,
+			`{"goal":"Manual task","auto_run":false,"agent_id":null,"budget":null}`,
+			`{"goal":"Manual task","auto_run":null,"agent_id":null,"budget":null}`,
+		} {
+			book, auto, h := newHandler()
+			rec := post(h, body, "not-a-uuid")
+			if rec.Code != http.StatusCreated {
+				t.Fatalf("manual %s -> %d %s", body, rec.Code, rec.Body.String())
+			}
+			if auto.calls != 0 || book.calls != 1 {
+				t.Fatalf("calls auto=%d book=%d, want 0/1", auto.calls, book.calls)
+			}
+			var got map[string]any
+			if err := json.Unmarshal(rec.Body.Bytes(), &got); err != nil {
+				t.Fatal(err)
+			}
+			want := map[string]any{"id": "task-1", "status": "Preparing", "goal": "Manual task"}
+			if !reflect.DeepEqual(got, want) {
+				t.Fatalf("manual JSON = %#v, want %#v", got, want)
+			}
+		}
+	})
+
+	t.Run("step-up required only above default budget on fresh open", func(t *testing.T) {
+		aboveBody := `{"goal":"Big budget","auto_run":true,"agent_id":"` + validAgent + `","budget":3000000}`
+		atDefaultBody := `{"goal":"Default budget","auto_run":true,"agent_id":"` + validAgent + `","budget":2000000}`
+
+		// Above default without step-up -> 403 and writer not called.
+		_, autoNoStep, hNoStep := newHandlerWith(false, nil)
+		rec403 := post(hNoStep, aboveBody, validKey)
+		if rec403.Code != http.StatusForbidden || strings.TrimSpace(rec403.Body.String()) != `{"error":"sign in again"}` {
+			t.Fatalf("above default without step-up = %d %s, want 403 sign in again", rec403.Code, rec403.Body.String())
+		}
+		if autoNoStep.calls != 0 {
+			t.Fatalf("OpenAuto calls = %d, want 0", autoNoStep.calls)
+		}
+
+		// Input errors answer before step-up: a repo or an unknown tool class above default gets 400, not 403.
+		for _, body := range []string{
+			`{"goal":"Big repo","auto_run":true,"agent_id":"` + validAgent + `","budget":3000000,"repo":"upmo-ai/upmo"}`,
+			`{"goal":"Big repo","auto_run":true,"agent_id":"` + validAgent + `","budget":3000000,"repo":"upmo-ai/upmo","tool_classes":["bogus"]}`,
+		} {
+			rec := post(hNoStep, body, validKey)
+			if rec.Code != http.StatusBadRequest || strings.TrimSpace(rec.Body.String()) != `{"error":"auto_run cannot use a sandbox yet"}` {
+				t.Fatalf("%s without step-up = %d %s, want 400 sandbox", body, rec.Code, rec.Body.String())
+			}
+		}
+
+		// At default without step-up -> 201.
+		recDefault := post(hNoStep, atDefaultBody, validKey)
+		if recDefault.Code != http.StatusCreated {
+			t.Fatalf("at default without step-up = %d %s, want 201", recDefault.Code, recDefault.Body.String())
+		}
+
+		// Replay of above-default open without step-up -> 200 without calling OpenAuto.
+		digest, err := canonicalAutoOpenDigest("Big budget", validAgent, 3_000_000)
+		if err != nil {
+			t.Fatal(err)
+		}
+		_, autoReplay, hReplay := newHandlerWith(false, func(context.Context, app.Access, string) (bool, string, app.TaskView, error) {
+			return true, digest, app.TaskView{TaskSummary: app.TaskSummary{
+				ID: taskID, Title: "Big budget", State: domain.Planning, Status: domain.ShownWorking,
+				Phase: domain.Planning, BudgetMicroUSD: 3_000_000, RunnerOwned: true, AgentID: validAgent,
+				RunState: domain.RunAdmitted, CanControl: true,
+			}}, nil
+		})
+		recReplay := post(hReplay, aboveBody, validKey)
+		if recReplay.Code != http.StatusOK || autoReplay.calls != 0 {
+			t.Fatalf("replay above default without step-up = %d calls=%d body=%s", recReplay.Code, autoReplay.calls, recReplay.Body.String())
+		}
+	})
 }

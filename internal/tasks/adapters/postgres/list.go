@@ -51,20 +51,42 @@ func (s Store) View(ctx context.Context, access app.Access, taskID string) (app.
 	}
 	defer func() { _ = tx.Rollback(ctx) }()
 
+	view, err := viewTaskTx(ctx, tx, access.UserID, taskID)
+	if err != nil {
+		return app.TaskView{}, err
+	}
+	if err := tx.Commit(ctx); err != nil {
+		return app.TaskView{}, err
+	}
+	return view, nil
+}
+
+func viewTaskTx(ctx context.Context, tx pgx.Tx, viewerUserID, taskID string) (app.TaskView, error) {
 	var view app.TaskView
-	var status string
+	var status, runState string
 	var raw []byte
-	err = tx.QueryRow(ctx, `
-		SELECT id::text, goal, status, budget, spent, updated_at, cause, result
-		FROM tasks.tasks
-		WHERE id = $1::uuid`, taskID).Scan(
-		&view.ID, &view.Title, &status, &view.BudgetMicroUSD, &view.SpentMicroUSD, &view.UpdatedAt, &view.Detail, &raw)
+	err := tx.QueryRow(ctx, `
+		SELECT task.id::text, task.goal, task.status, task.budget, task.spent, task.updated_at, task.cause, task.result,
+		       task.runner_owned, COALESCE(task.agent_id::text, ''),
+		       COALESCE((
+		         SELECT run.state
+		         FROM tasks.runs AS run
+		         WHERE run.task_id = task.id
+		         ORDER BY run.created_at DESC, run.id DESC
+		         LIMIT 1
+		       ), ''),
+		       task.owner_user_id = $2::uuid
+		FROM tasks.tasks AS task
+		WHERE task.id = $1::uuid`, taskID, viewerUserID).Scan(
+		&view.ID, &view.Title, &status, &view.BudgetMicroUSD, &view.SpentMicroUSD, &view.UpdatedAt, &view.Detail, &raw,
+		&view.RunnerOwned, &view.AgentID, &runState, &view.CanControl)
 	if errors.Is(err, pgx.ErrNoRows) {
 		return app.TaskView{}, app.ErrGone
 	}
 	if err != nil {
 		return app.TaskView{}, fmt.Errorf("tasks: view: %w", err)
 	}
+	view.RunState = domain.RunState(runState)
 	view.Result = domain.ResultText(raw)
 
 	events, last, err := readEvents(ctx, tx, taskID)
@@ -77,9 +99,6 @@ func (s Store) View(ctx context.Context, access app.Access, taskID string) (app.
 		return app.TaskView{}, err
 	}
 	if err := fill(&view.TaskSummary, status, last); err != nil {
-		return app.TaskView{}, err
-	}
-	if err := tx.Commit(ctx); err != nil {
 		return app.TaskView{}, err
 	}
 	return view, nil
@@ -102,9 +121,18 @@ func (s Store) List(ctx context.Context, access app.Access) ([]app.TaskSummary, 
 		           AND event.to_status IN ('Preparing', 'Planning', 'Working', 'Verifying')
 		         ORDER BY event.seq DESC
 		         LIMIT 1
-		       ), '')
+		       ), ''),
+		       task.runner_owned, COALESCE(task.agent_id::text, ''),
+		       COALESCE((
+		         SELECT run.state
+		         FROM tasks.runs AS run
+		         WHERE run.task_id = task.id
+		         ORDER BY run.created_at DESC, run.id DESC
+		         LIMIT 1
+		       ), ''),
+		       task.owner_user_id = $1::uuid
 		FROM tasks.tasks AS task
-		ORDER BY task.updated_at DESC, task.id DESC`)
+		ORDER BY task.updated_at DESC, task.id DESC`, access.UserID)
 	if err != nil {
 		return nil, fmt.Errorf("tasks: list: %w", err)
 	}
@@ -113,10 +141,12 @@ func (s Store) List(ctx context.Context, access app.Access) ([]app.TaskSummary, 
 	out := []app.TaskSummary{}
 	for rows.Next() {
 		var task app.TaskSummary
-		var status, last string
-		if err := rows.Scan(&task.ID, &task.Title, &status, &task.BudgetMicroUSD, &task.SpentMicroUSD, &task.UpdatedAt, &last); err != nil {
+		var status, last, runState string
+		if err := rows.Scan(&task.ID, &task.Title, &status, &task.BudgetMicroUSD, &task.SpentMicroUSD, &task.UpdatedAt, &last,
+			&task.RunnerOwned, &task.AgentID, &runState, &task.CanControl); err != nil {
 			return nil, fmt.Errorf("tasks: list: %w", err)
 		}
+		task.RunState = domain.RunState(runState)
 		if err := fill(&task, status, domain.Status(last)); err != nil {
 			return nil, err
 		}

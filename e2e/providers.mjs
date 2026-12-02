@@ -99,7 +99,14 @@ try {
 
   // The models the chat composer's Model menu offers under one provider.
   async function pickerModels(provider) {
+    // The picker shows Auto before the accounts load, so wait for the list it groups models from.
+    const accounts = page.waitForResponse(
+      (res) => new URL(res.url()).pathname === "/api/providers" && res.request().method() === "GET",
+      { timeout: 30_000 },
+    );
     await page.goto(pageUrl("/chat"), { waitUntil: "domcontentloaded", timeout: 30_000 });
+    // The body too: the picker groups models only once the list has been read.
+    await (await accounts).finished();
     await heading("Chat").waitFor();
     const pill = page.getByRole("button", { name: /Agent, route and model:/ });
     await pill.click();

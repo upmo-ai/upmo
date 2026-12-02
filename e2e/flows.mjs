@@ -1,3 +1,4 @@
+import { randomUUID } from "node:crypto";
 import { createRequire } from "node:module";
 import { signInWithPassword, storagePath } from "./session.mjs";
 
@@ -397,6 +398,78 @@ async function newTaskFlow(page) {
   await page.getByRole("heading", { level: 1, name: "Tasks" }).waitFor();
 }
 
+async function autoRunApiFlow(page) {
+  await signIn(page);
+  const agentName = "e2e-flows auto-run agent";
+  const listed = await page.request.get(pageUrl("/api/agents"));
+  if (!listed.ok()) {
+    throw new Error(`listing agents answered ${listed.status()}`);
+  }
+  for (const existing of await listed.json()) {
+    if (existing.name === agentName) {
+      const gone = await page.request.delete(pageUrl(`/api/agents/${existing.id}`));
+      if (!gone.ok() && gone.status() !== 404) {
+        throw new Error(`deleting agent ${existing.id} answered ${gone.status()}`);
+      }
+    }
+  }
+  const made = await page.request.post(pageUrl("/api/agents"), {
+    data: {
+      name: agentName,
+      description: "Used by the auto-run API check",
+      prompt_overlay: "",
+      route: "",
+      model_provider: "",
+      model_id: "",
+      enabled: true,
+    },
+  });
+  if (!made.ok()) {
+    throw new Error(`creating agent ${agentName} answered ${made.status()}`);
+  }
+  const agentId = (await made.json()).id;
+
+  const key = randomUUID();
+  const payload = {
+    goal: "Auto-run E2E check",
+    auto_run: true,
+    agent_id: agentId,
+  };
+  const first = await page.request.post(pageUrl("/api/tasks"), {
+    headers: { "Idempotency-Key": key },
+    data: payload,
+  });
+  if (first.status() !== 201) {
+    throw new Error(`first auto_run open answered ${first.status()}: ${await first.text()}`);
+  }
+  const firstBody = await first.json();
+  if (
+    !firstBody.id ||
+    firstBody.runner_owned !== true ||
+    firstBody.agent_id !== agentId ||
+    firstBody.run_state !== "admitted" ||
+    firstBody.can_control !== true
+  ) {
+    throw new Error(`unexpected first auto_run body: ${JSON.stringify(firstBody)}`);
+  }
+
+  const repeat = await page.request.post(pageUrl("/api/tasks"), {
+    headers: { "Idempotency-Key": key },
+    data: payload,
+  });
+  if (repeat.status() !== 200) {
+    throw new Error(`repeat auto_run open answered ${repeat.status()}: ${await repeat.text()}`);
+  }
+  const repeatBody = await repeat.json();
+  if (
+    repeatBody.id !== firstBody.id ||
+    repeatBody.runner_owned !== true ||
+    repeatBody.run_state !== "admitted"
+  ) {
+    throw new Error(`unexpected repeat auto_run body: ${JSON.stringify(repeatBody)}`);
+  }
+}
+
 const browser = await chromium.launch({
   args: ["--no-sandbox", "--disable-dev-shm-usage"],
 });
@@ -417,6 +490,7 @@ try {
   await changeFlow(page);
   await approvalFlow(page);
   await newTaskFlow(page);
+  await autoRunApiFlow(page);
 
   console.log("task flow passed");
 } finally {

@@ -68,6 +68,8 @@ CREATE TABLE tasks.tasks (
   failures int NOT NULL DEFAULT 0,
   replanned boolean NOT NULL DEFAULT false,
   last_gap text NOT NULL DEFAULT '',
+  open_key uuid,
+  open_digest text,
   updated_at timestamptz NOT NULL DEFAULT now(),
   CONSTRAINT tasks_type_check CHECK (object_type = 'task'),
   CONSTRAINT tasks_goal_check CHECK (char_length(goal) BETWEEN 1 AND 200),
@@ -96,10 +98,16 @@ CREATE TABLE tasks.tasks (
   CONSTRAINT tasks_plan_digest_check CHECK (plan_digest = '' OR plan_digest ~ '^[0-9a-f]{64}$'),
   CONSTRAINT tasks_stalls_check CHECK (stalls >= 0),
   CONSTRAINT tasks_failures_check CHECK (failures >= 0),
-  CONSTRAINT tasks_last_gap_check CHECK (char_length(last_gap) <= 4000)
+  CONSTRAINT tasks_last_gap_check CHECK (char_length(last_gap) <= 4000),
+  CONSTRAINT tasks_open_key_pair_check CHECK ((open_key IS NULL) = (open_digest IS NULL)),
+  CONSTRAINT tasks_open_digest_check CHECK (open_digest IS NULL OR open_digest ~ '^[0-9a-f]{64}$')
 );
 
 CREATE INDEX tasks_parent_idx ON tasks.tasks (parent_id);
+
+CREATE UNIQUE INDEX tasks_open_key_idx
+  ON tasks.tasks (owner_user_id, open_key)
+  WHERE open_key IS NOT NULL;
 
 CREATE UNIQUE INDEX tasks_worktree_writer
   ON tasks.tasks (worktree)
@@ -261,6 +269,8 @@ CREATE TABLE tasks.runs (
   CONSTRAINT runs_snoozes_check CHECK (snoozes >= 0)
 );
 
+CREATE INDEX runs_task_idx ON tasks.runs (task_id, created_at DESC, id DESC);
+
 CREATE TABLE tasks.run_events (
   id uuid PRIMARY KEY DEFAULT uuidv7(),
   run_id uuid NOT NULL REFERENCES tasks.runs (id),
@@ -397,6 +407,7 @@ CREATE POLICY run_events_insert ON tasks.run_events
 CREATE FUNCTION tasks.cap_run()
 RETURNS trigger
 LANGUAGE plpgsql
+SECURITY DEFINER
 SET search_path = pg_catalog
 AS $$
 DECLARE
@@ -410,6 +421,9 @@ BEGIN
     INTO run_owner
   FROM tasks.tasks AS task
   WHERE task.id = NEW.task_id;
+  IF run_owner IS NOT NULL THEN
+    PERFORM pg_advisory_xact_lock(hashtextextended(run_owner::text, 0::bigint));
+  END IF;
   SELECT count(*)
     INTO admitted_count
   FROM tasks.runs AS run
@@ -496,6 +510,31 @@ BEGIN
       AND event.seq = 1
   ) THEN
     RAISE EXCEPTION 'tasks: writer';
+  END IF;
+  RETURN NEW;
+END;
+$$;
+-- +goose StatementEnd
+
+-- +goose StatementBegin
+CREATE FUNCTION tasks.runner_born()
+RETURNS trigger
+LANGUAGE plpgsql
+SET search_path = pg_catalog
+AS $$
+DECLARE
+  run_count int;
+  bad_count int;
+BEGIN
+  IF NOT NEW.runner_owned THEN
+    RETURN NEW;
+  END IF;
+  SELECT count(*), count(*) FILTER (WHERE state NOT IN ('queued', 'admitted'))
+    INTO run_count, bad_count
+  FROM tasks.runs
+  WHERE task_id = NEW.id;
+  IF run_count <> 1 OR bad_count <> 0 THEN
+    RAISE EXCEPTION 'tasks: runner open';
   END IF;
   RETURN NEW;
 END;
@@ -647,6 +686,12 @@ CREATE CONSTRAINT TRIGGER tasks_born
   DEFERRABLE INITIALLY DEFERRED
   FOR EACH ROW
   EXECUTE FUNCTION tasks.born();
+
+CREATE CONSTRAINT TRIGGER tasks_runner_born
+  AFTER INSERT ON tasks.tasks
+  DEFERRABLE INITIALLY DEFERRED
+  FOR EACH ROW
+  EXECUTE FUNCTION tasks.runner_born();
 
 CREATE TRIGGER tasks_follow
   AFTER UPDATE ON tasks.tasks
@@ -1135,8 +1180,43 @@ SELECT identity.protect('tasks.tasks');
 REVOKE UPDATE (
   agent_id, agent_version, template_id, source_chat_id, up_to_line_id, dry_run,
   tainted, private_read, runner_owned, claim_token, lease_until, held, reserved, spent,
-  passes, flow, plan_approval, plan, plan_digest, stalls, failures, replanned, last_gap
+  passes, flow, plan_approval, plan, plan_digest, stalls, failures, replanned, last_gap,
+  open_key, open_digest
 ) ON tasks.tasks FROM upmo_app;
+
+CREATE POLICY tasks_runner_owned_insert ON tasks.tasks
+  AS RESTRICTIVE
+  FOR INSERT
+  TO upmo_app
+  WITH CHECK (
+    NOT runner_owned OR (
+      owner_user_id = NULLIF(current_setting('upmo.user_id', true), '')::uuid
+      AND parent_id IS NULL
+      AND automation_id IS NULL
+      AND agent_id IS NOT NULL
+      AND open_key IS NOT NULL
+      AND status = 'Planning'
+      AND budget >= 1
+      AND NOT paused
+      AND reserved = 0
+      AND held = 0
+      AND spent = 0
+      AND claim_token IS NULL
+      AND lease_until IS NULL
+      AND flow = 'standard'
+      AND plan_approval = 'risky'
+      AND plan IS NULL
+      AND plan_digest = ''
+      AND NOT passes
+      AND stalls = 0
+      AND failures = 0
+      AND NOT replanned
+      AND NOT tainted
+      AND NOT private_read
+      AND template_id IS NULL
+      AND source_chat_id IS NULL
+    )
+  );
 
 ALTER TABLE tasks.templates ENABLE ROW LEVEL SECURITY;
 ALTER TABLE tasks.templates FORCE ROW LEVEL SECURITY;
@@ -1677,6 +1757,40 @@ CREATE TRIGGER approvals_decide_once
   FOR EACH ROW
   EXECUTE FUNCTION tasks.decide_once();
 
+-- +goose StatementBegin
+CREATE FUNCTION tasks.approvals_owner_decides()
+RETURNS trigger
+LANGUAGE plpgsql
+SECURITY DEFINER
+SET search_path = pg_catalog
+AS $$
+DECLARE
+  task_owner uuid;
+  is_runner boolean;
+  caller_id uuid;
+BEGIN
+  SELECT task.owner_user_id, task.runner_owned
+    INTO task_owner, is_runner
+  FROM tasks.tasks AS task
+  WHERE task.id = NEW.task_id;
+  IF NOT COALESCE(is_runner, false) THEN
+    RETURN NEW;
+  END IF;
+  caller_id := NULLIF(pg_catalog.current_setting('upmo.user_id', true), '')::uuid;
+  IF caller_id IS DISTINCT FROM task_owner
+     AND NOT (OLD.state = 'pending' AND NEW.state = 'closed') THEN
+    RAISE EXCEPTION 'tasks: owner decides';
+  END IF;
+  RETURN NEW;
+END;
+$$;
+-- +goose StatementEnd
+
+CREATE TRIGGER approvals_owner_decides
+  BEFORE UPDATE ON tasks.approvals
+  FOR EACH ROW
+  EXECUTE FUNCTION tasks.approvals_owner_decides();
+
 GRANT SELECT, INSERT ON tasks.approvals TO upmo_app;
 GRANT UPDATE (state, decided_at, answer) ON tasks.approvals TO upmo_app;
 
@@ -2113,6 +2227,8 @@ DROP TABLE IF EXISTS tasks.settlements;
 DROP TABLE IF EXISTS tasks.action_logs;
 DROP TABLE IF EXISTS tasks.turns;
 DROP TABLE IF EXISTS tasks.findings;
+DROP TRIGGER IF EXISTS approvals_owner_decides ON tasks.approvals;
+DROP FUNCTION IF EXISTS tasks.approvals_owner_decides();
 DROP TRIGGER IF EXISTS approvals_decide_once ON tasks.approvals;
 DROP FUNCTION IF EXISTS tasks.decide_once();
 DROP TABLE IF EXISTS tasks.approvals;
@@ -2131,6 +2247,8 @@ DROP TABLE IF EXISTS tasks.automations;
 DROP FUNCTION IF EXISTS tasks.automation_uses(uuid[]);
 DROP FUNCTION IF EXISTS tasks.automation_template(uuid);
 DROP FUNCTION IF EXISTS tasks.own_template();
+DROP POLICY IF EXISTS tasks_runner_owned_insert ON tasks.tasks;
+DROP INDEX IF EXISTS tasks.tasks_open_key_idx;
 DROP INDEX IF EXISTS tasks.tasks_worktree_writer;
 DROP TRIGGER IF EXISTS tasks_keep_result ON tasks.tasks;
 DROP FUNCTION IF EXISTS tasks.keep_result();
@@ -2161,14 +2279,17 @@ DROP TRIGGER IF EXISTS checks_append_only ON tasks.checks;
 DROP TRIGGER IF EXISTS chat_events_append_only ON tasks.chat_events;
 DROP TRIGGER IF EXISTS task_events_append_only ON tasks.task_events;
 DROP TRIGGER IF EXISTS tasks_follow ON tasks.tasks;
+DROP TRIGGER IF EXISTS tasks_runner_born ON tasks.tasks;
 DROP TRIGGER IF EXISTS tasks_born ON tasks.tasks;
 DROP FUNCTION IF EXISTS tasks.run_follow();
 DROP FUNCTION IF EXISTS tasks.run_born();
 DROP FUNCTION IF EXISTS tasks.cap_run();
 DROP FUNCTION IF EXISTS tasks.keep_event();
 DROP FUNCTION IF EXISTS tasks.follow();
+DROP FUNCTION IF EXISTS tasks.runner_born();
 DROP FUNCTION IF EXISTS tasks.born();
 DROP TABLE IF EXISTS tasks.run_events;
+DROP INDEX IF EXISTS tasks.runs_task_idx;
 DROP TABLE IF EXISTS tasks.runs;
 DROP TABLE IF EXISTS tasks.checks;
 DROP TABLE IF EXISTS tasks.chat_events;

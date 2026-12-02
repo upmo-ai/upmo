@@ -179,21 +179,22 @@ func (a memberAdapter) TeamsOf(ctx context.Context, userID string) ([]string, er
 }
 
 type internalDeps struct {
-	identity    identity.Identity
-	members     identity.MemberService
-	roles       identity.RoleService
-	teams       identity.TeamService
-	tokens      identity.TokenService
-	workspace   identity.WorkspaceService
-	runner      *pgxpool.Pool
-	providers   gateway.Providers
-	routes      gateway.RouteService
-	routeBook   gateway.RouteBook
-	usageLimits gateway.UsageLimits
-	agents      agents.Store
-	notices     notices.Store
-	metrics     *metrics.Registry
-	buildRaw    buildinfo.Details
+	identity             identity.Identity
+	members              identity.MemberService
+	roles                identity.RoleService
+	teams                identity.TeamService
+	tokens               identity.TokenService
+	workspace            identity.WorkspaceService
+	runner               *pgxpool.Pool
+	providers            gateway.Providers
+	routes               gateway.RouteService
+	routeBook            gateway.RouteBook
+	usageLimits          gateway.UsageLimits
+	agents               agents.Store
+	notices              notices.Store
+	metrics              *metrics.Registry
+	buildRaw             buildinfo.Details
+	taskWorkerRegistered bool
 }
 
 type options struct {
@@ -746,6 +747,7 @@ func New(ctx context.Context, cfg Config, opts ...Option) (*App, error) {
 			return nil, fmt.Errorf("brain: task gateway: %w", err)
 		}
 		tasks.AddRunWorker(workers, taskWorker)
+		ideps.taskWorkerRegistered = true
 	}
 	for _, fn := range o.extraWorkers {
 		fn(workers, deps)
@@ -876,6 +878,7 @@ func buildHandler(
 	}
 	tasks.Handler{
 		Book:         taskBook,
+		AutoOpen:     taskBook,
 		List:         taskBook,
 		View:         taskBook,
 		Approvals:    taskBook,
@@ -890,6 +893,27 @@ func buildHandler(
 		Stream:       streams,
 		Metrics:      reg,
 		StepUp:       stepUp,
+		TaskWorkerRegistered: func() bool {
+			return ideps.taskWorkerRegistered
+		},
+		AgentUsable: func(ctx context.Context, userID, agentID string) (bool, error) {
+			person, err := identity.ParseUserID(userID)
+			if err != nil {
+				return false, err
+			}
+			who, ok, err := agentAccess(ctx, members, person)
+			if err != nil || !ok {
+				return false, err
+			}
+			_, _, err = ideps.agents.AgentForUse(ctx, who, agentID)
+			if errors.Is(err, agents.ErrAgentNotFound) {
+				return false, nil
+			}
+			if err != nil {
+				return false, err
+			}
+			return true, nil
+		},
 		Access: func(r *http.Request) (tasks.Access, bool) {
 			person, ok := identity.SessionFrom(r.Context())
 			if !ok {
