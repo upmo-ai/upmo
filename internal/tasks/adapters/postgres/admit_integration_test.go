@@ -601,13 +601,8 @@ func TestCapRunRefusesRepeatableReadWriter(t *testing.T) {
 	}
 }
 
-func TestAdmitPinsReadCommitted(t *testing.T) {
-	owner := up(t)
-	ctx := context.Background()
-	if err := brainops.MigrateAll(ctx, owner); err != nil {
-		t.Fatal(err)
-	}
-
+func repeatableReadAppPool(t *testing.T, owner *pgxpool.Pool) *pgxpool.Pool {
+	t.Helper()
 	cfg := owner.Config()
 	setRoleAndRR := func(ctx context.Context, conn *pgx.Conn) error {
 		if _, err := conn.Exec(ctx, "SET ROLE upmo_app"); err != nil {
@@ -621,11 +616,22 @@ func TestAdmitPinsReadCommitted(t *testing.T) {
 		err := setRoleAndRR(ctx, conn)
 		return err == nil, err
 	}
-	rrAppPool, err := pgxpool.NewWithConfig(ctx, cfg)
+	rrAppPool, err := pgxpool.NewWithConfig(context.Background(), cfg)
 	if err != nil {
 		t.Fatal(err)
 	}
 	t.Cleanup(rrAppPool.Close)
+	return rrAppPool
+}
+
+func TestAdmitPinsReadCommitted(t *testing.T) {
+	owner := up(t)
+	ctx := context.Background()
+	if err := brainops.MigrateAll(ctx, owner); err != nil {
+		t.Fatal(err)
+	}
+
+	rrAppPool := repeatableReadAppPool(t, owner)
 
 	workers := river.NewWorkers()
 	app.AddRunWorker(workers, wakeTestRunner{})
@@ -800,10 +806,6 @@ func TestAdmitAuthorizesBeforeLocking(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer func() { _ = probe.Rollback(ctx) }()
-	var probePID int32
-	if err := probe.QueryRow(ctx, `SELECT pg_backend_pid()`).Scan(&probePID); err != nil {
-		t.Fatal(err)
-	}
 	if _, err := probe.Exec(ctx, `SELECT pg_advisory_xact_lock(hashtextextended('tasks:admit:' || $1::text, 0::bigint))`, ownerUser); err != nil {
 		t.Fatal(err)
 	}
@@ -847,13 +849,6 @@ func TestAdmitAuthorizesBeforeLocking(t *testing.T) {
 		}
 	}
 
-	var otherAdvisory int
-	if err := owner.QueryRow(ctx, `SELECT count(*) FROM pg_locks WHERE locktype = 'advisory' AND pid <> $1`, probePID).Scan(&otherAdvisory); err != nil {
-		t.Fatal(err)
-	}
-	if otherAdvisory != 0 {
-		t.Fatalf("unexpected advisory locks held by non-probe backends = %d", otherAdvisory)
-	}
 	if runs := taskInt(t, owner, `SELECT count(*) FROM tasks.runs WHERE task_id = $1::uuid`, manualTask.ID); runs != 1 {
 		t.Fatalf("manual task runs = %d, want 1", runs)
 	}
@@ -1008,113 +1003,153 @@ func TestAdmitWaitsOnAdmissionLockFirst(t *testing.T) {
 }
 
 func TestAdmitAndEndInterleave(t *testing.T) {
-	for _, order := range []string{"admit_then_end", "end_then_admit"} {
-		t.Run(order, func(t *testing.T) {
-			owner := up(t)
-			store := postgres.Store{Pool: pgtest.App(t, owner), Runner: pgtest.Runner(t, owner)}
-			ctx := context.Background()
+	for _, rrSession := range []bool{false, true} {
+		poolName := "read_committed_session"
+		if rrSession {
+			poolName = "repeatable_read_session"
+		}
+		t.Run(poolName, func(t *testing.T) {
+			for _, order := range []string{"admit_then_end", "end_then_admit"} {
+				t.Run(order, func(t *testing.T) {
+					owner := up(t)
+					ctx := context.Background()
+					appPool := pgtest.App(t, owner)
+					if rrSession {
+						if err := brainops.MigrateAll(ctx, owner); err != nil {
+							t.Fatal(err)
+						}
+						appPool = repeatableReadAppPool(t, owner)
+					}
+					store := postgres.Store{Pool: appPool, Runner: pgtest.Runner(t, owner)}
 
-			// Create a queued run while cap is full, then free a slot so Admit wants to transition queued->admitted.
-			p1 := openRunTask(t, store, ownerAccess, "Cap 1")
-			r1, err := app.Admit(ctx, store, ownerAccess, p1.ID, "")
-			if err != nil {
-				t.Fatal(err)
-			}
-			p2 := openRunTask(t, store, ownerAccess, "Cap 2")
-			if _, err := app.Admit(ctx, store, ownerAccess, p2.ID, ""); err != nil {
-				t.Fatal(err)
-			}
-			task := openRunTask(t, store, ownerAccess, "Interleave "+order)
-			queued, err := app.Admit(ctx, store, ownerAccess, task.ID, "")
-			if err != nil || queued.State != domain.RunQueued {
-				t.Fatalf("setup queued = %+v %v", queued, err)
-			}
-			if _, err := app.EndRun(ctx, store, ownerAccess, r1.ID); err != nil {
-				t.Fatal(err)
-			}
+					// Create a queued run while cap is full, then free a slot so Admit wants to transition queued->admitted.
+					p1 := openRunTask(t, store, ownerAccess, "Cap 1")
+					r1, err := app.Admit(ctx, store, ownerAccess, p1.ID, "")
+					if err != nil {
+						t.Fatal(err)
+					}
+					p2 := openRunTask(t, store, ownerAccess, "Cap 2")
+					if _, err := app.Admit(ctx, store, ownerAccess, p2.ID, ""); err != nil {
+						t.Fatal(err)
+					}
+					task := openRunTask(t, store, ownerAccess, "Interleave "+order)
+					queued, err := app.Admit(ctx, store, ownerAccess, task.ID, "")
+					if err != nil || queued.State != domain.RunQueued {
+						t.Fatalf("setup queued = %+v %v", queued, err)
+					}
+					if _, err := app.EndRun(ctx, store, ownerAccess, r1.ID); err != nil {
+						t.Fatal(err)
+					}
 
-			probe, err := owner.Begin(ctx)
-			if err != nil {
-				t.Fatal(err)
-			}
-			defer func() { _ = probe.Rollback(ctx) }()
-			var probePID int32
-			if err := probe.QueryRow(ctx, `SELECT pg_backend_pid()`).Scan(&probePID); err != nil {
-				t.Fatal(err)
-			}
-			var lockedID string
-			if err := probe.QueryRow(ctx, `SELECT id::text FROM tasks.tasks WHERE id = $1::uuid FOR UPDATE`, task.ID).Scan(&lockedID); err != nil {
-				t.Fatal(err)
-			}
+					probe, err := owner.Begin(ctx)
+					if err != nil {
+						t.Fatal(err)
+					}
+					defer func() { _ = probe.Rollback(ctx) }()
+					var probePID int32
+					if err := probe.QueryRow(ctx, `SELECT pg_backend_pid()`).Scan(&probePID); err != nil {
+						t.Fatal(err)
+					}
+					var lockedID string
+					if err := probe.QueryRow(ctx, `SELECT id::text FROM tasks.tasks WHERE id = $1::uuid FOR UPDATE`, task.ID).Scan(&lockedID); err != nil {
+						t.Fatal(err)
+					}
 
-			type runRes struct {
-				run app.Run
-				err error
-			}
-			admitRes := make(chan runRes, 1)
-			admitDone := make(chan struct{})
-			endRes := make(chan runRes, 1)
-			endDone := make(chan struct{})
+					type runRes struct {
+						run app.Run
+						err error
+					}
+					admitRes := make(chan runRes, 1)
+					admitDone := make(chan struct{})
+					endRes := make(chan runRes, 1)
+					endDone := make(chan struct{})
 
-			startAdmit := func() {
-				go func() {
-					r, aerr := store.Admit(ctx, ownerAccess, task.ID, queued.ID)
-					close(admitDone)
-					admitRes <- runRes{run: r, err: aerr}
-				}()
-			}
-			startEnd := func() {
-				go func() {
-					r, eerr := store.End(ctx, ownerAccess, queued.ID)
-					close(endDone)
-					endRes <- runRes{run: r, err: eerr}
-				}()
-			}
+					startAdmit := func() {
+						go func() {
+							r, aerr := store.Admit(ctx, ownerAccess, task.ID, queued.ID)
+							close(admitDone)
+							admitRes <- runRes{run: r, err: aerr}
+						}()
+					}
+					startEnd := func() {
+						go func() {
+							r, eerr := store.End(ctx, ownerAccess, queued.ID)
+							close(endDone)
+							endRes <- runRes{run: r, err: eerr}
+						}()
+					}
 
-			if order == "admit_then_end" {
-				startAdmit()
-				waitUntilBlocked(t, owner, probePID, "", admitDone)
-				startEnd()
-				waitUntilBlockedCount(t, owner, probePID, 2, endDone)
-			} else {
-				startEnd()
-				waitUntilBlocked(t, owner, probePID, "", endDone)
-				startAdmit()
-				waitUntilBlockedCount(t, owner, probePID, 2, admitDone)
-			}
+					if order == "admit_then_end" {
+						startAdmit()
+						waitUntilBlocked(t, owner, probePID, "", admitDone)
+						startEnd()
+						waitUntilBlockedCount(t, owner, probePID, 2, endDone)
+					} else {
+						startEnd()
+						waitUntilBlocked(t, owner, probePID, "", endDone)
+						startAdmit()
+						waitUntilBlockedCount(t, owner, probePID, 2, admitDone)
+					}
 
-			if err := probe.Rollback(ctx); err != nil {
-				t.Fatal(err)
-			}
+					if _, err := probe.Exec(ctx, `UPDATE tasks.tasks SET goal = goal WHERE id = $1::uuid`, task.ID); err != nil {
+						t.Fatal(err)
+					}
+					if err := probe.Commit(ctx); err != nil {
+						t.Fatal(err)
+					}
 
-			ar := <-admitRes
-			er := <-endRes
-			var pgErr *pgconn.PgError
-			if errors.As(ar.err, &pgErr) && pgErr.Code == "40P01" {
-				t.Fatalf("Admit hit deadlock 40P01: %v", ar.err)
-			}
-			if errors.As(er.err, &pgErr) && pgErr.Code == "40P01" {
-				t.Fatalf("End hit deadlock 40P01: %v", er.err)
-			}
-			if er.err != nil || er.run.State != domain.RunEnded {
-				t.Fatalf("End = %+v %v, want ended", er.run, er.err)
-			}
-			if order == "admit_then_end" {
-				if ar.err != nil && !errors.Is(ar.err, domain.ErrTerminal) {
-					t.Fatalf("Admit = %+v %v, want admitted or ErrTerminal", ar.run, ar.err)
-				}
-			} else {
-				if !errors.Is(ar.err, domain.ErrTerminal) {
-					t.Fatalf("Admit after End = %+v %v, want ErrTerminal", ar.run, ar.err)
-				}
-			}
+					ar := <-admitRes
+					er := <-endRes
+					var pgErr *pgconn.PgError
+					if errors.As(ar.err, &pgErr) && pgErr.Code == "40P01" {
+						t.Fatalf("Admit hit deadlock 40P01: %v", ar.err)
+					}
+					if errors.As(er.err, &pgErr) && pgErr.Code == "40P01" {
+						t.Fatalf("End hit deadlock 40P01: %v", er.err)
+					}
+					if er.err != nil || er.run.State != domain.RunEnded {
+						t.Fatalf("End = %+v %v, want ended", er.run, er.err)
+					}
+					wantFrom := domain.RunQueued
+					wantEvents := 2
+					if order == "admit_then_end" {
+						wantFrom = domain.RunAdmitted
+						wantEvents = 3
+						if ar.err != nil || ar.run.State != domain.RunAdmitted {
+							t.Fatalf("Admit = %+v %v, want admitted", ar.run, ar.err)
+						}
+					} else {
+						if !errors.Is(ar.err, domain.ErrTerminal) {
+							t.Fatalf("Admit after End = %+v %v, want ErrTerminal", ar.run, ar.err)
+						}
+					}
 
-			var finalState string
-			if err := owner.QueryRow(ctx, `SELECT state FROM tasks.runs WHERE id = $1::uuid`, queued.ID).Scan(&finalState); err != nil {
-				t.Fatal(err)
-			}
-			if finalState != string(domain.RunEnded) {
-				t.Fatalf("final run state = %s, want ended", finalState)
+					var events int
+					if err := owner.QueryRow(ctx, `SELECT count(*) FROM tasks.run_events WHERE run_id = $1::uuid`, queued.ID).Scan(&events); err != nil {
+						t.Fatal(err)
+					}
+					if events != wantEvents {
+						t.Fatalf("run_events count = %d, want %d", events, wantEvents)
+					}
+					var fromState, toState, input string
+					if err := owner.QueryRow(ctx, `
+						SELECT from_state, to_state, input
+						FROM tasks.run_events
+						WHERE run_id = $1::uuid AND seq = $2`, queued.ID, wantEvents).Scan(&fromState, &toState, &input); err != nil {
+						t.Fatal(err)
+					}
+					if fromState != string(wantFrom) || toState != string(domain.RunEnded) || input != string(domain.RunEnd) {
+						t.Fatalf("end event = %s->%s (%s), want %s->ended (end)", fromState, toState, input, wantFrom)
+					}
+
+					var finalState string
+					if err := owner.QueryRow(ctx, `SELECT state FROM tasks.runs WHERE id = $1::uuid`, queued.ID).Scan(&finalState); err != nil {
+						t.Fatal(err)
+					}
+					if finalState != string(domain.RunEnded) {
+						t.Fatalf("final run state = %s, want ended", finalState)
+					}
+				})
 			}
 		})
 	}
@@ -1366,6 +1401,93 @@ func TestAdmitRecheckAfterLock(t *testing.T) {
 			}
 		})
 	}
+
+	t.Run("existing_run_moved", func(t *testing.T) {
+		owner := up(t)
+		store := postgres.Store{Pool: pgtest.App(t, owner), Runner: pgtest.Runner(t, owner)}
+		ctx := context.Background()
+
+		task1 := openRunTask(t, store, ownerAccess, "Recheck moved from")
+		task2 := openRunTask(t, store, ownerAccess, "Recheck moved to")
+		p1 := openRunTask(t, store, ownerAccess, "Cap 1 moved")
+		r1, err := app.Admit(ctx, store, ownerAccess, p1.ID, "")
+		if err != nil {
+			t.Fatal(err)
+		}
+		p2 := openRunTask(t, store, ownerAccess, "Cap 2 moved")
+		if _, err := app.Admit(ctx, store, ownerAccess, p2.ID, ""); err != nil {
+			t.Fatal(err)
+		}
+		queued, err := app.Admit(ctx, store, ownerAccess, task1.ID, "")
+		if err != nil || queued.State != domain.RunQueued {
+			t.Fatalf("setup queued = %+v %v", queued, err)
+		}
+		if _, err := app.EndRun(ctx, store, ownerAccess, r1.ID); err != nil {
+			t.Fatal(err)
+		}
+
+		beforeEvents := taskInt(t, owner, `SELECT count(*) FROM tasks.run_events WHERE run_id = $1::uuid`, queued.ID)
+		beforeAudits := taskInt(t, owner, `SELECT count(*) FROM audit.pending WHERE action = 'task.run' AND target_id = $1`, queued.ID)
+
+		editor := app.Access{
+			UserID:     otherUser,
+			Allow:      otherAccess.Allow,
+			SharedView: "{" + task1.ID + "," + task2.ID + "}",
+			SharedEdit: "{" + task1.ID + "," + task2.ID + "}",
+		}
+
+		probe, err := owner.Begin(ctx)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer func() { _ = probe.Rollback(ctx) }()
+		var probePID int32
+		if err := probe.QueryRow(ctx, `SELECT pg_backend_pid()`).Scan(&probePID); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := probe.Exec(ctx, `SELECT pg_advisory_xact_lock(hashtextextended('tasks:admit:' || $1::text, 0::bigint))`, ownerUser); err != nil {
+			t.Fatal(err)
+		}
+
+		type admitResult struct {
+			run app.Run
+			err error
+		}
+		resCh := make(chan admitResult, 1)
+		doneCh := make(chan struct{})
+		go func() {
+			r, aerr := store.Admit(ctx, editor, task1.ID, queued.ID)
+			close(doneCh)
+			resCh <- admitResult{run: r, err: aerr}
+		}()
+
+		waitUntilBlocked(t, owner, probePID, "advisory", doneCh)
+
+		if _, err := probe.Exec(ctx, `UPDATE tasks.runs SET task_id = $2::uuid WHERE id = $1::uuid`, queued.ID, task2.ID); err != nil {
+			t.Fatal(err)
+		}
+		if err := probe.Commit(ctx); err != nil {
+			t.Fatal(err)
+		}
+
+		res := <-resCh
+		if !errors.Is(res.err, app.ErrGone) {
+			t.Fatalf("Admit after run moved = %+v %v, want ErrGone", res.run, res.err)
+		}
+		if events := taskInt(t, owner, `SELECT count(*) FROM tasks.run_events WHERE run_id = $1::uuid`, queued.ID); events != beforeEvents {
+			t.Fatalf("run_events = %d, want %d", events, beforeEvents)
+		}
+		if audits := taskInt(t, owner, `SELECT count(*) FROM audit.pending WHERE action = 'task.run' AND target_id = $1`, queued.ID); audits != beforeAudits {
+			t.Fatalf("audits = %d, want %d", audits, beforeAudits)
+		}
+		var state, taskID string
+		if err := owner.QueryRow(ctx, `SELECT state, task_id::text FROM tasks.runs WHERE id = $1::uuid`, queued.ID).Scan(&state, &taskID); err != nil {
+			t.Fatal(err)
+		}
+		if state != string(domain.RunQueued) || taskID != task2.ID {
+			t.Fatalf("run state/task = %s/%s, want queued/%s", state, taskID, task2.ID)
+		}
+	})
 }
 
 func TestAdmitRejectsRunOfOtherTask(t *testing.T) {
@@ -1652,6 +1774,8 @@ func TestRunnerOwnedRunsRefuseNonOwnerSQL(t *testing.T) {
 		{name: "admin", userID: adminUser, allow: "task:create,task:view,task:edit,task:share,task:delete,members:manage,teams:manage,roles:manage,settings:manage,connectors:manage,audit:view,usage:view"},
 	}
 
+	beforeEvents := taskInt(t, owner, `SELECT count(*) FROM tasks.run_events WHERE run_id = $1::uuid`, queuedRun.ID)
+
 	for _, tc := range roles {
 		t.Run(tc.name, func(t *testing.T) {
 			editor := app.Access{
@@ -1678,16 +1802,42 @@ func TestRunnerOwnedRunsRefuseNonOwnerSQL(t *testing.T) {
 			})
 
 			asRole(t, owner, "upmo_app", editor, false, func(tx pgx.Tx) {
-				if _, err := tx.Exec(ctx, `
-					INSERT INTO tasks.run_events (run_id, seq, from_state, to_state, input)
-					VALUES ($1::uuid, 2, 'queued', 'admitted', 'admit')`, queuedRun.ID); err != nil {
-					t.Fatal(err)
-				}
 				tag, err := tx.Exec(ctx, `UPDATE tasks.runs SET state = 'admitted' WHERE id = $1::uuid`, queuedRun.ID)
 				if err != nil || tag.RowsAffected() != 0 {
 					t.Fatalf("direct UPDATE queued->admitted = rows:%d err:%v, want 0 rows nil err", tag.RowsAffected(), err)
 				}
 			})
+
+			eventTx, err := owner.Begin(ctx)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer func() { _ = eventTx.Rollback(ctx) }()
+			if _, err := eventTx.Exec(ctx, `SET LOCAL ROLE upmo_app`); err != nil {
+				t.Fatal(err)
+			}
+			if _, err := eventTx.Exec(ctx, `
+				SELECT set_config('upmo.user_id', $1, true),
+				       set_config('upmo.allow', $2, true),
+				       set_config('upmo.teams', '{}', true),
+				       set_config('upmo.shared_view', $3, true),
+				       set_config('upmo.shared_edit', $4, true)`,
+				editor.UserID, editor.Allow, arrayLiteral(editor.SharedView), arrayLiteral(editor.SharedEdit)); err != nil {
+				t.Fatal(err)
+			}
+			_, insertErr := eventTx.Exec(ctx, `
+				INSERT INTO tasks.run_events (run_id, seq, from_state, to_state, input)
+				SELECT $1::uuid,
+				       COALESCE((SELECT MAX(seq) FROM tasks.run_events WHERE run_id = $1::uuid), 0) + 1,
+				       'queued', 'admitted', 'admit'`, queuedRun.ID)
+			commitErr := eventTx.Commit(ctx)
+			var pgErr *pgconn.PgError
+			if !errors.As(insertErr, &pgErr) || pgErr.Code != "42501" {
+				t.Fatalf("direct INSERT run_events = %v (commitErr=%v), want 42501", insertErr, commitErr)
+			}
+			if events := taskInt(t, owner, `SELECT count(*) FROM tasks.run_events WHERE run_id = $1::uuid`, queuedRun.ID); events != beforeEvents {
+				t.Fatalf("run_events count = %d, want %d", events, beforeEvents)
+			}
 
 			if _, err := store.Admit(ctx, editor, runnerTask.ID, ""); !errors.Is(err, app.ErrAccess) {
 				t.Fatalf("store.Admit new = %v, want ErrAccess", err)

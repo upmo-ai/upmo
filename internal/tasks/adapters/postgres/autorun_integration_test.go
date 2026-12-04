@@ -875,6 +875,14 @@ func TestAutoRunIdempotenceAndSlotConcurrency(t *testing.T) {
 	defer func() { _ = tx1.Rollback(ctx) }()
 	defer func() { _ = tx2.Rollback(ctx) }()
 
+	var tx1PID, tx2PID int32
+	if err := tx1.QueryRow(ctx, `SELECT pg_backend_pid()`).Scan(&tx1PID); err != nil {
+		t.Fatal(err)
+	}
+	if err := tx2.QueryRow(ctx, `SELECT pg_backend_pid()`).Scan(&tx2PID); err != nil {
+		t.Fatal(err)
+	}
+
 	tx1Inserted := make(chan struct{})
 	releaseTx1 := make(chan struct{})
 	tx2Inserted := make(chan error, 1)
@@ -913,8 +921,9 @@ func TestAutoRunIdempotenceAndSlotConcurrency(t *testing.T) {
 		tx2Err <- tx2.Commit(ctx)
 	}()
 
-	// Either tx2 immediately finished its INSERT (meaning cap_run had no advisory lock!) or it blocks in pg_locks.
-	deadline := time.Now().Add(time.Second)
+	// Either tx2 immediately finished its INSERT (meaning cap_run had no advisory lock!) or it blocks on tx1's advisory lock.
+	blocked := false
+	deadline := time.Now().Add(5 * time.Second)
 	for time.Now().Before(deadline) {
 		select {
 		case err := <-tx2Inserted:
@@ -924,14 +933,31 @@ func TestAutoRunIdempotenceAndSlotConcurrency(t *testing.T) {
 			t.Fatalf("direct SQL second admission did not wait on cap_run advisory lock (insertErr=%v, commitErr=%v)", err, tx2CommitErr)
 		default:
 		}
-		var waiting int
-		if err := owner.QueryRow(ctx, `SELECT count(*) FROM pg_locks WHERE locktype = 'advisory' AND NOT granted`).Scan(&waiting); err != nil {
+		var isBlocked bool
+		if err := owner.QueryRow(ctx, `
+			SELECT EXISTS (
+				SELECT 1
+				FROM pg_stat_activity a
+				JOIN pg_locks l ON l.pid = a.pid AND NOT l.granted
+				WHERE a.datname = current_database()
+				  AND a.pid = $2
+				  AND a.wait_event_type = 'Lock'
+				  AND a.wait_event = 'advisory'
+				  AND $1 = ANY(pg_blocking_pids(a.pid))
+			)`, tx1PID, tx2PID).Scan(&isBlocked); err != nil {
 			t.Fatal(err)
 		}
-		if waiting >= 1 {
+		if isBlocked {
+			blocked = true
 			break
 		}
 		time.Sleep(5 * time.Millisecond)
+	}
+	if !blocked {
+		close(releaseTx1)
+		<-tx1Err
+		_ = tx2.Rollback(ctx)
+		t.Fatalf("timed out waiting for tx2 (pid %d) to block on tx1 (pid %d) advisory lock", tx2PID, tx1PID)
 	}
 	close(releaseTx1)
 	if err := <-tx1Err; err != nil {

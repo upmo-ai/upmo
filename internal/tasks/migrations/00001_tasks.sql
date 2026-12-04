@@ -404,6 +404,7 @@ CREATE POLICY run_events_insert ON tasks.run_events
     JOIN tasks.tasks AS task ON task.id = run.task_id
     WHERE run.id = run_id
       AND identity.may('edit', task.object_type, task.owner_user_id, task.visibility, task.visibility_team_id, task.id)
+      AND (NOT task.runner_owned OR task.owner_user_id = NULLIF(current_setting('upmo.user_id', true), '')::uuid)
   ));
 
 -- +goose StatementBegin
