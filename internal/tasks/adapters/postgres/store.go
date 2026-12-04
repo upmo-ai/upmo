@@ -74,15 +74,18 @@ func (s Store) Admit(ctx context.Context, access app.Access, taskID, runID strin
 	if err != nil || access.Allow == "" {
 		return app.Run{}, app.ErrAccess
 	}
+	hasTask := taskID != ""
 	var taskUUID uuid.UUID
-	if taskID != "" || runID == "" {
+	if hasTask || runID == "" {
 		taskUUID, err = uuid.Parse(taskID)
 		if err != nil {
 			return app.Run{}, app.ErrTask
 		}
 	}
+	var runUUID uuid.UUID
 	if runID != "" {
-		if _, err := uuid.Parse(runID); err != nil {
+		runUUID, err = uuid.Parse(runID)
+		if err != nil {
 			return app.Run{}, app.ErrRun
 		}
 	}
@@ -96,24 +99,11 @@ func (s Store) Admit(ctx context.Context, access app.Access, taskID, runID strin
 	var run app.Run
 	if runID == "" {
 		run, err = admitNewRun(ctx, tx, callerUUID, taskUUID)
-		if err != nil {
-			return app.Run{}, err
-		}
 	} else {
-		if err := lockOwnerAdmission(ctx, tx, callerUUID.String()); err != nil {
-			return app.Run{}, err
-		}
-		var prior domain.RunState
-		run, prior, err = admitRunLocked(ctx, tx, access.UserID, runID)
-		if err != nil {
-			return app.Run{}, err
-		}
-		// A run already admitted changed nothing, so it records nothing.
-		if prior != run.State {
-			if err := recordTaskRunAudit(ctx, tx, run.ID, prior, run.State); err != nil {
-				return app.Run{}, err
-			}
-		}
+		run, err = admitExistingRun(ctx, tx, callerUUID, hasTask, taskUUID, runUUID)
+	}
+	if err != nil {
+		return app.Run{}, err
 	}
 	if err := tx.Commit(ctx); err != nil {
 		return app.Run{}, err
@@ -180,6 +170,71 @@ func admitNewRun(ctx context.Context, tx pgx.Tx, callerUUID, taskUUID uuid.UUID)
 		return app.Run{}, domain.ErrTerminal
 	}
 	return admitNewRunTx(ctx, tx, locked.ownerID.String(), taskUUID.String())
+}
+
+func readRunAdmitAuth(ctx context.Context, tx pgx.Tx, runUUID uuid.UUID) (uuid.UUID, taskAdmitAuth, error) {
+	var taskRaw, ownerRaw, statusRaw string
+	var runnerOwned, editable bool
+	err := tx.QueryRow(ctx, `
+		SELECT run.task_id::text, task.owner_user_id::text, task.runner_owned, task.status,
+		       identity.may('edit', task.object_type, task.owner_user_id, task.visibility, task.visibility_team_id, task.id)
+		FROM tasks.runs AS run
+		JOIN tasks.tasks AS task ON task.id = run.task_id
+		WHERE run.id = $1::uuid`, runUUID.String()).Scan(&taskRaw, &ownerRaw, &runnerOwned, &statusRaw, &editable)
+	if errors.Is(err, pgx.ErrNoRows) {
+		return uuid.Nil, taskAdmitAuth{}, app.ErrGone
+	}
+	if err != nil {
+		return uuid.Nil, taskAdmitAuth{}, fmt.Errorf("tasks: authorize admit run: %w", err)
+	}
+	runTaskUUID, err := uuid.Parse(taskRaw)
+	if err != nil {
+		return uuid.Nil, taskAdmitAuth{}, fmt.Errorf("tasks: parse run task: %w", err)
+	}
+	ownerUUID, err := uuid.Parse(ownerRaw)
+	if err != nil {
+		return uuid.Nil, taskAdmitAuth{}, fmt.Errorf("tasks: parse owner: %w", err)
+	}
+	return runTaskUUID, taskAdmitAuth{
+		ownerID:     ownerUUID,
+		runnerOwned: runnerOwned,
+		status:      domain.Status(statusRaw),
+		editable:    editable,
+	}, nil
+}
+
+func admitExistingRun(ctx context.Context, tx pgx.Tx, callerUUID uuid.UUID, hasTask bool, taskUUID, runUUID uuid.UUID) (app.Run, error) {
+	runTaskUUID, auth, err := readRunAdmitAuth(ctx, tx, runUUID)
+	if err != nil {
+		return app.Run{}, err
+	}
+	if hasTask && runTaskUUID != taskUUID {
+		return app.Run{}, app.ErrRun
+	}
+	if !auth.editable || (auth.runnerOwned && auth.ownerID != callerUUID) {
+		return app.Run{}, app.ErrAccess
+	}
+	if err := lockOwnerAdmission(ctx, tx, auth.ownerID.String()); err != nil {
+		return app.Run{}, err
+	}
+	locked, err := readTaskAdmitAuth(ctx, tx, runTaskUUID, true)
+	if err != nil {
+		return app.Run{}, err
+	}
+	if !locked.editable || locked.ownerID != auth.ownerID || locked.runnerOwned != auth.runnerOwned || (locked.runnerOwned && locked.ownerID != callerUUID) {
+		return app.Run{}, app.ErrAccess
+	}
+	run, prior, err := admitRunLocked(ctx, tx, locked.ownerID.String(), runTaskUUID, runUUID)
+	if err != nil {
+		return app.Run{}, err
+	}
+	// Only a state transition records an audit row.
+	if prior != run.State {
+		if err := recordTaskRunAudit(ctx, tx, run.ID, prior, run.State); err != nil {
+			return app.Run{}, err
+		}
+	}
+	return run, nil
 }
 
 func lockOwnerAdmission(ctx context.Context, tx pgx.Tx, ownerID string) error {
@@ -277,7 +332,7 @@ func (s Store) OpenAuto(ctx context.Context, access app.Access, in app.AutoOpenI
 		return app.AutoOpenResult{}, err
 	}
 
-	tx, err := s.begin(ctx, access)
+	tx, err := s.beginWith(ctx, access, pgx.TxOptions{IsoLevel: pgx.ReadCommitted})
 	if err != nil {
 		return app.AutoOpenResult{}, err
 	}
@@ -356,29 +411,76 @@ func (s Store) OpenAuto(ctx context.Context, access app.Access, in app.AutoOpenI
 
 // End ends a queued or admitted run.
 func (s Store) End(ctx context.Context, access app.Access, runID string) (app.Run, error) {
-	tx, err := s.begin(ctx, access)
+	callerUUID, err := uuid.Parse(access.UserID)
+	if err != nil || access.Allow == "" {
+		return app.Run{}, app.ErrAccess
+	}
+	runUUID, err := uuid.Parse(runID)
+	if err != nil {
+		return app.Run{}, app.ErrRun
+	}
+
+	tx, err := s.beginWith(ctx, access, pgx.TxOptions{IsoLevel: pgx.ReadCommitted})
 	if err != nil {
 		return app.Run{}, err
 	}
 	defer func() { _ = tx.Rollback(ctx) }()
 
-	run, err := lockRun(ctx, tx, runID)
-	if err != nil {
-		return app.Run{}, err
-	}
-	var ownerID string
+	var taskRaw, ownerRaw string
 	var runnerOwned bool
 	err = tx.QueryRow(ctx, `
+		SELECT run.task_id::text, task.owner_user_id::text, task.runner_owned
+		FROM tasks.runs AS run
+		JOIN tasks.tasks AS task ON task.id = run.task_id
+		WHERE run.id = $1::uuid`, runUUID.String()).Scan(&taskRaw, &ownerRaw, &runnerOwned)
+	if errors.Is(err, pgx.ErrNoRows) {
+		return app.Run{}, app.ErrGone
+	}
+	if err != nil {
+		return app.Run{}, fmt.Errorf("tasks: authorize end: %w", err)
+	}
+	taskUUID, err := uuid.Parse(taskRaw)
+	if err != nil {
+		return app.Run{}, fmt.Errorf("tasks: parse end task: %w", err)
+	}
+	ownerUUID, err := uuid.Parse(ownerRaw)
+	if err != nil {
+		return app.Run{}, fmt.Errorf("tasks: parse end owner: %w", err)
+	}
+	// Check runner ownership before FOR UPDATE so runs_update does not hide the row as ErrGone.
+	if runnerOwned && ownerUUID != callerUUID {
+		return app.Run{}, app.ErrAccess
+	}
+
+	var lockedOwnerRaw string
+	var lockedRunnerOwned bool
+	err = tx.QueryRow(ctx, `
 		SELECT owner_user_id::text, runner_owned
-		FROM tasks.tasks WHERE id = $1::uuid FOR UPDATE`, run.TaskID).Scan(&ownerID, &runnerOwned)
+		FROM tasks.tasks WHERE id = $1::uuid FOR UPDATE`, taskUUID.String()).Scan(&lockedOwnerRaw, &lockedRunnerOwned)
 	if errors.Is(err, pgx.ErrNoRows) {
 		return app.Run{}, app.ErrGone
 	}
 	if err != nil {
 		return app.Run{}, fmt.Errorf("tasks: lock end task: %w", err)
 	}
-	if runnerOwned && ownerID != access.UserID {
+	lockedOwnerUUID, err := uuid.Parse(lockedOwnerRaw)
+	if err != nil {
+		return app.Run{}, fmt.Errorf("tasks: parse locked end owner: %w", err)
+	}
+	if lockedOwnerUUID != ownerUUID || lockedRunnerOwned != runnerOwned || (lockedRunnerOwned && lockedOwnerUUID != callerUUID) {
 		return app.Run{}, app.ErrAccess
+	}
+
+	run, err := lockRun(ctx, tx, runUUID.String())
+	if err != nil {
+		return app.Run{}, err
+	}
+	runTaskUUID, err := uuid.Parse(run.TaskID)
+	if err != nil {
+		return app.Run{}, fmt.Errorf("tasks: parse locked run task: %w", err)
+	}
+	if runTaskUUID != taskUUID {
+		return app.Run{}, app.ErrGone
 	}
 	next, err := domain.RunStep(run.State, domain.RunInput{Kind: domain.RunEnd})
 	if err != nil {
@@ -552,30 +654,23 @@ func insertRun(ctx context.Context, tx pgx.Tx, ownerID, taskID string) (app.Run,
 	return insertRunWithEvent(ctx, tx, taskID, next)
 }
 
-func admitRunLocked(ctx context.Context, tx pgx.Tx, userID, runID string) (app.Run, domain.RunState, error) {
-	run, err := lockRun(ctx, tx, runID)
+func admitRunLocked(ctx context.Context, tx pgx.Tx, ownerID string, taskUUID, runUUID uuid.UUID) (app.Run, domain.RunState, error) {
+	run, err := lockRun(ctx, tx, runUUID.String())
 	if err != nil {
 		return app.Run{}, "", err
 	}
-	var ownerID string
-	var runnerOwned bool
-	err = tx.QueryRow(ctx, `
-		SELECT owner_user_id::text, runner_owned
-		FROM tasks.tasks WHERE id = $1::uuid FOR UPDATE`, run.TaskID).Scan(&ownerID, &runnerOwned)
-	if errors.Is(err, pgx.ErrNoRows) {
-		return app.Run{}, "", app.ErrGone
-	}
+	runTaskUUID, err := uuid.Parse(run.TaskID)
 	if err != nil {
-		return app.Run{}, "", fmt.Errorf("tasks: lock run task: %w", err)
+		return app.Run{}, "", fmt.Errorf("tasks: parse run task: %w", err)
 	}
-	if runnerOwned && ownerID != userID {
-		return app.Run{}, "", app.ErrAccess
+	if runTaskUUID != taskUUID {
+		return app.Run{}, "", app.ErrGone
 	}
 	if run.State == domain.RunAdmitted {
 		return run, run.State, nil
 	}
 
-	active, err := countAdmittedRuns(ctx, tx, userID)
+	active, err := countAdmittedRuns(ctx, tx, ownerID)
 	if err != nil {
 		return app.Run{}, "", err
 	}
@@ -589,15 +684,32 @@ func admitRunLocked(ctx context.Context, tx pgx.Tx, userID, runID string) (app.R
 	if next == run.State {
 		return run, run.State, nil
 	}
-	if err := insertRunEvent(ctx, tx, run.ID, run.State, next, domain.RunAdmit); err != nil {
+
+	sp, err := tx.Begin(ctx)
+	if err != nil {
+		return app.Run{}, "", fmt.Errorf("tasks: admit savepoint: %w", err)
+	}
+	if err := insertRunEvent(ctx, sp, run.ID, run.State, next, domain.RunAdmit); err != nil {
+		_ = sp.Rollback(ctx)
 		return app.Run{}, "", err
 	}
-	if err := updateRunState(ctx, tx, run.ID, next); err != nil {
+	err = updateRunState(ctx, sp, run.ID, next)
+	if err == nil {
+		if err := sp.Commit(ctx); err != nil {
+			return app.Run{}, "", fmt.Errorf("tasks: admit savepoint release: %w", err)
+		}
+		prior := run.State
+		run.State = next
+		return run, prior, nil
+	}
+	if !isCapError(err) {
+		_ = sp.Rollback(ctx)
 		return app.Run{}, "", err
 	}
-	prior := run.State
-	run.State = next
-	return run, prior, nil
+	if rbErr := sp.Rollback(ctx); rbErr != nil {
+		return app.Run{}, "", fmt.Errorf("tasks: admit savepoint rollback: %w", rbErr)
+	}
+	return run, run.State, nil
 }
 
 func lockRun(ctx context.Context, tx pgx.Tx, runID string) (app.Run, error) {

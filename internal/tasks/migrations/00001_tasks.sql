@@ -368,6 +368,7 @@ CREATE POLICY runs_insert ON tasks.runs
     SELECT 1 FROM tasks.tasks AS task
     WHERE task.id = task_id
       AND identity.may('edit', task.object_type, task.owner_user_id, task.visibility, task.visibility_team_id, task.id)
+      AND (NOT task.runner_owned OR task.owner_user_id = NULLIF(current_setting('upmo.user_id', true), '')::uuid)
   ));
 
 CREATE POLICY runs_update ON tasks.runs
@@ -376,11 +377,13 @@ CREATE POLICY runs_update ON tasks.runs
     SELECT 1 FROM tasks.tasks AS task
     WHERE task.id = task_id
       AND identity.may('edit', task.object_type, task.owner_user_id, task.visibility, task.visibility_team_id, task.id)
+      AND (NOT task.runner_owned OR task.owner_user_id = NULLIF(current_setting('upmo.user_id', true), '')::uuid)
   ))
   WITH CHECK (EXISTS (
     SELECT 1 FROM tasks.tasks AS task
     WHERE task.id = task_id
       AND identity.may('edit', task.object_type, task.owner_user_id, task.visibility, task.visibility_team_id, task.id)
+      AND (NOT task.runner_owned OR task.owner_user_id = NULLIF(current_setting('upmo.user_id', true), '')::uuid)
   ));
 
 CREATE POLICY run_events_select ON tasks.run_events
