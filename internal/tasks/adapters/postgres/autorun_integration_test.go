@@ -853,73 +853,143 @@ func TestAutoRunIdempotenceAndSlotConcurrency(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	beginAppTx := func() pgx.Tx {
-		tx, err := appPool.Begin(ctx)
+	raceCtx, cancelRace := context.WithTimeout(ctx, 30*time.Second)
+	defer cancelRace()
+
+	beginAppTx := func(txCtx context.Context) (pgx.Tx, int32, error) {
+		tx, err := appPool.Begin(txCtx)
 		if err != nil {
-			t.Fatal(err)
+			return nil, 0, err
 		}
-		if _, err := tx.Exec(ctx, `
+		if _, err := tx.Exec(txCtx, `
 			SELECT set_config('upmo.user_id', $1, true),
 			       set_config('upmo.allow', $2, true),
 			       set_config('upmo.teams', '{}', true),
 			       set_config('upmo.shared_view', '{}', true),
 			       set_config('upmo.shared_edit', '{}', true)`,
 			thirdUser, thirdAccess.Allow); err != nil {
-			t.Fatal(err)
+			rbCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+			_ = tx.Rollback(rbCtx)
+			cancel()
+			return nil, 0, err
 		}
-		return tx
+		var pid int32
+		if err := tx.QueryRow(txCtx, `SELECT pg_backend_pid()`).Scan(&pid); err != nil {
+			rbCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+			_ = tx.Rollback(rbCtx)
+			cancel()
+			return nil, 0, err
+		}
+		return tx, pid, nil
 	}
 
-	tx1 := beginAppTx()
-	tx2 := beginAppTx()
-	defer func() { _ = tx1.Rollback(ctx) }()
-	defer func() { _ = tx2.Rollback(ctx) }()
-
-	var tx1PID, tx2PID int32
-	if err := tx1.QueryRow(ctx, `SELECT pg_backend_pid()`).Scan(&tx1PID); err != nil {
-		t.Fatal(err)
+	type pidResult struct {
+		pid int32
+		err error
 	}
-	if err := tx2.QueryRow(ctx, `SELECT pg_backend_pid()`).Scan(&tx2PID); err != nil {
-		t.Fatal(err)
-	}
-
-	tx1Inserted := make(chan struct{})
+	tx1PIDCh := make(chan pidResult, 1)
+	tx2PIDCh := make(chan pidResult, 1)
+	tx1Inserted := make(chan error, 1)
 	releaseTx1 := make(chan struct{})
+	var releaseOnce sync.Once
+	release := func() {
+		releaseOnce.Do(func() { close(releaseTx1) })
+	}
 	tx2Inserted := make(chan error, 1)
 	tx1Err := make(chan error, 1)
 	tx2Err := make(chan error, 1)
 
+	var wgSQL sync.WaitGroup
+	defer func() {
+		cancelRace()
+		release()
+		wgSQL.Wait()
+	}()
+
+	wgSQL.Add(1)
 	go func() {
+		defer wgSQL.Done()
+		tx1, pid, err := beginAppTx(raceCtx)
+		tx1PIDCh <- pidResult{pid: pid, err: err}
+		if err != nil {
+			tx1Inserted <- err
+			tx1Err <- err
+			return
+		}
+		defer func() {
+			rbCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+			defer cancel()
+			_ = tx1.Rollback(rbCtx)
+		}()
+
 		var runID string
-		err := tx1.QueryRow(ctx, `INSERT INTO tasks.runs (task_id, state) VALUES ($1::uuid, 'admitted') RETURNING id::text`, manualIDs[1]).Scan(&runID)
-		close(tx1Inserted)
+		err = tx1.QueryRow(raceCtx, `INSERT INTO tasks.runs (task_id, state) VALUES ($1::uuid, 'admitted') RETURNING id::text`, manualIDs[1]).Scan(&runID)
+		tx1Inserted <- err
 		if err != nil {
 			tx1Err <- err
 			return
 		}
-		<-releaseTx1
-		if _, err := tx1.Exec(ctx, `INSERT INTO tasks.run_events (run_id, seq, from_state, to_state, input) VALUES ($1::uuid, 1, '', 'admitted', 'admit')`, runID); err != nil {
+		select {
+		case <-releaseTx1:
+		case <-raceCtx.Done():
+			tx1Err <- raceCtx.Err()
+			return
+		}
+		if _, err := tx1.Exec(raceCtx, `INSERT INTO tasks.run_events (run_id, seq, from_state, to_state, input) VALUES ($1::uuid, 1, '', 'admitted', 'admit')`, runID); err != nil {
 			tx1Err <- err
 			return
 		}
-		tx1Err <- tx1.Commit(ctx)
+		tx1Err <- tx1.Commit(raceCtx)
 	}()
 
-	<-tx1Inserted
+	p1 := <-tx1PIDCh
+	ins1 := <-tx1Inserted
+	if p1.err != nil || ins1 != nil {
+		cancelRace()
+		release()
+		wgSQL.Wait()
+		t.Fatalf("tx1 setup = pidErr:%v insertErr:%v", p1.err, ins1)
+	}
+	tx1PID := p1.pid
+
+	wgSQL.Add(1)
 	go func() {
+		defer wgSQL.Done()
+		tx2, pid, err := beginAppTx(raceCtx)
+		tx2PIDCh <- pidResult{pid: pid, err: err}
+		if err != nil {
+			tx2Inserted <- err
+			tx2Err <- err
+			return
+		}
+		defer func() {
+			rbCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+			defer cancel()
+			_ = tx2.Rollback(rbCtx)
+		}()
+
 		var runID string
-		err := tx2.QueryRow(ctx, `INSERT INTO tasks.runs (task_id, state) VALUES ($1::uuid, 'admitted') RETURNING id::text`, manualIDs[2]).Scan(&runID)
+		err = tx2.QueryRow(raceCtx, `INSERT INTO tasks.runs (task_id, state) VALUES ($1::uuid, 'admitted') RETURNING id::text`, manualIDs[2]).Scan(&runID)
 		tx2Inserted <- err
 		if err != nil {
 			tx2Err <- err
 			return
 		}
-		if _, err := tx2.Exec(ctx, `INSERT INTO tasks.run_events (run_id, seq, from_state, to_state, input) VALUES ($1::uuid, 1, '', 'admitted', 'admit')`, runID); err != nil {
+		if _, err := tx2.Exec(raceCtx, `INSERT INTO tasks.run_events (run_id, seq, from_state, to_state, input) VALUES ($1::uuid, 1, '', 'admitted', 'admit')`, runID); err != nil {
 			tx2Err <- err
 			return
 		}
-		tx2Err <- tx2.Commit(ctx)
+		tx2Err <- tx2.Commit(raceCtx)
 	}()
+
+	p2 := <-tx2PIDCh
+	if p2.err != nil {
+		cancelRace()
+		release()
+		wgSQL.Wait()
+		t.Fatalf("begin tx2 = %v", p2.err)
+	}
+	tx2PID := p2.pid
 
 	// Either tx2 immediately finished its INSERT (meaning cap_run had no advisory lock!) or it blocks on tx1's advisory lock.
 	blocked := false
@@ -927,14 +997,14 @@ func TestAutoRunIdempotenceAndSlotConcurrency(t *testing.T) {
 	for time.Now().Before(deadline) {
 		select {
 		case err := <-tx2Inserted:
-			close(releaseTx1)
-			<-tx1Err
+			release()
+			wgSQL.Wait()
 			tx2CommitErr := <-tx2Err
 			t.Fatalf("direct SQL second admission did not wait on cap_run advisory lock (insertErr=%v, commitErr=%v)", err, tx2CommitErr)
 		default:
 		}
 		var isBlocked bool
-		if err := owner.QueryRow(ctx, `
+		if err := owner.QueryRow(raceCtx, `
 			SELECT EXISTS (
 				SELECT 1
 				FROM pg_stat_activity a
@@ -945,7 +1015,10 @@ func TestAutoRunIdempotenceAndSlotConcurrency(t *testing.T) {
 				  AND a.wait_event = 'advisory'
 				  AND $1 = ANY(pg_blocking_pids(a.pid))
 			)`, tx1PID, tx2PID).Scan(&isBlocked); err != nil {
-			t.Fatal(err)
+			cancelRace()
+			release()
+			wgSQL.Wait()
+			t.Fatalf("probe advisory waiter: %v", err)
 		}
 		if isBlocked {
 			blocked = true
@@ -954,12 +1027,13 @@ func TestAutoRunIdempotenceAndSlotConcurrency(t *testing.T) {
 		time.Sleep(5 * time.Millisecond)
 	}
 	if !blocked {
-		close(releaseTx1)
-		<-tx1Err
-		_ = tx2.Rollback(ctx)
+		cancelRace()
+		release()
+		wgSQL.Wait()
 		t.Fatalf("timed out waiting for tx2 (pid %d) to block on tx1 (pid %d) advisory lock", tx2PID, tx1PID)
 	}
-	close(releaseTx1)
+	release()
+	wgSQL.Wait()
 	if err := <-tx1Err; err != nil {
 		t.Fatalf("tx1 commit = %v", err)
 	}

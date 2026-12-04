@@ -1861,12 +1861,36 @@ func TestRunnerOwnedRunsRefuseNonOwnerSQL(t *testing.T) {
 				}
 			})
 
-			asRole(t, owner, "upmo_app", editor, false, func(tx pgx.Tx) {
-				tag, err := tx.Exec(ctx, `UPDATE tasks.runs SET state = 'admitted' WHERE id = $1::uuid`, queuedRun.ID)
+			func() {
+				updateTx, err := owner.Begin(ctx)
+				if err != nil {
+					t.Fatal(err)
+				}
+				defer func() { _ = updateTx.Rollback(ctx) }()
+				if _, err := updateTx.Exec(ctx, `
+					INSERT INTO tasks.run_events (run_id, seq, from_state, to_state, input)
+					SELECT $1::uuid,
+					       COALESCE((SELECT MAX(seq) FROM tasks.run_events WHERE run_id = $1::uuid), 0) + 1,
+					       'queued', 'admitted', 'admit'`, queuedRun.ID); err != nil {
+					t.Fatal(err)
+				}
+				if _, err := updateTx.Exec(ctx, `SET LOCAL ROLE upmo_app`); err != nil {
+					t.Fatal(err)
+				}
+				if _, err := updateTx.Exec(ctx, `
+					SELECT set_config('upmo.user_id', $1, true),
+					       set_config('upmo.allow', $2, true),
+					       set_config('upmo.teams', '{}', true),
+					       set_config('upmo.shared_view', $3, true),
+					       set_config('upmo.shared_edit', $4, true)`,
+					editor.UserID, editor.Allow, arrayLiteral(editor.SharedView), arrayLiteral(editor.SharedEdit)); err != nil {
+					t.Fatal(err)
+				}
+				tag, err := updateTx.Exec(ctx, `UPDATE tasks.runs SET state = 'admitted' WHERE id = $1::uuid`, queuedRun.ID)
 				if err != nil || tag.RowsAffected() != 0 {
 					t.Fatalf("direct UPDATE queued->admitted = rows:%d err:%v, want 0 rows nil err", tag.RowsAffected(), err)
 				}
-			})
+			}()
 
 			eventTx, err := owner.Begin(ctx)
 			if err != nil {
