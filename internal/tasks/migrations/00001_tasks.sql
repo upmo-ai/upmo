@@ -451,6 +451,124 @@ $$;
 -- +goose StatementEnd
 
 -- +goose StatementBegin
+CREATE FUNCTION tasks.release_runs(target uuid, fence boolean)
+RETURNS TABLE (run_id uuid, from_state text)
+LANGUAGE plpgsql
+SECURITY DEFINER
+SET search_path = pg_catalog
+AS $$
+DECLARE
+  task_rec record;
+  live_run record;
+  caller_id uuid;
+  caller_allowed boolean;
+BEGIN
+  IF fence IS NULL OR target IS NULL THEN
+    RAISE EXCEPTION 'tasks: slot';
+  END IF;
+  SELECT task.id, task.status, task.owner_user_id, task.object_type,
+         task.visibility, task.visibility_team_id,
+         task.claim_token, task.lease_until, task.reserved
+    INTO task_rec
+  FROM tasks.tasks AS task
+  WHERE task.id = target
+  FOR UPDATE;
+  IF NOT FOUND THEN
+    RAISE EXCEPTION 'tasks: slot';
+  END IF;
+  IF task_rec.status NOT IN ('Needs approval', 'Verifying', 'Done', 'Failed') THEN
+    RAISE EXCEPTION 'tasks: slot';
+  END IF;
+  caller_id := NULLIF(current_setting('upmo.user_id', true), '')::uuid;
+  caller_allowed := (task_rec.owner_user_id = caller_id) IS TRUE
+    OR (identity.may('edit', task_rec.object_type, task_rec.owner_user_id, task_rec.visibility, task_rec.visibility_team_id, task_rec.id) IS TRUE);
+  IF NOT COALESCE(caller_allowed, false) THEN
+    RAISE EXCEPTION 'tasks: slot';
+  END IF;
+  FOR live_run IN
+    SELECT run.id, run.state
+    FROM tasks.runs AS run
+    WHERE run.task_id = target
+      AND run.state IN ('queued', 'admitted')
+    ORDER BY run.created_at, run.id
+    FOR UPDATE
+  LOOP
+    INSERT INTO tasks.run_events (run_id, seq, from_state, to_state, input)
+    SELECT live_run.id,
+           COALESCE((SELECT MAX(event.seq) FROM tasks.run_events AS event WHERE event.run_id = live_run.id), 0) + 1,
+           live_run.state,
+           'ended',
+           'end';
+    UPDATE tasks.runs AS run
+    SET state = 'ended'
+    WHERE run.id = live_run.id;
+    run_id := live_run.id;
+    from_state := live_run.state;
+    RETURN NEXT;
+  END LOOP;
+  IF fence AND (task_rec.claim_token IS NOT NULL OR task_rec.lease_until IS NOT NULL OR task_rec.reserved <> 0) THEN
+    UPDATE tasks.tasks AS task
+    SET claim_token = NULL,
+        lease_until = NULL,
+        reserved = 0
+    WHERE task.id = target;
+  END IF;
+  RETURN;
+END;
+$$;
+-- +goose StatementEnd
+REVOKE ALL ON FUNCTION tasks.release_runs(uuid, boolean) FROM PUBLIC;
+GRANT EXECUTE ON FUNCTION tasks.release_runs(uuid, boolean) TO upmo_app;
+GRANT EXECUTE ON FUNCTION tasks.release_runs(uuid, boolean) TO upmo_runner;
+
+-- +goose StatementBegin
+CREATE FUNCTION tasks.run_slot_check()
+RETURNS trigger
+LANGUAGE plpgsql
+SECURITY DEFINER
+SET search_path = pg_catalog
+AS $$
+DECLARE
+  target_id uuid;
+  task_status text;
+  task_runner_owned boolean;
+  live_runs int;
+BEGIN
+  IF TG_TABLE_NAME = 'tasks' THEN
+    target_id := NEW.id;
+  ELSE
+    target_id := NEW.task_id;
+  END IF;
+  SELECT task.status, task.runner_owned
+    INTO task_status, task_runner_owned
+  FROM tasks.tasks AS task
+  WHERE task.id = target_id
+  FOR NO KEY UPDATE;
+  IF NOT FOUND THEN
+    RETURN NULL;
+  END IF;
+  SELECT count(*)
+    INTO live_runs
+  FROM tasks.runs AS run
+  WHERE run.task_id = target_id
+    AND run.state IN ('queued', 'admitted');
+  IF task_status IN ('Needs approval', 'Verifying', 'Done', 'Failed') AND live_runs > 0 THEN
+    RAISE EXCEPTION 'tasks: slot';
+  END IF;
+  IF TG_TABLE_NAME = 'tasks' THEN
+    IF task_runner_owned
+       AND OLD.status IN ('Needs approval', 'Verifying', 'Done', 'Failed')
+       AND task_status IN ('Planning', 'Working')
+       AND live_runs <> 1 THEN
+      RAISE EXCEPTION 'tasks: slot';
+    END IF;
+  END IF;
+  RETURN NULL;
+END;
+$$;
+-- +goose StatementEnd
+
+-- +goose StatementBegin
 CREATE FUNCTION tasks.run_born()
 RETURNS trigger
 LANGUAGE plpgsql
@@ -1167,6 +1285,18 @@ CREATE TRIGGER runs_follow
   AFTER UPDATE OF state ON tasks.runs
   FOR EACH ROW
   EXECUTE FUNCTION tasks.run_follow();
+
+CREATE CONSTRAINT TRIGGER tasks_run_slot
+  AFTER UPDATE OF status ON tasks.tasks
+  DEFERRABLE INITIALLY DEFERRED
+  FOR EACH ROW
+  EXECUTE FUNCTION tasks.run_slot_check();
+
+CREATE CONSTRAINT TRIGGER runs_slot
+  AFTER INSERT OR UPDATE OF state ON tasks.runs
+  DEFERRABLE INITIALLY DEFERRED
+  FOR EACH ROW
+  EXECUTE FUNCTION tasks.run_slot_check();
 
 CREATE TRIGGER run_events_append_only
   BEFORE UPDATE OR DELETE ON tasks.run_events
@@ -2283,17 +2413,21 @@ DROP FUNCTION IF EXISTS tasks.limit_child();
 DROP FUNCTION IF EXISTS tasks.open_child_count();
 
 DROP TRIGGER IF EXISTS run_events_append_only ON tasks.run_events;
+DROP TRIGGER IF EXISTS runs_slot ON tasks.runs;
 DROP TRIGGER IF EXISTS runs_follow ON tasks.runs;
 DROP TRIGGER IF EXISTS runs_born ON tasks.runs;
 DROP TRIGGER IF EXISTS runs_cap ON tasks.runs;
 DROP TRIGGER IF EXISTS checks_append_only ON tasks.checks;
 DROP TRIGGER IF EXISTS chat_events_append_only ON tasks.chat_events;
 DROP TRIGGER IF EXISTS task_events_append_only ON tasks.task_events;
+DROP TRIGGER IF EXISTS tasks_run_slot ON tasks.tasks;
 DROP TRIGGER IF EXISTS tasks_follow ON tasks.tasks;
 DROP TRIGGER IF EXISTS tasks_runner_born ON tasks.tasks;
 DROP TRIGGER IF EXISTS tasks_born ON tasks.tasks;
+DROP FUNCTION IF EXISTS tasks.run_slot_check();
 DROP FUNCTION IF EXISTS tasks.run_follow();
 DROP FUNCTION IF EXISTS tasks.run_born();
+DROP FUNCTION IF EXISTS tasks.release_runs(uuid, boolean);
 DROP FUNCTION IF EXISTS tasks.cap_run();
 DROP FUNCTION IF EXISTS tasks.keep_event();
 DROP FUNCTION IF EXISTS tasks.follow();

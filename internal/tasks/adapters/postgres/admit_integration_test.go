@@ -247,8 +247,14 @@ func TestReadmittingAnAdmittedRunIsIdempotent(t *testing.T) {
 
 func TestRunnerOwnedControlsAreOwnerOnly(t *testing.T) {
 	owner := up(t)
-	store := postgres.Store{Pool: pgtest.App(t, owner)}
 	ctx := context.Background()
+	workers := river.NewWorkers()
+	app.AddRunWorker(workers, wakeTestRunner{})
+	enqueuer, err := jobs.Open(owner, jobs.WithWorkers(workers))
+	if err != nil {
+		t.Fatal(err)
+	}
+	store := postgres.Store{Pool: pgtest.App(t, owner), Enqueuer: enqueuer, RunnerReady: func() bool { return true }}
 
 	working := reach(t, store, "Runner controls", domain.Working)
 	markTaskRunnerOwned(t, owner, working.ID)
@@ -389,6 +395,13 @@ func TestRunnerOwnedControlsAreOwnerOnly(t *testing.T) {
 	}
 	if got := taskStatus(t, owner, adminResume.ID); got != string(domain.Working) {
 		t.Fatalf("admin owner Resume status = %s, want Working", got)
+	}
+	var adminResumeRunID string
+	if err := owner.QueryRow(ctx, `SELECT id::text FROM tasks.runs WHERE task_id = $1::uuid AND state IN ('queued', 'admitted')`, adminResume.ID).Scan(&adminResumeRunID); err != nil {
+		t.Fatalf("admin resume run = %v", err)
+	}
+	if _, err := app.EndRun(ctx, store, adminAccess, adminResumeRunID); err != nil {
+		t.Fatalf("admin owner EndRun after Resume = %v", err)
 	}
 	adminRuns := make([]app.Run, 0, 3)
 	for range 3 {

@@ -23,6 +23,8 @@ type Store struct {
 	// columns (checks, passes, plan, brake, spend, taint).
 	Runner   *pgxpool.Pool
 	Enqueuer jobs.Enqueuer
+	// RunnerReady reports whether the task_run worker is registered.
+	RunnerReady func() bool
 	// ReplaceTaskGrants runs identity's grant replacement inside a transaction
 	// the store already opened. cmd wires it from taskGrants.
 	ReplaceTaskGrants func(ctx context.Context, tx pgx.Tx, taskID string, grants []domain.ShareGrant, grantedBy string) error
@@ -38,10 +40,56 @@ func (s Store) Transition(ctx context.Context, access app.Access, taskID string,
 
 	var task app.Task
 	var effect domain.Effect
+	var ownerID string
+	var reAdmitting bool
 	if taskID == "" {
 		task, err = insertOpen(ctx, tx, access.UserID, access.Allow, input)
 	} else {
-		task, effect, err = stepLocked(ctx, tx, access.UserID, "person", taskID, input)
+		var runnerOwned bool
+		err = tx.QueryRow(ctx, `
+			SELECT owner_user_id::text, runner_owned
+			FROM tasks.tasks
+			WHERE id = $1::uuid`, taskID).Scan(&ownerID, &runnerOwned)
+		if errors.Is(err, pgx.ErrNoRows) {
+			return app.Task{}, app.ErrGone
+		}
+		if err != nil {
+			return app.Task{}, fmt.Errorf("tasks: authorize transition: %w", err)
+		}
+		if runnerOwned {
+			if err := lockOwnerAdmission(ctx, tx, ownerID); err != nil {
+				return app.Task{}, err
+			}
+			var lockedOwner, lockedStatus string
+			err = tx.QueryRow(ctx, `
+				SELECT owner_user_id::text, status
+				FROM tasks.tasks
+				WHERE id = $1::uuid
+				FOR UPDATE`, taskID).Scan(&lockedOwner, &lockedStatus)
+			if errors.Is(err, pgx.ErrNoRows) {
+				return app.Task{}, app.ErrGone
+			}
+			if err != nil {
+				return app.Task{}, fmt.Errorf("tasks: lock transition: %w", err)
+			}
+			planDecision := (input.Kind == domain.Approve || input.Kind == domain.Deny) && input.Reason == domain.ReasonPlan
+			if isManualRunnerRefused(input.Kind) && !planDecision {
+				return app.Task{}, app.ErrRunnerOwned
+			}
+			if next, _, stepErr := domain.Step(domain.Status(lockedStatus), input); stepErr == nil {
+				reAdmitting = isReAdmittingEdge(true, domain.Status(lockedStatus), next)
+			}
+			if reAdmitting {
+				if lockedOwner != access.UserID {
+					return app.Task{}, app.ErrAccess
+				}
+				if s.Enqueuer == nil || s.RunnerReady == nil || !s.RunnerReady() {
+					return app.Task{}, app.ErrRunnerUnavailable
+				}
+			}
+			ownerID = lockedOwner
+		}
+		task, effect, err = stepLocked(ctx, tx, access.UserID, "person", taskID, input, true)
 	}
 	if err != nil {
 		return app.Task{}, err
@@ -57,7 +105,11 @@ func (s Store) Transition(ctx context.Context, access app.Access, taskID string,
 			return app.Task{}, err
 		}
 	}
-	if input.Kind == domain.Resume {
+	if reAdmitting {
+		if err := readmitTx(ctx, tx, s, ownerID, task.ID); err != nil {
+			return app.Task{}, err
+		}
+	} else if input.Kind == domain.Resume {
 		if err := enqueueTaskRunIfRunnableTx(ctx, tx, s.Enqueuer, task.ID); err != nil {
 			return app.Task{}, err
 		}
@@ -804,7 +856,7 @@ func budgetOrDefault(amount int64) int64 {
 	return amount
 }
 
-func stepLocked(ctx context.Context, tx pgx.Tx, callerID, actor, taskID string, input domain.Input) (app.Task, domain.Effect, error) {
+func stepLocked(ctx context.Context, tx pgx.Tx, callerID, actor, taskID string, input domain.Input, fence bool) (app.Task, domain.Effect, error) {
 	if !validTaskActor(actor) {
 		return app.Task{}, domain.Effect{}, fmt.Errorf("tasks: invalid task event actor %q", actor)
 	}
@@ -899,6 +951,11 @@ func stepLocked(ctx context.Context, tx pgx.Tx, callerID, actor, taskID string, 
 	}
 	if tag.RowsAffected() != 1 {
 		return app.Task{}, domain.Effect{}, app.ErrGone
+	}
+	if isSlotFreeStatus(next) {
+		if err := releaseRunsTx(ctx, tx, taskID, fence); err != nil {
+			return app.Task{}, domain.Effect{}, err
+		}
 	}
 	if next == domain.Done || next == domain.Failed {
 		// The task ended, so an approval it waits for can never be decided.

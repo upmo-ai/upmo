@@ -185,7 +185,7 @@ func TestBrainAutoRunOpenPlanApproveVerifying(t *testing.T) {
 			if err := json.Unmarshal(getRec.Body.Bytes(), &got); err != nil {
 				t.Fatal(err)
 			}
-			if got["phase"] != string(taskdomain.Verifying) || got["runner_owned"] != true || got["agent_id"] != agent.ID || got["run_state"] != "admitted" || got["can_control"] != true {
+			if got["phase"] != string(taskdomain.Verifying) || got["runner_owned"] != true || got["agent_id"] != agent.ID || got["run_state"] != "ended" || got["can_control"] != true {
 				t.Fatalf("verifying task JSON = %#v", got)
 			}
 			return

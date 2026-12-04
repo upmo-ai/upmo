@@ -65,6 +65,7 @@ func TestTaskRunPlanApprovalAndBudgetEdgeCases(t *testing.T) {
 				t.Fatal(err)
 			}
 			store.Enqueuer = enqueuer
+			store.RunnerReady = func() bool { return true }
 			if _, err := store.Decide(context.Background(), ownerAccess, approvalID, decision); err != nil {
 				t.Fatal(err)
 			}
@@ -75,8 +76,26 @@ func TestTaskRunPlanApprovalAndBudgetEdgeCases(t *testing.T) {
 			if got := taskStatus(t, owner, task.ID); got != string(want) {
 				t.Fatalf("decision status=%s, want %s", got, want)
 			}
-			if got := taskInt(t, owner, `SELECT count(*) FROM platform.river_job WHERE kind='task_run' AND args->>'task_id'=$1 AND args->>'seq'='2'`, task.ID); got != 1 {
-				t.Fatalf("seq 2 after decision=%d, want 1", got)
+			var oldState string
+			if err := owner.QueryRow(context.Background(), `SELECT state FROM tasks.runs WHERE id=$1::uuid`, run.ID).Scan(&oldState); err != nil {
+				t.Fatal(err)
+			}
+			if oldState != string(domain.RunEnded) {
+				t.Fatalf("old run state=%s, want ended", oldState)
+			}
+			var newRunID string
+			if err := owner.QueryRow(context.Background(), `SELECT id::text FROM tasks.runs WHERE task_id=$1::uuid AND state='admitted'`, task.ID).Scan(&newRunID); err != nil {
+				t.Fatalf("new admitted run missing: %v", err)
+			}
+			if newRunID == run.ID {
+				t.Fatalf("decision reused old run id %s, want new run", newRunID)
+			}
+			var jobCount int
+			if err := owner.QueryRow(context.Background(), `SELECT count(*) FROM platform.river_job WHERE kind='task_run' AND args->>'task_id'=$1 AND args->>'run_id'=$2 AND args->>'seq'='1'`, task.ID, newRunID).Scan(&jobCount); err != nil {
+				t.Fatal(err)
+			}
+			if jobCount != 1 {
+				t.Fatalf("new run seq 1 after decision=%d, want 1", jobCount)
 			}
 		})
 	}
@@ -179,13 +198,29 @@ func TestTaskRunPlanUsesStoredFlowImpactAndDigest(t *testing.T) {
 		if err := owner.QueryRow(context.Background(), `SELECT id::text FROM tasks.approvals WHERE task_id=$1::uuid AND state='pending'`, task.ID).Scan(&approvalID); err != nil {
 			t.Fatal(err)
 		}
+		workers := river.NewWorkers()
+		taskapp.AddRunWorker(workers, wakeTestRunner{})
+		enqueuer, err := jobs.Open(owner, jobs.WithWorkers(workers))
+		if err != nil {
+			t.Fatal(err)
+		}
+		store.Enqueuer = enqueuer
+		store.RunnerReady = func() bool { return true }
 		if _, err := store.Decide(context.Background(), ownerAccess, approvalID, domain.Deny); err != nil {
 			t.Fatal(err)
 		}
+		var newRunID string
+		if err := owner.QueryRow(context.Background(), `SELECT id::text FROM tasks.runs WHERE task_id=$1::uuid AND state='admitted'`, task.ID).Scan(&newRunID); err != nil {
+			t.Fatalf("new admitted run after deny: %v", err)
+		}
+		if newRunID == run.ID {
+			t.Fatalf("deny reused old run id %s", newRunID)
+		}
+		newRun := taskapp.Run{ID: newRunID, TaskID: task.ID, State: domain.RunAdmitted}
 		changed := `{"done":{"model":"fake","input_tokens":10,"output_tokens":2,"cost_micro_usd":100,"tool_calls":[{"id":"plan-2","name":"submit_plan","arguments":{"units":[{"unit":1,"title":"Changed plan","criteria":[{"criterion":1,"text":"Different criterion","kind":"rule"}]}]}}]}}`
 		worker, closeServer = taskRunnerForReply(t, store, changed)
 		defer closeServer()
-		if err := worker.RunTaskTurn(context.Background(), taskJob(task, run, 2, time.Now())); err != nil {
+		if err := worker.RunTaskTurn(context.Background(), taskJob(task, newRun, 1, time.Now())); err != nil {
 			t.Fatal(err)
 		}
 		if taskStatus(t, owner, task.ID) != string(domain.NeedsApproval) {

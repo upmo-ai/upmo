@@ -994,10 +994,56 @@ func TestCommitRunnerTurnAndEnqueueStageActors(t *testing.T) {
 			for _, method := range []string{"CommitRunnerTurn", "CommitTurnAndEnqueue"} {
 				t.Run(method, func(t *testing.T) {
 					status := test.status
-					if status == domain.Failed {
+					if status == domain.Failed || status == domain.Verifying {
 						status = domain.Working
 					}
 					task := reach(t, store, "Stage actor "+method, status)
+					if test.status == domain.Verifying {
+						run, err := app.Admit(ctx, store, ownerAccess, task.ID, "")
+						if err != nil {
+							t.Fatal(err)
+						}
+						if _, err := app.ApplyTransition(ctx, store, ownerAccess, task.ID, domain.Input{Kind: domain.Advance, Turn: domain.Sentinel}); err != nil {
+							t.Fatal(err)
+						}
+						markTaskRunnerOwned(t, owner, task.ID)
+						commit := agentloop.TurnCommit{
+							RunID: run.ID, ObjectID: task.ID, UserID: ownerUser, SeqStart: 1,
+							Messages: []agentloop.Message{{Role: agentloop.RoleAssistant, Text: "stage actor"}},
+						}
+						turnStore := postgres.TaskTurnStore{
+							Store:       store,
+							Scope:       agentloop.AccessScope{UserID: ownerUser, Allow: ownerAccess.Allow, ObjectID: task.ID},
+							EnqueueNext: func(context.Context, pgx.Tx, agentloop.TurnCommit) error { return nil },
+						}
+						switch method {
+						case "CommitRunnerTurn":
+							if _, err := turnStore.CommitRunnerTurn(ctx, commit); err != nil {
+								t.Fatal(err)
+							}
+						case "CommitTurnAndEnqueue":
+							if err := turnStore.CommitTurnAndEnqueue(ctx, commit); err != nil {
+								t.Fatal(err)
+							}
+						}
+						var actors []string
+						rows, err := owner.Query(ctx, `SELECT actor FROM tasks.turns WHERE run_id = $1::uuid ORDER BY seq`, run.ID)
+						if err != nil {
+							t.Fatal(err)
+						}
+						for rows.Next() {
+							var a string
+							if err := rows.Scan(&a); err != nil {
+								t.Fatal(err)
+							}
+							actors = append(actors, a)
+						}
+						rows.Close()
+						if len(actors) != 1 || actors[0] != test.actor {
+							t.Fatalf("actors = %v, want [%s]", actors, test.actor)
+						}
+						return
+					}
 					markTaskRunnerOwned(t, owner, task.ID)
 					run, err := app.Admit(ctx, store, ownerAccess, task.ID, "")
 					if err != nil {

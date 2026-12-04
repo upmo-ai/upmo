@@ -857,6 +857,7 @@ func buildHandler(
 	identity.MountWorkspace(mux, ideps.workspace, passkeys)
 
 	taskBook := tasks.NewStore(pool, ideps.runner, work)
+	taskBook.RunnerReady = func() bool { return ideps.taskWorkerRegistered }
 	taskBook.ReplaceTaskGrants = taskGrants{members: members}.ReplaceTaskGrantsTx
 	var editorSigner tasks.EditorSigner
 	if cfg.EditorKey != "" {

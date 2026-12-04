@@ -1,0 +1,112 @@
+package postgres
+
+import (
+	"context"
+	"encoding/json"
+	"fmt"
+
+	"github.com/jackc/pgx/v5"
+
+	"github.com/upmo-ai/upmo/internal/tasks/app"
+	"github.com/upmo-ai/upmo/internal/tasks/domain"
+)
+
+func isSlotFreeStatus(status domain.Status) bool {
+	switch status {
+	case domain.NeedsApproval, domain.Verifying, domain.Done, domain.Failed:
+		return true
+	default:
+		return false
+	}
+}
+
+func isReAdmittingEdge(runnerOwned bool, from, to domain.Status) bool {
+	return runnerOwned && isSlotFreeStatus(from) && (to == domain.Planning || to == domain.Working)
+}
+
+type releasedRun struct {
+	id        string
+	fromState string
+}
+
+// releaseRunsTx ends any live runs of taskID via tasks.release_runs, records one
+// task.run audit row per ended run, and enqueues one task_sweep job when at least
+// one admitted run was released.
+func releaseRunsTx(ctx context.Context, tx pgx.Tx, taskID string, fence bool) error {
+	rows, err := tx.Query(ctx, `SELECT run_id::text, from_state FROM tasks.release_runs($1::uuid, $2)`, taskID, fence)
+	if err != nil {
+		return fmt.Errorf("tasks: release runs: %w", err)
+	}
+	var released []releasedRun
+	for rows.Next() {
+		var r releasedRun
+		if err := rows.Scan(&r.id, &r.fromState); err != nil {
+			rows.Close()
+			return fmt.Errorf("tasks: scan released run: %w", err)
+		}
+		released = append(released, r)
+	}
+	if err := rows.Err(); err != nil {
+		rows.Close()
+		return fmt.Errorf("tasks: iterate released runs: %w", err)
+	}
+	rows.Close()
+
+	hadAdmitted := false
+	for _, r := range released {
+		if r.fromState == string(domain.RunAdmitted) {
+			hadAdmitted = true
+		}
+		if err := recordTaskRunAudit(ctx, tx, r.id, domain.RunState(r.fromState), domain.RunEnded); err != nil {
+			return err
+		}
+	}
+	if !hadAdmitted {
+		return nil
+	}
+	var ownerID string
+	if err := tx.QueryRow(ctx, `SELECT owner_user_id::text FROM tasks.tasks WHERE id = $1::uuid`, taskID).Scan(&ownerID); err != nil {
+		return fmt.Errorf("tasks: read owner for sweep: %w", err)
+	}
+	encoded, err := json.Marshal(struct {
+		UserID string `json:"user_id"`
+	}{UserID: ownerID})
+	if err != nil {
+		return fmt.Errorf("tasks: encode sweep job: %w", err)
+	}
+	if _, err := tx.Exec(ctx, `
+		INSERT INTO platform.river_job (args, kind, max_attempts, queue)
+		VALUES ($1::jsonb, 'task_sweep', 25, $2)`, encoded, app.RunQueue); err != nil {
+		return fmt.Errorf("tasks: enqueue sweep job: %w", err)
+	}
+	if _, err := tx.Exec(ctx, `SELECT pg_notify('platform.river_insert', '{"queue":"task_run"}')`); err != nil {
+		return fmt.Errorf("tasks: notify task sweep: %w", err)
+	}
+	return nil
+}
+
+// readmitTx ensures taskID has a live run after returning to work, admitting or
+// queueing a new run and enqueueing its first turn when admitted and runnable.
+func readmitTx(ctx context.Context, tx pgx.Tx, s Store, ownerID, taskID string) error {
+	var hasLive bool
+	if err := tx.QueryRow(ctx, `
+		SELECT EXISTS (
+			SELECT 1 FROM tasks.runs
+			WHERE task_id = $1::uuid AND state IN ('queued', 'admitted')
+		)`, taskID).Scan(&hasLive); err != nil {
+		return fmt.Errorf("tasks: check live run: %w", err)
+	}
+	if hasLive {
+		return nil
+	}
+	run, err := admitNewRunTx(ctx, tx, ownerID, taskID)
+	if err != nil {
+		return err
+	}
+	if run.State == domain.RunAdmitted {
+		if err := enqueueSpecificRunIfRunnableTx(ctx, tx, s.Enqueuer, taskID, run.ID, 1); err != nil {
+			return err
+		}
+	}
+	return nil
+}

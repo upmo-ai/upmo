@@ -277,6 +277,15 @@ func TestRunnerClaim(t *testing.T) {
 	// Replay check MUST precede runnable checks: move task to Verifying with turn_seq=2;
 	// Claim(turn 2) -> ErrAlready, Claim(turn 3) -> ErrNotRunnable.
 	if _, err := owner.Exec(ctx, `
+		INSERT INTO tasks.run_events (run_id, seq, from_state, to_state, input)
+		SELECT $1::uuid, COALESCE(MAX(seq), 0) + 1, 'admitted', 'ended', 'end'
+		FROM tasks.run_events WHERE run_id = $1::uuid`, run.ID); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := owner.Exec(ctx, `UPDATE tasks.runs SET state = 'ended' WHERE id = $1::uuid`, run.ID); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := owner.Exec(ctx, `
 		INSERT INTO tasks.task_events (task_id, seq, from_status, to_status, input, actor)
 		SELECT $1::uuid, COALESCE(MAX(seq), 0) + 1, 'Working', 'Verifying', 'advance', 'core'
 		FROM tasks.task_events WHERE task_id = $1::uuid`, task.ID); err != nil {
@@ -332,15 +341,15 @@ func TestRunnerClaim(t *testing.T) {
 
 	// Needs approval task with pending approval.
 	approvalTask := reach(t, store, "Approval task", domain.Working)
+	approvalRun, err := app.Admit(ctx, store, ownerAccess, approvalTask.ID, "")
+	if err != nil {
+		t.Fatal(err)
+	}
 	pending := request(t, store, approvalTask.ID)
 	if pending.State != domain.ApprovalPending {
 		t.Fatalf("pending approval state = %s", pending.State)
 	}
 	markTaskRunnerOwned(t, owner, approvalTask.ID)
-	approvalRun, err := app.Admit(ctx, store, ownerAccess, approvalTask.ID, "")
-	if err != nil {
-		t.Fatal(err)
-	}
 	if _, err := store.ClaimRun(ctx, ownerAccess, approvalTask.ID, approvalRun.ID, 1); !errors.Is(err, app.ErrNotRunnable) {
 		t.Fatalf("Claim pending approval = %v, want ErrNotRunnable", err)
 	}

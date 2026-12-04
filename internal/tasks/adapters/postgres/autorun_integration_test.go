@@ -386,7 +386,7 @@ func TestAutoRunOneTransactionAndConfirmedEnqueue(t *testing.T) {
 
 	agentID := "018f3b2c-7a10-7c4a-8e11-aaaaaaaaaa03"
 	newHTTPWith := func(enq jobs.Enqueuer, autoOpener app.AutoOpener, workerReady bool, usable func(context.Context, string, string) (bool, error)) http.Handler {
-		store := postgres.Store{Pool: appPool, Runner: pgtest.Runner(t, owner), Enqueuer: enq}
+		store := postgres.Store{Pool: appPool, Runner: pgtest.Runner(t, owner), Enqueuer: enq, RunnerReady: func() bool { return true }}
 		if autoOpener == nil {
 			autoOpener = store
 		}
@@ -549,7 +549,7 @@ func TestAutoRunIdempotenceReplay(t *testing.T) {
 		t.Fatal(err)
 	}
 	agentID := "018f3b2c-7a10-7c4a-8e11-aaaaaaaaaa04"
-	store := postgres.Store{Pool: appPool, Runner: pgtest.Runner(t, owner), Enqueuer: riverClient}
+	store := postgres.Store{Pool: appPool, Runner: pgtest.Runner(t, owner), Enqueuer: riverClient, RunnerReady: func() bool { return true }}
 	mux := http.NewServeMux()
 	httpapi.Handler{
 		Book:                 store,
@@ -644,7 +644,7 @@ func TestAutoRunIdempotenceReplay(t *testing.T) {
 
 func newAutoRunTestHTTP(t *testing.T, owner, appPool *pgxpool.Pool, enq jobs.Enqueuer, usable func(context.Context, string, string) (bool, error), caller *app.Access) http.Handler {
 	t.Helper()
-	store := postgres.Store{Pool: appPool, Runner: pgtest.Runner(t, owner), Enqueuer: enq}
+	store := postgres.Store{Pool: appPool, Runner: pgtest.Runner(t, owner), Enqueuer: enq, RunnerReady: func() bool { return true }}
 	mux := http.NewServeMux()
 	httpapi.Handler{
 		Book:                 store,
@@ -1068,7 +1068,7 @@ func waitForAdvisoryWaiters(t *testing.T, owner *pgxpool.Pool, want int) {
 func openAutoTaskInNeedsApproval(t *testing.T, owner, appPool *pgxpool.Pool, enq jobs.Enqueuer, goal string) (taskID, approvalID string) {
 	t.Helper()
 	ctx := context.Background()
-	store := postgres.Store{Pool: appPool, Runner: pgtest.Runner(t, owner), Enqueuer: enq}
+	store := postgres.Store{Pool: appPool, Runner: pgtest.Runner(t, owner), Enqueuer: enq, RunnerReady: func() bool { return true }}
 	const agentID = "018f3b2c-7a10-7c4a-8e11-aaaaaaaaaa21"
 	res, err := store.OpenAuto(ctx, ownerAccess, app.AutoOpenInput{
 		Goal:       goal,
@@ -1110,7 +1110,7 @@ func TestAutoRunPlanDecisionsOwnerOnly(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	store := postgres.Store{Pool: appPool, Runner: pgtest.Runner(t, owner), Enqueuer: riverClient}
+	store := postgres.Store{Pool: appPool, Runner: pgtest.Runner(t, owner), Enqueuer: riverClient, RunnerReady: func() bool { return true }}
 
 	taskID, approvalID := openAutoTaskInNeedsApproval(t, owner, appPool, riverClient, "Owner plan decision")
 	nonOwners := []struct {
@@ -1547,7 +1547,7 @@ func TestAutoRunNulGoalStepUpAndRunsIndex(t *testing.T) {
 
 	const agentID = "018f3b2c-7a10-7c4a-8e11-aaaaaaaaaa51"
 	stepUp := false
-	store := postgres.Store{Pool: appPool, Runner: pgtest.Runner(t, owner), Enqueuer: riverClient}
+	store := postgres.Store{Pool: appPool, Runner: pgtest.Runner(t, owner), Enqueuer: riverClient, RunnerReady: func() bool { return true }}
 	mux := http.NewServeMux()
 	httpapi.Handler{
 		Book:                 store,

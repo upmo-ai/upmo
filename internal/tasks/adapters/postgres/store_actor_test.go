@@ -8,7 +8,7 @@ import (
 )
 
 func TestStepLockedRejectsInvalidActorBeforeQuery(t *testing.T) {
-	if _, _, err := stepLocked(context.Background(), nil, "", "invalid", "", domain.Input{}); err == nil {
+	if _, _, err := stepLocked(context.Background(), nil, "", "invalid", "", domain.Input{}, true); err == nil {
 		t.Fatal("stepLocked accepted invalid actor")
 	}
 }

@@ -195,9 +195,17 @@ CREATE POLICY pending_owner ON audit.pending FOR ALL USING (audit.owner()) WITH 
 CREATE POLICY pending_app_insert ON audit.pending FOR INSERT TO upmo_app WITH CHECK (true);
 CREATE POLICY pending_runner_insert ON audit.pending FOR INSERT TO upmo_runner WITH CHECK (
   service = 'brain'
-  AND action = 'task.settle'
-  AND target_type = 'task'
   AND target_id <> ''
+  AND (
+    (action = 'task.settle' AND target_type = 'task')
+    OR (
+      action = 'task.run'
+      AND target_type = 'run'
+      AND outcome = 'success'
+      AND credential_type = 'run'
+      AND changes #>> '{values,state,to}' = 'ended'
+    )
+  )
 );
 
 ALTER TABLE audit.events ENABLE ROW LEVEL SECURITY;

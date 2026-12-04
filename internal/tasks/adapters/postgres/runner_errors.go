@@ -91,6 +91,11 @@ func failRunnerTx(ctx context.Context, tx pgx.Tx, taskID, status, cause string) 
 	if _, err := tx.Exec(ctx, `UPDATE tasks.tasks SET status=$2, cause=$3, claim_token=NULL, lease_until=NULL, reserved=0, updated_at=now() WHERE id=$1::uuid`, taskID, string(next), cause); err != nil {
 		return err
 	}
+	if isSlotFreeStatus(next) {
+		if err := releaseRunsTx(ctx, tx, taskID, true); err != nil {
+			return err
+		}
+	}
 	_, err = tx.Exec(ctx, `UPDATE tasks.approvals SET state='closed', decided_at=now() WHERE task_id=$1::uuid AND state='pending'`, taskID)
 	return err
 }

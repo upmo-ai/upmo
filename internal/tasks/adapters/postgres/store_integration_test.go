@@ -11,6 +11,7 @@ import (
 
 	"github.com/upmo-ai/upmo/internal/identity"
 	"github.com/upmo-ai/upmo/internal/platform/audit"
+	"github.com/upmo-ai/upmo/internal/platform/jobs"
 	"github.com/upmo-ai/upmo/internal/platform/migrate"
 	"github.com/upmo-ai/upmo/internal/tasks"
 	"github.com/upmo-ai/upmo/internal/tasks/adapters/postgres"
@@ -427,6 +428,9 @@ func up(t *testing.T) *pgxpool.Pool {
 		t.Fatal(err)
 	}
 	if err := migrate.Up(ctx, pool, tasks.Schema, tasks.Migrations()); err != nil {
+		t.Fatal(err)
+	}
+	if err := jobs.Up(ctx, pool); err != nil {
 		t.Fatal(err)
 	}
 	return pool

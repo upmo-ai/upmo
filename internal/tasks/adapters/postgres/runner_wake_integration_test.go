@@ -28,6 +28,7 @@ func TestRunnerWakeAndFundEnqueue(t *testing.T) {
 			t.Fatal(err)
 		}
 		store.Enqueuer = enqueuer
+		store.RunnerReady = func() bool { return true }
 		if _, err := owner.Exec(ctx, `UPDATE tasks.tasks SET paused=true WHERE id=$1::uuid`, task.ID); err != nil {
 			t.Fatal(err)
 		}
@@ -56,6 +57,7 @@ func TestRunnerWakeAndFundEnqueue(t *testing.T) {
 			t.Fatal(err)
 		}
 		store.Enqueuer = enqueuer
+		store.RunnerReady = func() bool { return true }
 		editor := taskapp.Access{UserID: otherUser, Allow: "task:view,task:edit", SharedView: "{" + task.ID + "}", SharedEdit: "{" + task.ID + "}"}
 		var visible int
 		if err := asAccess(t, store.Pool, editor, `SELECT count(*) FROM tasks.tasks WHERE id=$1::uuid`, task.ID).Scan(&visible); err != nil || visible != 1 {
@@ -83,6 +85,7 @@ func TestRunnerWakeAndFundEnqueue(t *testing.T) {
 			t.Fatal(err)
 		}
 		store.Enqueuer = enqueuer
+		store.RunnerReady = func() bool { return true }
 		if _, err := owner.Exec(ctx, `UPDATE tasks.tasks SET paused=true WHERE id=$1::uuid`, task.ID); err != nil {
 			t.Fatal(err)
 		}
@@ -114,6 +117,7 @@ func TestRunnerWakeAndFundEnqueue(t *testing.T) {
 			t.Fatal(err)
 		}
 		store.Enqueuer = enqueuer
+		store.RunnerReady = func() bool { return true }
 		if _, err := taskapp.ApplyTransition(ctx, store, ownerAccess, task.ID, domain.Input{Kind: domain.Pause}); err != nil {
 			t.Fatal(err)
 		}
