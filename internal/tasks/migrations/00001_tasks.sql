@@ -368,6 +368,7 @@ CREATE POLICY runs_insert ON tasks.runs
     SELECT 1 FROM tasks.tasks AS task
     WHERE task.id = task_id
       AND identity.may('edit', task.object_type, task.owner_user_id, task.visibility, task.visibility_team_id, task.id)
+      AND (NOT task.runner_owned OR task.owner_user_id = NULLIF(current_setting('upmo.user_id', true), '')::uuid)
   ));
 
 CREATE POLICY runs_update ON tasks.runs
@@ -376,11 +377,13 @@ CREATE POLICY runs_update ON tasks.runs
     SELECT 1 FROM tasks.tasks AS task
     WHERE task.id = task_id
       AND identity.may('edit', task.object_type, task.owner_user_id, task.visibility, task.visibility_team_id, task.id)
+      AND (NOT task.runner_owned OR task.owner_user_id = NULLIF(current_setting('upmo.user_id', true), '')::uuid)
   ))
   WITH CHECK (EXISTS (
     SELECT 1 FROM tasks.tasks AS task
     WHERE task.id = task_id
       AND identity.may('edit', task.object_type, task.owner_user_id, task.visibility, task.visibility_team_id, task.id)
+      AND (NOT task.runner_owned OR task.owner_user_id = NULLIF(current_setting('upmo.user_id', true), '')::uuid)
   ));
 
 CREATE POLICY run_events_select ON tasks.run_events
@@ -401,6 +404,7 @@ CREATE POLICY run_events_insert ON tasks.run_events
     JOIN tasks.tasks AS task ON task.id = run.task_id
     WHERE run.id = run_id
       AND identity.may('edit', task.object_type, task.owner_user_id, task.visibility, task.visibility_team_id, task.id)
+      AND (NOT task.runner_owned OR task.owner_user_id = NULLIF(current_setting('upmo.user_id', true), '')::uuid)
   ));
 
 -- +goose StatementBegin
@@ -414,15 +418,22 @@ DECLARE
   run_owner uuid;
   admitted_count int;
 BEGIN
-  IF NEW.state IS DISTINCT FROM 'admitted' THEN
+  IF TG_OP = 'INSERT' THEN
+    IF NEW.state IS DISTINCT FROM 'admitted' THEN
+      RETURN NEW;
+    END IF;
+  ELSIF NEW.state IS DISTINCT FROM 'admitted' OR OLD.state = 'admitted' THEN
     RETURN NEW;
+  END IF;
+  IF current_setting('transaction_isolation') <> 'read committed' THEN
+    RAISE EXCEPTION 'tasks: isolation';
   END IF;
   SELECT task.owner_user_id
     INTO run_owner
   FROM tasks.tasks AS task
   WHERE task.id = NEW.task_id;
   IF run_owner IS NOT NULL THEN
-    PERFORM pg_advisory_xact_lock(hashtextextended(run_owner::text, 0::bigint));
+    PERFORM pg_advisory_xact_lock(hashtextextended('tasks:admit:' || run_owner::text, 0::bigint));
   END IF;
   SELECT count(*)
     INTO admitted_count
