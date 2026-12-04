@@ -2,6 +2,7 @@ package app
 
 import (
 	"context"
+	"errors"
 	"strconv"
 	"testing"
 
@@ -63,9 +64,47 @@ func TestEndRunDoesNotListQueuedRuns(t *testing.T) {
 	}
 }
 
+func TestSweepSkipsStaleCandidates(t *testing.T) {
+	id1 := "018f3b2c-7a10-7c4a-8e11-aaaaaaaaaaa1"
+	id2 := "018f3b2c-7a10-7c4a-8e11-aaaaaaaaaaa2"
+	access := Access{UserID: userID, Allow: "task:edit"}
+
+	for _, staleErr := range []error{domain.ErrTerminal, ErrNotRunnable, ErrGone} {
+		gate := &fakeGate{
+			queued:   []string{id1, id2},
+			rooms:    []bool{true, true},
+			admitErr: map[string]error{id1: staleErr},
+		}
+		got, err := Sweep(context.Background(), gate, access)
+		if err != nil {
+			t.Fatalf("Sweep(%v) error = %v, want nil", staleErr, err)
+		}
+		if len(got) != 1 || got[0].ID != id2 || got[0].State != domain.RunAdmitted {
+			t.Fatalf("Sweep(%v) = %+v, want [%s admitted]", staleErr, got, id2)
+		}
+		if gate.admitCalls != 2 {
+			t.Fatalf("Sweep(%v) admitCalls = %d, want 2", staleErr, gate.admitCalls)
+		}
+	}
+
+	fatal := errors.New("db failure")
+	gate := &fakeGate{
+		queued:   []string{id1, id2},
+		rooms:    []bool{true, true},
+		admitErr: map[string]error{id1: fatal},
+	}
+	if _, err := Sweep(context.Background(), gate, access); !errors.Is(err, fatal) {
+		t.Fatalf("Sweep(fatal) = %v, want %v", err, fatal)
+	}
+	if gate.admitCalls != 1 {
+		t.Fatalf("Sweep(fatal) admitCalls = %d, want 1", gate.admitCalls)
+	}
+}
+
 type fakeGate struct {
 	queued      []string
 	rooms       []bool
+	admitErr    map[string]error
 	admitted    int
 	admitCalls  int
 	endCalls    int
@@ -78,6 +117,9 @@ func (f *fakeGate) Admit(_ context.Context, _ Access, taskID, runID string) (Run
 		room = f.rooms[f.admitCalls]
 	}
 	f.admitCalls++
+	if err := f.admitErr[runID]; err != nil {
+		return Run{}, err
+	}
 
 	state := domain.RunState("")
 	if runID == "" {

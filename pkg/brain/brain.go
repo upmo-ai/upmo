@@ -747,6 +747,7 @@ func New(ctx context.Context, cfg Config, opts ...Option) (*App, error) {
 			return nil, fmt.Errorf("brain: task gateway: %w", err)
 		}
 		tasks.AddRunWorker(workers, taskWorker)
+		tasks.AddSweepWorker(workers, tasks.NewStore(pool, runner, lazy))
 		ideps.taskWorkerRegistered = true
 	}
 	for _, fn := range o.extraWorkers {

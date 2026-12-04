@@ -152,7 +152,7 @@ func (s Store) Admit(ctx context.Context, access app.Access, taskID, runID strin
 	if runID == "" {
 		run, err = admitNewRun(ctx, tx, callerUUID, taskUUID)
 	} else {
-		run, err = admitExistingRun(ctx, tx, callerUUID, hasTask, taskUUID, runUUID)
+		run, err = admitExistingRun(ctx, tx, s.Enqueuer, callerUUID, hasTask, taskUUID, runUUID)
 	}
 	if err != nil {
 		return app.Run{}, err
@@ -221,6 +221,9 @@ func admitNewRun(ctx context.Context, tx pgx.Tx, callerUUID, taskUUID uuid.UUID)
 	if locked.status == domain.Done || locked.status == domain.Failed {
 		return app.Run{}, domain.ErrTerminal
 	}
+	if locked.status == domain.NeedsApproval || locked.status == domain.Verifying {
+		return app.Run{}, app.ErrNotRunnable
+	}
 	return admitNewRunTx(ctx, tx, locked.ownerID.String(), taskUUID.String())
 }
 
@@ -255,7 +258,7 @@ func readRunAdmitAuth(ctx context.Context, tx pgx.Tx, runUUID uuid.UUID) (uuid.U
 	}, nil
 }
 
-func admitExistingRun(ctx context.Context, tx pgx.Tx, callerUUID uuid.UUID, hasTask bool, taskUUID, runUUID uuid.UUID) (app.Run, error) {
+func admitExistingRun(ctx context.Context, tx pgx.Tx, enqueuer jobs.Enqueuer, callerUUID uuid.UUID, hasTask bool, taskUUID, runUUID uuid.UUID) (app.Run, error) {
 	runTaskUUID, auth, err := readRunAdmitAuth(ctx, tx, runUUID)
 	if err != nil {
 		return app.Run{}, err
@@ -276,6 +279,12 @@ func admitExistingRun(ctx context.Context, tx pgx.Tx, callerUUID uuid.UUID, hasT
 	if !locked.editable || locked.ownerID != auth.ownerID || locked.runnerOwned != auth.runnerOwned || (locked.runnerOwned && locked.ownerID != callerUUID) {
 		return app.Run{}, app.ErrAccess
 	}
+	if locked.status == domain.Done || locked.status == domain.Failed {
+		return app.Run{}, domain.ErrTerminal
+	}
+	if locked.status == domain.NeedsApproval || locked.status == domain.Verifying {
+		return app.Run{}, app.ErrNotRunnable
+	}
 	run, prior, err := admitRunLocked(ctx, tx, locked.ownerID.String(), runTaskUUID, runUUID)
 	if err != nil {
 		return app.Run{}, err
@@ -284,6 +293,15 @@ func admitExistingRun(ctx context.Context, tx pgx.Tx, callerUUID uuid.UUID, hasT
 	if prior != run.State {
 		if err := recordTaskRunAudit(ctx, tx, run.ID, prior, run.State); err != nil {
 			return app.Run{}, err
+		}
+		if prior == domain.RunQueued && run.State == domain.RunAdmitted && locked.runnerOwned {
+			var turnSeq int
+			if err := tx.QueryRow(ctx, `SELECT turn_seq FROM tasks.runs WHERE id = $1::uuid`, run.ID).Scan(&turnSeq); err != nil {
+				return app.Run{}, fmt.Errorf("tasks: read run turn seq: %w", err)
+			}
+			if err := enqueueSpecificRunIfRunnableTx(ctx, tx, enqueuer, run.TaskID, run.ID, turnSeq+1); err != nil {
+				return app.Run{}, err
+			}
 		}
 	}
 	return run, nil

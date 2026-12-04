@@ -59,6 +59,7 @@ type (
 	EditorSigner   = app.EditorSigner
 	EditorTokens   = app.EditorTokens
 	RunJobArgs     = app.RunJobArgs
+	SweepJobArgs   = app.SweepJobArgs
 	TaskRunner     = app.TaskRunner
 	WakeBook       = app.WakeBook
 )
@@ -84,6 +85,11 @@ func OpenRunWorker(baseURL, serviceKey string, store Store, agentLookup RunAgent
 }
 
 var AddRunWorker = app.AddRunWorker
+
+// AddSweepWorker registers the owner run sweep worker on workers.
+func AddSweepWorker(workers *river.Workers, store Store) {
+	postgres.AddSweepWorker(workers, store)
+}
 
 // Open is the task transition input kind that opens a new task.
 const Open = domain.Open
