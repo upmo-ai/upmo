@@ -687,6 +687,22 @@ func TestAdmitPinsReadCommitted(t *testing.T) {
 	if err != nil || admitted.State != domain.RunAdmitted {
 		t.Fatalf("Store.Admit existing under RR session = %+v %v, want admitted", admitted, err)
 	}
+
+	// A status write that releases runs passes tasks.run_slot_check's Read Committed guard.
+	// No enqueuer: Fail would enqueue scout and extract jobs this client has no workers for.
+	failStore := store
+	failStore.Enqueuer = nil
+	failed, err := failStore.Transition(ctx, ownerAccess, task.ID, domain.Input{Kind: domain.Fail})
+	if err != nil || failed.Status != domain.Failed {
+		t.Fatalf("Transition Fail under RR session = %+v %v, want Failed", failed, err)
+	}
+	var live int
+	if err := owner.QueryRow(ctx, `SELECT count(*) FROM tasks.runs WHERE task_id = $1::uuid AND state IN ('queued', 'admitted')`, task.ID).Scan(&live); err != nil {
+		t.Fatal(err)
+	}
+	if live != 0 {
+		t.Fatalf("live runs after Fail under RR session = %d, want 0", live)
+	}
 }
 
 func TestDirectUpdateAtCapRaisesCap(t *testing.T) {

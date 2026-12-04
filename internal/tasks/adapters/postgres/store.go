@@ -620,14 +620,15 @@ func (s Store) Queued(ctx context.Context, access app.Access) ([]string, error) 
 }
 
 func (s Store) begin(ctx context.Context, access app.Access) (pgx.Tx, error) {
-	return s.beginWith(ctx, access, pgx.TxOptions{})
+	// Status writes need Read Committed: tasks.run_slot_check and cap_run refuse any other level.
+	return s.beginWith(ctx, access, pgx.TxOptions{IsoLevel: pgx.ReadCommitted})
 }
 
 func (s Store) beginRunner(ctx context.Context, access app.Access) (pgx.Tx, error) {
 	if s.Runner == nil {
 		return nil, fmt.Errorf("tasks: no runner database")
 	}
-	tx, err := s.Runner.BeginTx(ctx, pgx.TxOptions{})
+	tx, err := s.Runner.BeginTx(ctx, pgx.TxOptions{IsoLevel: pgx.ReadCommitted})
 	if err != nil {
 		return nil, err
 	}

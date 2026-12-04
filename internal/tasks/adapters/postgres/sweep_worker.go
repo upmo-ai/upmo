@@ -27,9 +27,6 @@ func (w SweepWorker) Work(ctx context.Context, job *river.Job[app.SweepJobArgs])
 	if !uuidOK(userID) {
 		return river.JobCancel(app.ErrAccess)
 	}
-	if w.Store.Enqueuer == nil {
-		return app.ErrRunnerUnavailable
-	}
 	allow, teams, err := w.Store.liveRunnerAccess(ctx, userID)
 	if errors.Is(err, app.ErrAccess) {
 		return nil
@@ -40,6 +37,9 @@ func (w SweepWorker) Work(ctx context.Context, job *river.Job[app.SweepJobArgs])
 	joined := stringsJoin(allow)
 	if !hasPermission(joined, "task:edit") {
 		return nil
+	}
+	if w.Store.Enqueuer == nil {
+		return app.ErrRunnerUnavailable
 	}
 	_, err = app.Sweep(ctx, w.Store, app.Access{
 		UserID: userID,

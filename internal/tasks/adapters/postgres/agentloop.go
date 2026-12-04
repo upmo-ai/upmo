@@ -22,7 +22,7 @@ func (s Store) NarrowedTx(ctx context.Context, scope agentloop.AccessScope, fn f
 	if s.Pool == nil {
 		return fmt.Errorf("tasks: no database")
 	}
-	tx, err := s.Pool.Begin(ctx)
+	tx, err := s.Pool.BeginTx(ctx, pgx.TxOptions{IsoLevel: pgx.ReadCommitted})
 	if err != nil {
 		return err
 	}
@@ -41,7 +41,7 @@ func (s Store) NarrowedRunnerTx(ctx context.Context, scope agentloop.AccessScope
 	if s.Runner == nil {
 		return fmt.Errorf("tasks: no runner database")
 	}
-	tx, err := s.Runner.Begin(ctx)
+	tx, err := s.Runner.BeginTx(ctx, pgx.TxOptions{IsoLevel: pgx.ReadCommitted})
 	if err != nil {
 		return err
 	}
