@@ -705,6 +705,27 @@ func TestMigrateCommandAppliesAllSchemasAndAgents(t *testing.T) {
 	if !branchAppExec || branchPublicExec {
 		t.Fatalf("chat.branch_chat EXECUTE: upmo_app=%t PUBLIC=%t, want true/false", branchAppExec, branchPublicExec)
 	}
+	var releaseAppExec, releaseRunnerExec, releasePublicExec, releasePublicACL, releaseDefiner, releasePinned bool
+	if err := owner.QueryRow(ctx, `
+		SELECT has_function_privilege('upmo_app', p.oid, 'EXECUTE'),
+		       has_function_privilege('upmo_runner', p.oid, 'EXECUTE'),
+		       has_function_privilege('public', p.oid, 'EXECUTE'),
+		       EXISTS (
+		         SELECT 1 FROM pg_catalog.aclexplode(COALESCE(p.proacl, pg_catalog.acldefault('f', p.proowner))) AS acl
+		         WHERE acl.grantee = 0 AND acl.privilege_type = 'EXECUTE'
+		       ),
+		       p.prosecdef,
+		       'search_path=pg_catalog' = ANY (COALESCE(p.proconfig, '{}'))
+		FROM pg_catalog.pg_proc AS p
+		WHERE p.oid = 'tasks.release_runs(uuid, boolean)'::regprocedure`).Scan(
+		&releaseAppExec, &releaseRunnerExec, &releasePublicExec, &releasePublicACL, &releaseDefiner, &releasePinned,
+	); err != nil {
+		t.Fatal(err)
+	}
+	if !releaseAppExec || !releaseRunnerExec || releasePublicExec || releasePublicACL || !releaseDefiner || !releasePinned {
+		t.Fatalf("tasks.release_runs: upmo_app=%t upmo_runner=%t public=%t public_acl=%t prosecdef=%t search_path=%t, want true/true/false/false/true/true",
+			releaseAppExec, releaseRunnerExec, releasePublicExec, releasePublicACL, releaseDefiner, releasePinned)
+	}
 }
 
 type rolePrivs struct {

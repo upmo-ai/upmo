@@ -757,6 +757,105 @@ func TestSweepAdmitsOldestAndEnqueuesExactRun(t *testing.T) {
 				gotRunID, gotSeq, runOld.ID, runNew.ID)
 		}
 	})
+
+	t.Run("sweep waits for in-flight owner admission lock before listing queued runs", func(t *testing.T) {
+		owner := up(t)
+		store, _, stop := openRunnerSweepRig(t, owner)
+		defer stop()
+
+		taskA := createRunnerWorkingTask(t, owner, store, "Lock sweep A")
+		taskB := createRunnerWorkingTask(t, owner, store, "Lock sweep B")
+		taskC := createRunnerWorkingTask(t, owner, store, "Lock sweep C")
+
+		runA, err := taskapp.Admit(ctx, store, ownerAccess, taskA.ID, "")
+		if err != nil || runA.State != domain.RunAdmitted {
+			t.Fatalf("admit A = %+v, %v", runA, err)
+		}
+		runB, err := taskapp.Admit(ctx, store, ownerAccess, taskB.ID, "")
+		if err != nil || runB.State != domain.RunAdmitted {
+			t.Fatalf("admit B = %+v, %v", runB, err)
+		}
+
+		raceCtx, cancel := context.WithTimeout(ctx, 10*time.Second)
+		defer cancel()
+
+		t1, err := owner.BeginTx(raceCtx, pgx.TxOptions{IsoLevel: pgx.ReadCommitted})
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer func() { _ = t1.Rollback(context.Background()) }()
+		var t1PID int32
+		if err := t1.QueryRow(raceCtx, `SELECT pg_backend_pid()`).Scan(&t1PID); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := t1.Exec(raceCtx, `SELECT pg_advisory_xact_lock(hashtextextended('tasks:admit:' || $1::text, 0::bigint))`, ownerUser); err != nil {
+			t.Fatal(err)
+		}
+		var runCID string
+		if err := t1.QueryRow(raceCtx, `
+			INSERT INTO tasks.runs (task_id, state) VALUES ($1::uuid, 'queued') RETURNING id::text`, taskC.ID).Scan(&runCID); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := t1.Exec(raceCtx, `
+			INSERT INTO tasks.run_events (run_id, seq, from_state, to_state, input)
+			VALUES ($1::uuid, 1, '', 'queued', 'admit')`, runCID); err != nil {
+			t.Fatal(err)
+		}
+
+		sweepWorker := postgres.SweepWorker{Store: store}
+		sweepErrCh := make(chan error, 1)
+		sweepDone := make(chan struct{})
+		go func() {
+			defer close(sweepDone)
+			sweepErrCh <- sweepWorker.Work(raceCtx, &river.Job[taskapp.SweepJobArgs]{
+				Args: taskapp.SweepJobArgs{UserID: ownerUser},
+			})
+		}()
+
+		waiterPID := waitUntilBlocked(t, owner, t1PID, "advisory", sweepDone)
+		var ungrantedAdv int
+		if err := owner.QueryRow(raceCtx, `SELECT count(*) FROM pg_locks WHERE locktype = 'advisory' AND pid = $1 AND NOT granted`, waiterPID).Scan(&ungrantedAdv); err != nil {
+			t.Fatal(err)
+		}
+		if ungrantedAdv != 1 {
+			t.Fatalf("waiting advisory locks for pid %d = %d, want 1", waiterPID, ungrantedAdv)
+		}
+
+		if _, err := store.End(ctx, ownerAccess, runA.ID); err != nil {
+			t.Fatalf("End runA: %v", err)
+		}
+		if err := t1.Commit(raceCtx); err != nil {
+			t.Fatalf("T1 commit: %v", err)
+		}
+
+		select {
+		case err := <-sweepErrCh:
+			if err != nil {
+				t.Fatalf("SweepWorker.Work = %v", err)
+			}
+		case <-raceCtx.Done():
+			t.Fatalf("SweepWorker.Work timed out: %v", raceCtx.Err())
+		}
+
+		var stateC string
+		if err := owner.QueryRow(ctx, `SELECT state FROM tasks.runs WHERE id = $1::uuid`, runCID).Scan(&stateC); err != nil {
+			t.Fatal(err)
+		}
+		if stateC != string(domain.RunAdmitted) {
+			t.Fatalf("run C state = %q, want admitted", stateC)
+		}
+		if jobsCount := taskInt(t, owner, `SELECT count(*) FROM platform.river_job WHERE kind = 'task_run' AND args->>'run_id' = $1`, runCID); jobsCount != 1 {
+			t.Fatalf("task_run jobs for C = %d, want 1", jobsCount)
+		}
+	})
+}
+
+type failingEnqueuer struct {
+	err error
+}
+
+func (f failingEnqueuer) InsertTx(context.Context, pgx.Tx, river.JobArgs, *river.InsertOpts) (*rivertype.JobInsertResult, error) {
+	return nil, f.err
 }
 
 func TestSweepWorkerAccessAndBadInput(t *testing.T) {
@@ -848,6 +947,55 @@ func TestSweepWorkerAccessAndBadInput(t *testing.T) {
 			Args: taskapp.SweepJobArgs{UserID: missingID},
 		}); err != nil {
 			t.Fatalf("Work(missing owner) = %v, want nil", err)
+		}
+	})
+
+	t.Run("nil Enqueuer returns error and leaves candidate queued", func(t *testing.T) {
+		nilStore := store
+		nilStore.Enqueuer = nil
+		err := (postgres.SweepWorker{Store: nilStore}).Work(ctx, &river.Job[taskapp.SweepJobArgs]{
+			Args: taskapp.SweepJobArgs{UserID: ownerUser},
+		})
+		if err == nil {
+			t.Fatalf("Work(nil Enqueuer) = nil, want error")
+		}
+		var state string
+		if err := owner.QueryRow(ctx, `SELECT state FROM tasks.runs WHERE id = $1::uuid`, runC.ID).Scan(&state); err != nil {
+			t.Fatal(err)
+		}
+		if state != string(domain.RunQueued) {
+			t.Fatalf("run C state = %q, want queued", state)
+		}
+	})
+
+	t.Run("enqueuer InsertTx error returns error, leaves candidate queued, and writes no audit row", func(t *testing.T) {
+		errStore := store
+		errStore.Enqueuer = failingEnqueuer{err: errors.New("enqueue boom")}
+		err := (postgres.SweepWorker{Store: errStore}).Work(ctx, &river.Job[taskapp.SweepJobArgs]{
+			Args: taskapp.SweepJobArgs{UserID: ownerUser},
+		})
+		if err == nil {
+			t.Fatalf("Work(failing Enqueuer) = nil, want error")
+		}
+		var state string
+		if err := owner.QueryRow(ctx, `SELECT state FROM tasks.runs WHERE id = $1::uuid`, runC.ID).Scan(&state); err != nil {
+			t.Fatal(err)
+		}
+		if state != string(domain.RunQueued) {
+			t.Fatalf("run C state = %q, want queued", state)
+		}
+		var auditCount int
+		if err := owner.QueryRow(ctx, `
+			SELECT count(*)
+			FROM audit.pending
+			WHERE action = 'task.run'
+			  AND target_id = $1
+			  AND changes #>> '{values,state,from}' = 'queued'
+			  AND changes #>> '{values,state,to}' = 'admitted'`, runC.ID).Scan(&auditCount); err != nil {
+			t.Fatal(err)
+		}
+		if auditCount != 0 {
+			t.Fatalf("queued->admitted audit rows = %d, want 0", auditCount)
 		}
 	})
 }
@@ -991,6 +1139,27 @@ func TestRunSlotCheckTriggerAndConcurrency(t *testing.T) {
 		case <-raceCtx.Done():
 			t.Fatalf("T2 commit timed out: %v", raceCtx.Err())
 		}
+	})
+
+	t.Run("run_slot_check rejects REPEATABLE READ status update at commit", func(t *testing.T) {
+		owner := up(t)
+		store := postgres.Store{Pool: pgtest.App(t, owner), Runner: pgtest.Runner(t, owner)}
+		task := createRunnerWorkingTask(t, owner, store, "Slot check isolation")
+
+		tx, err := owner.BeginTx(ctx, pgx.TxOptions{IsoLevel: pgx.RepeatableRead, AccessMode: pgx.ReadWrite})
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer func() { _ = tx.Rollback(ctx) }()
+		if _, err := tx.Exec(ctx, `
+			INSERT INTO tasks.task_events (task_id, seq, from_status, to_status, input, actor)
+			VALUES ($1::uuid, 3, 'Working', 'Verifying', 'advance', 'worker')`, task.ID); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := tx.Exec(ctx, `UPDATE tasks.tasks SET status = 'Verifying' WHERE id = $1::uuid`, task.ID); err != nil {
+			t.Fatal(err)
+		}
+		assertPgCodeMsg(t, tx.Commit(ctx), "P0001", "tasks: isolation")
 	})
 }
 
@@ -1167,6 +1336,102 @@ func TestReadmitOnDecideAndTransition(t *testing.T) {
 		}
 		if jobsCount := taskInt(t, owner, `SELECT count(*) FROM platform.river_job WHERE kind = 'task_run' AND args->>'task_id' = $1`, task.ID); jobsCount != 0 {
 			t.Fatalf("task_run jobs = %d, want 0", jobsCount)
+		}
+	})
+
+	t.Run("Transition owner Rework with RunnerReady false returns ErrRunnerUnavailable", func(t *testing.T) {
+		owner := up(t)
+		store, _, stop := openRunnerSweepRig(t, owner)
+		defer stop()
+		task := reach(t, store, "Rework unavailable", domain.Verifying)
+		markTaskRunnerOwned(t, owner, task.ID)
+
+		store.RunnerReady = func() bool { return false }
+		if _, err := taskapp.ApplyTransition(ctx, store, ownerAccess, task.ID, domain.Input{Kind: domain.Rework}); !errors.Is(err, taskapp.ErrRunnerUnavailable) {
+			t.Fatalf("Rework with RunnerReady=false = %v, want ErrRunnerUnavailable", err)
+		}
+		if got := taskStatus(t, owner, task.ID); got != string(domain.Verifying) {
+			t.Fatalf("status = %q, want Verifying", got)
+		}
+		if runs := taskInt(t, owner, `SELECT count(*) FROM tasks.runs WHERE task_id = $1::uuid`, task.ID); runs != 0 {
+			t.Fatalf("runs = %d, want 0", runs)
+		}
+		if jobsCount := taskInt(t, owner, `SELECT count(*) FROM platform.river_job WHERE kind = 'task_run' AND args->>'task_id' = $1`, task.ID); jobsCount != 0 {
+			t.Fatalf("task_run jobs = %d, want 0", jobsCount)
+		}
+	})
+
+	t.Run("Decide plan approve with Enqueuer nil and RunnerReady true returns ErrRunnerUnavailable", func(t *testing.T) {
+		owner := up(t)
+		store, _, stop := openRunnerSweepRig(t, owner)
+		defer stop()
+		task, oldRun, approvalID := setupPlanApprovalPending(t, owner, store)
+
+		store.Enqueuer = nil
+		store.RunnerReady = func() bool { return true }
+		if _, err := store.Decide(ctx, ownerAccess, approvalID, domain.Approve); !errors.Is(err, taskapp.ErrRunnerUnavailable) {
+			t.Fatalf("Decide with Enqueuer=nil = %v, want ErrRunnerUnavailable", err)
+		}
+		if got := taskStatus(t, owner, task.ID); got != string(domain.NeedsApproval) {
+			t.Fatalf("status = %q, want Needs approval", got)
+		}
+		var approvalState string
+		if err := owner.QueryRow(ctx, `SELECT state FROM tasks.approvals WHERE id = $1::uuid`, approvalID).Scan(&approvalState); err != nil {
+			t.Fatal(err)
+		}
+		if approvalState != string(domain.ApprovalPending) {
+			t.Fatalf("approval state = %q, want pending", approvalState)
+		}
+		var extraRuns int
+		if err := owner.QueryRow(ctx, `SELECT count(*) FROM tasks.runs WHERE task_id = $1::uuid AND id <> $2::uuid`, task.ID, oldRun.ID).Scan(&extraRuns); err != nil {
+			t.Fatal(err)
+		}
+		if extraRuns != 0 {
+			t.Fatalf("extra runs = %d, want 0", extraRuns)
+		}
+		if jobsCount := taskInt(t, owner, `SELECT count(*) FROM platform.river_job WHERE kind = 'task_run' AND args->>'task_id' = $1`, task.ID); jobsCount != 0 {
+			t.Fatalf("task_run jobs = %d, want 0", jobsCount)
+		}
+	})
+
+	t.Run("viewer Fail on runner-owned task returns ErrAccess without waiting on admission lock", func(t *testing.T) {
+		owner := up(t)
+		store, _, stop := openRunnerSweepRig(t, owner)
+		defer stop()
+		task := createRunnerWorkingTask(t, owner, store, "Viewer Fail lock")
+		run, err := taskapp.Admit(ctx, store, ownerAccess, task.ID, "")
+		if err != nil {
+			t.Fatal(err)
+		}
+
+		probe, err := owner.Begin(ctx)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer func() { _ = probe.Rollback(ctx) }()
+		if _, err := probe.Exec(ctx, `SELECT pg_advisory_xact_lock(hashtextextended('tasks:admit:' || $1::text, 0::bigint))`, ownerUser); err != nil {
+			t.Fatal(err)
+		}
+
+		viewer := taskapp.Access{
+			UserID:     otherUser,
+			Allow:      "task:view",
+			SharedView: "{" + task.ID + "}",
+		}
+		fastCtx, cancel := context.WithTimeout(ctx, 5*time.Second)
+		defer cancel()
+		if _, err := taskapp.ApplyTransition(fastCtx, store, viewer, task.ID, domain.Input{Kind: domain.Fail}); !errors.Is(err, taskapp.ErrAccess) {
+			t.Fatalf("viewer Fail while lock held = %v, want ErrAccess", err)
+		}
+		if got := taskStatus(t, owner, task.ID); got != string(domain.Working) {
+			t.Fatalf("status = %q, want Working", got)
+		}
+		var runState string
+		if err := owner.QueryRow(ctx, `SELECT state FROM tasks.runs WHERE id = $1::uuid`, run.ID).Scan(&runState); err != nil {
+			t.Fatal(err)
+		}
+		if runState != string(domain.RunAdmitted) {
+			t.Fatalf("run state = %q, want admitted", runState)
 		}
 	})
 
@@ -1367,6 +1632,34 @@ func TestLoadHistoryFallbackToPreviousRun(t *testing.T) {
 	}
 	if len(gotOwn) != 2 || gotOwn[1].Text != "own run history" {
 		t.Fatalf("own history = %+v, want 2 msgs with last text %q", gotOwn, "own run history")
+	}
+
+	// Third run with no history row must fall back to the newer earlier run (runB), not runA.
+	time.Sleep(2 * time.Millisecond)
+	if _, err := store.Request(ctx, ownerAccess, task.ID, domain.Ask{
+		Tool: "bash", Reason: domain.ReasonAsk, Action: "Pause again",
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := owner.Exec(ctx, `DELETE FROM tasks.approvals WHERE task_id = $1::uuid`, task.ID); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := taskapp.ApplyTransition(ctx, store, ownerAccess, task.ID, domain.Input{Kind: domain.Resume}); err != nil {
+		t.Fatalf("second Resume: %v", err)
+	}
+	var runC string
+	if err := owner.QueryRow(ctx, `SELECT id::text FROM tasks.runs WHERE task_id = $1::uuid AND state = 'admitted'`, task.ID).Scan(&runC); err != nil {
+		t.Fatal(err)
+	}
+	if runC == runA.ID || runC == runB {
+		t.Fatalf("expected third run id, got %s", runC)
+	}
+	gotSecondFallback, err := store.LoadHistory(ctx, ownerAccess, task.ID, runC)
+	if err != nil {
+		t.Fatalf("LoadHistory second fallback: %v", err)
+	}
+	if len(gotSecondFallback) != 2 || gotSecondFallback[1].Text != "own run history" {
+		t.Fatalf("second fallback history = %+v, want 2 msgs with last text %q", gotSecondFallback, "own run history")
 	}
 
 	sharedEditor := taskapp.Access{

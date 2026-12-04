@@ -534,6 +534,9 @@ DECLARE
   task_runner_owned boolean;
   live_runs int;
 BEGIN
+  IF current_setting('transaction_isolation') <> 'read committed' THEN
+    RAISE EXCEPTION 'tasks: isolation';
+  END IF;
   IF TG_TABLE_NAME = 'tasks' THEN
     target_id := NEW.id;
   ELSE

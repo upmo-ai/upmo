@@ -45,16 +45,20 @@ func (s Store) Transition(ctx context.Context, access app.Access, taskID string,
 	if taskID == "" {
 		task, err = insertOpen(ctx, tx, access.UserID, access.Allow, input)
 	} else {
-		var runnerOwned bool
+		var runnerOwned, editable bool
 		err = tx.QueryRow(ctx, `
-			SELECT owner_user_id::text, runner_owned
+			SELECT owner_user_id::text, runner_owned,
+			       identity.may('edit', object_type, owner_user_id, visibility, visibility_team_id, id)
 			FROM tasks.tasks
-			WHERE id = $1::uuid`, taskID).Scan(&ownerID, &runnerOwned)
+			WHERE id = $1::uuid`, taskID).Scan(&ownerID, &runnerOwned, &editable)
 		if errors.Is(err, pgx.ErrNoRows) {
 			return app.Task{}, app.ErrGone
 		}
 		if err != nil {
 			return app.Task{}, fmt.Errorf("tasks: authorize transition: %w", err)
+		}
+		if !editable {
+			return app.Task{}, app.ErrAccess
 		}
 		if runnerOwned {
 			if err := lockOwnerAdmission(ctx, tx, ownerID); err != nil {
@@ -573,11 +577,18 @@ func (s Store) End(ctx context.Context, access app.Access, runID string) (app.Ru
 
 // Queued lists this person's queued runs oldest first.
 func (s Store) Queued(ctx context.Context, access app.Access) ([]string, error) {
-	tx, err := s.begin(ctx, access)
+	if _, err := uuid.Parse(access.UserID); err != nil || access.Allow == "" {
+		return nil, app.ErrAccess
+	}
+	tx, err := s.beginWith(ctx, access, pgx.TxOptions{IsoLevel: pgx.ReadCommitted})
 	if err != nil {
 		return nil, err
 	}
 	defer func() { _ = tx.Rollback(ctx) }()
+
+	if err := lockOwnerAdmission(ctx, tx, access.UserID); err != nil {
+		return nil, err
+	}
 
 	rows, err := tx.Query(ctx, `
 		SELECT run.id::text

@@ -105,17 +105,21 @@ func (s Store) DecideWithInput(ctx context.Context, access app.Access, approvalI
 	defer func() { _ = tx.Rollback(ctx) }()
 
 	var taskID, ownerID string
-	var runnerOwned bool
+	var runnerOwned, editable bool
 	err = tx.QueryRow(ctx, `
-		SELECT approval.task_id::text, task.owner_user_id::text, task.runner_owned
+		SELECT approval.task_id::text, task.owner_user_id::text, task.runner_owned,
+		       identity.may('edit', task.object_type, task.owner_user_id, task.visibility, task.visibility_team_id, task.id)
 		FROM tasks.approvals AS approval
 		JOIN tasks.tasks AS task ON task.id = approval.task_id
-		WHERE approval.id = $1::uuid`, approvalID).Scan(&taskID, &ownerID, &runnerOwned)
+		WHERE approval.id = $1::uuid`, approvalID).Scan(&taskID, &ownerID, &runnerOwned, &editable)
 	if errors.Is(err, pgx.ErrNoRows) {
 		return app.Approval{}, app.ErrNoApproval
 	}
 	if err != nil {
 		return app.Approval{}, fmt.Errorf("tasks: approval: %w", err)
+	}
+	if runnerOwned && !editable {
+		return app.Approval{}, app.ErrAccess
 	}
 	if runnerOwned && ownerID != access.UserID {
 		return app.Approval{}, app.ErrApprovalOwner
