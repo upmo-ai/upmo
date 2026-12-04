@@ -857,6 +857,66 @@ func TestAdmitAuthorizesBeforeLocking(t *testing.T) {
 	}
 }
 
+func TestEndAuthorizesBeforeLocking(t *testing.T) {
+	owner := up(t)
+	store := postgres.Store{Pool: pgtest.App(t, owner), Runner: pgtest.Runner(t, owner)}
+	ctx := context.Background()
+
+	runnerTask := openRunTask(t, store, ownerAccess, "Runner shared end cannot lock")
+	markTaskRunnerOwned(t, owner, runnerTask.ID)
+	runnerRun, err := app.Admit(ctx, store, ownerAccess, runnerTask.ID, "")
+	if err != nil || runnerRun.State != domain.RunAdmitted {
+		t.Fatalf("setup admit = %+v %v, want admitted", runnerRun, err)
+	}
+	beforeEvents := taskInt(t, owner, `SELECT count(*) FROM tasks.run_events WHERE run_id = $1::uuid`, runnerRun.ID)
+
+	probe, err := owner.Begin(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = probe.Rollback(ctx) }()
+	var lockedID string
+	if err := probe.QueryRow(ctx, `SELECT id::text FROM tasks.tasks WHERE id = $1::uuid FOR UPDATE`, runnerTask.ID).Scan(&lockedID); err != nil {
+		t.Fatal(err)
+	}
+
+	roles := []struct {
+		name   string
+		userID string
+		allow  string
+	}{
+		{name: "member", userID: otherUser, allow: otherAccess.Allow},
+		{name: "manager", userID: otherUser, allow: "members:manage,settings:manage,task:view,task:edit"},
+		{name: "admin", userID: adminUser, allow: "task:create,task:view,task:edit,task:share,task:delete,members:manage,teams:manage,roles:manage,settings:manage,connectors:manage,audit:view,usage:view"},
+	}
+
+	for _, r := range roles {
+		runnerEditor := app.Access{
+			UserID:     r.userID,
+			Allow:      r.allow,
+			SharedView: "{" + runnerTask.ID + "}",
+			SharedEdit: "{" + runnerTask.ID + "}",
+		}
+		fastCtx, cancel := context.WithTimeout(ctx, 2*time.Second)
+		_, err := store.End(fastCtx, runnerEditor, runnerRun.ID)
+		cancel()
+		if !errors.Is(err, app.ErrAccess) || errors.Is(err, context.DeadlineExceeded) {
+			t.Fatalf("%s runner editor End = %v, want ErrAccess without waiting", r.name, err)
+		}
+	}
+
+	var state string
+	if err := owner.QueryRow(ctx, `SELECT state FROM tasks.runs WHERE id = $1::uuid`, runnerRun.ID).Scan(&state); err != nil {
+		t.Fatal(err)
+	}
+	if state != string(domain.RunAdmitted) {
+		t.Fatalf("runner task run state = %s, want %s", state, domain.RunAdmitted)
+	}
+	if events := taskInt(t, owner, `SELECT count(*) FROM tasks.run_events WHERE run_id = $1::uuid`, runnerRun.ID); events != beforeEvents {
+		t.Fatalf("runner task run_events = %d, want %d", events, beforeEvents)
+	}
+}
+
 func TestStoreAdmitRejectsMissingCaller(t *testing.T) {
 	owner := up(t)
 	store := postgres.Store{Pool: pgtest.App(t, owner), Runner: pgtest.Runner(t, owner)}
