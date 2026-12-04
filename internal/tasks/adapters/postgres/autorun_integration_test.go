@@ -745,7 +745,7 @@ func TestAutoRunIdempotenceAndSlotConcurrency(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if _, err := lockTx.Exec(ctx, `SELECT pg_advisory_xact_lock(hashtextextended($1::text, 0::bigint))`, ownerUser); err != nil {
+	if _, err := lockTx.Exec(ctx, `SELECT pg_advisory_xact_lock(hashtextextended('tasks:admit:' || $1::text, 0::bigint))`, ownerUser); err != nil {
 		t.Fatal(err)
 	}
 	var wg sync.WaitGroup
@@ -802,7 +802,7 @@ func TestAutoRunIdempotenceAndSlotConcurrency(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if _, err := lockTx2.Exec(ctx, `SELECT pg_advisory_xact_lock(hashtextextended($1::text, 0::bigint))`, otherUser); err != nil {
+	if _, err := lockTx2.Exec(ctx, `SELECT pg_advisory_xact_lock(hashtextextended('tasks:admit:' || $1::text, 0::bigint))`, otherUser); err != nil {
 		t.Fatal(err)
 	}
 	slotRecs := make([]*httptest.ResponseRecorder, 2)

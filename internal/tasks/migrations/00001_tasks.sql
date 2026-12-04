@@ -414,15 +414,22 @@ DECLARE
   run_owner uuid;
   admitted_count int;
 BEGIN
-  IF NEW.state IS DISTINCT FROM 'admitted' THEN
+  IF TG_OP = 'INSERT' THEN
+    IF NEW.state IS DISTINCT FROM 'admitted' THEN
+      RETURN NEW;
+    END IF;
+  ELSIF NEW.state IS DISTINCT FROM 'admitted' OR OLD.state = 'admitted' THEN
     RETURN NEW;
+  END IF;
+  IF current_setting('transaction_isolation') <> 'read committed' THEN
+    RAISE EXCEPTION 'tasks: isolation';
   END IF;
   SELECT task.owner_user_id
     INTO run_owner
   FROM tasks.tasks AS task
   WHERE task.id = NEW.task_id;
   IF run_owner IS NOT NULL THEN
-    PERFORM pg_advisory_xact_lock(hashtextextended(run_owner::text, 0::bigint));
+    PERFORM pg_advisory_xact_lock(hashtextextended('tasks:admit:' || run_owner::text, 0::bigint));
   END IF;
   SELECT count(*)
     INTO admitted_count

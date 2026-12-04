@@ -429,6 +429,97 @@ func TestRunnerOwnedControlsAreOwnerOnly(t *testing.T) {
 	}
 }
 
+func TestSharedEditorAtHiddenOwnerCapGetsQueued(t *testing.T) {
+	owner := up(t)
+	store := postgres.Store{Pool: pgtest.App(t, owner), Runner: pgtest.Runner(t, owner)}
+	ctx := context.Background()
+
+	// Owner fills the cap on private tasks that the shared editor cannot see.
+	for _, goal := range []string{"Private 1", "Private 2"} {
+		privateTask := openRunTask(t, store, ownerAccess, goal)
+		run, err := app.Admit(ctx, store, ownerAccess, privateTask.ID, "")
+		if err != nil || run.State != domain.RunAdmitted {
+			t.Fatalf("owner private admit %s = %+v %v, want admitted", goal, run, err)
+		}
+	}
+
+	editors := []struct {
+		name   string
+		userID string
+		allow  string
+	}{
+		{name: "member", userID: otherUser, allow: otherAccess.Allow},
+		{name: "manager", userID: otherUser, allow: "members:manage,settings:manage,task:view,task:edit"},
+		{name: "admin", userID: adminUser, allow: "task:create,task:view,task:edit,task:share,task:delete,members:manage,teams:manage,roles:manage,settings:manage,connectors:manage,audit:view,usage:view"},
+	}
+
+	for _, tc := range editors {
+		t.Run(tc.name+"/new_run", func(t *testing.T) {
+			sharedTask := openRunTask(t, store, ownerAccess, "Shared task "+tc.name)
+			editor := app.Access{
+				UserID:     tc.userID,
+				Allow:      tc.allow,
+				SharedView: "{" + sharedTask.ID + "}",
+				SharedEdit: "{" + sharedTask.ID + "}",
+			}
+
+			got, err := app.Admit(ctx, store, editor, sharedTask.ID, "")
+			if err != nil {
+				t.Fatalf("editor Admit = %+v %v, want nil error", got, err)
+			}
+			if got.ID == "" || got.TaskID != sharedTask.ID || got.State != domain.RunQueued {
+				t.Fatalf("editor Admit = %+v, want queued run for task %s", got, sharedTask.ID)
+			}
+
+			var storedState string
+			if err := owner.QueryRow(ctx, `SELECT state FROM tasks.runs WHERE id = $1::uuid`, got.ID).Scan(&storedState); err != nil {
+				t.Fatal(err)
+			}
+			if storedState != string(domain.RunQueued) {
+				t.Fatalf("stored run state = %s, want queued", storedState)
+			}
+
+			var eventCount int
+			var fromState, toState, input string
+			if err := owner.QueryRow(ctx, `
+				SELECT count(*), COALESCE(min(from_state), ''), COALESCE(min(to_state), ''), COALESCE(min(input), '')
+				FROM tasks.run_events
+				WHERE run_id = $1::uuid`, got.ID).Scan(&eventCount, &fromState, &toState, &input); err != nil {
+				t.Fatal(err)
+			}
+			if eventCount != 1 || fromState != "" || toState != string(domain.RunQueued) || input != string(domain.RunAdmit) {
+				t.Fatalf("run_events = count:%d from:%q to:%q input:%q, want 1 ''->queued admit", eventCount, fromState, toState, input)
+			}
+
+			var auditCount int
+			var auditFrom, auditTo string
+			if err := owner.QueryRow(ctx, `
+				SELECT count(*),
+				       COALESCE(min(changes->'values'->'state'->>'from'), ''),
+				       COALESCE(min(changes->'values'->'state'->>'to'), '')
+				FROM audit.pending
+				WHERE action = 'task.run' AND outcome = 'success' AND target_id = $1`, got.ID).Scan(&auditCount, &auditFrom, &auditTo); err != nil {
+				t.Fatal(err)
+			}
+			if auditCount != 1 || auditFrom != "" || auditTo != string(domain.RunQueued) {
+				t.Fatalf("audit.pending = count:%d from:%q to:%q, want 1 ''->queued", auditCount, auditFrom, auditTo)
+			}
+		})
+	}
+
+	var ownerAdmitted int
+	if err := owner.QueryRow(ctx, `
+		SELECT count(*)
+		FROM tasks.runs AS run
+		JOIN tasks.tasks AS task ON task.id = run.task_id
+		WHERE task.owner_user_id = $1::uuid AND run.state = 'admitted'`, ownerUser).Scan(&ownerAdmitted); err != nil {
+		t.Fatal(err)
+	}
+	if ownerAdmitted != domain.UserCap {
+		t.Fatalf("owner admitted runs = %d, want %d", ownerAdmitted, domain.UserCap)
+	}
+}
+
 func openRunTask(t *testing.T, store postgres.Store, access app.Access, goal string) app.Task {
 	t.Helper()
 	task, err := app.ApplyTransition(
