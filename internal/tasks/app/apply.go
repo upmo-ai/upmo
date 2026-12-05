@@ -79,7 +79,7 @@ type Book interface {
 }
 
 type WakeBook interface {
-	Wake(ctx context.Context, access Access, taskID string) error
+	Wake(ctx context.Context, access Access, taskID string) (TaskView, error)
 }
 
 // EndBook ends a runner-owned task for its owner.
@@ -87,12 +87,12 @@ type EndBook interface {
 	EndTask(ctx context.Context, access Access, taskID string) (TaskView, error)
 }
 
-func WakeTask(ctx context.Context, book WakeBook, access Access, taskID string) error {
+func WakeTask(ctx context.Context, book WakeBook, access Access, taskID string) (TaskView, error) {
 	if _, err := uuid.Parse(access.UserID); err != nil || access.Allow == "" {
-		return ErrAccess
+		return TaskView{}, ErrAccess
 	}
 	if _, err := uuid.Parse(taskID); err != nil {
-		return ErrTask
+		return TaskView{}, ErrTask
 	}
 	return book.Wake(ctx, access, taskID)
 }

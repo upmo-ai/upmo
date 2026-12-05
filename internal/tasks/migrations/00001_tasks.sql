@@ -611,6 +611,7 @@ DECLARE
   target_id uuid;
   task_status text;
   task_runner_owned boolean;
+  task_claim_token uuid;
   live_runs int;
 BEGIN
   IF current_setting('transaction_isolation') <> 'read committed' THEN
@@ -621,8 +622,8 @@ BEGIN
   ELSE
     target_id := NEW.task_id;
   END IF;
-  SELECT task.status, task.runner_owned
-    INTO task_status, task_runner_owned
+  SELECT task.status, task.runner_owned, task.claim_token
+    INTO task_status, task_runner_owned, task_claim_token
   FROM tasks.tasks AS task
   WHERE task.id = target_id
   FOR NO KEY UPDATE;
@@ -642,6 +643,19 @@ BEGIN
        AND OLD.status IN ('Needs approval', 'Verifying', 'Done', 'Failed')
        AND task_status IN ('Planning', 'Working')
        AND live_runs <> 1 THEN
+      RAISE EXCEPTION 'tasks: slot';
+    END IF;
+    IF task_runner_owned
+       AND OLD.paused AND NOT NEW.paused
+       AND task_status IN ('Planning', 'Working')
+       AND live_runs <> 1 THEN
+      RAISE EXCEPTION 'tasks: slot';
+    END IF;
+  ELSIF TG_TABLE_NAME = 'runs' AND TG_OP = 'UPDATE' THEN
+    IF task_runner_owned
+       AND NEW.state = 'ended'
+       AND OLD.state IS DISTINCT FROM 'ended'
+       AND task_claim_token IS NOT NULL THEN
       RAISE EXCEPTION 'tasks: slot';
     END IF;
   END IF;
@@ -1422,9 +1436,10 @@ CREATE TRIGGER runs_follow
   EXECUTE FUNCTION tasks.run_follow();
 
 CREATE CONSTRAINT TRIGGER tasks_run_slot
-  AFTER UPDATE OF status ON tasks.tasks
+  AFTER UPDATE OF status, paused ON tasks.tasks
   DEFERRABLE INITIALLY DEFERRED
   FOR EACH ROW
+  WHEN (OLD.status IS DISTINCT FROM NEW.status OR OLD.paused IS DISTINCT FROM NEW.paused)
   EXECUTE FUNCTION tasks.run_slot_check();
 
 CREATE CONSTRAINT TRIGGER runs_slot
@@ -2257,6 +2272,31 @@ CREATE POLICY settlements_owner ON tasks.settlements
       (SELECT relowner FROM pg_catalog.pg_class WHERE oid = 'tasks.settlements'::regclass))
   );
 
+CREATE TABLE tasks.orphan_charges (
+  task_id uuid NOT NULL REFERENCES tasks.tasks (id) ON DELETE CASCADE,
+  token uuid NOT NULL,
+  amount bigint NOT NULL CHECK (amount > 0),
+  created_at timestamptz NOT NULL DEFAULT now(),
+  PRIMARY KEY (task_id, token)
+);
+
+ALTER TABLE tasks.orphan_charges ENABLE ROW LEVEL SECURITY;
+ALTER TABLE tasks.orphan_charges FORCE ROW LEVEL SECURITY;
+
+CREATE POLICY orphan_charges_owner ON tasks.orphan_charges
+  FOR ALL
+  USING (
+    current_user = pg_catalog.pg_get_userbyid(
+      (SELECT relowner FROM pg_catalog.pg_class WHERE oid = 'tasks.orphan_charges'::regclass))
+  )
+  WITH CHECK (
+    current_user = pg_catalog.pg_get_userbyid(
+      (SELECT relowner FROM pg_catalog.pg_class WHERE oid = 'tasks.orphan_charges'::regclass))
+  );
+
+REVOKE ALL ON tasks.orphan_charges FROM PUBLIC;
+REVOKE ALL ON tasks.orphan_charges FROM upmo_app;
+
 CREATE TABLE tasks.run_history (
   run_id uuid PRIMARY KEY REFERENCES tasks.runs (id) ON DELETE CASCADE,
   history jsonb NOT NULL,
@@ -2302,6 +2342,7 @@ GRANT SELECT, INSERT ON tasks.chat_events TO upmo_runner;
 GRANT SELECT ON tasks.runs TO upmo_runner;
 GRANT UPDATE (turn_seq, msg_seq, snoozes) ON tasks.runs TO upmo_runner;
 GRANT SELECT, INSERT ON tasks.settlements TO upmo_runner;
+GRANT SELECT, INSERT ON tasks.orphan_charges TO upmo_runner;
 GRANT SELECT, INSERT, UPDATE (history, updated_at) ON tasks.run_history TO upmo_runner;
 
 CREATE POLICY tasks_runner_select ON tasks.tasks
@@ -2455,6 +2496,22 @@ CREATE POLICY settlements_runner_insert ON tasks.settlements
       AND task.owner_user_id = NULLIF(current_setting('upmo.user_id', true), '')::uuid
   ));
 
+CREATE POLICY orphan_charges_runner_select ON tasks.orphan_charges
+  FOR SELECT TO upmo_runner
+  USING (EXISTS (
+    SELECT 1 FROM tasks.tasks AS task
+    WHERE task.id = task_id
+      AND task.owner_user_id = NULLIF(current_setting('upmo.user_id', true), '')::uuid
+  ));
+
+CREATE POLICY orphan_charges_runner_insert ON tasks.orphan_charges
+  FOR INSERT TO upmo_runner
+  WITH CHECK (EXISTS (
+    SELECT 1 FROM tasks.tasks AS task
+    WHERE task.id = task_id
+      AND task.owner_user_id = NULLIF(current_setting('upmo.user_id', true), '')::uuid
+  ));
+
 CREATE POLICY run_history_runner_select ON tasks.run_history
   FOR SELECT TO upmo_runner
   USING (EXISTS (
@@ -2499,6 +2556,7 @@ DROP POLICY IF EXISTS chat_events_runner ON tasks.chat_events;
 REVOKE SELECT, INSERT ON tasks.chat_events FROM upmo_runner;
 
 DROP TABLE IF EXISTS tasks.run_history;
+DROP TABLE IF EXISTS tasks.orphan_charges;
 DROP TABLE IF EXISTS tasks.settlements;
 DROP TABLE IF EXISTS tasks.action_logs;
 DROP TABLE IF EXISTS tasks.turns;

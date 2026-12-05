@@ -32,10 +32,10 @@ func TestRunnerWakeAndFundEnqueue(t *testing.T) {
 		if _, err := owner.Exec(ctx, `UPDATE tasks.tasks SET paused=true WHERE id=$1::uuid`, task.ID); err != nil {
 			t.Fatal(err)
 		}
-		if err := taskapp.WakeTask(ctx, store, taskapp.Access{UserID: otherUser, Allow: "task:edit"}, task.ID); !errors.Is(err, taskapp.ErrAccess) {
-			t.Fatalf("non-owner wake=%v, want ErrAccess", err)
+		if _, err := taskapp.WakeTask(ctx, store, taskapp.Access{UserID: otherUser, Allow: "task:edit"}, task.ID); !errors.Is(err, taskapp.ErrGone) {
+			t.Fatalf("non-owner wake=%v, want ErrGone", err)
 		}
-		if err := taskapp.WakeTask(ctx, store, ownerAccess, task.ID); err != nil {
+		if _, err := taskapp.WakeTask(ctx, store, ownerAccess, task.ID); err != nil {
 			t.Fatal(err)
 		}
 		if taskBool(t, owner, `SELECT paused FROM tasks.tasks WHERE id=$1::uuid`, task.ID) {
@@ -63,7 +63,7 @@ func TestRunnerWakeAndFundEnqueue(t *testing.T) {
 		if err := asAccess(t, store.Pool, editor, `SELECT count(*) FROM tasks.tasks WHERE id=$1::uuid`, task.ID).Scan(&visible); err != nil || visible != 1 {
 			t.Fatalf("shared editor cannot read fixture through upmo_app RLS: rows=%d err=%v", visible, err)
 		}
-		if err := taskapp.WakeTask(ctx, store, editor, task.ID); !errors.Is(err, taskapp.ErrAccess) {
+		if _, err := taskapp.WakeTask(ctx, store, editor, task.ID); !errors.Is(err, taskapp.ErrAccess) {
 			t.Fatalf("non-owner editor wake=%v, want ErrAccess", err)
 		}
 		if !taskBool(t, owner, `SELECT paused FROM tasks.tasks WHERE id=$1::uuid`, task.ID) {
@@ -104,7 +104,7 @@ func TestRunnerWakeAndFundEnqueue(t *testing.T) {
 		if err := taskapp.Spend(ctx, store, ownerAccess, task.ID, domain.DefaultBudget); err != nil {
 			t.Fatal(err)
 		}
-		if err := taskapp.WakeTask(ctx, store, ownerAccess, task.ID); !errors.Is(err, domain.ErrExhausted) {
+		if _, err := taskapp.WakeTask(ctx, store, ownerAccess, task.ID); !errors.Is(err, domain.ErrExhausted) {
 			t.Fatalf("wake exhausted task=%v, want ErrExhausted", err)
 		}
 	})

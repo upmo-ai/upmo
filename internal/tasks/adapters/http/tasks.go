@@ -83,6 +83,9 @@ type Handler struct {
 	// EndBook ends a runner-owned task for its owner. Nil falls back to Book
 	// when Book implements app.EndBook.
 	EndBook app.EndBook
+	// WakeBook resumes a paused runner-owned task for its owner. Nil falls back
+	// to Book when Book implements app.WakeBook.
+	WakeBook app.WakeBook
 	// TaskWorkerRegistered reports whether the task_run worker is registered in
 	// this process. Nil or false refuses auto_run with 503.
 	TaskWorkerRegistered func() bool
@@ -108,6 +111,7 @@ func (h Handler) Mount(mux *http.ServeMux, guard func(http.Handler) http.Handler
 	mux.Handle("POST /api/tasks", wrap(http.HandlerFunc(h.open)))
 	mux.Handle("POST /api/tasks/{id}", wrap(http.HandlerFunc(h.step)))
 	mux.Handle("POST /api/tasks/{id}/end", wrap(http.HandlerFunc(h.end)))
+	mux.Handle("POST /api/tasks/{id}/resume", wrap(http.HandlerFunc(h.resume)))
 	mux.Handle("POST /api/tasks/{id}/editor", wrap(http.HandlerFunc(h.editor)))
 	mux.Handle("GET /api/approvals", wrap(http.HandlerFunc(h.approvals)))
 	mux.Handle("POST /api/approvals/{id}/approve", wrap(http.HandlerFunc(h.approve)))
@@ -521,6 +525,34 @@ func (h Handler) endBook() app.EndBook {
 		return h.EndBook
 	}
 	book, ok := h.Book.(app.EndBook)
+	if !ok {
+		return nil
+	}
+	return book
+}
+
+func (h Handler) resume(w http.ResponseWriter, r *http.Request) {
+	access, ok := h.person(w, r)
+	if !ok {
+		return
+	}
+	book := h.wakeBook()
+	if book == nil {
+		refuse(w, app.ErrGone)
+		return
+	}
+	task, err := app.WakeTask(r.Context(), book, access, r.PathValue("id"))
+	if refuse(w, err) {
+		return
+	}
+	writeJSON(w, http.StatusOK, taskBody(task))
+}
+
+func (h Handler) wakeBook() app.WakeBook {
+	if h.WakeBook != nil {
+		return h.WakeBook
+	}
+	book, ok := h.Book.(app.WakeBook)
 	if !ok {
 		return nil
 	}

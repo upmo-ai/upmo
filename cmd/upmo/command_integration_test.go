@@ -628,6 +628,7 @@ func TestMigrateCommandAppliesAllSchemasAndAgents(t *testing.T) {
 			Select: []string{"body", "created_at", "id", "kind", "private_read", "run_id", "source_ref", "task_id", "title", "untrusted"},
 		},
 		"tasks.goose_db_version": {},
+		"tasks.orphan_charges":   {},
 		"tasks.run_events": {
 			Table:  []string{"INSERT", "SELECT"},
 			Select: []string{"at", "from_state", "id", "input", "run_id", "seq", "to_state"},
@@ -922,6 +923,8 @@ func TestRunnerGrantMap(t *testing.T) {
 	want["tasks.run_history"] = rolePrivs{Table: []string{"INSERT", "SELECT"}, Select: runHistoryCols, Insert: runHistoryCols, Update: []string{"history", "updated_at"}}
 	settlementCols := []string{"amount", "at", "claim_token", "task_id"}
 	want["tasks.settlements"] = rolePrivs{Table: []string{"INSERT", "SELECT"}, Select: settlementCols, Insert: settlementCols}
+	orphanChargeCols := []string{"amount", "created_at", "task_id", "token"}
+	want["tasks.orphan_charges"] = rolePrivs{Table: []string{"INSERT", "SELECT"}, Select: orphanChargeCols, Insert: orphanChargeCols}
 	want["audit.pending"] = rolePrivs{
 		Table:  []string{"INSERT"},
 		Insert: []string{"action", "actor_id", "actor_role_id", "actor_type", "changes", "credential_id", "credential_type", "id", "occurred_at", "outcome", "reason", "request_id", "service", "source_ip", "target_id", "target_type", "user_agent"},

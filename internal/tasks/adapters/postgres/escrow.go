@@ -26,12 +26,12 @@ func (s Store) Fund(ctx context.Context, access app.Access, taskID string, budge
 	var ownerID string
 	var isChild, paused, runnerOwned bool
 	var current, held, spent int64
-	var status string
+	var status, pauseReason string
 	err = tx.QueryRow(ctx, `
-		SELECT owner_user_id::text, runner_owned, parent_id IS NOT NULL, budget, held, spent, paused, status
+		SELECT owner_user_id::text, runner_owned, parent_id IS NOT NULL, budget, held, spent, paused, status, COALESCE(pause_reason, '')
 		FROM tasks.tasks
 		WHERE id = $1::uuid
-		FOR UPDATE`, taskID).Scan(&ownerID, &runnerOwned, &isChild, &current, &held, &spent, &paused, &status)
+		FOR UPDATE`, taskID).Scan(&ownerID, &runnerOwned, &isChild, &current, &held, &spent, &paused, &status, &pauseReason)
 	if errors.Is(err, pgx.ErrNoRows) {
 		return app.ErrGone
 	}
@@ -52,7 +52,7 @@ func (s Store) Fund(ctx context.Context, access app.Access, taskID string, budge
 	}
 	nextPaused := paused
 	// spent+held wraps when spent is near MaxInt64 and a child hold is live.
-	if spent < budget && held < budget-spent {
+	if paused && domain.PauseReason(pauseReason) == domain.PauseBudget && spent < budget && held < budget-spent {
 		nextPaused = false
 	}
 	tag, err := tx.Exec(ctx, `
@@ -77,7 +77,7 @@ func (s Store) Fund(ctx context.Context, access app.Access, taskID string, budge
 		return err
 	}
 	if runnerOwned && paused && !nextPaused {
-		if err := enqueueTaskRunIfRunnableTx(ctx, tx, s.Enqueuer, taskID); err != nil {
+		if err := enqueueTaskRunConfirmedBusyTx(ctx, tx, s.Enqueuer, taskID); err != nil {
 			return err
 		}
 	}

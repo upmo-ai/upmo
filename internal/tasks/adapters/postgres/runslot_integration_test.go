@@ -1910,6 +1910,13 @@ func TestDownDropsSlotReleaseObjects(t *testing.T) {
 	if triggers != 0 {
 		t.Fatalf("remaining slot release triggers after Down = %d, want 0", triggers)
 	}
+	var orphanTable *string
+	if err := owner.QueryRow(ctx, `SELECT to_regclass('tasks.orphan_charges')::text`).Scan(&orphanTable); err != nil {
+		t.Fatal(err)
+	}
+	if orphanTable != nil {
+		t.Fatalf("tasks.orphan_charges still exists after Down: %q", *orphanTable)
+	}
 
 	owner2 := up(t)
 	if err := migrate.Down(ctx, owner2, tasks.Schema, tasks.Migrations()); err != nil {

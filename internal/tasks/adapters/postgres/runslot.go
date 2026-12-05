@@ -99,6 +99,14 @@ func finishReleasedRunsTx(ctx context.Context, tx pgx.Tx, taskID string, release
 // readmitTx ensures taskID has a live run after returning to work, admitting or
 // queueing a new run and enqueueing its first turn when admitted and runnable.
 func readmitTx(ctx context.Context, tx pgx.Tx, s Store, ownerID, taskID string) error {
+	return readmitRunTx(ctx, tx, s, ownerID, taskID, false)
+}
+
+func readmitConfirmedTx(ctx context.Context, tx pgx.Tx, s Store, ownerID, taskID string) error {
+	return readmitRunTx(ctx, tx, s, ownerID, taskID, true)
+}
+
+func readmitRunTx(ctx context.Context, tx pgx.Tx, s Store, ownerID, taskID string, confirmBusy bool) error {
 	var hasLive bool
 	if err := tx.QueryRow(ctx, `
 		SELECT EXISTS (
@@ -115,7 +123,7 @@ func readmitTx(ctx context.Context, tx pgx.Tx, s Store, ownerID, taskID string) 
 		return err
 	}
 	if run.State == domain.RunAdmitted {
-		if err := enqueueSpecificRunIfRunnableTx(ctx, tx, s.Enqueuer, taskID, run.ID, 1); err != nil {
+		if err := enqueueSpecificRunTx(ctx, tx, s.Enqueuer, taskID, run.ID, 1, confirmBusy); err != nil {
 			return err
 		}
 	}
