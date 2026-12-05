@@ -75,6 +75,9 @@ func (s Store) Spawn(ctx context.Context, access app.Access, parentID, goal stri
 		VALUES ($1::uuid, 'private', $2, $3, $4::uuid, $5, $6, $7)
 		RETURNING id::text`,
 		access.UserID, effect.Goal, string(next), parentID, budget, granted, tainted).Scan(&id)
+	if isAccessRefusal(err) {
+		return app.Task{}, app.ErrAccess
+	}
 	if err != nil {
 		return app.Task{}, childWriteErr(err)
 	}
