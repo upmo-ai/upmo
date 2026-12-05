@@ -441,7 +441,7 @@ func (s Store) OpenAuto(ctx context.Context, access app.Access, in app.AutoOpenI
 		}
 		return app.AutoOpenResult{Task: view, Replayed: true}, nil
 	}
-	if errors.As(err, &pgErr) && pgErr.Code == "42501" {
+	if isAccessRefusal(err) {
 		return app.AutoOpenResult{}, app.ErrAccess
 	}
 	if err != nil {
@@ -688,6 +688,13 @@ func isCapError(err error) bool {
 	return errors.As(err, &pgErr) && pgErr.Code == "P0001" && pgErr.Message == "tasks: cap"
 }
 
+// isAccessRefusal reports a write row security refused because the caller's
+// allow list lacks what the row needs.
+func isAccessRefusal(err error) bool {
+	var pgErr *pgconn.PgError
+	return errors.As(err, &pgErr) && pgErr.Code == "42501"
+}
+
 func insertRunWithEvent(ctx context.Context, tx pgx.Tx, taskID string, state domain.RunState) (app.Run, error) {
 	run := app.Run{TaskID: taskID, State: state}
 	err := tx.QueryRow(ctx, `
@@ -873,8 +880,7 @@ func insertOpen(ctx context.Context, tx pgx.Tx, userID, allow string, input doma
 		VALUES ($1::uuid, 'private', $2, $3, $4, $5)
 		RETURNING id::text`, userID, effect.Goal, string(next), allow, budgetOrDefault(0)).Scan(&id)
 	if err != nil {
-		var pgErr *pgconn.PgError
-		if errors.As(err, &pgErr) && pgErr.Code == "42501" {
+		if isAccessRefusal(err) {
 			return app.Task{}, app.ErrAccess
 		}
 		return app.Task{}, fmt.Errorf("tasks: open: %w", err)
@@ -1063,8 +1069,7 @@ func insertTaskEvent(ctx context.Context, tx pgx.Tx, taskID string, effect domai
 		       $2, $3, $4, $5`,
 		taskID, string(effect.From), string(effect.To), string(effect.Kind), actor)
 	if err != nil {
-		var pgErr *pgconn.PgError
-		if errors.As(err, &pgErr) && pgErr.Code == "42501" {
+		if isAccessRefusal(err) {
 			// The event policy needs task:edit, which an open with task:create alone lacks.
 			return app.ErrAccess
 		}
@@ -1103,6 +1108,9 @@ func (s Store) SaveTemplate(ctx context.Context, access app.Access, id string, t
 			VALUES ($1::uuid, $2, $3::uuid, $4)
 			RETURNING id`,
 			access.UserID, template.Goal, template.AgentID, template.Budget).Scan(&newID)
+		if isAccessRefusal(err) {
+			return "", app.ErrAccess
+		}
 		if err != nil {
 			return "", fmt.Errorf("tasks: insert template: %w", err)
 		}

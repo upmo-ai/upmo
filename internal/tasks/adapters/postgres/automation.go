@@ -36,6 +36,9 @@ func (s Store) SaveAutomation(ctx context.Context, access app.Access, templateID
 		INSERT INTO tasks.automations (owner_user_id, template_id, kind, spec)
 		VALUES ($1::uuid, $2::uuid, $3, $4)
 		RETURNING id::text`, access.UserID, templateID, kind, spec).Scan(&id)
+	if isAccessRefusal(err) {
+		return "", app.ErrAccess
+	}
 	if err != nil {
 		return "", automationWriteErr(err)
 	}
@@ -123,6 +126,9 @@ func (s Store) Fire(ctx context.Context, access app.Access, automationID, dedup 
 		VALUES ($1::uuid, 'private', $2, $3, $4, $5::uuid, $6)
 		RETURNING id::text`,
 		access.UserID, filled, string(next), access.Allow, automationID, budgetOrDefault(budget)).Scan(&taskID)
+	if isAccessRefusal(err) {
+		return "", false, app.ErrAccess
+	}
 	if err != nil {
 		return "", false, fmt.Errorf("tasks: open from automation: %w", err)
 	}
@@ -141,6 +147,9 @@ func (s Store) Fire(ctx context.Context, access app.Access, automationID, dedup 
 	_, err = tx.Exec(ctx, `
 		INSERT INTO tasks.automation_fires (automation_id, dedup_key, task_id)
 		VALUES ($1::uuid, $2, $3::uuid)`, automationID, dedup, taskID)
+	if isAccessRefusal(err) {
+		return "", false, app.ErrAccess
+	}
 	if err != nil {
 		return "", false, fmt.Errorf("tasks: fire: %w", err)
 	}
