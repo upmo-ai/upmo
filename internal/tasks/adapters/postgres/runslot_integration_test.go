@@ -922,56 +922,99 @@ func TestSweepWorkerAccessAndBadInput(t *testing.T) {
 	}
 	endRunnerRunFixture(t, owner, runA.ID)
 
-	t.Run("active owner with viewer role completes without admitting", func(t *testing.T) {
-		if _, err := owner.Exec(ctx, `
+	t.Run("active owner with viewer role fails queued task with access", func(t *testing.T) {
+		subOwner := up(t)
+		subStore, _, subStop := openRunnerSweepRig(t, subOwner)
+		defer subStop()
+		subWorker := postgres.SweepWorker{Store: subStore}
+		subA := createRunnerWorkingTask(t, subOwner, subStore, "Sweep viewer A")
+		subB := createRunnerWorkingTask(t, subOwner, subStore, "Sweep viewer B")
+		subC := createRunnerWorkingTask(t, subOwner, subStore, "Sweep viewer C")
+		subRunA, err := taskapp.Admit(ctx, subStore, ownerAccess, subA.ID, "")
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, err := taskapp.Admit(ctx, subStore, ownerAccess, subB.ID, ""); err != nil {
+			t.Fatal(err)
+		}
+		subRunC, err := taskapp.Admit(ctx, subStore, ownerAccess, subC.ID, "")
+		if err != nil || subRunC.State != domain.RunQueued {
+			t.Fatalf("admit C = %+v, %v", subRunC, err)
+		}
+		endRunnerRunFixture(t, subOwner, subRunA.ID)
+
+		if _, err := subOwner.Exec(ctx, `
 			UPDATE identity.users
 			SET role_id = (SELECT id FROM identity.roles WHERE key = 'viewer')
 			WHERE id = $1::uuid`, ownerUser); err != nil {
 			t.Fatal(err)
 		}
-		defer func() {
-			_, _ = owner.Exec(ctx, `
-				UPDATE identity.users
-				SET role_id = (SELECT id FROM identity.roles WHERE key = 'member')
-				WHERE id = $1::uuid`, ownerUser)
-		}()
-		if err := worker.Work(ctx, &river.Job[taskapp.SweepJobArgs]{
+		if err := subWorker.Work(ctx, &river.Job[taskapp.SweepJobArgs]{
 			Args: taskapp.SweepJobArgs{UserID: ownerUser},
 		}); err != nil {
 			t.Fatalf("Work(viewer owner) = %v, want nil", err)
 		}
-		var state string
-		if err := owner.QueryRow(ctx, `SELECT state FROM tasks.runs WHERE id = $1::uuid`, runC.ID).Scan(&state); err != nil {
+		var state, status, cause string
+		if err := subOwner.QueryRow(ctx, `SELECT state FROM tasks.runs WHERE id = $1::uuid`, subRunC.ID).Scan(&state); err != nil {
 			t.Fatal(err)
 		}
-		if state != string(domain.RunQueued) {
-			t.Fatalf("run C state = %q, want queued", state)
+		if state != string(domain.RunEnded) {
+			t.Fatalf("run C state = %q, want ended", state)
+		}
+		if err := subOwner.QueryRow(ctx, `SELECT status, cause FROM tasks.tasks WHERE id = $1::uuid`, subC.ID).Scan(&status, &cause); err != nil {
+			t.Fatal(err)
+		}
+		if status != string(domain.Failed) || cause != domain.CauseAccess {
+			t.Fatalf("task C (status, cause) = (%q, %q), want (Failed, access)", status, cause)
 		}
 	})
 
-	t.Run("inactive or missing owner completes without admitting", func(t *testing.T) {
-		if _, err := owner.Exec(ctx, `
+	t.Run("inactive or missing owner fails queued task with access", func(t *testing.T) {
+		subOwner := up(t)
+		subStore, _, subStop := openRunnerSweepRig(t, subOwner)
+		defer subStop()
+		subWorker := postgres.SweepWorker{Store: subStore}
+		subA := createRunnerWorkingTask(t, subOwner, subStore, "Sweep inactive A")
+		subB := createRunnerWorkingTask(t, subOwner, subStore, "Sweep inactive B")
+		subC := createRunnerWorkingTask(t, subOwner, subStore, "Sweep inactive C")
+		subRunA, err := taskapp.Admit(ctx, subStore, ownerAccess, subA.ID, "")
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, err := taskapp.Admit(ctx, subStore, ownerAccess, subB.ID, ""); err != nil {
+			t.Fatal(err)
+		}
+		subRunC, err := taskapp.Admit(ctx, subStore, ownerAccess, subC.ID, "")
+		if err != nil || subRunC.State != domain.RunQueued {
+			t.Fatalf("admit C = %+v, %v", subRunC, err)
+		}
+		endRunnerRunFixture(t, subOwner, subRunA.ID)
+
+		if _, err := subOwner.Exec(ctx, `
 			UPDATE identity.users SET disabled_at = now() WHERE id = $1::uuid`, ownerUser); err != nil {
 			t.Fatal(err)
 		}
-		defer func() {
-			_, _ = owner.Exec(ctx, `UPDATE identity.users SET disabled_at = NULL WHERE id = $1::uuid`, ownerUser)
-		}()
-		if err := worker.Work(ctx, &river.Job[taskapp.SweepJobArgs]{
+		if err := subWorker.Work(ctx, &river.Job[taskapp.SweepJobArgs]{
 			Args: taskapp.SweepJobArgs{UserID: ownerUser},
 		}); err != nil {
 			t.Fatalf("Work(disabled owner) = %v, want nil", err)
 		}
-		var state string
-		if err := owner.QueryRow(ctx, `SELECT state FROM tasks.runs WHERE id = $1::uuid`, runC.ID).Scan(&state); err != nil {
+		var state, status, cause string
+		if err := subOwner.QueryRow(ctx, `SELECT state FROM tasks.runs WHERE id = $1::uuid`, subRunC.ID).Scan(&state); err != nil {
 			t.Fatal(err)
 		}
-		if state != string(domain.RunQueued) {
-			t.Fatalf("run C state = %q, want queued", state)
+		if state != string(domain.RunEnded) {
+			t.Fatalf("run C state = %q, want ended", state)
+		}
+		if err := subOwner.QueryRow(ctx, `SELECT status, cause FROM tasks.tasks WHERE id = $1::uuid`, subC.ID).Scan(&status, &cause); err != nil {
+			t.Fatal(err)
+		}
+		if status != string(domain.Failed) || cause != domain.CauseAccess {
+			t.Fatalf("task C (status, cause) = (%q, %q), want (Failed, access)", status, cause)
 		}
 
 		missingID := uuid.NewString()
-		if err := worker.Work(ctx, &river.Job[taskapp.SweepJobArgs]{
+		if err := subWorker.Work(ctx, &river.Job[taskapp.SweepJobArgs]{
 			Args: taskapp.SweepJobArgs{UserID: missingID},
 		}); err != nil {
 			t.Fatalf("Work(missing owner) = %v, want nil", err)

@@ -102,7 +102,7 @@ func (s Store) FailLostAccess(ctx context.Context, userID, taskID, runID, token 
 	return LostFailed, nil
 }
 
-func (s Store) RecordSnooze(ctx context.Context, access app.Access, taskID, runID, token string) (int, error) {
+func (s Store) RecordSnooze(ctx context.Context, access app.Access, taskID, runID, token string, bounded bool) (int, error) {
 	tx, err := s.beginRunner(ctx, access)
 	if err != nil {
 		return 0, err
@@ -123,13 +123,13 @@ func (s Store) RecordSnooze(ctx context.Context, access app.Access, taskID, runI
 		return 0, app.ErrFenced
 	}
 	var count int
-	if err := tx.QueryRow(ctx, `UPDATE tasks.runs SET snoozes=snoozes+1 WHERE id=$1::uuid AND task_id=$2::uuid RETURNING snoozes`, runID, taskID).Scan(&count); err != nil {
+	if err := tx.QueryRow(ctx, `UPDATE tasks.runs SET snoozes=LEAST(snoozes, 5)+1 WHERE id=$1::uuid AND task_id=$2::uuid RETURNING snoozes`, runID, taskID).Scan(&count); err != nil {
 		if errors.Is(err, pgx.ErrNoRows) {
 			return 0, app.ErrNotRunnable
 		}
 		return 0, err
 	}
-	if count > app.MaxSnoozes {
+	if bounded && count > app.MaxSnoozes {
 		if err := failRunnerTx(ctx, tx, taskID, status, domain.CauseUnknown); err != nil {
 			return 0, err
 		}

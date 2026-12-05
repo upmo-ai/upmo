@@ -3,7 +3,9 @@ package postgres
 import (
 	"context"
 	"errors"
+	"fmt"
 	"strings"
+	"time"
 
 	"github.com/riverqueue/river"
 
@@ -29,14 +31,14 @@ func (w SweepWorker) Work(ctx context.Context, job *river.Job[app.SweepJobArgs])
 	}
 	allow, teams, err := w.Store.liveRunnerAccess(ctx, userID)
 	if errors.Is(err, app.ErrAccess) {
-		return nil
+		return w.failQueuedLostAccess(ctx, userID)
 	}
 	if err != nil {
 		return err
 	}
 	joined := stringsJoin(allow)
 	if !hasPermission(joined, "task:edit") {
-		return nil
+		return w.failQueuedLostAccess(ctx, userID)
 	}
 	if w.Store.Enqueuer == nil {
 		return app.ErrRunnerUnavailable
@@ -47,4 +49,69 @@ func (w SweepWorker) Work(ctx context.Context, job *river.Job[app.SweepJobArgs])
 		Teams:  "{" + strings.Join(teams, ",") + "}",
 	})
 	return err
+}
+
+type queuedRunnerTask struct {
+	TaskID string
+	RunID  string
+}
+
+func (s Store) listQueuedRunnerTasks(ctx context.Context, userID string) ([]queuedRunnerTask, error) {
+	tx, err := s.beginRunner(ctx, app.Access{UserID: userID})
+	if err != nil {
+		return nil, err
+	}
+	defer func() { _ = tx.Rollback(ctx) }()
+
+	rows, err := tx.Query(ctx, `
+		SELECT task.id::text, run.id::text
+		FROM tasks.runs AS run
+		JOIN tasks.tasks AS task ON task.id = run.task_id
+		WHERE task.owner_user_id = $1::uuid
+		  AND task.runner_owned
+		  AND task.status IN ('Planning', 'Working')
+		  AND run.state = 'queued'
+		ORDER BY run.created_at, run.id`, userID)
+	if err != nil {
+		return nil, fmt.Errorf("tasks: list queued runner tasks: %w", err)
+	}
+	defer rows.Close()
+
+	var out []queuedRunnerTask
+	for rows.Next() {
+		var item queuedRunnerTask
+		if err := rows.Scan(&item.TaskID, &item.RunID); err != nil {
+			return nil, fmt.Errorf("tasks: scan queued runner task: %w", err)
+		}
+		out = append(out, item)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, fmt.Errorf("tasks: iterate queued runner tasks: %w", err)
+	}
+	if err := tx.Commit(ctx); err != nil {
+		return nil, err
+	}
+	return out, nil
+}
+
+func (w SweepWorker) failQueuedLostAccess(ctx context.Context, userID string) error {
+	cleanup, cancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
+	defer cancel()
+	items, err := w.Store.listQueuedRunnerTasks(cleanup, userID)
+	if err != nil {
+		return river.JobSnooze(app.SnoozeBase)
+	}
+	for _, item := range items {
+		outcome, err := w.Store.FailLostAccess(cleanup, userID, item.TaskID, item.RunID, "")
+		if err != nil {
+			if errors.Is(err, app.ErrAccess) {
+				continue
+			}
+			return river.JobSnooze(app.SnoozeBase)
+		}
+		if outcome == LostIntact {
+			return river.JobSnooze(app.SnoozeBase)
+		}
+	}
+	return nil
 }

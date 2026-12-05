@@ -1172,8 +1172,9 @@ func TestClaimFencingAndNonMeteredCheck(t *testing.T) {
 		}
 		close(release)
 
-		if err := <-workerErr; err != nil {
-			t.Fatalf("worker RunTaskTurn = %v, want nil (fenced)", err)
+		var snooze *river.JobSnoozeError
+		if err := <-workerErr; !errors.As(err, &snooze) || snooze.Duration != 30*time.Second {
+			t.Fatalf("worker RunTaskTurn = %v, want JobSnooze(30s) (fenced)", err)
 		}
 		if got := modelCalls.Load(); got != 0 {
 			t.Fatalf("model call count = %d, want 0 (CheckClaim must fence before model call)", got)
@@ -1281,8 +1282,9 @@ func TestDurableOrphanSettlement(t *testing.T) {
 			t.Fatal(err)
 		}
 		close(releaseModel)
-		if err := <-workerErr; err != nil {
-			t.Fatalf("RunTaskTurn = %v, want nil", err)
+		var snooze *river.JobSnoozeError
+		if err := <-workerErr; !errors.As(err, &snooze) || snooze.Duration != 30*time.Second {
+			t.Fatalf("RunTaskTurn = %v, want JobSnooze(30s) (fenced)", err)
 		}
 		return task, claimTok
 	}
@@ -1507,8 +1509,9 @@ func TestDurableOrphanSettlement(t *testing.T) {
 
 		select {
 		case err := <-workerErr:
-			if err != nil {
-				t.Fatalf("RunTaskTurn = %v, want nil", err)
+			var snooze *river.JobSnoozeError
+			if !errors.As(err, &snooze) || snooze.Duration != 30*time.Second {
+				t.Fatalf("RunTaskTurn = %v, want JobSnooze(30s) (fenced)", err)
 			}
 		case <-time.After(15 * time.Second):
 			t.Fatal("timed out waiting for slow EnqueueOrphanSettle + inline SettleOrphan fallback")
@@ -2183,8 +2186,9 @@ func TestConcurrencyEndVsPaidTurn(t *testing.T) {
 			t.Fatal(err)
 		}
 		close(releaseModel)
-		if err := <-workerErr; err != nil {
-			t.Fatalf("worker = %v", err)
+		var snooze *river.JobSnoozeError
+		if err := <-workerErr; !errors.As(err, &snooze) || snooze.Duration != 30*time.Second {
+			t.Fatalf("worker = %v, want JobSnooze(30s) (fenced)", err)
 		}
 		if got := taskInt(t, owner, `SELECT count(*) FROM tasks.orphan_charges WHERE task_id = $1::uuid AND amount = 1234`, task.ID); got != 1 {
 			t.Fatalf("orphan_charges = %d, want 1", got)

@@ -4,7 +4,10 @@ package gateway
 
 import (
 	"context"
+	"errors"
 	"testing"
+
+	"github.com/upmo-ai/upmo/internal/gateway/domain"
 )
 
 func TestResolveTaskModelPinsRoutesAndCatalog(t *testing.T) {
@@ -41,8 +44,17 @@ func TestResolveTaskModelPinsRoutesAndCatalog(t *testing.T) {
 	}
 	foreign := addAccount(bob, "task_foreign", "private", "foreign_model")
 	addRoute("task_private_filter", foreign, "foreign_model")
-	if _, err := ResolveTaskModel(ctx, r.app, ada, nil, "", "task_private_filter", "", ""); err == nil {
-		t.Fatal("resolver selected another user's private route link")
+	if _, err := ResolveTaskModel(ctx, r.app, ada, nil, "", "task_private_filter", "", ""); !errors.Is(err, ErrTaskModelUnavailable) || !errors.Is(err, domain.ErrNoLink) {
+		t.Fatalf("private link err = %v, want ErrTaskModelUnavailable + ErrNoLink", err)
+	}
+	if _, err := ResolveTaskModel(ctx, r.app, ada, nil, "", "missing_route_name", "", ""); !errors.Is(err, ErrTaskModelUnavailable) || !errors.Is(err, domain.ErrNoRoute) {
+		t.Fatalf("missing route err = %v, want ErrTaskModelUnavailable + ErrNoRoute", err)
+	}
+	if _, err := ResolveTaskModel(ctx, r.app, ada, nil, "", "", "openai", "no_such_model"); !errors.Is(err, ErrTaskModelUnavailable) {
+		t.Fatalf("unavailable pin err = %v, want ErrTaskModelUnavailable", err)
+	}
+	if _, err := ResolveTaskModel(ctx, nil, ada, nil, "", "task_private_filter", "", ""); err == nil || errors.Is(err, ErrTaskModelUnavailable) {
+		t.Fatalf("nil pool err = %v, want untyped non-nil error", err)
 	}
 	catalog := addAccount(ada, "task_catalog", "everyone", "catalog_model")
 	addRoute("task_catalog_route", catalog, "catalog_model")

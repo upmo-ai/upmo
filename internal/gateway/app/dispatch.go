@@ -2,6 +2,7 @@ package app
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"log/slog"
 	"slices"
@@ -1095,20 +1096,26 @@ func (d Dispatch) ChatStreamPinned(ctx context.Context, routeName, credentialRef
 		}
 		return sink.Notice(StreamNotice{FailedModel: link.Model, Class: domain.ClassModelAccess, NextModel: next})
 	}
+	allCooling := len(links) > 0
 	for i, link := range links {
 		streamer := d.Stream[link.Account.Adapter]
 		if streamer == nil {
+			allCooling = false
 			if nerr := skipped(i, link, fmt.Errorf("gateway: no stream adapter %q", link.Account.Adapter)); nerr != nil {
 				return nerr
 			}
 			continue
 		}
 		if skip, err := d.skip(link); skip {
+			if !errors.Is(err, domain.ErrCooling) {
+				allCooling = false
+			}
 			if nerr := skipped(i, link, err); nerr != nil {
 				return nerr
 			}
 			continue
 		}
+		allCooling = false
 		started := time.Now()
 		secret, err := d.Secrets.Get(link.Account.CredentialRef)
 		if err != nil {
@@ -1213,6 +1220,9 @@ func (d Dispatch) ChatStreamPinned(ctx context.Context, routeName, credentialRef
 	}
 	if last == nil {
 		last = fmt.Errorf("gateway: route %q exhausted", routeName)
+	}
+	if lastClass == "" && allCooling {
+		lastClass = domain.ClassTransient
 	}
 	sink.Fail(StreamFail{Model: lastModel, Class: lastClass, Err: last})
 	return nil

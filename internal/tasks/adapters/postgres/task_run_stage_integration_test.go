@@ -369,8 +369,9 @@ func TestTaskRunFailDuringGatewaySettlesOrphan(t *testing.T) {
 		t.Fatal(err)
 	}
 	close(release)
-	if err := <-done; err != nil {
-		t.Fatal(err)
+	var snooze *river.JobSnoozeError
+	if err := <-done; !errors.As(err, &snooze) || snooze.Duration != 30*time.Second {
+		t.Fatalf("fenced turn=%v, want JobSnooze(30s)", err)
 	}
 	runSettleJobs(t, owner, store, task.ID, 2500)
 	if got := taskStatus(t, owner, task.ID); got != string(domain.Failed) {
@@ -439,8 +440,9 @@ func TestTaskRunCancellationAfterPaidResponseSettlesOrphan(t *testing.T) {
 	time.Sleep(50 * time.Millisecond)
 	cancel()
 	_ = lock.Rollback(ctx)
-	if err := <-done; !errors.Is(err, context.Canceled) {
-		t.Fatalf("canceled paid turn=%v, want context.Canceled", err)
+	var snooze *river.JobSnoozeError
+	if err := <-done; !errors.As(err, &snooze) || snooze.Duration != 30*time.Second {
+		t.Fatalf("canceled paid turn=%v, want JobSnooze(30s)", err)
 	}
 	runSettleJobs(t, owner, store, task.ID, 2500)
 	if got := taskInt(t, owner, `SELECT spent FROM tasks.tasks WHERE id=$1::uuid`, task.ID); got != 2500 {

@@ -2,6 +2,8 @@ package app
 
 import (
 	"context"
+	"errors"
+	"log/slog"
 	"time"
 
 	"github.com/riverqueue/river"
@@ -13,7 +15,28 @@ const (
 	DefaultTaskWorkers = 4
 	MaxSnoozes         = 5
 	RunMaxAttempts     = 2
+	SnoozeBase         = 30 * time.Second
+	SnoozeCap          = 15 * time.Minute
 )
+
+// SnoozeDelay returns the backoff delay for the n-th consecutive snooze,
+// doubling from SnoozeBase up to SnoozeCap without shift overflow.
+func SnoozeDelay(n int) time.Duration {
+	if n <= 1 {
+		return SnoozeBase
+	}
+	d := SnoozeBase
+	for i := 1; i < n; i++ {
+		if d > SnoozeCap/2 {
+			return SnoozeCap
+		}
+		d <<= 1
+	}
+	if d > SnoozeCap {
+		return SnoozeCap
+	}
+	return d
+}
 
 type RunJobArgs struct {
 	TaskID string `json:"task_id" river:"unique"`
@@ -44,5 +67,15 @@ func AddRunWorker(workers *river.Workers, runner TaskRunner) {
 func (w *runWorker) Timeout(*river.Job[RunJobArgs]) time.Duration { return WorkerTimeout }
 
 func (w *runWorker) Work(ctx context.Context, job *river.Job[RunJobArgs]) error {
-	return w.runner.RunTaskTurn(ctx, job)
+	err := w.runner.RunTaskTurn(ctx, job)
+	if err == nil {
+		return nil
+	}
+	var snooze *river.JobSnoozeError
+	var cancel *river.JobCancelError
+	if errors.As(err, &snooze) || errors.As(err, &cancel) {
+		return err
+	}
+	slog.Error("tasks: run turn returned plain error", "task_id", job.Args.TaskID, "run_id", job.Args.RunID, "error", err)
+	return river.JobSnooze(SnoozeBase)
 }
