@@ -274,11 +274,14 @@ func (w TaskRunWorker) settleOrphan(ctx context.Context, access app.Access, task
 	if cost <= 0 {
 		return
 	}
-	cleanup, cancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
+	base := context.WithoutCancel(ctx)
+	cleanup, cancel := context.WithTimeout(base, 5*time.Second)
 	defer cancel()
 	if err := w.Store.EnqueueOrphanSettle(cleanup, access, taskID, token, cost); err != nil {
 		slog.Error("tasks: record orphan settle", "task_id", taskID, "error", err)
-		if err := w.Store.SettleOrphan(audit.WithRunner(cleanup, audit.CredentialRun), access, taskID, token, cost); err != nil && !errors.Is(err, app.ErrAlready) {
+		fallback, fallbackCancel := context.WithTimeout(base, 5*time.Second)
+		defer fallbackCancel()
+		if err := w.Store.SettleOrphan(audit.WithRunner(fallback, audit.CredentialRun), access, taskID, token, cost); err != nil && !errors.Is(err, app.ErrAlready) {
 			slog.Error("tasks: settle orphan runner spend", "task_id", taskID, "error", err)
 		}
 	}

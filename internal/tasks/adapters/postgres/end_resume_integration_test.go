@@ -1435,6 +1435,96 @@ func TestDurableOrphanSettlement(t *testing.T) {
 			t.Fatalf("inline fallback settlement amount = (%d, %v), want 1234", settledAmt, err)
 		}
 	})
+
+	t.Run("slow EnqueueOrphanSettle timeout still settles inline with fresh fallback context", func(t *testing.T) {
+		owner := up(t)
+		store := postgres.Store{Pool: pgtest.App(t, owner), Runner: pgtest.Runner(t, owner)}
+		task := createRunnerTaskWithAgent(t, owner, store, domain.Working, "Slow orphan fallback")
+		run, err := app.Admit(ctx, store, ownerAccess, task.ID, "")
+		if err != nil {
+			t.Fatal(err)
+		}
+
+		inModel := make(chan struct{})
+		releaseModel := make(chan struct{})
+		client, closeServer := openTaskGateway(t, http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+			close(inModel)
+			<-releaseModel
+			w.Header().Set("Content-Type", "application/x-ndjson")
+			_, _ = fmt.Fprintln(w, `{"done":{"model":"fake","input_tokens":10,"output_tokens":2,"cost_micro_usd":1234,"tool_calls":[{"id":"done-1","name":"task_done","arguments":{"summary":"ok","detail":"ok"}}]}}`)
+		}))
+		defer closeServer()
+
+		worker := postgres.TaskRunWorker{
+			Store:   store,
+			Gateway: client,
+			Agents:  behaviorAgents{enabled: true},
+			ResolveModel: func(context.Context, string, agentapp.Agent, []string) (gateway.TaskModelMeta, error) {
+				return gateway.TaskModelMeta{Route: "test", PlanKind: "subscription", ContextWindow: 8192}, nil
+			},
+		}
+
+		workerErr := make(chan error, 1)
+		workerDone := make(chan struct{})
+		go func() {
+			defer close(workerDone)
+			workerErr <- worker.RunTaskTurn(ctx, taskJob(task, run, 1, time.Now()))
+		}()
+
+		select {
+		case <-inModel:
+		case err := <-workerErr:
+			t.Fatalf("worker exited before model call: %v", err)
+		}
+		var claimTok string
+		if err := owner.QueryRow(ctx, `SELECT claim_token::text FROM tasks.tasks WHERE id = $1::uuid`, task.ID).Scan(&claimTok); err != nil {
+			close(releaseModel)
+			t.Fatal(err)
+		}
+		if _, err := store.EndTask(ctx, ownerAccess, task.ID); err != nil {
+			close(releaseModel)
+			t.Fatal(err)
+		}
+
+		holderTx, err := owner.Begin(ctx)
+		if err != nil {
+			close(releaseModel)
+			t.Fatal(err)
+		}
+		defer func() { _ = holderTx.Rollback(ctx) }()
+		var holderPID int32
+		if err := holderTx.QueryRow(ctx, `SELECT pg_backend_pid()`).Scan(&holderPID); err != nil {
+			close(releaseModel)
+			t.Fatal(err)
+		}
+		if _, err := holderTx.Exec(ctx, `LOCK TABLE tasks.orphan_charges IN ACCESS EXCLUSIVE MODE`); err != nil {
+			close(releaseModel)
+			t.Fatal(err)
+		}
+
+		close(releaseModel)
+		waitUntilBlocked(t, owner, holderPID, "", workerDone)
+
+		select {
+		case err := <-workerErr:
+			if err != nil {
+				t.Fatalf("RunTaskTurn = %v, want nil", err)
+			}
+		case <-time.After(15 * time.Second):
+			t.Fatal("timed out waiting for slow EnqueueOrphanSettle + inline SettleOrphan fallback")
+		}
+		if err := holderTx.Rollback(ctx); err != nil {
+			t.Fatal(err)
+		}
+
+		if got := taskInt(t, owner, `SELECT spent FROM tasks.tasks WHERE id = $1::uuid`, task.ID); got != 1234 {
+			t.Fatalf("spent after slow EnqueueOrphanSettle fallback = %d, want 1234", got)
+		}
+		var settledAmt int64
+		if err := owner.QueryRow(ctx, `SELECT amount FROM tasks.settlements WHERE task_id = $1::uuid AND claim_token = $2::uuid`, task.ID, claimTok).Scan(&settledAmt); err != nil || settledAmt != 1234 {
+			t.Fatalf("settlements amount after slow fallback = (%d, %v), want 1234", settledAmt, err)
+		}
+	})
 }
 
 func TestResumeLifecycleAndLockOrder(t *testing.T) {
@@ -1823,6 +1913,70 @@ func TestFundRespectsPauseReasonAndConfirmedEnqueue(t *testing.T) {
 		if got := taskInt(t, owner, `SELECT count(*) FROM platform.river_job WHERE kind = 'task_run' AND args->>'task_id' = $1`, limitTask.ID); got != 0 {
 			t.Fatalf("jobs after Fund on limit = %d, want 0", got)
 		}
+	})
+
+	t.Run("Fund keeps budget-paused runner task paused when runner unavailable, then Resume works", func(t *testing.T) {
+		task := createRunnerWorkingTask(t, owner, store, "Fund without enqueuer")
+		run, err := app.Admit(ctx, store, ownerAccess, task.ID, "")
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, err := owner.Exec(ctx, `UPDATE tasks.tasks SET paused = true WHERE id = $1::uuid`, task.ID); err != nil {
+			t.Fatal(err)
+		}
+
+		noEnqStore := postgres.Store{Pool: appPool, Runner: pgtest.Runner(t, owner)}
+		newBudget := int64(domain.DefaultBudget + 500)
+		if err := app.Fund(ctx, noEnqStore, ownerAccess, task.ID, newBudget); err != nil {
+			t.Fatalf("Fund without enqueuer = %v", err)
+		}
+		if got := taskInt(t, owner, `SELECT budget FROM tasks.tasks WHERE id = $1::uuid`, task.ID); got != newBudget {
+			t.Fatalf("budget = %d, want %d", got, newBudget)
+		}
+		if !taskBool(t, owner, `SELECT paused FROM tasks.tasks WHERE id = $1::uuid`, task.ID) {
+			t.Fatal("Fund without enqueuer unpaused runner task")
+		}
+		if got := taskText(t, owner, `SELECT COALESCE(pause_reason, '') FROM tasks.tasks WHERE id = $1::uuid`, task.ID); got != "budget" {
+			t.Fatalf("pause_reason = %q, want budget", got)
+		}
+		if got := taskInt(t, owner, `SELECT count(*) FROM platform.river_job WHERE kind = 'task_run' AND args->>'task_id' = $1`, task.ID); got != 0 {
+			t.Fatalf("jobs after Fund without enqueuer = %d, want 0", got)
+		}
+
+		// Also verify RunnerReady false keeps it paused with no job.
+		unreadyStore := store
+		unreadyStore.RunnerReady = func() bool { return false }
+		if err := app.Fund(ctx, unreadyStore, ownerAccess, task.ID, newBudget+500); err != nil {
+			t.Fatalf("Fund with RunnerReady false = %v", err)
+		}
+		if !taskBool(t, owner, `SELECT paused FROM tasks.tasks WHERE id = $1::uuid`, task.ID) {
+			t.Fatal("Fund with RunnerReady false unpaused runner task")
+		}
+		if got := taskText(t, owner, `SELECT COALESCE(pause_reason, '') FROM tasks.tasks WHERE id = $1::uuid`, task.ID); got != "budget" {
+			t.Fatalf("pause_reason after unready Fund = %q, want budget", got)
+		}
+		if got := taskInt(t, owner, `SELECT count(*) FROM platform.river_job WHERE kind = 'task_run' AND args->>'task_id' = $1`, task.ID); got != 0 {
+			t.Fatalf("jobs after unready Fund = %d, want 0", got)
+		}
+
+		view, err := store.Wake(ctx, ownerAccess, task.ID)
+		if err != nil {
+			t.Fatalf("Resume after unready Fund = %v", err)
+		}
+		if view.PauseReason != "" {
+			t.Fatalf("Resume view pause_reason = %q, want empty", view.PauseReason)
+		}
+		if !taskBool(t, owner, `SELECT NOT paused AND pause_reason IS NULL FROM tasks.tasks WHERE id = $1::uuid`, task.ID) {
+			t.Fatal("Resume after unready Fund left task paused or pause_reason set")
+		}
+		var jobsAfterResume int
+		if err := owner.QueryRow(ctx, `SELECT count(*) FROM platform.river_job WHERE kind = 'task_run' AND args->>'task_id' = $1 AND args->>'run_id' = $2 AND args->>'seq' = '1'`, task.ID, run.ID).Scan(&jobsAfterResume); err != nil {
+			t.Fatal(err)
+		}
+		if jobsAfterResume != 1 {
+			t.Fatalf("jobs after Resume = %d, want 1", jobsAfterResume)
+		}
+		endRunnerRunFixture(t, owner, run.ID)
 	})
 }
 
@@ -2250,90 +2404,163 @@ func TestConcurrencyEndVsSweep(t *testing.T) {
 }
 
 func TestConcurrencyResumeVsSweepAtCap(t *testing.T) {
-	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
-	defer cancel()
-	owner := up(t)
-	store, _, stop := openRunnerSweepRig(t, owner)
-	defer stop()
+	for _, order := range []string{"resume first", "sweep first"} {
+		t.Run(order, func(t *testing.T) {
+			ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+			defer cancel()
+			owner := up(t)
+			store, _, stop := openRunnerSweepRig(t, owner)
+			defer stop()
 
-	// Owner at cap 2: taskA (ended -> will Resume), taskB (admitted), taskD (admitted -> will release), taskC (queued).
-	taskA := createRunnerWorkingTask(t, owner, store, "Resume vs Sweep A")
-	if _, err := store.EndTask(ctx, ownerAccess, taskA.ID); err != nil {
-		t.Fatal(err)
-	}
-	taskB := createRunnerWorkingTask(t, owner, store, "Resume vs Sweep B")
-	if _, err := app.Admit(ctx, store, ownerAccess, taskB.ID, ""); err != nil {
-		t.Fatal(err)
-	}
-	taskD := createRunnerWorkingTask(t, owner, store, "Resume vs Sweep D")
-	if _, err := app.Admit(ctx, store, ownerAccess, taskD.ID, ""); err != nil {
-		t.Fatal(err)
-	}
-	taskC := createRunnerWorkingTask(t, owner, store, "Resume vs Sweep C")
-	runC, err := app.Admit(ctx, store, ownerAccess, taskC.ID, "")
-	if err != nil || runC.State != domain.RunQueued {
-		t.Fatalf("runC = %+v %v, want queued", runC, err)
-	}
-	// End taskD so only 1 run (taskB) is admitted and Sweep can compete for the 2nd slot with Resume(taskA).
-	if _, err := store.EndTask(ctx, ownerAccess, taskD.ID); err != nil {
-		t.Fatal(err)
-	}
+			// Owner at cap 2: taskA (ended -> will Resume), taskB (admitted), taskD (admitted -> will EndTask), taskC (queued).
+			taskA := createRunnerWorkingTask(t, owner, store, "Resume vs Sweep A "+order)
+			if _, err := store.EndTask(ctx, ownerAccess, taskA.ID); err != nil {
+				t.Fatal(err)
+			}
+			taskB := createRunnerWorkingTask(t, owner, store, "Resume vs Sweep B "+order)
+			runB, err := app.Admit(ctx, store, ownerAccess, taskB.ID, "")
+			if err != nil {
+				t.Fatal(err)
+			}
+			taskD := createRunnerWorkingTask(t, owner, store, "Resume vs Sweep D "+order)
+			runD, err := app.Admit(ctx, store, ownerAccess, taskD.ID, "")
+			if err != nil {
+				t.Fatal(err)
+			}
+			taskC := createRunnerWorkingTask(t, owner, store, "Resume vs Sweep C "+order)
+			runC, err := app.Admit(ctx, store, ownerAccess, taskC.ID, "")
+			if err != nil || runC.State != domain.RunQueued {
+				t.Fatalf("runC = %+v %v, want queued", runC, err)
+			}
+			// EndTask(taskD) releases taskD (enqueuing a task_sweep job; River client is not started so C stays queued).
+			if _, err := store.EndTask(ctx, ownerAccess, taskD.ID); err != nil {
+				t.Fatal(err)
+			}
+			if got := taskText(t, owner, `SELECT state FROM tasks.runs WHERE id = $1::uuid`, runC.ID); got != string(domain.RunQueued) {
+				t.Fatalf("runC state before race = %q, want queued", got)
+			}
+			var beforeJobs int
+			if err := owner.QueryRow(ctx, `SELECT count(*) FROM platform.river_job WHERE kind = 'task_run'`).Scan(&beforeJobs); err != nil {
+				t.Fatal(err)
+			}
+			if beforeJobs != 0 {
+				t.Fatalf("task_run jobs before race = %d, want 0", beforeJobs)
+			}
 
-	holderTx, err := owner.Begin(ctx)
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer func() { _ = holderTx.Rollback(ctx) }()
-	var holderPID int32
-	if err := holderTx.QueryRow(ctx, `SELECT pg_backend_pid()`).Scan(&holderPID); err != nil {
-		t.Fatal(err)
-	}
-	if _, err := holderTx.Exec(ctx, `SELECT pg_advisory_xact_lock(hashtextextended('tasks:admit:' || $1::text, 0::bigint))`, ownerUser); err != nil {
-		t.Fatal(err)
-	}
+			holderTx, err := owner.Begin(ctx)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer func() { _ = holderTx.Rollback(ctx) }()
+			var holderPID int32
+			if err := holderTx.QueryRow(ctx, `SELECT pg_backend_pid()`).Scan(&holderPID); err != nil {
+				t.Fatal(err)
+			}
+			if _, err := holderTx.Exec(ctx, `SELECT pg_advisory_xact_lock(hashtextextended('tasks:admit:' || $1::text, 0::bigint))`, ownerUser); err != nil {
+				t.Fatal(err)
+			}
 
-	var wg sync.WaitGroup
-	wg.Add(2)
-	bothDone := make(chan struct{})
-	var resumeErr, sweepErr error
-	go func() {
-		defer wg.Done()
-		_, resumeErr = store.Wake(ctx, ownerAccess, taskA.ID)
-	}()
-	go func() {
-		defer wg.Done()
-		sweepErr = (postgres.SweepWorker{Store: store}).Work(ctx, &river.Job[app.SweepJobArgs]{
-			Args: app.SweepJobArgs{UserID: ownerUser},
+			var wg sync.WaitGroup
+			wg.Add(2)
+			firstDone := make(chan struct{})
+			bothDone := make(chan struct{})
+			var resumeErr, sweepErr error
+			startResume := func(done chan struct{}) {
+				go func() {
+					defer wg.Done()
+					if done != nil {
+						defer close(done)
+					}
+					_, resumeErr = store.Wake(ctx, ownerAccess, taskA.ID)
+				}()
+			}
+			startSweep := func(done chan struct{}) {
+				go func() {
+					defer wg.Done()
+					if done != nil {
+						defer close(done)
+					}
+					sweepErr = (postgres.SweepWorker{Store: store}).Work(ctx, &river.Job[app.SweepJobArgs]{
+						Args: app.SweepJobArgs{UserID: ownerUser},
+					})
+				}()
+			}
+
+			if order == "resume first" {
+				startResume(firstDone)
+				waitUntilBlockedCount(t, owner, holderPID, 1, firstDone)
+				startSweep(nil)
+			} else {
+				startSweep(firstDone)
+				waitUntilBlockedCount(t, owner, holderPID, 1, firstDone)
+				startResume(nil)
+			}
+			go func() {
+				wg.Wait()
+				close(bothDone)
+			}()
+
+			waitUntilBlockedCount(t, owner, holderPID, 2, bothDone)
+			if err := holderTx.Rollback(ctx); err != nil {
+				t.Fatal(err)
+			}
+			<-bothDone
+
+			if resumeErr != nil {
+				t.Fatalf("Resume = %v", resumeErr)
+			}
+			if sweepErr != nil {
+				t.Fatalf("Sweep = %v", sweepErr)
+			}
+
+			var runAID, runAState string
+			if err := owner.QueryRow(ctx, `SELECT id::text, state FROM tasks.runs WHERE task_id = $1::uuid`, taskA.ID).Scan(&runAID, &runAState); err != nil {
+				t.Fatalf("query taskA run: %v", err)
+			}
+			gotB := taskText(t, owner, `SELECT state FROM tasks.runs WHERE id = $1::uuid`, runB.ID)
+			gotC := taskText(t, owner, `SELECT state FROM tasks.runs WHERE id = $1::uuid`, runC.ID)
+			gotD := taskText(t, owner, `SELECT state FROM tasks.runs WHERE id = $1::uuid`, runD.ID)
+
+			if gotB != string(domain.RunAdmitted) {
+				t.Fatalf("taskB run state = %q, want admitted", gotB)
+			}
+			if gotD != string(domain.RunEnded) {
+				t.Fatalf("taskD run state = %q, want ended", gotD)
+			}
+
+			type jobPair struct {
+				taskID string
+				runID  string
+			}
+			rows, err := owner.Query(ctx, `SELECT args->>'task_id', args->>'run_id' FROM platform.river_job WHERE kind = 'task_run' ORDER BY id`)
+			if err != nil {
+				t.Fatal(err)
+			}
+			var gotJobs []jobPair
+			for rows.Next() {
+				var jp jobPair
+				if err := rows.Scan(&jp.taskID, &jp.runID); err != nil {
+					rows.Close()
+					t.Fatal(err)
+				}
+				gotJobs = append(gotJobs, jp)
+			}
+			if err := rows.Err(); err != nil {
+				rows.Close()
+				t.Fatal(err)
+			}
+			rows.Close()
+
+			// Both orders end the same: Sweep reads the queue (Store.Queued) and admits (Store.Admit) in
+			// separate transactions, so a waiting Resume takes the free slot in between; Sweep's Admit
+			// then finds the cap full and C stays queued.
+			if runAState != string(domain.RunAdmitted) || gotC != string(domain.RunQueued) {
+				t.Fatalf("%s states: A=%q C=%q, want admitted/queued", order, runAState, gotC)
+			}
+			if len(gotJobs) != 1 || gotJobs[0].taskID != taskA.ID || gotJobs[0].runID != runAID {
+				t.Fatalf("%s jobs = %+v, want [{task:%s run:%s}]", order, gotJobs, taskA.ID, runAID)
+			}
 		})
-	}()
-	go func() {
-		wg.Wait()
-		close(bothDone)
-	}()
-
-	waitUntilBlockedCount(t, owner, holderPID, 2, bothDone)
-	if err := holderTx.Rollback(ctx); err != nil {
-		t.Fatal(err)
-	}
-	<-bothDone
-
-	if resumeErr != nil {
-		t.Fatalf("Resume = %v", resumeErr)
-	}
-	if sweepErr != nil {
-		t.Fatalf("Sweep = %v", sweepErr)
-	}
-	var admitted, queued int
-	if err := owner.QueryRow(ctx, `
-		SELECT count(*) FILTER (WHERE r.state = 'admitted'),
-		       count(*) FILTER (WHERE r.state = 'queued')
-		FROM tasks.runs r
-		JOIN tasks.tasks t ON t.id = r.task_id
-		WHERE t.owner_user_id = $1::uuid`, ownerUser).Scan(&admitted, &queued); err != nil {
-		t.Fatal(err)
-	}
-	if admitted != 2 || queued != 1 {
-		t.Fatalf("final runs admitted=%d queued=%d, want 2/1", admitted, queued)
 	}
 }
 
