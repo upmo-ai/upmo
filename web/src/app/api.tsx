@@ -44,7 +44,7 @@ import type { Chat, ChatSummary } from "../features/chat/types";
 import { sampleDecisions, sampleGates, sampleRoutes } from "../features/models/sample";
 import type { DecisionBinding, DecisionGate, GatewayRoute } from "../features/models/types";
 import type { Approval, AppNotification } from "../features/notifications/types";
-import { goalProblem, messageProblem, repoProblem } from "../features/tasks/rules";
+import { goalProblem, messageProblem, repoProblem, taskBudgetMax } from "../features/tasks/rules";
 import {
   finishPreparing,
   preparingProbeFailed,
@@ -592,6 +592,9 @@ export interface ApiClient {
   dismissNotification(id: string): Promise<void>;
   nextPhase(taskId: string): Promise<Task>;
   failTask(taskId: string): Promise<Task>;
+  fundTask(taskId: string, budgetMicroUsd: number): Promise<Task>;
+  endTask(taskId: string): Promise<Task>;
+  resumeTask(taskId: string): Promise<Task>;
   /**
    * POST /api/tasks {goal, repo?, tool_classes?} answers 201 {id, status, goal}.
    * Auto-run opens use an agent, a budget in micro-USD, and an idempotency key.
@@ -1247,6 +1250,7 @@ const approvalFixtures: Approval[] = [
     taskId: "aster-digest",
     title: "Approve the digest",
     action: "Send the daily finance digest",
+    reason: "plan",
     state: "pending",
   },
 ];
@@ -1739,14 +1743,39 @@ export function createStubApi(options: StubOptions = {}): ApiClient {
     return copy(currentUser());
   }
 
+  function ownsRunnerTask(task: Task) {
+    return task.can_control === true && shares[task.id]?.members.some(
+      (grant) => grant.subject_type === "person" && grant.subject_id === currentMemberId && grant.role === "owner",
+    ) === true;
+  }
+
+  function taskForViewer(task: Task) {
+    return copy(task.runner_owned ? { ...task, can_control: ownsRunnerTask(task) } : task);
+  }
+
+  function editableTask(taskId: string) {
+    const task = tasks.find((item) => item.id === taskId);
+    if (!task) throw new BrainError(404, "not_found", "This task is not in the workspace.");
+    if (!task.can_edit || (task.runner_owned && !ownsRunnerTask(task))) throw new BrainError(403, "forbidden");
+    return task;
+  }
+
+  function steerableRunnerTask(taskId: string) {
+    const task = editableTask(taskId);
+    if (!task.runner_owned || task.status !== "Working" || (task.phase !== "Planning" && task.phase !== "Working")) {
+      throw new BrainError(409, "the task cannot take that step");
+    }
+    return task;
+  }
+
   return {
     async listTasks() {
-      return tasks.map((task) => copy(task));
+      return tasks.map(taskForViewer);
     },
     async getTask(taskId) {
       const task = tasks.find((item) => item.id === taskId);
       if (!task) throw new BrainError(404, "not_found", "This task is not in the workspace.");
-      return copy(task);
+      return taskForViewer(task);
     },
     async listNotifications(query) {
       const limit = query?.limit ?? notifications.length;
@@ -1770,6 +1799,37 @@ export function createStubApi(options: StubOptions = {}): ApiClient {
       task.status = "Failed";
       approvals = approvals.filter((item) => item.taskId !== taskId || item.state !== "pending");
       if (task.runner_owned) task.run_state = "ended";
+      return copy(task);
+    },
+    async fundTask(taskId, budgetMicroUsd) {
+      const task = editableTask(taskId);
+      const current = task.budgetMicroUsd;
+      if (current === undefined || !Number.isInteger(budgetMicroUsd) || budgetMicroUsd < Math.max(1, current) || budgetMicroUsd > taskBudgetMax) {
+        throw new BrainError(400, "invalid budget");
+      }
+      if (budgetMicroUsd === current) return copy(task);
+      if (task.status === "Done" || task.status === "Failed") throw new BrainError(409, "task is closed");
+      task.budgetMicroUsd = budgetMicroUsd;
+      task.spendLimit = formatMicroUsd(budgetMicroUsd);
+      if (task.pause_reason === "budget" && task.spentMicroUsd !== undefined && task.spentMicroUsd < budgetMicroUsd) {
+        task.pause_reason = null;
+      }
+      return copy(task);
+    },
+    async endTask(taskId) {
+      const task = steerableRunnerTask(taskId);
+      task.run_state = "ended";
+      task.pause_reason = "ended";
+      return copy(task);
+    },
+    async resumeTask(taskId) {
+      const task = steerableRunnerTask(taskId);
+      if (task.pause_reason == null || approvals.some((approval) => approval.taskId === taskId && approval.state === "pending")
+        || task.spentMicroUsd === undefined || task.budgetMicroUsd === undefined || task.spentMicroUsd >= task.budgetMicroUsd) {
+        throw new BrainError(409, "the task cannot take that step");
+      }
+      task.run_state = "admitted";
+      task.pause_reason = null;
       return copy(task);
     },
     async createTask(goal, repo, auto) {

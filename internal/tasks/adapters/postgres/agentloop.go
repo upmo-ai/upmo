@@ -130,6 +130,7 @@ func insertBatchApprovalTx(ctx context.Context, tx pgx.Tx, taskID, ownerID, acto
 		TaskID: taskID,
 		Title:  task.Goal,
 		Action: batch.Action,
+		Reason: batch.Reason,
 		State:  domain.ApprovalPending,
 	}
 	err = tx.QueryRow(ctx, `

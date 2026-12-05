@@ -71,6 +71,7 @@ func (s Store) Request(ctx context.Context, access app.Access, taskID string, as
 		TaskID: taskID,
 		Title:  task.Goal,
 		Action: ask.Action,
+		Reason: ask.Reason,
 		State:  domain.ApprovalPending,
 	}
 	err = tx.QueryRow(ctx, `
@@ -135,13 +136,13 @@ func (s Store) DecideWithInput(ctx context.Context, access app.Access, approvalI
 	}
 
 	approval := app.Approval{ID: approvalID, TaskID: taskID}
-	var state, reason, fromStatus, answer string
+	var state, fromStatus, answer string
 	err = tx.QueryRow(ctx, `
 		SELECT approval.state, approval.action, approval.reason, approval.from_status, approval.answer, task.goal
 		FROM tasks.approvals AS approval
 		JOIN tasks.tasks AS task ON task.id = approval.task_id
 		WHERE approval.id = $1::uuid
-		FOR UPDATE OF approval`, approvalID).Scan(&state, &approval.Action, &reason, &fromStatus, &answer, &approval.Title)
+		FOR UPDATE OF approval`, approvalID).Scan(&state, &approval.Action, &approval.Reason, &fromStatus, &answer, &approval.Title)
 	if errors.Is(err, pgx.ErrNoRows) {
 		return app.Approval{}, app.ErrNoApproval
 	}
@@ -166,9 +167,9 @@ func (s Store) DecideWithInput(ctx context.Context, access app.Access, approvalI
 		return app.Approval{}, err
 	}
 	stepInput := domain.Input{
-		Kind: kind, Reason: reason, From: domain.Status(fromStatus), Body: body,
+		Kind: kind, Reason: approval.Reason, From: domain.Status(fromStatus), Body: body,
 	}
-	planDecision := (kind == domain.Approve || kind == domain.Deny) && reason == domain.ReasonPlan
+	planDecision := (kind == domain.Approve || kind == domain.Deny) && approval.Reason == domain.ReasonPlan
 	if lockedRunnerOwned && isManualRunnerRefused(kind) && !planDecision {
 		return app.Approval{}, app.ErrRunnerOwned
 	}
@@ -189,7 +190,7 @@ func (s Store) DecideWithInput(ctx context.Context, access app.Access, approvalI
 		SET state = $2, decided_at = now()
 		WHERE id = $1::uuid`
 	answerArgs := []any{approvalID, string(next)}
-	if kind == domain.Approve && reason == domain.ReasonQuestion {
+	if kind == domain.Approve && approval.Reason == domain.ReasonQuestion {
 		answerSQL = `
 		UPDATE tasks.approvals
 		SET state = $2, decided_at = now(), answer = $3
@@ -223,7 +224,7 @@ func (s Store) DecideWithInput(ctx context.Context, access app.Access, approvalI
 		return app.Approval{}, err
 	}
 	if kind == domain.Deny {
-		switch reason {
+		switch approval.Reason {
 		case domain.ReasonAsk, domain.ReasonExpired, domain.ReasonTrifecta, domain.ReasonWriteguard:
 			if _, err := insertChatEvent(ctx, tx, taskID, domain.DeniedLine); err != nil {
 				return app.Approval{}, err
@@ -284,7 +285,7 @@ func (s Store) Approvals(ctx context.Context, access app.Access) ([]app.Approval
 	defer func() { _ = tx.Rollback(ctx) }()
 
 	rows, err := tx.Query(ctx, `
-		SELECT approval.id::text, approval.task_id::text, task.goal, approval.action, approval.state
+		SELECT approval.id::text, approval.task_id::text, task.goal, approval.action, approval.reason, approval.state
 		FROM tasks.approvals AS approval
 		JOIN tasks.tasks AS task ON task.id = approval.task_id
 		WHERE approval.user_id = $2::uuid
@@ -302,7 +303,7 @@ func (s Store) Approvals(ctx context.Context, access app.Access) ([]app.Approval
 	for rows.Next() {
 		var approval app.Approval
 		var state string
-		if err := rows.Scan(&approval.ID, &approval.TaskID, &approval.Title, &approval.Action, &state); err != nil {
+		if err := rows.Scan(&approval.ID, &approval.TaskID, &approval.Title, &approval.Action, &approval.Reason, &state); err != nil {
 			return nil, fmt.Errorf("tasks: approvals: %w", err)
 		}
 		approval.State = domain.ApprovalState(state)

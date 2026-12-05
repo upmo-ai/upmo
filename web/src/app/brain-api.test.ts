@@ -157,14 +157,23 @@ describe("toApproval", () => {
   };
 
   it("maps task_id to taskId and lets the state through", () => {
-    expect(toApproval(sent)).toEqual({
+    expect(toApproval({ ...sent, reason: "plan" })).toEqual({
       id: sent.id,
       taskId: sent.task_id,
       title: sent.title,
       action: sent.action,
+      reason: "plan",
       state: "pending",
     });
     expect(toApproval({ ...sent, state: "denied" }).state).toBe("denied");
+  });
+
+  it("uses an empty reason when absent and preserves other reason strings", () => {
+    expect(toApproval(sent).reason).toBe("");
+    expect(toApproval({ ...sent, reason: "ask" }).reason).toBe("ask");
+    expect(toApproval({ ...sent, reason: "" }).reason).toBe("");
+    expect(() => toApproval({ ...sent, reason: null })).toThrow("no reason");
+    expect(() => toApproval({ ...sent, reason: 7 })).toThrow("no reason");
   });
 
   it("refuses a state the web does not know, and an approval that is not one", () => {

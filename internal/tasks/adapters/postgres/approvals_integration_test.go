@@ -30,6 +30,7 @@ type approvalJSON struct {
 	TaskID string `json:"task_id"`
 	Title  string `json:"title"`
 	Action string `json:"action"`
+	Reason string `json:"reason"`
 	State  string `json:"state"`
 }
 
@@ -117,7 +118,7 @@ func TestRequestApprovalPausesTheTaskAndStoresOnePendingRow(t *testing.T) {
 		t.Fatal(err)
 	}
 	if approval.ID == "" || approval.TaskID != task.ID || approval.Title != "File the receipts" ||
-		approval.Action != askAction || approval.State != domain.ApprovalPending {
+		approval.Action != askAction || approval.Reason != "ask" || approval.State != domain.ApprovalPending {
 		t.Fatalf("approval = %+v", approval)
 	}
 	if got := taskStatus(t, owner, task.ID); got != string(domain.NeedsApproval) {
@@ -215,12 +216,12 @@ func TestApproveResumesTheTask(t *testing.T) {
 		t.Fatalf("approve = %d %s", code, body)
 	}
 	got := decode[approvalJSON](t, body)
-	want := approvalJSON{ID: approval.ID, TaskID: task.ID, Title: "File the receipts", Action: askAction, State: "approved"}
+	want := approvalJSON{ID: approval.ID, TaskID: task.ID, Title: "File the receipts", Action: askAction, Reason: "ask", State: "approved"}
 	if got != want {
 		t.Fatalf("approve = %+v, want %+v", got, want)
 	}
 	var keys map[string]json.RawMessage
-	if err := json.Unmarshal(body, &keys); err != nil || len(keys) != 5 {
+	if err := json.Unmarshal(body, &keys); err != nil || len(keys) != 6 {
 		t.Fatalf("keys = %v %v", keys, err)
 	}
 
@@ -255,7 +256,7 @@ func TestDenyResumesTheTaskAndTellsTheAgent(t *testing.T) {
 	if code != http.StatusOK {
 		t.Fatalf("deny = %d %s", code, body)
 	}
-	if got := decode[approvalJSON](t, body); got.State != "denied" || got.ID != approval.ID || got.Title != "File the receipts" {
+	if got := decode[approvalJSON](t, body); got.State != "denied" || got.ID != approval.ID || got.Title != "File the receipts" || got.Reason != "ask" {
 		t.Fatalf("deny = %+v", got)
 	}
 	if status := taskStatus(t, owner, task.ID); status != string(domain.Working) {
@@ -779,9 +780,9 @@ func TestListShowsPendingFirstThenTheMostRecentDecidedAndCapsAtFifty(t *testing.
 		}
 	}
 	want := []approvalJSON{
-		{newerApproval.ID, newer.ID, "Asked last", askAction, "pending"},
-		{olderApproval.ID, older.ID, "Asked first", askAction, "pending"},
-		{decidedApproval.ID, decided.ID, "Decided first", askAction, "approved"},
+		{newerApproval.ID, newer.ID, "Asked last", askAction, "ask", "pending"},
+		{olderApproval.ID, older.ID, "Asked first", askAction, "ask", "pending"},
+		{decidedApproval.ID, decided.ID, "Decided first", askAction, "ask", "approved"},
 	}
 	for i, item := range want {
 		if got[i] != item {

@@ -502,6 +502,41 @@ async function autoRunUiFlow(page, agent) {
   if (await page.getByRole("textbox", { name: "Message this task" }).count()) {
     throw new Error("the manual composer showed on a runner-owned task");
   }
+
+  const taskPath = pageUrl(`/api/tasks/${task.id}`);
+  const readTask = async () => {
+    const viewed = await page.request.get(taskPath);
+    if (!viewed.ok()) throw new Error(`reading the runner task answered ${viewed.status()}`);
+    return viewed.json();
+  };
+  const ended = page.getByText("Ended by the owner. Resume to continue.", { exact: true });
+  const resume = page.getByRole("button", { name: "Resume", exact: true });
+  await page.getByRole("button", { name: "End", exact: true }).click();
+  await ended.waitFor();
+  await resume.waitFor();
+  const afterEnd = await readTask();
+  if (afterEnd.pause_reason !== "ended" || afterEnd.run_state !== "ended") {
+    throw new Error(`unexpected ended task: ${JSON.stringify(afterEnd)}`);
+  }
+
+  await page.getByRole("button", { name: "Fund", exact: true }).click();
+  const fund = page.getByRole("dialog", { name: "Fund task" });
+  const amount = fund.getByLabel("Amount to add (USD)");
+  if (await amount.inputValue() !== "2.00") throw new Error("Fund did not default to 2.00 USD");
+  await amount.fill("1.25");
+  await fund.getByRole("button", { name: "Add funds", exact: true }).click();
+  await fund.waitFor({ state: "hidden" });
+  const afterFund = await readTask();
+  if (afterFund.budget_micro_usd !== 3_250_000 || afterFund.pause_reason !== "ended") {
+    throw new Error(`unexpected funded task: ${JSON.stringify(afterFund)}`);
+  }
+
+  await resume.click();
+  await ended.waitFor({ state: "detached" });
+  const afterResume = await readTask();
+  if (afterResume.pause_reason !== null) {
+    throw new Error(`unexpected resumed task: ${JSON.stringify(afterResume)}`);
+  }
 }
 
 const browser = await chromium.launch({
