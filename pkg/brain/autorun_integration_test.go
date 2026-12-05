@@ -185,10 +185,25 @@ func TestBrainAutoRunOpenPlanApproveVerifying(t *testing.T) {
 			if err := json.Unmarshal(getRec.Body.Bytes(), &got); err != nil {
 				t.Fatal(err)
 			}
-			if got["phase"] != string(taskdomain.Verifying) || got["runner_owned"] != true || got["agent_id"] != agent.ID || got["run_state"] != "admitted" || got["can_control"] != true {
+			if got["phase"] != string(taskdomain.Verifying) || got["runner_owned"] != true || got["agent_id"] != agent.ID || got["run_state"] != "ended" || got["can_control"] != true {
 				t.Fatalf("verifying task JSON = %#v", got)
 			}
-			return
+			sweepDeadline := time.Now().Add(5 * time.Second)
+			for time.Now().Before(sweepDeadline) {
+				var completed, pending int
+				if err := owner.QueryRow(ctx, `
+					SELECT count(*) FILTER (WHERE state = 'completed'),
+					       count(*) FILTER (WHERE state <> 'completed')
+					FROM platform.river_job
+					WHERE kind = 'task_sweep' AND args->>'user_id' = $1`, userID).Scan(&completed, &pending); err != nil {
+					t.Fatal(err)
+				}
+				if completed > 0 && pending == 0 {
+					return
+				}
+				time.Sleep(25 * time.Millisecond)
+			}
+			t.Fatalf("task_sweep job for user %s did not reach completed", userID)
 		}
 		time.Sleep(25 * time.Millisecond)
 	}

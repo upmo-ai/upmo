@@ -13,7 +13,9 @@ import (
 
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgxpool"
+	"github.com/riverqueue/river"
 
+	"github.com/upmo-ai/upmo/internal/platform/jobs"
 	"github.com/upmo-ai/upmo/internal/tasks/adapters/postgres"
 	"github.com/upmo-ai/upmo/internal/tasks/app"
 	"github.com/upmo-ai/upmo/internal/tasks/domain"
@@ -255,6 +257,14 @@ func TestRunnerOwnedManualTransitionsRefused(t *testing.T) {
 	}
 
 	// Resume allowed on runner_owned task (when no pending approval blocks it).
+	workers := river.NewWorkers()
+	app.AddRunWorker(workers, wakeTestRunner{})
+	enqueuer, err := jobs.Open(owner, jobs.WithWorkers(workers))
+	if err != nil {
+		t.Fatal(err)
+	}
+	store.Enqueuer = enqueuer
+	store.RunnerReady = func() bool { return true }
 	resumeOwned := reach(t, store, "Resume runner task", domain.NeedsApproval)
 	markRunnerOwned(resumeOwned.ID)
 	resumed, err := app.ApplyTransition(ctx, store, ownerAccess, resumeOwned.ID, domain.Input{Kind: domain.Resume})

@@ -81,7 +81,7 @@ func (s TaskTurnStore) CommitSettledRunnerTurn(ctx context.Context, commit agent
 			return err
 		}
 		if commit.Hold != nil {
-			if _, err := insertBatchApprovalTx(ctx, tx, commit.ObjectID, owner, "core", "", *commit.Hold); err != nil {
+			if _, err := insertBatchApprovalTx(ctx, tx, commit.ObjectID, owner, "core", "", *commit.Hold, false); err != nil {
 				return err
 			}
 		}
@@ -169,6 +169,11 @@ func applyRunnerFailure(ctx context.Context, tx pgx.Tx, taskID string, status do
 	}
 	if _, err := tx.Exec(ctx, `UPDATE tasks.tasks SET status=$2, cause=$3, claim_token=NULL, lease_until=NULL, reserved=0, updated_at=now() WHERE id=$1::uuid`, taskID, string(next), cause); err != nil {
 		return fmt.Errorf("tasks: fail runner stage: %w", err)
+	}
+	if isSlotFreeStatus(next) {
+		if err := releaseRunsTx(ctx, tx, taskID, true); err != nil {
+			return err
+		}
 	}
 	if _, err := tx.Exec(ctx, `UPDATE tasks.approvals SET state='closed', decided_at=now() WHERE task_id=$1::uuid AND state='pending'`, taskID); err != nil {
 		return fmt.Errorf("tasks: close approvals on runner failure: %w", err)
@@ -295,6 +300,11 @@ func applyRunnerTransition(ctx context.Context, tx pgx.Tx, taskID, userID, actor
 	}
 	if _, err := tx.Exec(ctx, `UPDATE tasks.tasks SET status = $2, updated_at = now() WHERE id = $1::uuid`, taskID, string(next)); err != nil {
 		return fmt.Errorf("tasks: runner stage transition: %w", err)
+	}
+	if isSlotFreeStatus(next) {
+		if err := releaseRunsTx(ctx, tx, taskID, false); err != nil {
+			return err
+		}
 	}
 	return nil
 }

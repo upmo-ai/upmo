@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"time"
 	"unicode/utf8"
 
 	"github.com/google/uuid"
@@ -62,16 +63,30 @@ func (s Store) LoadHistory(ctx context.Context, access app.Access, taskID, runID
 	}
 
 	var raw []byte
+	var runCreatedAt time.Time
 	err = tx.QueryRow(ctx, `
-		SELECT rh.history
+		SELECT rh.history, r.created_at
 		FROM tasks.runs AS r
 		LEFT JOIN tasks.run_history AS rh ON rh.run_id = r.id
-		WHERE r.id = $1::uuid AND r.task_id = $2::uuid`, runID, taskID).Scan(&raw)
+		WHERE r.id = $1::uuid AND r.task_id = $2::uuid`, runID, taskID).Scan(&raw, &runCreatedAt)
 	if errors.Is(err, pgx.ErrNoRows) {
 		return nil, app.ErrGone
 	}
 	if err != nil {
 		return nil, fmt.Errorf("tasks: load history: %w", err)
+	}
+	if len(raw) == 0 {
+		err = tx.QueryRow(ctx, `
+			SELECT rh.history
+			FROM tasks.runs AS r
+			JOIN tasks.run_history AS rh ON rh.run_id = r.id
+			WHERE r.task_id = $1::uuid
+			  AND (r.created_at, r.id) < ($2, $3::uuid)
+			ORDER BY r.created_at DESC, r.id DESC
+			LIMIT 1`, taskID, runCreatedAt, runID).Scan(&raw)
+		if err != nil && !errors.Is(err, pgx.ErrNoRows) {
+			return nil, fmt.Errorf("tasks: load prior history: %w", err)
+		}
 	}
 	if err := tx.Commit(ctx); err != nil {
 		return nil, err

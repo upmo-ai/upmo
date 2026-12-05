@@ -64,6 +64,9 @@ func Sweep(ctx context.Context, gate Gate, access Access) ([]Run, error) {
 	admitted := make([]Run, 0, len(ids))
 	for _, id := range ids {
 		run, err := gate.Admit(ctx, access, "", id)
+		if errors.Is(err, domain.ErrTerminal) || errors.Is(err, ErrNotRunnable) || errors.Is(err, ErrGone) {
+			continue
+		}
 		if err != nil {
 			return nil, err
 		}

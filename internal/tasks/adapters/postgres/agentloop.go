@@ -22,7 +22,7 @@ func (s Store) NarrowedTx(ctx context.Context, scope agentloop.AccessScope, fn f
 	if s.Pool == nil {
 		return fmt.Errorf("tasks: no database")
 	}
-	tx, err := s.Pool.Begin(ctx)
+	tx, err := s.Pool.BeginTx(ctx, pgx.TxOptions{IsoLevel: pgx.ReadCommitted})
 	if err != nil {
 		return err
 	}
@@ -41,7 +41,7 @@ func (s Store) NarrowedRunnerTx(ctx context.Context, scope agentloop.AccessScope
 	if s.Runner == nil {
 		return fmt.Errorf("tasks: no runner database")
 	}
-	tx, err := s.Runner.Begin(ctx)
+	tx, err := s.Runner.BeginTx(ctx, pgx.TxOptions{IsoLevel: pgx.ReadCommitted})
 	if err != nil {
 		return err
 	}
@@ -92,7 +92,7 @@ func (s Store) RequestBatchApproval(ctx context.Context, access app.Access, task
 	if owner != access.UserID {
 		return app.Approval{}, app.ErrAccess
 	}
-	approval, err := insertBatchApprovalTx(ctx, tx, taskID, owner, "person", toolName, batch)
+	approval, err := insertBatchApprovalTx(ctx, tx, taskID, owner, "person", toolName, batch, true)
 	if err != nil {
 		return app.Approval{}, err
 	}
@@ -102,7 +102,7 @@ func (s Store) RequestBatchApproval(ctx context.Context, access app.Access, task
 	return approval, nil
 }
 
-func insertBatchApprovalTx(ctx context.Context, tx pgx.Tx, taskID, ownerID, actor, toolName string, batch agentloop.BatchHold) (app.Approval, error) {
+func insertBatchApprovalTx(ctx context.Context, tx pgx.Tx, taskID, ownerID, actor, toolName string, batch agentloop.BatchHold, fence bool) (app.Approval, error) {
 	calls, err := batch.CallsJSONB()
 	if err != nil {
 		return app.Approval{}, err
@@ -122,7 +122,7 @@ func insertBatchApprovalTx(ctx context.Context, tx pgx.Tx, taskID, ownerID, acto
 		return app.Approval{}, fmt.Errorf("tasks: status: %w", err)
 	}
 	kind := approvalEdge(domain.Status(status), batch.Reason)
-	task, _, err := stepLocked(ctx, tx, ownerID, actor, taskID, domain.Input{Kind: kind, Reason: batch.Reason, From: domain.Status(status)})
+	task, _, err := stepLocked(ctx, tx, ownerID, actor, taskID, domain.Input{Kind: kind, Reason: batch.Reason, From: domain.Status(status)}, fence)
 	if err != nil {
 		return app.Approval{}, err
 	}
@@ -323,7 +323,7 @@ func (s TaskTurnStore) CommitRunnerTurn(ctx context.Context, commit agentloop.Tu
 			return app.ErrGone
 		}
 		if commit.Hold != nil {
-			if _, err := insertBatchApprovalTx(ctx, tx, commit.ObjectID, owner, "core", "", *commit.Hold); err != nil {
+			if _, err := insertBatchApprovalTx(ctx, tx, commit.ObjectID, owner, "core", "", *commit.Hold, true); err != nil {
 				return err
 			}
 		}
@@ -400,7 +400,7 @@ func (s TaskTurnStore) CommitTurnAndEnqueue(ctx context.Context, commit agentloo
 			return app.ErrGone
 		}
 		if commit.Hold != nil {
-			if _, err := insertBatchApprovalTx(ctx, tx, commit.ObjectID, owner, "core", "", *commit.Hold); err != nil {
+			if _, err := insertBatchApprovalTx(ctx, tx, commit.ObjectID, owner, "core", "", *commit.Hold, true); err != nil {
 				return err
 			}
 		}

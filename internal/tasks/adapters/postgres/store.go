@@ -23,6 +23,8 @@ type Store struct {
 	// columns (checks, passes, plan, brake, spend, taint).
 	Runner   *pgxpool.Pool
 	Enqueuer jobs.Enqueuer
+	// RunnerReady reports whether the task_run worker is registered.
+	RunnerReady func() bool
 	// ReplaceTaskGrants runs identity's grant replacement inside a transaction
 	// the store already opened. cmd wires it from taskGrants.
 	ReplaceTaskGrants func(ctx context.Context, tx pgx.Tx, taskID string, grants []domain.ShareGrant, grantedBy string) error
@@ -38,10 +40,60 @@ func (s Store) Transition(ctx context.Context, access app.Access, taskID string,
 
 	var task app.Task
 	var effect domain.Effect
+	var ownerID string
+	var reAdmitting bool
 	if taskID == "" {
 		task, err = insertOpen(ctx, tx, access.UserID, access.Allow, input)
 	} else {
-		task, effect, err = stepLocked(ctx, tx, access.UserID, "person", taskID, input)
+		var runnerOwned, editable bool
+		err = tx.QueryRow(ctx, `
+			SELECT owner_user_id::text, runner_owned,
+			       identity.may('edit', object_type, owner_user_id, visibility, visibility_team_id, id)
+			FROM tasks.tasks
+			WHERE id = $1::uuid`, taskID).Scan(&ownerID, &runnerOwned, &editable)
+		if errors.Is(err, pgx.ErrNoRows) {
+			return app.Task{}, app.ErrGone
+		}
+		if err != nil {
+			return app.Task{}, fmt.Errorf("tasks: authorize transition: %w", err)
+		}
+		if !editable {
+			return app.Task{}, app.ErrAccess
+		}
+		if runnerOwned {
+			if err := lockOwnerAdmission(ctx, tx, ownerID); err != nil {
+				return app.Task{}, err
+			}
+			var lockedOwner, lockedStatus string
+			err = tx.QueryRow(ctx, `
+				SELECT owner_user_id::text, status
+				FROM tasks.tasks
+				WHERE id = $1::uuid
+				FOR UPDATE`, taskID).Scan(&lockedOwner, &lockedStatus)
+			if errors.Is(err, pgx.ErrNoRows) {
+				return app.Task{}, app.ErrGone
+			}
+			if err != nil {
+				return app.Task{}, fmt.Errorf("tasks: lock transition: %w", err)
+			}
+			planDecision := (input.Kind == domain.Approve || input.Kind == domain.Deny) && input.Reason == domain.ReasonPlan
+			if isManualRunnerRefused(input.Kind) && !planDecision {
+				return app.Task{}, app.ErrRunnerOwned
+			}
+			if next, _, stepErr := domain.Step(domain.Status(lockedStatus), input); stepErr == nil {
+				reAdmitting = isReAdmittingEdge(true, domain.Status(lockedStatus), next)
+			}
+			if reAdmitting {
+				if lockedOwner != access.UserID {
+					return app.Task{}, app.ErrAccess
+				}
+				if s.Enqueuer == nil || s.RunnerReady == nil || !s.RunnerReady() {
+					return app.Task{}, app.ErrRunnerUnavailable
+				}
+			}
+			ownerID = lockedOwner
+		}
+		task, effect, err = stepLocked(ctx, tx, access.UserID, "person", taskID, input, true)
 	}
 	if err != nil {
 		return app.Task{}, err
@@ -57,7 +109,11 @@ func (s Store) Transition(ctx context.Context, access app.Access, taskID string,
 			return app.Task{}, err
 		}
 	}
-	if input.Kind == domain.Resume {
+	if reAdmitting {
+		if err := readmitTx(ctx, tx, s, ownerID, task.ID); err != nil {
+			return app.Task{}, err
+		}
+	} else if input.Kind == domain.Resume {
 		if err := enqueueTaskRunIfRunnableTx(ctx, tx, s.Enqueuer, task.ID); err != nil {
 			return app.Task{}, err
 		}
@@ -100,7 +156,7 @@ func (s Store) Admit(ctx context.Context, access app.Access, taskID, runID strin
 	if runID == "" {
 		run, err = admitNewRun(ctx, tx, callerUUID, taskUUID)
 	} else {
-		run, err = admitExistingRun(ctx, tx, callerUUID, hasTask, taskUUID, runUUID)
+		run, err = admitExistingRun(ctx, tx, s.Enqueuer, callerUUID, hasTask, taskUUID, runUUID)
 	}
 	if err != nil {
 		return app.Run{}, err
@@ -169,6 +225,9 @@ func admitNewRun(ctx context.Context, tx pgx.Tx, callerUUID, taskUUID uuid.UUID)
 	if locked.status == domain.Done || locked.status == domain.Failed {
 		return app.Run{}, domain.ErrTerminal
 	}
+	if locked.status == domain.NeedsApproval || locked.status == domain.Verifying {
+		return app.Run{}, app.ErrNotRunnable
+	}
 	return admitNewRunTx(ctx, tx, locked.ownerID.String(), taskUUID.String())
 }
 
@@ -203,7 +262,7 @@ func readRunAdmitAuth(ctx context.Context, tx pgx.Tx, runUUID uuid.UUID) (uuid.U
 	}, nil
 }
 
-func admitExistingRun(ctx context.Context, tx pgx.Tx, callerUUID uuid.UUID, hasTask bool, taskUUID, runUUID uuid.UUID) (app.Run, error) {
+func admitExistingRun(ctx context.Context, tx pgx.Tx, enqueuer jobs.Enqueuer, callerUUID uuid.UUID, hasTask bool, taskUUID, runUUID uuid.UUID) (app.Run, error) {
 	runTaskUUID, auth, err := readRunAdmitAuth(ctx, tx, runUUID)
 	if err != nil {
 		return app.Run{}, err
@@ -224,6 +283,12 @@ func admitExistingRun(ctx context.Context, tx pgx.Tx, callerUUID uuid.UUID, hasT
 	if !locked.editable || locked.ownerID != auth.ownerID || locked.runnerOwned != auth.runnerOwned || (locked.runnerOwned && locked.ownerID != callerUUID) {
 		return app.Run{}, app.ErrAccess
 	}
+	if locked.status == domain.Done || locked.status == domain.Failed {
+		return app.Run{}, domain.ErrTerminal
+	}
+	if locked.status == domain.NeedsApproval || locked.status == domain.Verifying {
+		return app.Run{}, app.ErrNotRunnable
+	}
 	run, prior, err := admitRunLocked(ctx, tx, locked.ownerID.String(), runTaskUUID, runUUID)
 	if err != nil {
 		return app.Run{}, err
@@ -232,6 +297,15 @@ func admitExistingRun(ctx context.Context, tx pgx.Tx, callerUUID uuid.UUID, hasT
 	if prior != run.State {
 		if err := recordTaskRunAudit(ctx, tx, run.ID, prior, run.State); err != nil {
 			return app.Run{}, err
+		}
+		if prior == domain.RunQueued && run.State == domain.RunAdmitted && locked.runnerOwned {
+			var turnSeq int
+			if err := tx.QueryRow(ctx, `SELECT turn_seq FROM tasks.runs WHERE id = $1::uuid`, run.ID).Scan(&turnSeq); err != nil {
+				return app.Run{}, fmt.Errorf("tasks: read run turn seq: %w", err)
+			}
+			if err := enqueueSpecificRunIfRunnableTx(ctx, tx, enqueuer, run.TaskID, run.ID, turnSeq+1); err != nil {
+				return app.Run{}, err
+			}
 		}
 	}
 	return run, nil
@@ -503,11 +577,18 @@ func (s Store) End(ctx context.Context, access app.Access, runID string) (app.Ru
 
 // Queued lists this person's queued runs oldest first.
 func (s Store) Queued(ctx context.Context, access app.Access) ([]string, error) {
-	tx, err := s.begin(ctx, access)
+	if _, err := uuid.Parse(access.UserID); err != nil || access.Allow == "" {
+		return nil, app.ErrAccess
+	}
+	tx, err := s.beginWith(ctx, access, pgx.TxOptions{IsoLevel: pgx.ReadCommitted})
 	if err != nil {
 		return nil, err
 	}
 	defer func() { _ = tx.Rollback(ctx) }()
+
+	if err := lockOwnerAdmission(ctx, tx, access.UserID); err != nil {
+		return nil, err
+	}
 
 	rows, err := tx.Query(ctx, `
 		SELECT run.id::text
@@ -539,14 +620,15 @@ func (s Store) Queued(ctx context.Context, access app.Access) ([]string, error) 
 }
 
 func (s Store) begin(ctx context.Context, access app.Access) (pgx.Tx, error) {
-	return s.beginWith(ctx, access, pgx.TxOptions{})
+	// Status writes need Read Committed: tasks.run_slot_check and cap_run refuse any other level.
+	return s.beginWith(ctx, access, pgx.TxOptions{IsoLevel: pgx.ReadCommitted})
 }
 
 func (s Store) beginRunner(ctx context.Context, access app.Access) (pgx.Tx, error) {
 	if s.Runner == nil {
 		return nil, fmt.Errorf("tasks: no runner database")
 	}
-	tx, err := s.Runner.BeginTx(ctx, pgx.TxOptions{})
+	tx, err := s.Runner.BeginTx(ctx, pgx.TxOptions{IsoLevel: pgx.ReadCommitted})
 	if err != nil {
 		return nil, err
 	}
@@ -804,7 +886,7 @@ func budgetOrDefault(amount int64) int64 {
 	return amount
 }
 
-func stepLocked(ctx context.Context, tx pgx.Tx, callerID, actor, taskID string, input domain.Input) (app.Task, domain.Effect, error) {
+func stepLocked(ctx context.Context, tx pgx.Tx, callerID, actor, taskID string, input domain.Input, fence bool) (app.Task, domain.Effect, error) {
 	if !validTaskActor(actor) {
 		return app.Task{}, domain.Effect{}, fmt.Errorf("tasks: invalid task event actor %q", actor)
 	}
@@ -899,6 +981,11 @@ func stepLocked(ctx context.Context, tx pgx.Tx, callerID, actor, taskID string, 
 	}
 	if tag.RowsAffected() != 1 {
 		return app.Task{}, domain.Effect{}, app.ErrGone
+	}
+	if isSlotFreeStatus(next) {
+		if err := releaseRunsTx(ctx, tx, taskID, fence); err != nil {
+			return app.Task{}, domain.Effect{}, err
+		}
 	}
 	if next == domain.Done || next == domain.Failed {
 		// The task ended, so an approval it waits for can never be decided.

@@ -63,7 +63,7 @@ func (s Store) Request(ctx context.Context, access app.Access, taskID string, as
 	}
 
 	kind := approvalEdge(domain.Status(status), ask.Reason)
-	task, _, err := stepLocked(ctx, tx, access.UserID, "person", taskID, domain.Input{Kind: kind, Reason: ask.Reason, From: domain.Status(status)})
+	task, _, err := stepLocked(ctx, tx, access.UserID, "person", taskID, domain.Input{Kind: kind, Reason: ask.Reason, From: domain.Status(status)}, true)
 	if err != nil {
 		return app.Approval{}, err
 	}
@@ -105,20 +105,29 @@ func (s Store) DecideWithInput(ctx context.Context, access app.Access, approvalI
 	defer func() { _ = tx.Rollback(ctx) }()
 
 	var taskID, ownerID string
-	var runnerOwned bool
+	var runnerOwned, editable bool
 	err = tx.QueryRow(ctx, `
-		SELECT approval.task_id::text, task.owner_user_id::text, task.runner_owned
+		SELECT approval.task_id::text, task.owner_user_id::text, task.runner_owned,
+		       identity.may('edit', task.object_type, task.owner_user_id, task.visibility, task.visibility_team_id, task.id)
 		FROM tasks.approvals AS approval
 		JOIN tasks.tasks AS task ON task.id = approval.task_id
-		WHERE approval.id = $1::uuid`, approvalID).Scan(&taskID, &ownerID, &runnerOwned)
+		WHERE approval.id = $1::uuid`, approvalID).Scan(&taskID, &ownerID, &runnerOwned, &editable)
 	if errors.Is(err, pgx.ErrNoRows) {
 		return app.Approval{}, app.ErrNoApproval
 	}
 	if err != nil {
 		return app.Approval{}, fmt.Errorf("tasks: approval: %w", err)
 	}
+	if runnerOwned && !editable {
+		return app.Approval{}, app.ErrAccess
+	}
 	if runnerOwned && ownerID != access.UserID {
 		return app.Approval{}, app.ErrApprovalOwner
+	}
+	if runnerOwned {
+		if err := lockOwnerAdmission(ctx, tx, ownerID); err != nil {
+			return app.Approval{}, err
+		}
 	}
 	if _, err := tx.Exec(ctx, `
 		SELECT 1 FROM tasks.tasks WHERE id = $1::uuid FOR UPDATE`, taskID); err != nil {
@@ -140,9 +149,40 @@ func (s Store) DecideWithInput(ctx context.Context, access app.Access, approvalI
 		return app.Approval{}, fmt.Errorf("tasks: lock approval: %w", err)
 	}
 	_ = answer
+	var lockedOwner, taskStatus string
+	var lockedRunnerOwned bool
+	err = tx.QueryRow(ctx, `
+		SELECT owner_user_id::text, runner_owned, status
+		FROM tasks.tasks
+		WHERE id = $1::uuid`, taskID).Scan(&lockedOwner, &lockedRunnerOwned, &taskStatus)
+	if errors.Is(err, pgx.ErrNoRows) {
+		return app.Approval{}, app.ErrGone
+	}
+	if err != nil {
+		return app.Approval{}, fmt.Errorf("tasks: read task: %w", err)
+	}
 	next, err := domain.Decide(domain.ApprovalState(state), kind)
 	if err != nil {
 		return app.Approval{}, err
+	}
+	stepInput := domain.Input{
+		Kind: kind, Reason: reason, From: domain.Status(fromStatus), Body: body,
+	}
+	planDecision := (kind == domain.Approve || kind == domain.Deny) && reason == domain.ReasonPlan
+	if lockedRunnerOwned && isManualRunnerRefused(kind) && !planDecision {
+		return app.Approval{}, app.ErrRunnerOwned
+	}
+	var reAdmitting bool
+	if stepNext, _, stepErr := domain.Step(domain.Status(taskStatus), stepInput); stepErr == nil {
+		reAdmitting = isReAdmittingEdge(lockedRunnerOwned, domain.Status(taskStatus), stepNext)
+	}
+	if reAdmitting {
+		if lockedOwner != access.UserID {
+			return app.Approval{}, app.ErrAccess
+		}
+		if s.Enqueuer == nil || s.RunnerReady == nil || !s.RunnerReady() {
+			return app.Approval{}, app.ErrRunnerUnavailable
+		}
 	}
 	answerSQL := `
 		UPDATE tasks.approvals
@@ -172,12 +212,14 @@ func (s Store) DecideWithInput(ctx context.Context, access app.Access, approvalI
 	if tag.RowsAffected() != 1 {
 		return app.Approval{}, app.ErrNoApproval
 	}
-	if _, _, err := stepLocked(ctx, tx, access.UserID, "person", taskID, domain.Input{
-		Kind: kind, Reason: reason, From: domain.Status(fromStatus), Body: body,
-	}); err != nil {
+	if _, _, err := stepLocked(ctx, tx, access.UserID, "person", taskID, stepInput, true); err != nil {
 		return app.Approval{}, err
 	}
-	if err := enqueueTaskRunIfRunnableTx(ctx, tx, s.Enqueuer, taskID); err != nil {
+	if reAdmitting {
+		if err := readmitTx(ctx, tx, s, lockedOwner, taskID); err != nil {
+			return app.Approval{}, err
+		}
+	} else if err := enqueueTaskRunIfRunnableTx(ctx, tx, s.Enqueuer, taskID); err != nil {
 		return app.Approval{}, err
 	}
 	if kind == domain.Deny {
