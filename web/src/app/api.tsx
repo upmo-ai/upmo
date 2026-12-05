@@ -37,7 +37,9 @@ import type { ArtifactsApi } from "../features/artifacts/types";
 import { createKnowledgeStub } from "../features/knowledge/stub";
 import type { KnowledgeApi } from "../features/knowledge/types";
 import { createChatsStub } from "../features/chat/stub";
+import { pickableAgents } from "../features/chat/picks";
 import { stubLimits, usageFor, workspaceUsageFor } from "../features/usage/stub";
+import { formatMicroUsd } from "../features/usage/format";
 import type { Chat, ChatSummary } from "../features/chat/types";
 import { sampleDecisions, sampleGates, sampleRoutes } from "../features/models/sample";
 import type { DecisionBinding, DecisionGate, GatewayRoute } from "../features/models/types";
@@ -589,11 +591,13 @@ export interface ApiClient {
   /** DELETE /api/notifications/{id}: 204, again when it was dismissed already. */
   dismissNotification(id: string): Promise<void>;
   nextPhase(taskId: string): Promise<Task>;
+  failTask(taskId: string): Promise<Task>;
   /**
    * POST /api/tasks {goal, repo?, tool_classes?} answers 201 {id, status, goal}.
-   * 503 when the task needs a sandbox and none is configured.
+   * Auto-run opens use an agent, a budget in micro-USD, and an idempotency key.
    */
-  createTask(goal: string, repo?: string): Promise<NewTask>;
+  createTask(goal: string, repo?: string, auto?: { agentId: string; budgetMicroUsd: number; idempotencyKey: string }): Promise<NewTask>;
+  defaultAgentId(): Promise<string | null>;
   /**
    * POST /api/tasks/{id} {kind: "chat", body}. The message shows up as a task
    * event of type "message".
@@ -1352,9 +1356,10 @@ export interface StubOptions {
 }
 
 export function createStubApi(options: StubOptions = {}): ApiClient {
-  const tasks = copy(taskFixtures);
+  const tasks = copy(taskFixtures).map((task): Task => ({ ...task, can_edit: true }));
+  const autoOpens = new Map<string, { input: string; task: NewTask }>();
   let notifications = copy(notificationFixtures);
-  const approvals = copy(approvalFixtures);
+  let approvals = copy(approvalFixtures);
   const members = copy(memberSeed);
   const teams = copy(teamFixtures);
   const shares: Record<string, StoredShare> = {
@@ -1757,28 +1762,66 @@ export function createStubApi(options: StubOptions = {}): ApiClient {
       if (!blocked(task, approvals)) advance(task);
       return copy(task);
     },
-    async createTask(goal, repo) {
-      const problem = goalProblem(goal.trim()) ?? (repo ? repoProblem(repo) : null);
-      if (problem) throw new Error(problem);
+    async failTask(taskId) {
+      const task = tasks.find((item) => item.id === taskId);
+      if (!task) throw new BrainError(404, "not_found", "This task is not in the workspace.");
+      if (!task.can_edit) throw new BrainError(403, "forbidden");
+      if (task.status === "Done" || task.status === "Failed") throw new BrainError(409, "task is closed");
+      task.status = "Failed";
+      approvals = approvals.filter((item) => item.taskId !== taskId || item.state !== "pending");
+      if (task.runner_owned) task.run_state = "ended";
+      return copy(task);
+    },
+    async createTask(goal, repo, auto) {
       const title = goal.trim();
-      const source = repo?.trim();
+      const source = auto ? undefined : repo?.trim();
+      const problem = goalProblem(title) ?? (source ? repoProblem(source) : null);
+      if (problem) throw new Error(problem);
+      const input = auto ? JSON.stringify([currentMemberId, title, auto.agentId, auto.budgetMicroUsd]) : "";
+      if (auto) {
+        const opened = autoOpens.get(auto.idempotencyKey);
+        if (opened) {
+          if (opened.input !== input) throw new BrainError(409, "idempotency key already used");
+          return copy(opened.task);
+        }
+        if (!pickableAgents(agentProfiles).some((agent) => agent.id === auto.agentId)) {
+          throw new BrainError(400, "agent not usable");
+        }
+      }
       const id = nextId("task");
       const task: Task = {
         id,
         title,
         status: "Working",
-        phase: "Preparing",
+        phase: auto ? "Planning" : "Preparing",
         result: "",
         detail: title,
-        events: [{ id: nextId("event"), time: clock(new Date()), phase: "Preparing", message: "Task started by you" }],
+        events: [{ id: nextId("event"), time: clock(new Date()), phase: auto ? "Planning" : "Preparing", message: "Task started by you" }],
+        can_edit: true,
         ...(source ? { sources: [source] } : {}),
+        ...(auto ? {
+          runner_owned: true,
+          agent_id: auto.agentId,
+          run_state: "admitted" as const,
+          pause_reason: null,
+          can_control: true,
+          spentMicroUsd: 0,
+          budgetMicroUsd: auto.budgetMicroUsd,
+          cost: formatMicroUsd(0),
+          spendLimit: formatMicroUsd(auto.budgetMicroUsd),
+        } : {}),
       };
       tasks.unshift(task);
       shares[id] = {
         visibility: "private",
         members: [{ subject_type: "person", subject_id: currentMemberId, role: "owner" }],
       };
-      return { id, status: task.phase, goal: title };
+      const created = { id, status: task.phase, goal: title };
+      if (auto) autoOpens.set(auto.idempotencyKey, { input, task: created });
+      return copy(created);
+    },
+    async defaultAgentId() {
+      return null;
     },
     async postTaskMessage(taskId, body) {
       const problem = messageProblem(body);

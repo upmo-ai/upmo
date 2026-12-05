@@ -112,7 +112,7 @@ const signedOut: CurrentUser = {
   offerDismissed: false,
 };
 
-function identityStub(): Pick<ApiClient, "session" | "me" | "passkeys" | "password" | "members" | "shares" | "tokens" | "connectors" | "providers" | "agents" | "knowledge" | "createTask" | "postTaskMessage" | "gateway" | "decisions"> {
+function identityStub(): Pick<ApiClient, "session" | "me" | "passkeys" | "password" | "members" | "shares" | "tokens" | "connectors" | "providers" | "agents" | "knowledge" | "createTask" | "failTask" | "defaultAgentId" | "postTaskMessage" | "gateway" | "decisions"> {
   const passkey: Passkey = { id: "pk", name: "Passkey", added: "", lastUsed: "" };
   const member: Member = { id: "m", name: "Member", email: "member@aster.example", role: "member", teams: [] };
   const share: TaskShare = { visibility: "private", members: [] };
@@ -128,6 +128,12 @@ function identityStub(): Pick<ApiClient, "session" | "me" | "passkeys" | "passwo
   return {
     async createTask() {
       throw new Error("not used");
+    },
+    async failTask() {
+      throw new Error("not used");
+    },
+    async defaultAgentId() {
+      return null;
     },
     async postTaskMessage() {
       throw new Error("not used");
@@ -628,6 +634,9 @@ describe("app shell", () => {
     };
     renderAt("/tasks", client);
     expect(await screen.findByText("Custom task")).toBeTruthy();
+    fireEvent.click(screen.getByRole("link", { name: /Custom task/ }));
+    expect(await screen.findByRole("heading", { name: "Custom task", level: 1 })).toBeTruthy();
+    expect(screen.queryByRole("button", { name: "Fail" })).toBeNull();
   });
 
   it("UPM-203 lists approvals, questions, proposals and finished tasks in that order, each with its action", async () => {

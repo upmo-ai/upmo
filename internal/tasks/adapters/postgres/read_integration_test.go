@@ -430,7 +430,7 @@ func TestHTTPServesTheReadModel(t *testing.T) {
 	if code != http.StatusOK {
 		t.Fatalf("advance = %d %s", code, body)
 	}
-	hasKeys(body, "id", "title", "status", "phase", "spent_micro_usd", "budget_micro_usd", "updated_at", "runner_owned", "agent_id", "run_state", "can_control", "pause_reason", "result", "detail", "subtasks", "events")
+	hasKeys(body, "id", "title", "status", "phase", "spent_micro_usd", "budget_micro_usd", "updated_at", "runner_owned", "agent_id", "run_state", "can_control", "can_edit", "pause_reason", "result", "detail", "subtasks", "events")
 	var detail struct {
 		ID, Title, Status, Phase, Result, Detail string
 		Subtasks                                 []json.RawMessage
@@ -471,7 +471,7 @@ func TestHTTPServesTheReadModel(t *testing.T) {
 	if err := json.Unmarshal(body, &items); err != nil || len(items) != 1 {
 		t.Fatalf("list = %s %v", body, err)
 	}
-	hasKeys(items[0], "id", "title", "status", "phase", "spent_micro_usd", "budget_micro_usd", "updated_at", "runner_owned", "agent_id", "run_state", "can_control")
+	hasKeys(items[0], "id", "title", "status", "phase", "spent_micro_usd", "budget_micro_usd", "updated_at", "runner_owned", "agent_id", "run_state", "can_control", "can_edit")
 
 	code, body = do(others, http.MethodGet, path, "")
 	if code != http.StatusNotFound || strings.TrimSpace(string(body)) != `{"error":"no such task"}` {
@@ -502,5 +502,64 @@ func TestHTTPServesTheReadModel(t *testing.T) {
 	}
 	if funded.Spent != 0 || funded.Budget != 2_500_000 {
 		t.Fatalf("funded money = %+v", funded)
+	}
+}
+
+func TestHTTPTaskCanEditUsesRowSecurity(t *testing.T) {
+	owner := up(t)
+	store := postgres.Store{Pool: pgtest.App(t, owner), Runner: pgtest.Runner(t, owner)}
+	ctx := context.Background()
+	task := openRoot(t, store, "File the receipts")
+	if _, err := owner.Exec(ctx, `UPDATE tasks.tasks SET visibility = 'everyone' WHERE id = $1::uuid`, task.ID); err != nil {
+		t.Fatal(err)
+	}
+	shared := "{" + task.ID + "}"
+	editor := otherAccess
+	editor.SharedView, editor.SharedEdit = shared, shared
+	manager := app.Access{UserID: otherUser, Allow: "members:manage,settings:manage,task:view,task:edit"}
+	for _, test := range []struct {
+		name   string
+		access app.Access
+		edit   bool
+	}{
+		{"owner", ownerAccess, true},
+		{"editor", editor, true},
+		{"member", otherAccess, false},
+		{"manager", manager, false},
+		{"admin", adminAccess, false},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			mux := http.NewServeMux()
+			tasks.Handler{
+				List: store, View: store,
+				Access: func(*http.Request) (app.Access, bool) { return test.access, true },
+			}.Mount(mux, nil)
+			read := func(path string) []byte {
+				t.Helper()
+				rec := httptest.NewRecorder()
+				mux.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, path, nil))
+				if rec.Code != http.StatusOK {
+					t.Fatalf("GET %s = %d %s", path, rec.Code, rec.Body.String())
+				}
+				return rec.Body.Bytes()
+			}
+			type item struct {
+				ID      string `json:"id"`
+				CanEdit *bool  `json:"can_edit"`
+			}
+			var detail item
+			if err := json.Unmarshal(read("/api/tasks/"+task.ID), &detail); err != nil {
+				t.Fatal(err)
+			}
+			var list []item
+			if err := json.Unmarshal(read("/api/tasks"), &list); err != nil || len(list) != 1 {
+				t.Fatalf("list = %+v, %v", list, err)
+			}
+			for name, got := range map[string]item{"detail": detail, "list": list[0]} {
+				if got.ID != task.ID || got.CanEdit == nil || *got.CanEdit != test.edit {
+					t.Errorf("%s id=%s can_edit=%v, want %s and %t", name, got.ID, got.CanEdit, task.ID, test.edit)
+				}
+			}
+		})
 	}
 }

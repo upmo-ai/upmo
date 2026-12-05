@@ -45,7 +45,7 @@ export interface TaskEvent {
 /** The event type of a message a person posted to the task. */
 export const messageEventType = "message";
 
-/** What the backend answers when a task is opened: 201 {id, status, goal}. */
+/** The created task descriptor returned by the web client. */
 export interface NewTask {
   id: string;
   status: Phase;
@@ -132,6 +132,7 @@ export interface Task {
   run_state?: "queued" | "admitted" | "ended" | null;
   pause_reason?: "budget" | "limit" | "ended" | null;
   can_control?: boolean;
+  can_edit?: boolean;
 }
 
 export const pendingResult = "The final result shows up here when the task is done.";

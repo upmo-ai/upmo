@@ -51,11 +51,46 @@ describe("toTask", () => {
       phase: "Planning",
       result: "",
       detail: "",
+      runner_owned: false,
+      can_control: false,
+      can_edit: false,
+      agent_id: null,
+      run_state: null,
+      pause_reason: null,
       cost: "US$2.10",
       spendLimit: "US$5.00",
       spentMicroUsd: 2_100_000,
       budgetMicroUsd: 5_000_000,
     });
+  });
+
+  it("reads runner permissions and states from the task view", () => {
+    expect(toTask({
+      ...head,
+      runner_owned: true,
+      can_control: true,
+      can_edit: true,
+      agent_id: "agent-1",
+      run_state: "admitted",
+      pause_reason: "budget",
+    })).toMatchObject({
+      runner_owned: true,
+      can_control: true,
+      can_edit: true,
+      agent_id: "agent-1",
+      run_state: "admitted",
+      pause_reason: "budget",
+    });
+    expect(toTask({ ...head, runner_owned: "true", can_control: 1, can_edit: null })).toMatchObject({
+      runner_owned: false,
+      can_control: false,
+      can_edit: false,
+    });
+  });
+
+  it("refuses unknown run states and pause reasons", () => {
+    expect(() => toTask({ ...head, run_state: "running" })).toThrow("The brain sent an unknown run state.");
+    expect(() => toTask({ ...head, pause_reason: "timeout" })).toThrow("The brain sent an unknown pause reason.");
   });
 
   it("shows no money for a task with no budget, and invents nothing else", () => {

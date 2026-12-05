@@ -43,6 +43,11 @@ function taskList() {
   return screen.getByRole("list", { name: "Tasks" });
 }
 
+async function openNewTask() {
+  fireEvent.click(await screen.findByRole("button", { name: "New task" }));
+  return within(await screen.findByRole("dialog", { name: "New task" }));
+}
+
 describe("tasks", () => {
   beforeEach(() => {
     localStorage.clear();
@@ -372,6 +377,9 @@ describe("tasks", () => {
     });
     const dialog = await screen.findByRole("dialog", { name: "New task" });
     const goal = within(dialog).getByLabelText(/Goal/);
+    const auto = within(dialog).getByRole<HTMLInputElement>("switch", { name: /^Auto run\b/ });
+    await waitFor(() => expect(auto.checked).toBe(true));
+    fireEvent.click(auto);
     expect(within(dialog).getByText("0 of 200 characters")).toBeTruthy();
     expect((within(dialog).getByRole("button", { name: "Create task" }) as HTMLButtonElement).disabled).toBe(true);
 
@@ -520,6 +528,9 @@ describe("tasks", () => {
       screen.getByRole("button", { name: "New task" }).click();
     });
     const dialog = await screen.findByRole("dialog", { name: "New task" });
+    const auto = within(dialog).getByRole<HTMLInputElement>("switch", { name: /^Auto run\b/ });
+    await waitFor(() => expect(auto.checked).toBe(true));
+    fireEvent.click(auto);
     fireEvent.change(within(dialog).getByLabelText(/Goal/), { target: { value: "  Plain goal  " } });
     act(() => {
       within(dialog).getByRole("button", { name: "Create task" }).click();
@@ -542,6 +553,9 @@ describe("tasks", () => {
       screen.getByRole("button", { name: "New task" }).click();
     });
     const dialog = await screen.findByRole("dialog", { name: "New task" });
+    const auto = within(dialog).getByRole<HTMLInputElement>("switch", { name: /^Auto run\b/ });
+    await waitFor(() => expect(auto.checked).toBe(true));
+    fireEvent.click(auto);
     fireEvent.change(within(dialog).getByLabelText(/Goal/), { target: { value: "Fix the build" } });
     act(() => {
       within(dialog).getByRole("button", { name: "Create task" }).click();
@@ -551,6 +565,134 @@ describe("tasks", () => {
     expect(alert.textContent).not.toContain("503");
     expect(screen.getByRole("dialog", { name: "New task" })).toBeTruthy();
     expect(screen.getByRole("heading", { level: 1, name: "Tasks" })).toBeTruthy();
+  });
+
+  it("disables Auto run with a repository and leaves it off when cleared", async () => {
+    renderAt("/tasks");
+    const dialog = await openNewTask();
+    const auto = dialog.getByRole<HTMLInputElement>("switch", { name: /^Auto run\b/ });
+    await waitFor(() => expect(auto.checked).toBe(true));
+    fireEvent.click(dialog.getByRole("button", { name: "Advanced" }));
+    const repo = dialog.getByLabelText("Repository");
+    fireEvent.change(repo, { target: { value: "upmo-ai/upmo" } });
+    expect(auto.disabled).toBe(true);
+    expect(auto.checked).toBe(false);
+    expect(dialog.queryByLabelText("Agent")).toBeNull();
+    expect(dialog.getByText("Auto run cannot use a repository yet.")).toBeTruthy();
+    fireEvent.change(repo, { target: { value: "" } });
+    expect(auto.disabled).toBe(false);
+    expect(auto.checked).toBe(false);
+    fireEvent.click(auto);
+    expect(dialog.getByLabelText("Agent")).toBeTruthy();
+  });
+
+  it("hides manual and owner controls on a runner task shared with an editor", async () => {
+    const stub = createStubApi();
+    renderAt("/tasks/aster-mail", {
+      ...stub,
+      getTask: async (id) => ({
+        ...await stub.getTask(id),
+        phase: "Verifying",
+        runner_owned: true,
+        can_control: false,
+        can_edit: true,
+      }),
+    });
+    expect(await screen.findByRole("button", { name: "Fail" })).toBeTruthy();
+    for (const name of ["Next phase", "Pause", "Fund", "Resume", "End"]) {
+      expect(screen.queryByRole("button", { name })).toBeNull();
+    }
+    expect(screen.queryByTestId("next-phase-note")).toBeNull();
+    expect(screen.queryByRole("textbox", { name: "Message this task" })).toBeNull();
+  });
+
+  it("blocks auto-run submission for an amount with more than two decimal places", async () => {
+    const stub = createStubApi();
+    const createTask = vi.fn<ApiClient["createTask"]>(stub.createTask);
+    renderAt("/tasks", { ...stub, createTask });
+    const dialog = await openNewTask();
+    const budget = await dialog.findByLabelText<HTMLInputElement>("Budget (USD)");
+    expect(budget.value).toBe("2.00");
+    fireEvent.change(dialog.getByLabelText(/Goal/), { target: { value: "File the receipts" } });
+    const submit = dialog.getByRole<HTMLButtonElement>("button", { name: "Create task" });
+    expect(submit.disabled).toBe(false);
+    fireEvent.change(budget, { target: { value: "1.005" } });
+    expect(dialog.getByText("Enter an amount from 0.01 to 1000.00 USD.")).toBeTruthy();
+    expect(submit.disabled).toBe(true);
+    fireEvent.submit(submit.form!);
+    expect(createTask).not.toHaveBeenCalled();
+  });
+
+  it("explains when the agent selected for auto-run becomes unusable", async () => {
+    const stub = createStubApi();
+    renderAt("/tasks", {
+      ...stub,
+      createTask: async () => {
+        throw new BrainError(400, "agent not usable");
+      },
+    });
+    const dialog = await openNewTask();
+    expect(await dialog.findByLabelText("Agent")).toBeTruthy();
+    fireEvent.change(dialog.getByLabelText(/Goal/), { target: { value: "File the receipts" } });
+    fireEvent.click(dialog.getByRole("button", { name: "Create task" }));
+    expect((await dialog.findByRole("alert")).textContent).toBe("That agent cannot run tasks right now. Pick another.");
+  });
+
+  it("opens and fails a runner task in the stub with the supplied budget", async () => {
+    const stub = createStubApi();
+    const auto = { agentId: "agent-research", budgetMicroUsd: 10_000, idempotencyKey: "01990000-0000-7000-8000-000000000021" };
+    const opened = await stub.createTask("File the receipts", undefined, auto);
+    expect(await stub.createTask("File the receipts", undefined, auto)).toEqual(opened);
+    await expect(stub.createTask("File the invoices", undefined, auto)).rejects.toMatchObject({ status: 409 });
+    expect(await stub.getTask(opened.id)).toMatchObject({
+      runner_owned: true, can_control: true, can_edit: true, run_state: "admitted", budgetMicroUsd: 10_000,
+    });
+    expect(await stub.failTask(opened.id)).toMatchObject({ status: "Failed", run_state: "ended" });
+    await expect(stub.failTask(opened.id)).rejects.toMatchObject({ status: 409 });
+  });
+
+  it.each([
+    ["preferred", "Preferred"],
+    ["unusable", "Research"],
+  ])("picks %s only if usable and shows %s", async (defaultId, name) => {
+    const stub = createStubApi();
+    const [first] = await stub.agents.list();
+    renderAt("/tasks", {
+      ...stub,
+      agents: {
+        ...stub.agents,
+        list: async () => [
+          { ...first!, id: "unusable", name: "Unusable", usable: false },
+          first!,
+          { ...first!, id: "preferred", name: "Preferred" },
+        ],
+      },
+      defaultAgentId: async () => defaultId,
+    });
+    const dialog = await openNewTask();
+    expect((await dialog.findByLabelText<HTMLInputElement>("Agent")).value).toBe(name);
+  });
+
+  it.each(["no usable agents", "workspace lookup failed"])("disables Auto run when %s", async (scenario) => {
+    const stub = createStubApi();
+    const [first] = await stub.agents.list();
+    renderAt("/tasks", {
+      ...stub,
+      agents: {
+        ...stub.agents,
+        list: async () => [{ ...first!, can_use: scenario !== "no usable agents" }],
+      },
+      defaultAgentId: async () => {
+        if (scenario === "workspace lookup failed") throw new BrainError(503, "workspace unavailable");
+        return first!.id;
+      },
+    });
+    const dialog = await openNewTask();
+    expect(await dialog.findByText("Add an agent to use Auto run.")).toBeTruthy();
+    const auto = dialog.getByRole<HTMLInputElement>("switch", { name: /^Auto run\b/ });
+    expect(auto.disabled).toBe(true);
+    expect(auto.checked).toBe(false);
+    expect(dialog.queryByLabelText("Agent")).toBeNull();
   });
 
   it("UPM-199 opens the New task dialog from the empty state", async () => {

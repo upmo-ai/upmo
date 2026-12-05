@@ -6,6 +6,7 @@ import {
   ArtifactViewer,
   BudgetCard,
   Button,
+  ConfirmDialog,
   DeliveryCard,
   EmptyState,
   EventStream,
@@ -24,6 +25,7 @@ import {
 
 import {
   BrainError,
+  APPROVALS_KEY,
   TASKS_KEY,
   approvalsQueryKey,
   taskQueryKey,
@@ -36,6 +38,7 @@ import { ArtifactsTab } from "../artifacts/artifacts";
 import { ShareDialog } from "../identity/share-dialog";
 import { CaretIcon, ShellIcon } from "../../ui/icons";
 import { ApprovalAnnouncer, ApprovalCard } from "./approval-card";
+import { taskControls } from "./controls";
 import { NewTaskDialog } from "./new-task-dialog";
 import { preparingPollMs, workingPollMs } from "./preparing";
 import { PreparingBlock } from "./preparing-block";
@@ -235,6 +238,7 @@ export function TaskPage() {
   const api = useApi();
   const [shareOpen, setShareOpen] = useState(false);
   const [paused, setPaused] = useState(false);
+  const [failTaskId, setFailTaskId] = useState<string | null>(null);
   const [activityView, setActivityView] = useState<"summary" | "events">("summary");
   const [following, setFollowing] = useState(true);
   const [taskMessage, setTaskMessage] = useState("");
@@ -260,6 +264,10 @@ export function TaskPage() {
   });
   // TASKS_KEY is the front of the task's own key, so a write refreshes the list and this task.
   const next = useWrite(() => api.nextPhase(taskId), [TASKS_KEY]);
+  const fail = useWrite((id: string) => api.failTask(id), [TASKS_KEY, APPROVALS_KEY], {
+    shown: true,
+    onSuccess: () => setFailTaskId(null),
+  });
   // The draft is cleared when the message is sent, so anything typed while the post is in
   // flight is a new draft. A failed post puts the unsent text back in front of it.
   const post = useWrite((body: string) => api.postTaskMessage(taskId, body), [TASKS_KEY], {
@@ -283,10 +291,9 @@ export function TaskPage() {
 
   const phase = taskPhase(task);
   const status = taskStatus(task, paused);
-  const working = task.status === "Working" && pending.length === 0;
+  const controls = taskControls(task, pending.length > 0);
   // Verifying is the last step. Upmo finishes the task when its checks pass.
-  const checking = working && task.phase === "Verifying";
-  const advance = working && !checking;
+  const checking = controls.pauseToggle && pending.length === 0 && task.phase === "Verifying";
   const live = task.status === "Working" && !paused;
   const events = task.events ?? [];
   const messages = events.filter(isMessage);
@@ -336,11 +343,34 @@ export function TaskPage() {
         }}
         detail={task.detail}
         paused={paused}
-        onTogglePause={task.status === "Working" ? () => setPaused(!paused) : undefined}
-        canAdvance={advance && !next.isPending}
-        onNextPhase={() => next.mutate()}
+        onTogglePause={controls.pauseToggle ? () => setPaused(!paused) : undefined}
+        canAdvance={controls.advance && !next.isPending}
+        onNextPhase={task.runner_owned ? undefined : () => next.mutate()}
         onShare={() => setShareOpen(true)}
       />
+
+      {controls.fail ? (
+        <Group>
+          <Button variant="default" disabled={fail.isPending} onClick={() => {
+            fail.reset();
+            setFailTaskId(taskId);
+          }}>
+            Fail
+          </Button>
+          <ConfirmDialog
+            opened={failTaskId === taskId}
+            title="Fail this task?"
+            body="It stops for good and cannot be resumed."
+            action="Fail task"
+            destructive
+            busy={fail.isPending}
+            onClose={() => setFailTaskId(null)}
+            onConfirm={() => fail.mutate(taskId)}
+          >
+            {fail.isError ? <Text role="alert" c="red" size="sm">{fail.error.message}</Text> : null}
+          </ConfirmDialog>
+        </Group>
+      ) : null}
 
       {checking ? (
         <Text size="sm" c="dimmed" data-testid="next-phase-note">
@@ -411,51 +441,53 @@ export function TaskPage() {
                     </Stack>
                   ) : null}
 
-                  <div className="task-composer">
-                    <Textarea
-                      minRows={2}
-                      placeholder="Message this task…"
-                      aria-label="Message this task"
-                      aria-invalid={messageTooLong}
-                      value={taskMessage}
-                      onChange={(e) => {
-                        setTaskMessage(e.currentTarget.value);
-                        if (post.isError) post.reset();
-                      }}
-                      onKeyDown={(e) => {
-                        // Enter confirms an IME candidate; it must not send the message.
-                        // Enter confirms an IME candidate; it must not send the message.
-                        if (e.key === "Enter" && !e.shiftKey && !e.nativeEvent.isComposing) {
-                          e.preventDefault();
-                          send();
-                        }
-                      }}
-                    />
-                    <div className="task-composer-foot">
-                      <Text size="xs" c="dimmed">
-                        Upmo reads it at the next step and replies here.
-                      </Text>
-                      <IconButton
-                        size="sm"
-                        variant="filled"
-                        aria-label="Send message"
-                        disabled={messageProblem(taskMessage) !== null || post.isPending}
-                        onClick={send}
-                      >
-                        <ShellIcon concept="action.send" size={16} />
-                      </IconButton>
+                  {controls.composer ? (
+                    <div className="task-composer">
+                      <Textarea
+                        minRows={2}
+                        placeholder="Message this task…"
+                        aria-label="Message this task"
+                        aria-invalid={messageTooLong}
+                        value={taskMessage}
+                        onChange={(e) => {
+                          setTaskMessage(e.currentTarget.value);
+                          if (post.isError) post.reset();
+                        }}
+                        onKeyDown={(e) => {
+                          // Enter confirms an IME candidate; it must not send the message.
+                          // Enter confirms an IME candidate; it must not send the message.
+                          if (e.key === "Enter" && !e.shiftKey && !e.nativeEvent.isComposing) {
+                            e.preventDefault();
+                            send();
+                          }
+                        }}
+                      />
+                      <div className="task-composer-foot">
+                        <Text size="xs" c="dimmed">
+                          Upmo reads it at the next step and replies here.
+                        </Text>
+                        <IconButton
+                          size="sm"
+                          variant="filled"
+                          aria-label="Send message"
+                          disabled={messageProblem(taskMessage) !== null || post.isPending}
+                          onClick={send}
+                        >
+                          <ShellIcon concept="action.send" size={16} />
+                        </IconButton>
+                      </div>
+                      {messageTooLong ? (
+                        <Text size="xs" c="red" role="alert">
+                          {messageProblem(taskMessage)}
+                        </Text>
+                      ) : null}
+                      {post.isError ? (
+                        <Text size="xs" c="red" role="alert">
+                          {post.error.message}
+                        </Text>
+                      ) : null}
                     </div>
-                    {messageTooLong ? (
-                      <Text size="xs" c="red" role="alert">
-                        {messageProblem(taskMessage)}
-                      </Text>
-                    ) : null}
-                    {post.isError ? (
-                      <Text size="xs" c="red" role="alert">
-                        {post.error.message}
-                      </Text>
-                    ) : null}
-                  </div>
+                  ) : null}
                 </div>
               ) : (
                 events.length > 0 ? (

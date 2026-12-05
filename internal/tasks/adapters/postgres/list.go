@@ -76,11 +76,12 @@ func viewTaskTx(ctx context.Context, tx pgx.Tx, viewerUserID, taskID string) (ap
 		         LIMIT 1
 		       ), ''),
 		       task.owner_user_id = $2::uuid,
+		       COALESCE(identity.may('edit', task.object_type, task.owner_user_id, task.visibility, task.visibility_team_id, task.id) IS TRUE, false),
 		       COALESCE(task.pause_reason, '')
 		FROM tasks.tasks AS task
 		WHERE task.id = $1::uuid`, taskID, viewerUserID).Scan(
 		&view.ID, &view.Title, &status, &view.BudgetMicroUSD, &view.SpentMicroUSD, &view.UpdatedAt, &view.Detail, &raw,
-		&view.RunnerOwned, &view.AgentID, &runState, &view.CanControl, &pauseReason)
+		&view.RunnerOwned, &view.AgentID, &runState, &view.CanControl, &view.CanEdit, &pauseReason)
 	if errors.Is(err, pgx.ErrNoRows) {
 		return app.TaskView{}, app.ErrGone
 	}
@@ -132,7 +133,8 @@ func (s Store) List(ctx context.Context, access app.Access) ([]app.TaskSummary, 
 		         ORDER BY run.created_at DESC, run.id DESC
 		         LIMIT 1
 		       ), ''),
-		       task.owner_user_id = $1::uuid
+		       task.owner_user_id = $1::uuid,
+		       COALESCE(identity.may('edit', task.object_type, task.owner_user_id, task.visibility, task.visibility_team_id, task.id) IS TRUE, false)
 		FROM tasks.tasks AS task
 		ORDER BY task.updated_at DESC, task.id DESC`, access.UserID)
 	if err != nil {
@@ -145,7 +147,7 @@ func (s Store) List(ctx context.Context, access app.Access) ([]app.TaskSummary, 
 		var task app.TaskSummary
 		var status, last, runState string
 		if err := rows.Scan(&task.ID, &task.Title, &status, &task.BudgetMicroUSD, &task.SpentMicroUSD, &task.UpdatedAt, &last,
-			&task.RunnerOwned, &task.AgentID, &runState, &task.CanControl); err != nil {
+			&task.RunnerOwned, &task.AgentID, &runState, &task.CanControl, &task.CanEdit); err != nil {
 			return nil, fmt.Errorf("tasks: list: %w", err)
 		}
 		task.RunState = domain.RunState(runState)

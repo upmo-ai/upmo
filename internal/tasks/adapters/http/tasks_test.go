@@ -92,7 +92,7 @@ func TestListReturnsTasks(t *testing.T) {
 	want := map[string]any{
 		"id": taskID, "title": "File the receipts", "status": "Working", "phase": "Verifying",
 		"spent_micro_usd": float64(120_000), "budget_micro_usd": float64(500_000), "updated_at": "2026-11-07T09:30:00Z",
-		"runner_owned": false, "agent_id": nil, "run_state": nil, "can_control": false,
+		"runner_owned": false, "agent_id": nil, "run_state": nil, "can_control": false, "can_edit": false,
 	}
 	if len(got) != 1 || !reflect.DeepEqual(got[0], want) {
 		t.Fatalf("tasks = %#v", got)
@@ -143,7 +143,7 @@ func TestGetReturnsATask(t *testing.T) {
 	want := map[string]any{
 		"id": taskID, "title": "File the receipts", "status": "Needs approval", "phase": "Working",
 		"spent_micro_usd": float64(120_000), "budget_micro_usd": float64(500_000), "updated_at": "2026-11-07T09:30:00Z",
-		"runner_owned": false, "agent_id": nil, "run_state": nil, "can_control": false,
+		"runner_owned": false, "agent_id": nil, "run_state": nil, "can_control": false, "can_edit": false,
 		"pause_reason": nil, "result": "All filed", "detail": "parent_canceled",
 		"subtasks": []any{map[string]any{"id": "sub-1", "title": "Sort the mail", "status": "Done"}},
 		"events": []any{map[string]any{
