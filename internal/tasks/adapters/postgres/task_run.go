@@ -64,7 +64,9 @@ func (w TaskRunWorker) RunTaskTurn(ctx context.Context, job *river.Job[app.RunJo
 		return nil
 	}
 	if errors.Is(err, app.ErrAccess) {
-		return river.JobCancel(err)
+		return w.handleLostAccess(ctx, args, "", func() error {
+			return river.JobSnooze(BusySnooze)
+		})
 	}
 	if err != nil {
 		return err
@@ -232,6 +234,28 @@ func (m reserveBeforeCall) Complete(ctx context.Context, req agentloop.PromptReq
 		return agentloop.PromptResponse{}, err
 	}
 	return m.model.Complete(ctx, req)
+}
+
+func (w TaskRunWorker) handleLostAccess(ctx context.Context, args app.RunJobArgs, token string, onIntact func() error) error {
+	cleanup, cancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
+	defer cancel()
+	outcome, err := w.Store.FailLostAccess(cleanup, args.UserID, args.TaskID, args.RunID, token)
+	if err != nil {
+		return river.JobSnooze(BusySnooze)
+	}
+	switch outcome {
+	case LostFailed, LostObsolete:
+		return nil
+	case LostBusy:
+		return river.JobSnooze(BusySnooze)
+	case LostIntact:
+		if onIntact != nil {
+			return onIntact()
+		}
+		return river.JobSnooze(BusySnooze)
+	default:
+		return river.JobSnooze(BusySnooze)
+	}
 }
 
 func (w TaskRunWorker) snoozeOrFail(ctx context.Context, access app.Access, args app.RunJobArgs, token string) error {
