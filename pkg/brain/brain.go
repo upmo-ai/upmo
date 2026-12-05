@@ -678,6 +678,7 @@ func New(ctx context.Context, cfg Config, opts ...Option) (*App, error) {
 	workers := river.NewWorkers()
 	memoryFacts := memory.NewFacts(pool)
 	chat.AddSweepWorker(workers, chat.NewStore(pool, nil))
+	tasks.AddSettleWorker(workers, tasks.NewStore(pool, runner, lazy))
 	if cfg.GatewayURL != "" && cfg.GatewayKey != "" {
 		embedRoute := cfg.EmbedRoute
 		if embedRoute == "" {

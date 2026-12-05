@@ -24,10 +24,11 @@ type summaryJSON struct {
 // taskViewJSON is one task in full.
 type taskViewJSON struct {
 	summaryJSON
-	Result   string        `json:"result"`
-	Detail   string        `json:"detail"`
-	Subtasks []subtaskJSON `json:"subtasks"`
-	Events   []eventJSON   `json:"events"`
+	PauseReason *string       `json:"pause_reason"`
+	Result      string        `json:"result"`
+	Detail      string        `json:"detail"`
+	Subtasks    []subtaskJSON `json:"subtasks"`
+	Events      []eventJSON   `json:"events"`
 }
 
 type subtaskJSON struct {
@@ -71,8 +72,14 @@ func summaryBody(task app.TaskSummary) summaryJSON {
 }
 
 func taskBody(task app.TaskView) taskViewJSON {
+	var pauseReason *string
+	if task.PauseReason != "" {
+		v := string(task.PauseReason)
+		pauseReason = &v
+	}
 	body := taskViewJSON{
 		summaryJSON: summaryBody(task.TaskSummary),
+		PauseReason: pauseReason,
 		Result:      task.Result,
 		Detail:      task.Detail,
 		Subtasks:    make([]subtaskJSON, 0, len(task.Subtasks)),

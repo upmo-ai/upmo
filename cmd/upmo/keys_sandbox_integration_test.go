@@ -59,8 +59,8 @@ func TestKeysSandboxSecretAndLiveness(t *testing.T) {
 			t.Fatal(err)
 		}
 		if _, err := tx.Exec(ctx, `
-			INSERT INTO tasks.tasks (id, owner_user_id, goal, status, paused)
-			VALUES ($1, $2, 'ship', $3, $4)`, sandboxTask, sandboxOwner, status, paused); err != nil {
+			INSERT INTO tasks.tasks (id, owner_user_id, goal, status, paused, pause_reason)
+			VALUES ($1, $2, 'ship', $3, $4, CASE WHEN $4 THEN 'budget' ELSE NULL END)`, sandboxTask, sandboxOwner, status, paused); err != nil {
 			t.Fatal(err)
 		}
 		if err := tx.Commit(ctx); err != nil {

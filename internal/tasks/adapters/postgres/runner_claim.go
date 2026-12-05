@@ -251,6 +251,46 @@ func (s Store) Reserve(ctx context.Context, access app.Access, taskID, token str
 	return tx.Commit(ctx)
 }
 
+// CheckClaim verifies that token still holds a live runner claim on taskID.
+func (s Store) CheckClaim(ctx context.Context, access app.Access, taskID, token string) error {
+	if _, err := uuid.Parse(access.UserID); err != nil {
+		return app.ErrAccess
+	}
+	if _, err := uuid.Parse(taskID); err != nil {
+		return app.ErrTask
+	}
+	if _, err := uuid.Parse(token); err != nil {
+		return app.ErrFenced
+	}
+
+	tx, err := s.beginRunner(ctx, access)
+	if err != nil {
+		return err
+	}
+	defer func() { _ = tx.Rollback(ctx) }()
+
+	var ownerID, claimToken string
+	var leaseLive bool
+	err = tx.QueryRow(ctx, `
+		SELECT owner_user_id::text,
+		       COALESCE(claim_token::text, ''), COALESCE(lease_until >= now(), false)
+		FROM tasks.tasks
+		WHERE id = $1::uuid`, taskID).Scan(&ownerID, &claimToken, &leaseLive)
+	if errors.Is(err, pgx.ErrNoRows) {
+		return app.ErrGone
+	}
+	if err != nil {
+		return fmt.Errorf("tasks: check claim: %w", err)
+	}
+	if ownerID != access.UserID {
+		return app.ErrAccess
+	}
+	if claimToken == "" || claimToken != token || !leaseLive {
+		return app.ErrFenced
+	}
+	return tx.Commit(ctx)
+}
+
 // Release clears the claim and reservation only if claim_token still matches token.
 func (s Store) Release(ctx context.Context, access app.Access, taskID, token string) error {
 	if _, err := uuid.Parse(access.UserID); err != nil {

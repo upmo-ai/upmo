@@ -533,6 +533,7 @@ func TestWakeAndFundRequeueCompletedSeqOne(t *testing.T) {
 				t.Fatal(err)
 			}
 			store.Enqueuer = riverClient
+			store.RunnerReady = func() bool { return true }
 			args := taskapp.RunJobArgs{TaskID: task.ID, RunID: run.ID, Seq: 1, UserID: ownerUser}
 			tx, err := owner.Begin(ctx)
 			if err != nil {
@@ -554,7 +555,7 @@ func TestWakeAndFundRequeueCompletedSeqOne(t *testing.T) {
 					t.Fatal(err)
 				}
 				planKind = "subscription"
-			} else if err := taskapp.WakeTask(ctx, store, ownerAccess, task.ID); err != nil {
+			} else if _, err := taskapp.WakeTask(ctx, store, ownerAccess, task.ID); err != nil {
 				t.Fatal(err)
 			}
 			if rows := taskInt(t, owner, `SELECT count(*) FROM platform.river_job WHERE kind='task_run' AND args->>'task_id'=$1 AND args->>'seq'='1'`, task.ID); rows != 2 {

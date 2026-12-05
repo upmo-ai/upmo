@@ -33,25 +33,36 @@ type releasedRun struct {
 // task.run audit row per ended run, and enqueues one task_sweep job when at least
 // one admitted run was released.
 func releaseRunsTx(ctx context.Context, tx pgx.Tx, taskID string, fence bool) error {
-	rows, err := tx.Query(ctx, `SELECT run_id::text, from_state FROM tasks.release_runs($1::uuid, $2)`, taskID, fence)
+	released, err := scanReleasedRuns(ctx, tx, `SELECT run_id::text, from_state FROM tasks.release_runs($1::uuid, $2)`, taskID, fence)
 	if err != nil {
 		return fmt.Errorf("tasks: release runs: %w", err)
+	}
+	return finishReleasedRunsTx(ctx, tx, taskID, released)
+}
+
+func scanReleasedRuns(ctx context.Context, tx pgx.Tx, sql string, args ...any) ([]releasedRun, error) {
+	rows, err := tx.Query(ctx, sql, args...)
+	if err != nil {
+		return nil, err
 	}
 	var released []releasedRun
 	for rows.Next() {
 		var r releasedRun
 		if err := rows.Scan(&r.id, &r.fromState); err != nil {
 			rows.Close()
-			return fmt.Errorf("tasks: scan released run: %w", err)
+			return nil, fmt.Errorf("tasks: scan released run: %w", err)
 		}
 		released = append(released, r)
 	}
 	if err := rows.Err(); err != nil {
 		rows.Close()
-		return fmt.Errorf("tasks: iterate released runs: %w", err)
+		return nil, fmt.Errorf("tasks: iterate released runs: %w", err)
 	}
 	rows.Close()
+	return released, nil
+}
 
+func finishReleasedRunsTx(ctx context.Context, tx pgx.Tx, taskID string, released []releasedRun) error {
 	hadAdmitted := false
 	for _, r := range released {
 		if r.fromState == string(domain.RunAdmitted) {
@@ -88,6 +99,14 @@ func releaseRunsTx(ctx context.Context, tx pgx.Tx, taskID string, fence bool) er
 // readmitTx ensures taskID has a live run after returning to work, admitting or
 // queueing a new run and enqueueing its first turn when admitted and runnable.
 func readmitTx(ctx context.Context, tx pgx.Tx, s Store, ownerID, taskID string) error {
+	return readmitRunTx(ctx, tx, s, ownerID, taskID, false)
+}
+
+func readmitConfirmedTx(ctx context.Context, tx pgx.Tx, s Store, ownerID, taskID string) error {
+	return readmitRunTx(ctx, tx, s, ownerID, taskID, true)
+}
+
+func readmitRunTx(ctx context.Context, tx pgx.Tx, s Store, ownerID, taskID string, confirmBusy bool) error {
 	var hasLive bool
 	if err := tx.QueryRow(ctx, `
 		SELECT EXISTS (
@@ -104,7 +123,7 @@ func readmitTx(ctx context.Context, tx pgx.Tx, s Store, ownerID, taskID string) 
 		return err
 	}
 	if run.State == domain.RunAdmitted {
-		if err := enqueueSpecificRunIfRunnableTx(ctx, tx, s.Enqueuer, taskID, run.ID, 1); err != nil {
+		if err := enqueueSpecificRunTx(ctx, tx, s.Enqueuer, taskID, run.ID, 1, confirmBusy); err != nil {
 			return err
 		}
 	}

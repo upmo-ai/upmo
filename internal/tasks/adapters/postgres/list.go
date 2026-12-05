@@ -63,7 +63,7 @@ func (s Store) View(ctx context.Context, access app.Access, taskID string) (app.
 
 func viewTaskTx(ctx context.Context, tx pgx.Tx, viewerUserID, taskID string) (app.TaskView, error) {
 	var view app.TaskView
-	var status, runState string
+	var status, runState, pauseReason string
 	var raw []byte
 	err := tx.QueryRow(ctx, `
 		SELECT task.id::text, task.goal, task.status, task.budget, task.spent, task.updated_at, task.cause, task.result,
@@ -75,11 +75,12 @@ func viewTaskTx(ctx context.Context, tx pgx.Tx, viewerUserID, taskID string) (ap
 		         ORDER BY run.created_at DESC, run.id DESC
 		         LIMIT 1
 		       ), ''),
-		       task.owner_user_id = $2::uuid
+		       task.owner_user_id = $2::uuid,
+		       COALESCE(task.pause_reason, '')
 		FROM tasks.tasks AS task
 		WHERE task.id = $1::uuid`, taskID, viewerUserID).Scan(
 		&view.ID, &view.Title, &status, &view.BudgetMicroUSD, &view.SpentMicroUSD, &view.UpdatedAt, &view.Detail, &raw,
-		&view.RunnerOwned, &view.AgentID, &runState, &view.CanControl)
+		&view.RunnerOwned, &view.AgentID, &runState, &view.CanControl, &pauseReason)
 	if errors.Is(err, pgx.ErrNoRows) {
 		return app.TaskView{}, app.ErrGone
 	}
@@ -87,6 +88,7 @@ func viewTaskTx(ctx context.Context, tx pgx.Tx, viewerUserID, taskID string) (ap
 		return app.TaskView{}, fmt.Errorf("tasks: view: %w", err)
 	}
 	view.RunState = domain.RunState(runState)
+	view.PauseReason = domain.PauseReason(pauseReason)
 	view.Result = domain.ResultText(raw)
 
 	events, last, err := readEvents(ctx, tx, taskID)

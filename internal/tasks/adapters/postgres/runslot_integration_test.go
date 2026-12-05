@@ -591,6 +591,42 @@ func createRunnerWorkingTask(t *testing.T, owner *pgxpool.Pool, store postgres.S
 	return task
 }
 
+func endRunnerRunFixture(t *testing.T, owner *pgxpool.Pool, runID string) {
+	t.Helper()
+	ctx := context.Background()
+	tx, err := owner.Begin(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = tx.Rollback(ctx) }()
+	var taskID, state string
+	if err := tx.QueryRow(ctx, `SELECT task_id::text, state FROM tasks.runs WHERE id = $1::uuid FOR UPDATE`, runID).Scan(&taskID, &state); err != nil {
+		t.Fatal(err)
+	}
+	if state == string(domain.RunQueued) || state == string(domain.RunAdmitted) {
+		if _, err := tx.Exec(ctx, `
+			INSERT INTO tasks.run_events (run_id, seq, from_state, to_state, input)
+			SELECT $1::uuid,
+			       COALESCE((SELECT MAX(seq) FROM tasks.run_events WHERE run_id = $1::uuid), 0) + 1,
+			       $2, 'ended', 'end'`, runID, state); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := tx.Exec(ctx, `UPDATE tasks.runs SET state = 'ended' WHERE id = $1::uuid`, runID); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if _, err := tx.Exec(ctx, `
+		UPDATE tasks.tasks
+		SET claim_token = NULL, lease_until = NULL, reserved = 0
+		WHERE id = $1::uuid
+		  AND (claim_token IS NOT NULL OR lease_until IS NOT NULL OR reserved <> 0)`, taskID); err != nil {
+		t.Fatal(err)
+	}
+	if err := tx.Commit(ctx); err != nil {
+		t.Fatal(err)
+	}
+}
+
 func TestSweepAdmitsOldestAndEnqueuesExactRun(t *testing.T) {
 	ctx := context.Background()
 
@@ -703,12 +739,8 @@ func TestSweepAdmitsOldestAndEnqueuesExactRun(t *testing.T) {
 		if _, err := owner.Exec(ctx, `UPDATE tasks.runs SET turn_seq = 2 WHERE id = $1::uuid`, runOld.ID); err != nil {
 			t.Fatal(err)
 		}
-		if _, err := store.End(ctx, ownerAccess, runY.ID); err != nil {
-			t.Fatal(err)
-		}
-		if _, err := store.End(ctx, ownerAccess, runZ.ID); err != nil {
-			t.Fatal(err)
-		}
+		endRunnerRunFixture(t, owner, runY.ID)
+		endRunnerRunFixture(t, owner, runZ.ID)
 		runNew, err := taskapp.Admit(ctx, store, ownerAccess, taskX.ID, "")
 		if err != nil || runNew.State != domain.RunAdmitted {
 			t.Fatalf("admit X new = %+v, %v", runNew, err)
@@ -821,9 +853,7 @@ func TestSweepAdmitsOldestAndEnqueuesExactRun(t *testing.T) {
 			t.Fatalf("waiting advisory locks for pid %d = %d, want 1", waiterPID, ungrantedAdv)
 		}
 
-		if _, err := store.End(ctx, ownerAccess, runA.ID); err != nil {
-			t.Fatalf("End runA: %v", err)
-		}
+		endRunnerRunFixture(t, owner, runA.ID)
 		if err := t1.Commit(raceCtx); err != nil {
 			t.Fatalf("T1 commit: %v", err)
 		}
@@ -890,9 +920,7 @@ func TestSweepWorkerAccessAndBadInput(t *testing.T) {
 	if err != nil || runC.State != domain.RunQueued {
 		t.Fatalf("admit C = %+v, %v", runC, err)
 	}
-	if _, err := store.End(ctx, ownerAccess, runA.ID); err != nil {
-		t.Fatal(err)
-	}
+	endRunnerRunFixture(t, owner, runA.ID)
 
 	t.Run("active owner with viewer role completes without admitting", func(t *testing.T) {
 		if _, err := owner.Exec(ctx, `
@@ -1771,9 +1799,7 @@ func TestConcurrentReleaseAndSweepNoDeadlock(t *testing.T) {
 	if err != nil || runB.State != domain.RunQueued {
 		t.Fatalf("admit B = %+v, %v", runB, err)
 	}
-	if _, err := store.End(ctx, ownerAccess, runC.ID); err != nil {
-		t.Fatal(err)
-	}
+	endRunnerRunFixture(t, owner, runC.ID)
 
 	reply := `{"done":{"model":"fake","input_tokens":10,"output_tokens":2,"cost_micro_usd":100,"tool_calls":[{"id":"plan-1","name":"submit_plan","arguments":{"flow":"light","units":[{"unit":1,"title":"Plan","criteria":[{"criterion":1,"text":"Check","kind":"rule"}]}]}}]}}`
 	runWorker, closeServer := taskRunnerForReply(t, store, reply)
@@ -1866,7 +1892,7 @@ func TestDownDropsSlotReleaseObjects(t *testing.T) {
 		FROM pg_proc p
 		JOIN pg_namespace n ON n.oid = p.pronamespace
 		WHERE n.nspname = 'tasks'
-		  AND p.proname IN ('release_runs', 'run_slot_check')`).Scan(&procs); err != nil {
+		  AND p.proname IN ('release_runs', 'run_slot_check', 'end_task', 'pause_reason_fill')`).Scan(&procs); err != nil {
 		t.Fatal(err)
 	}
 	if procs != 0 {
@@ -1878,11 +1904,18 @@ func TestDownDropsSlotReleaseObjects(t *testing.T) {
 		JOIN pg_class c ON c.oid = t.tgrelid
 		JOIN pg_namespace n ON n.oid = c.relnamespace
 		WHERE n.nspname = 'tasks'
-		  AND t.tgname IN ('tasks_run_slot', 'runs_slot')`).Scan(&triggers); err != nil {
+		  AND t.tgname IN ('tasks_run_slot', 'runs_slot', 'tasks_pause_reason_fill')`).Scan(&triggers); err != nil {
 		t.Fatal(err)
 	}
 	if triggers != 0 {
 		t.Fatalf("remaining slot release triggers after Down = %d, want 0", triggers)
+	}
+	var orphanTable *string
+	if err := owner.QueryRow(ctx, `SELECT to_regclass('tasks.orphan_charges')::text`).Scan(&orphanTable); err != nil {
+		t.Fatal(err)
+	}
+	if orphanTable != nil {
+		t.Fatalf("tasks.orphan_charges still exists after Down: %q", *orphanTable)
 	}
 
 	owner2 := up(t)

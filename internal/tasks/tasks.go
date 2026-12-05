@@ -60,8 +60,10 @@ type (
 	EditorTokens   = app.EditorTokens
 	RunJobArgs     = app.RunJobArgs
 	SweepJobArgs   = app.SweepJobArgs
+	SettleJobArgs  = app.SettleJobArgs
 	TaskRunner     = app.TaskRunner
 	WakeBook       = app.WakeBook
+	EndBook        = app.EndBook
 )
 
 const (
@@ -91,6 +93,11 @@ func AddSweepWorker(workers *river.Workers, store Store) {
 	postgres.AddSweepWorker(workers, store)
 }
 
+// AddSettleWorker registers the durable orphan settlement worker on workers.
+func AddSettleWorker(workers *river.Workers, store Store) {
+	postgres.AddSettleWorker(workers, store)
+}
+
 // Open is the task transition input kind that opens a new task.
 const Open = domain.Open
 
@@ -108,8 +115,13 @@ func ApplyTransition(ctx context.Context, book Book, access Access, taskID strin
 	return app.ApplyTransition(ctx, book, access, taskID, input)
 }
 
-func WakeTask(ctx context.Context, book WakeBook, access Access, taskID string) error {
+func WakeTask(ctx context.Context, book WakeBook, access Access, taskID string) (app.TaskView, error) {
 	return app.WakeTask(ctx, book, access, taskID)
+}
+
+// EndTask validates the caller and ends a runner-owned task.
+func EndTask(ctx context.Context, book EndBook, access Access, taskID string) (app.TaskView, error) {
+	return app.EndTask(ctx, book, access, taskID)
 }
 
 // ListTasks validates the caller and returns visible tasks newest update first.

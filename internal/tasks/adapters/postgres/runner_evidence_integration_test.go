@@ -735,9 +735,7 @@ func TestRunnerOutputs(t *testing.T) {
 	accessErr = nil
 
 	// Cascade: deleting a run that has no events through the owner pool removes its findings and history.
-	if _, err := app.EndRun(ctx, store, ownerAccess, run2.ID); err != nil {
-		t.Fatal(err)
-	}
+	endRunnerRunFixture(t, owner, run2.ID)
 	cascadeTask := reach(t, store, "Outputs cascade task", domain.Working)
 	markTaskRunnerOwned(t, owner, cascadeTask.ID)
 	if _, err := owner.Exec(ctx, `ALTER TABLE tasks.runs DISABLE TRIGGER runs_born`); err != nil {

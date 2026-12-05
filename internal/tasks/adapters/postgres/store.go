@@ -522,8 +522,11 @@ func (s Store) End(ctx context.Context, access app.Access, runID string) (app.Ru
 		return app.Run{}, fmt.Errorf("tasks: parse end owner: %w", err)
 	}
 	// Check runner ownership before FOR UPDATE so runs_update does not hide the row as ErrGone.
-	if runnerOwned && ownerUUID != callerUUID {
-		return app.Run{}, app.ErrAccess
+	if runnerOwned {
+		if ownerUUID != callerUUID {
+			return app.Run{}, app.ErrAccess
+		}
+		return app.Run{}, app.ErrRunnerOwned
 	}
 
 	var lockedOwnerRaw string

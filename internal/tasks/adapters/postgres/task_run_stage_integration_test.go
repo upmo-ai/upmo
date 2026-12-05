@@ -12,6 +12,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/jackc/pgx/v5/pgxpool"
 	"github.com/riverqueue/river"
 	agentapp "github.com/upmo-ai/upmo/internal/agents/app"
 	"github.com/upmo-ai/upmo/internal/gateway"
@@ -55,7 +56,7 @@ func TestTaskRunPlanApprovalAndBudgetEdgeCases(t *testing.T) {
 			if got := taskInt(t, owner, `SELECT count(*) FROM platform.river_job WHERE kind='task_run' AND args->>'task_id'=$1 AND args->>'seq'='2'`, task.ID); got != 0 {
 				t.Fatalf("seq 2 before decision=%d, want 0", got)
 			}
-			if err := taskapp.WakeTask(context.Background(), store, ownerAccess, task.ID); !errors.Is(err, domain.ErrPending) {
+			if _, err := taskapp.WakeTask(context.Background(), store, ownerAccess, task.ID); !errors.Is(err, domain.ErrPending) {
 				t.Fatalf("wake with approval pending=%v, want ErrPending", err)
 			}
 			workers := river.NewWorkers()
@@ -371,6 +372,7 @@ func TestTaskRunFailDuringGatewaySettlesOrphan(t *testing.T) {
 	if err := <-done; err != nil {
 		t.Fatal(err)
 	}
+	runSettleJobs(t, owner, store, task.ID, 2500)
 	if got := taskStatus(t, owner, task.ID); got != string(domain.Failed) {
 		t.Fatalf("status=%s, want Failed", got)
 	}
@@ -440,10 +442,38 @@ func TestTaskRunCancellationAfterPaidResponseSettlesOrphan(t *testing.T) {
 	if err := <-done; !errors.Is(err, context.Canceled) {
 		t.Fatalf("canceled paid turn=%v, want context.Canceled", err)
 	}
+	runSettleJobs(t, owner, store, task.ID, 2500)
 	if got := taskInt(t, owner, `SELECT spent FROM tasks.tasks WHERE id=$1::uuid`, task.ID); got != 2500 {
 		t.Fatalf("orphan spend=%d, want 2500", got)
 	}
 	if taskStatus(t, owner, task.ID) != string(domain.Planning) {
 		t.Fatal("canceled paid turn changed task status")
 	}
+}
+
+func runSettleJobs(t *testing.T, owner *pgxpool.Pool, store postgres.Store, taskID string, wantSpent int64) {
+	t.Helper()
+	ctx := context.Background()
+	workers := river.NewWorkers()
+	postgres.AddSettleWorker(workers, store)
+	client, err := jobs.Open(owner, jobs.WithWorkers(workers), jobs.WithQueue(taskapp.RunQueue, 1))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := client.Start(ctx); err != nil {
+		t.Fatal(err)
+	}
+	defer func() {
+		stopCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		defer cancel()
+		_ = client.Stop(stopCtx)
+	}()
+	deadline := time.Now().Add(5 * time.Second)
+	for time.Now().Before(deadline) {
+		if taskInt(t, owner, `SELECT spent FROM tasks.tasks WHERE id=$1::uuid`, taskID) == wantSpent {
+			return
+		}
+		time.Sleep(25 * time.Millisecond)
+	}
+	t.Fatalf("timed out waiting for settle worker on task %s", taskID)
 }

@@ -27,9 +27,10 @@ type TaskSummary struct {
 // TaskView is the read model of one task for the person who can see it.
 type TaskView struct {
 	TaskSummary
-	Result   string
-	Detail   string
-	Subtasks []SubtaskView
+	PauseReason domain.PauseReason
+	Result      string
+	Detail      string
+	Subtasks    []SubtaskView
 	// Events are the task events and chat lines in time order.
 	Events []Event
 }
