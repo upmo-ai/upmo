@@ -870,6 +870,10 @@ func insertOpen(ctx context.Context, tx pgx.Tx, userID, allow string, input doma
 		VALUES ($1::uuid, 'private', $2, $3, $4, $5)
 		RETURNING id::text`, userID, effect.Goal, string(next), allow, budgetOrDefault(0)).Scan(&id)
 	if err != nil {
+		var pgErr *pgconn.PgError
+		if errors.As(err, &pgErr) && pgErr.Code == "42501" {
+			return app.Task{}, app.ErrAccess
+		}
 		return app.Task{}, fmt.Errorf("tasks: open: %w", err)
 	}
 	if err := insertTaskEvent(ctx, tx, id, effect, "person"); err != nil {
@@ -1056,6 +1060,11 @@ func insertTaskEvent(ctx context.Context, tx pgx.Tx, taskID string, effect domai
 		       $2, $3, $4, $5`,
 		taskID, string(effect.From), string(effect.To), string(effect.Kind), actor)
 	if err != nil {
+		var pgErr *pgconn.PgError
+		if errors.As(err, &pgErr) && pgErr.Code == "42501" {
+			// The event policy needs task:edit, which an open with task:create alone lacks.
+			return app.ErrAccess
+		}
 		return fmt.Errorf("tasks: event: %w", err)
 	}
 	return nil
