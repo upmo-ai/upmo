@@ -144,7 +144,7 @@ func TestGetReturnsATask(t *testing.T) {
 		"id": taskID, "title": "File the receipts", "status": "Needs approval", "phase": "Working",
 		"spent_micro_usd": float64(120_000), "budget_micro_usd": float64(500_000), "updated_at": "2026-11-07T09:30:00Z",
 		"runner_owned": false, "agent_id": nil, "run_state": nil, "can_control": false,
-		"result": "All filed", "detail": "parent_canceled",
+		"pause_reason": nil, "result": "All filed", "detail": "parent_canceled",
 		"subtasks": []any{map[string]any{"id": "sub-1", "title": "Sort the mail", "status": "Done"}},
 		"events": []any{map[string]any{
 			"id": "ev-1", "time": "2026-11-07T09:30:00Z", "phase": "Working", "type": "pause", "message": "Waiting for approval",

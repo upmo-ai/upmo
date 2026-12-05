@@ -7,9 +7,20 @@ import (
 	"github.com/upmo-ai/upmo/internal/kernel"
 )
 
+// PauseReason records why a paused task is paused.
+type PauseReason string
+
+const (
+	PauseBudget PauseReason = "budget"
+	PauseLimit  PauseReason = "limit"
+	PauseEnded  PauseReason = "ended"
+)
+
 const (
 	// NoticeBudget is the one line written when a budget is exhausted.
 	NoticeBudget = "Budget exhausted."
+	// NoticeEnded is the one line written when the owner ends a runner task.
+	NoticeEnded = "Stopped by the owner."
 )
 
 // ErrExhausted is a budget that cannot take another spend, or a paused task.

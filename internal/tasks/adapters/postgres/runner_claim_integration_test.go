@@ -375,9 +375,7 @@ func TestRunnerClaim(t *testing.T) {
 	}
 	rows.Close()
 	for _, rid := range openRunIDs {
-		if _, err := app.EndRun(ctx, store, ownerAccess, rid); err != nil {
-			t.Fatal(err)
-		}
+		endRunnerRunFixture(t, owner, rid)
 	}
 	if r1, err := app.Admit(ctx, store, ownerAccess, slotA.ID, ""); err != nil || r1.State != domain.RunAdmitted {
 		t.Fatalf("slotA admit = %+v %v", r1, err)
@@ -395,9 +393,7 @@ func TestRunnerClaim(t *testing.T) {
 	assertNoClaim("queued run", unadmittedTask.ID, err)
 
 	// Non-owner (shared editor => ErrAccess, stranger => ErrGone) and owner without task:edit (=> ErrAccess).
-	if _, err := app.EndRun(ctx, store, ownerAccess, queuedRun.ID); err != nil {
-		t.Fatal(err)
-	}
+	endRunnerRunFixture(t, owner, queuedRun.ID)
 	// Make room for unadmittedTask run to be admitted cleanly.
 	rows, err = owner.Query(ctx, `SELECT id::text FROM tasks.runs WHERE state = 'admitted'`)
 	if err != nil {
@@ -413,9 +409,7 @@ func TestRunnerClaim(t *testing.T) {
 	}
 	rows.Close()
 	for _, rid := range openRunIDs {
-		if _, err := app.EndRun(ctx, store, ownerAccess, rid); err != nil {
-			t.Fatal(err)
-		}
+		endRunnerRunFixture(t, owner, rid)
 	}
 	admittedPlanRun, err := app.Admit(ctx, store, ownerAccess, unadmittedTask.ID, "")
 	if err != nil || admittedPlanRun.State != domain.RunAdmitted {
@@ -1080,10 +1074,10 @@ func TestRunnerSettleOrphan(t *testing.T) {
 	}
 
 	// SettleOrphan works on a Failed task and saturates at MaxInt64 / pauses at budget - held.
-	if _, err := app.EndRun(ctx, store, ownerAccess, run1.ID); err != nil {
+	if _, err := app.EndTask(ctx, store, ownerAccess, task1.ID); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := app.EndRun(ctx, store, ownerAccess, run2.ID); err != nil {
+	if _, err := app.EndTask(ctx, store, ownerAccess, task2.ID); err != nil {
 		t.Fatal(err)
 	}
 	failedTask := reach(t, store, "Orphan failed task", domain.Working)

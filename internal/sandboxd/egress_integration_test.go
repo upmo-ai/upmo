@@ -366,7 +366,7 @@ func TestSandboxResolvesOneCredentialThroughWorker(t *testing.T) {
 			_ = tx.Rollback(ctx)
 			return err
 		}
-		if _, err := tx.Exec(ctx, `UPDATE tasks.tasks SET paused=false,status=$2 WHERE id=$1`, id, status); err != nil {
+		if _, err := tx.Exec(ctx, `UPDATE tasks.tasks SET paused=false,pause_reason=NULL,status=$2 WHERE id=$1`, id, status); err != nil {
 			_ = tx.Rollback(ctx)
 			return err
 		}

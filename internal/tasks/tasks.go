@@ -62,6 +62,7 @@ type (
 	SweepJobArgs   = app.SweepJobArgs
 	TaskRunner     = app.TaskRunner
 	WakeBook       = app.WakeBook
+	EndBook        = app.EndBook
 )
 
 const (
@@ -110,6 +111,11 @@ func ApplyTransition(ctx context.Context, book Book, access Access, taskID strin
 
 func WakeTask(ctx context.Context, book WakeBook, access Access, taskID string) error {
 	return app.WakeTask(ctx, book, access, taskID)
+}
+
+// EndTask validates the caller and ends a runner-owned task.
+func EndTask(ctx context.Context, book EndBook, access Access, taskID string) (app.TaskView, error) {
+	return app.EndTask(ctx, book, access, taskID)
 }
 
 // ListTasks validates the caller and returns visible tasks newest update first.

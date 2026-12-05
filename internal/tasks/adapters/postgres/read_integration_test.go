@@ -430,7 +430,7 @@ func TestHTTPServesTheReadModel(t *testing.T) {
 	if code != http.StatusOK {
 		t.Fatalf("advance = %d %s", code, body)
 	}
-	hasKeys(body, "id", "title", "status", "phase", "spent_micro_usd", "budget_micro_usd", "updated_at", "runner_owned", "agent_id", "run_state", "can_control", "result", "detail", "subtasks", "events")
+	hasKeys(body, "id", "title", "status", "phase", "spent_micro_usd", "budget_micro_usd", "updated_at", "runner_owned", "agent_id", "run_state", "can_control", "pause_reason", "result", "detail", "subtasks", "events")
 	var detail struct {
 		ID, Title, Status, Phase, Result, Detail string
 		Subtasks                                 []json.RawMessage

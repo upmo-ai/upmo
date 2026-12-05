@@ -80,6 +80,9 @@ type Handler struct {
 	// confirmed first-turn enqueue. Nil falls back to Book when Book implements
 	// app.AutoOpener.
 	AutoOpen app.AutoOpener
+	// EndBook ends a runner-owned task for its owner. Nil falls back to Book
+	// when Book implements app.EndBook.
+	EndBook app.EndBook
 	// TaskWorkerRegistered reports whether the task_run worker is registered in
 	// this process. Nil or false refuses auto_run with 503.
 	TaskWorkerRegistered func() bool
@@ -104,6 +107,7 @@ func (h Handler) Mount(mux *http.ServeMux, guard func(http.Handler) http.Handler
 	mux.Handle("GET /api/tasks/{id}", wrap(http.HandlerFunc(h.get)))
 	mux.Handle("POST /api/tasks", wrap(http.HandlerFunc(h.open)))
 	mux.Handle("POST /api/tasks/{id}", wrap(http.HandlerFunc(h.step)))
+	mux.Handle("POST /api/tasks/{id}/end", wrap(http.HandlerFunc(h.end)))
 	mux.Handle("POST /api/tasks/{id}/editor", wrap(http.HandlerFunc(h.editor)))
 	mux.Handle("GET /api/approvals", wrap(http.HandlerFunc(h.approvals)))
 	mux.Handle("POST /api/approvals/{id}/approve", wrap(http.HandlerFunc(h.approve)))
@@ -495,6 +499,34 @@ func (h Handler) step(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusOK, taskBody(stepped.Task))
 }
 
+func (h Handler) end(w http.ResponseWriter, r *http.Request) {
+	access, ok := h.person(w, r)
+	if !ok {
+		return
+	}
+	book := h.endBook()
+	if book == nil {
+		refuse(w, app.ErrGone)
+		return
+	}
+	task, err := app.EndTask(r.Context(), book, access, r.PathValue("id"))
+	if refuse(w, err) {
+		return
+	}
+	writeJSON(w, http.StatusOK, taskBody(task))
+}
+
+func (h Handler) endBook() app.EndBook {
+	if h.EndBook != nil {
+		return h.EndBook
+	}
+	book, ok := h.Book.(app.EndBook)
+	if !ok {
+		return nil
+	}
+	return book
+}
+
 func (h Handler) ledger() app.Ledger {
 	if h.Ledger != nil {
 		return h.Ledger
@@ -575,8 +607,10 @@ func refuse(w http.ResponseWriter, err error) bool {
 		writeError(w, http.StatusNotFound, "no such task")
 	case errors.Is(err, app.ErrRunnerOwned):
 		writeError(w, http.StatusConflict, "the task is owned by a runner")
-	case errors.Is(err, app.ErrRunnerUnavailable):
+	case errors.Is(err, app.ErrRunnerUnavailable), errors.Is(err, app.ErrEnqueueHook):
 		writeError(w, http.StatusServiceUnavailable, "task runner unavailable")
+	case errors.Is(err, app.ErrBusy):
+		writeError(w, http.StatusConflict, "the task is busy, try again")
 	case errors.Is(err, app.ErrIdempotencyConflict):
 		writeError(w, http.StatusConflict, "idempotency key reused")
 	case errors.Is(err, app.ErrAgentUnusable):
@@ -595,7 +629,7 @@ func refuse(w http.ResponseWriter, err error) bool {
 		writeError(w, http.StatusBadRequest, "the approval input was refused")
 	case errors.Is(err, app.ErrTask), errors.Is(err, domain.ErrInput), errors.Is(err, domain.ErrGoal), errors.Is(err, domain.ErrChat), errors.Is(err, domain.ErrBudget):
 		writeError(w, http.StatusBadRequest, "the task input was refused")
-	case errors.Is(err, domain.ErrTerminal), errors.Is(err, domain.ErrEvidence), errors.Is(err, domain.ErrTurn), errors.Is(err, domain.ErrExhausted), errors.Is(err, domain.ErrStatus):
+	case errors.Is(err, app.ErrNotRunnable), errors.Is(err, domain.ErrTerminal), errors.Is(err, domain.ErrEvidence), errors.Is(err, domain.ErrTurn), errors.Is(err, domain.ErrExhausted), errors.Is(err, domain.ErrStatus):
 		writeError(w, http.StatusConflict, "the task cannot take that step")
 	case errors.Is(err, editorjwt.ErrNoKey):
 		writeError(w, http.StatusInternalServerError, "task")

@@ -400,8 +400,8 @@ func TestRunnerOwnedControlsAreOwnerOnly(t *testing.T) {
 	if err := owner.QueryRow(ctx, `SELECT id::text FROM tasks.runs WHERE task_id = $1::uuid AND state IN ('queued', 'admitted')`, adminResume.ID).Scan(&adminResumeRunID); err != nil {
 		t.Fatalf("admin resume run = %v", err)
 	}
-	if _, err := app.EndRun(ctx, store, adminAccess, adminResumeRunID); err != nil {
-		t.Fatalf("admin owner EndRun after Resume = %v", err)
+	if _, err := app.EndTask(ctx, store, adminAccess, adminResume.ID); err != nil {
+		t.Fatalf("admin owner EndTask after Resume = %v", err)
 	}
 	adminRuns := make([]app.Run, 0, 3)
 	for range 3 {
@@ -414,9 +414,7 @@ func TestRunnerOwnedControlsAreOwnerOnly(t *testing.T) {
 	if adminRuns[2].State != domain.RunQueued {
 		t.Fatalf("admin owner queued run = %s, want queued", adminRuns[2].State)
 	}
-	if _, err := app.EndRun(ctx, store, adminAccess, adminRuns[0].ID); err != nil {
-		t.Fatalf("admin owner End = %v", err)
-	}
+	endRunnerRunFixture(t, owner, adminRuns[0].ID)
 	adminSwept, err := app.Sweep(ctx, store, adminAccess)
 	if err != nil || len(adminSwept) != 1 || adminSwept[0].ID != adminRuns[2].ID || adminSwept[0].State != domain.RunAdmitted {
 		t.Fatalf("admin owner Sweep = %+v %v, want queued run admitted", adminSwept, err)
@@ -424,16 +422,12 @@ func TestRunnerOwnedControlsAreOwnerOnly(t *testing.T) {
 	if swept, err := app.Sweep(ctx, store, editor); err != nil || len(swept) != 0 {
 		t.Fatalf("editor Sweep = %+v %v, want no visible owned queue", swept, err)
 	}
-	if _, err := app.EndRun(ctx, store, ownerAccess, runs[0].ID); err != nil {
-		t.Fatalf("owner End runner-owned run = %v", err)
-	}
+	endRunnerRunFixture(t, owner, runs[0].ID)
 	if swept, err := app.Sweep(ctx, store, ownerAccess); err != nil || len(swept) != 1 || swept[0].ID != runs[2].ID || swept[0].State != domain.RunAdmitted {
 		t.Fatalf("owner Sweep = %+v %v, want queued runner-owned run admitted", swept, err)
 	}
 	// Free one owner slot so the shared manual Admit below stays within the owner's cap of 2.
-	if _, err := app.EndRun(ctx, store, ownerAccess, runs[1].ID); err != nil {
-		t.Fatalf("owner End second runner-owned run = %v", err)
-	}
+	endRunnerRunFixture(t, owner, runs[1].ID)
 	manual := reach(t, store, "Shared manual controls", domain.NeedsApproval)
 	manualEditor := app.Access{UserID: otherUser, Allow: otherAccess.Allow,
 		SharedView: "{" + manual.ID + "}", SharedEdit: "{" + manual.ID + "}"}

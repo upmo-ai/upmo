@@ -43,6 +43,7 @@ CREATE TABLE tasks.tasks (
   reserved bigint NOT NULL DEFAULT 0,
   spent bigint NOT NULL DEFAULT 0,
   paused boolean NOT NULL DEFAULT false,
+  pause_reason text,
   allow text NOT NULL DEFAULT '',
   tainted boolean NOT NULL DEFAULT false,
   private_read boolean NOT NULL DEFAULT false,
@@ -83,6 +84,8 @@ CREATE TABLE tasks.tasks (
   CONSTRAINT tasks_held_check CHECK (held BETWEEN 0 AND budget),
   CONSTRAINT tasks_reserved_check CHECK (reserved >= 0),
   CONSTRAINT tasks_spent_check CHECK (spent >= 0),
+  CONSTRAINT tasks_pause_reason_check CHECK (pause_reason IN ('budget', 'limit', 'ended')),
+  CONSTRAINT tasks_paused_reason_pair_check CHECK ((pause_reason IS NULL) = (NOT paused)),
   CONSTRAINT tasks_allow_check CHECK (char_length(allow) <= 400),
   CONSTRAINT tasks_cause_check CHECK (
     cause = '' OR (
@@ -520,6 +523,82 @@ $$;
 REVOKE ALL ON FUNCTION tasks.release_runs(uuid, boolean) FROM PUBLIC;
 GRANT EXECUTE ON FUNCTION tasks.release_runs(uuid, boolean) TO upmo_app;
 GRANT EXECUTE ON FUNCTION tasks.release_runs(uuid, boolean) TO upmo_runner;
+
+-- +goose StatementBegin
+CREATE FUNCTION tasks.end_task(target uuid)
+RETURNS TABLE (run_id uuid, from_state text)
+LANGUAGE plpgsql
+SECURITY DEFINER
+SET search_path = pg_catalog
+AS $$
+DECLARE
+  task_rec record;
+  live_run record;
+  caller_id uuid;
+BEGIN
+  IF target IS NULL THEN
+    RAISE EXCEPTION 'tasks: end';
+  END IF;
+  SELECT task.id, task.status, task.runner_owned, task.owner_user_id, task.object_type,
+         task.visibility, task.visibility_team_id, task.pause_reason
+    INTO task_rec
+  FROM tasks.tasks AS task
+  WHERE task.id = target
+  FOR UPDATE;
+  IF NOT COALESCE(FOUND, false) THEN
+    RAISE EXCEPTION 'tasks: end';
+  END IF;
+  IF NOT COALESCE(task_rec.runner_owned, false) THEN
+    RAISE EXCEPTION 'tasks: end';
+  END IF;
+  caller_id := NULLIF(current_setting('upmo.user_id', true), '')::uuid;
+  IF NOT COALESCE(task_rec.owner_user_id = caller_id, false) THEN
+    RAISE EXCEPTION 'tasks: end';
+  END IF;
+  IF NOT COALESCE(identity.may('edit', task_rec.object_type, task_rec.owner_user_id, task_rec.visibility, task_rec.visibility_team_id, task_rec.id) IS TRUE, false) THEN
+    RAISE EXCEPTION 'tasks: end';
+  END IF;
+  IF NOT COALESCE(task_rec.status IN ('Planning', 'Working'), false) THEN
+    RAISE EXCEPTION 'tasks: end';
+  END IF;
+  IF task_rec.pause_reason = 'ended' THEN
+    RETURN;
+  END IF;
+  FOR live_run IN
+    SELECT run.id, run.state
+    FROM tasks.runs AS run
+    WHERE run.task_id = target
+      AND run.state IN ('queued', 'admitted')
+    ORDER BY run.created_at, run.id
+    FOR UPDATE
+  LOOP
+    INSERT INTO tasks.run_events (run_id, seq, from_state, to_state, input)
+    SELECT live_run.id,
+           COALESCE((SELECT MAX(event.seq) FROM tasks.run_events AS event WHERE event.run_id = live_run.id), 0) + 1,
+           live_run.state,
+           'ended',
+           'end';
+    UPDATE tasks.runs AS run
+    SET state = 'ended'
+    WHERE run.id = live_run.id;
+    run_id := live_run.id;
+    from_state := live_run.state;
+    RETURN NEXT;
+  END LOOP;
+  UPDATE tasks.tasks AS task
+  SET paused = true,
+      pause_reason = 'ended',
+      claim_token = NULL,
+      lease_until = NULL,
+      reserved = 0,
+      updated_at = now()
+  WHERE task.id = target;
+  RETURN;
+END;
+$$;
+-- +goose StatementEnd
+REVOKE ALL ON FUNCTION tasks.end_task(uuid) FROM PUBLIC;
+GRANT EXECUTE ON FUNCTION tasks.end_task(uuid) TO upmo_app;
 
 -- +goose StatementBegin
 CREATE FUNCTION tasks.run_slot_check()
@@ -1140,6 +1219,55 @@ CREATE TRIGGER tasks_clear_terminal_claim
   EXECUTE FUNCTION tasks.clear_terminal_claim();
 
 -- +goose StatementBegin
+CREATE FUNCTION tasks.pause_reason_fill()
+RETURNS trigger
+LANGUAGE plpgsql
+SECURITY INVOKER
+SET search_path = pg_catalog
+AS $$
+DECLARE
+  is_owner boolean;
+BEGIN
+  IF TG_OP = 'INSERT' THEN
+    NEW.pause_reason := CASE WHEN NEW.paused THEN 'budget' ELSE NULL END;
+    RETURN NEW;
+  END IF;
+  is_owner := current_user = pg_catalog.pg_get_userbyid(
+    (SELECT relowner FROM pg_catalog.pg_class WHERE oid = 'tasks.tasks'::regclass));
+  IF NEW.pause_reason IS DISTINCT FROM OLD.pause_reason AND NOT is_owner THEN
+    RAISE EXCEPTION 'tasks: pause';
+  END IF;
+  IF NEW.paused THEN
+    IF NEW.pause_reason IS NOT DISTINCT FROM OLD.pause_reason THEN
+      IF current_setting('upmo.pause_reason', true) = 'limit_reached'
+         AND current_user = 'upmo_runner'
+         AND OLD.pause_reason IS DISTINCT FROM 'ended' THEN
+        NEW.pause_reason := 'limit';
+      ELSIF NOT OLD.paused THEN
+        NEW.pause_reason := 'budget';
+      ELSE
+        NEW.pause_reason := OLD.pause_reason;
+      END IF;
+    END IF;
+  ELSIF OLD.paused AND NOT NEW.paused THEN
+    IF NEW.runner_owned
+       AND NEW.owner_user_id IS DISTINCT FROM NULLIF(current_setting('upmo.user_id', true), '')::uuid
+       AND NOT is_owner THEN
+      RAISE EXCEPTION 'tasks: pause';
+    END IF;
+    NEW.pause_reason := NULL;
+  END IF;
+  RETURN NEW;
+END;
+$$;
+-- +goose StatementEnd
+
+CREATE TRIGGER tasks_pause_reason_fill
+  BEFORE INSERT OR UPDATE OF paused, pause_reason ON tasks.tasks
+  FOR EACH ROW
+  EXECUTE FUNCTION tasks.pause_reason_fill();
+
+-- +goose StatementBegin
 CREATE FUNCTION tasks.budget_notice()
 RETURNS trigger
 LANGUAGE plpgsql
@@ -1150,26 +1278,30 @@ DECLARE
   notice_task uuid;
   prev text;
 BEGIN
-  IF NOT NEW.paused OR OLD.paused THEN
-    RETURN NEW;
-  END IF;
-  IF current_setting('upmo.pause_reason', true) = 'limit_reached' THEN
-    RETURN NEW;
-  END IF;
-  notice_task := COALESCE(NEW.parent_id, NEW.id);
-  prev := current_setting('upmo.escrow_probe', true);
-  IF prev IS NULL OR prev = '' THEN
-    PERFORM pg_catalog.set_config('upmo.escrow_probe', notice_task::text, true);
-  END IF;
-  PERFORM 1 FROM tasks.tasks AS task
-  WHERE task.id = notice_task
-  FOR UPDATE;
-  INSERT INTO tasks.chat_events (task_id, seq, body)
-  SELECT notice_task,
-         COALESCE((SELECT MAX(seq) FROM tasks.chat_events WHERE task_id = notice_task), 0) + 1,
-         'Budget exhausted.';
-  IF prev IS NULL OR prev = '' THEN
-    PERFORM pg_catalog.set_config('upmo.escrow_probe', '', true);
+  IF NEW.pause_reason = 'budget' AND OLD.pause_reason IS DISTINCT FROM 'budget' THEN
+    notice_task := COALESCE(NEW.parent_id, NEW.id);
+    prev := current_setting('upmo.escrow_probe', true);
+    IF prev IS NULL OR prev = '' THEN
+      PERFORM pg_catalog.set_config('upmo.escrow_probe', notice_task::text, true);
+    END IF;
+    PERFORM 1 FROM tasks.tasks AS task
+    WHERE task.id = notice_task
+    FOR UPDATE;
+    INSERT INTO tasks.chat_events (task_id, seq, body)
+    SELECT notice_task,
+           COALESCE((SELECT MAX(seq) FROM tasks.chat_events WHERE task_id = notice_task), 0) + 1,
+           'Budget exhausted.';
+    IF prev IS NULL OR prev = '' THEN
+      PERFORM pg_catalog.set_config('upmo.escrow_probe', '', true);
+    END IF;
+  ELSIF NEW.pause_reason = 'ended' AND OLD.pause_reason IS DISTINCT FROM 'ended' THEN
+    PERFORM 1 FROM tasks.tasks AS task
+    WHERE task.id = NEW.id
+    FOR UPDATE;
+    INSERT INTO tasks.chat_events (task_id, seq, body)
+    SELECT NEW.id,
+           COALESCE((SELECT MAX(seq) FROM tasks.chat_events WHERE task_id = NEW.id), 0) + 1,
+           'Stopped by the owner.';
   END IF;
   RETURN NEW;
 END;
@@ -1177,7 +1309,7 @@ $$;
 -- +goose StatementEnd
 
 CREATE TRIGGER tasks_budget_notice
-  AFTER UPDATE OF paused ON tasks.tasks
+  AFTER UPDATE OF paused, pause_reason ON tasks.tasks
   FOR EACH ROW
   EXECUTE FUNCTION tasks.budget_notice();
 
@@ -1324,7 +1456,7 @@ SELECT identity.protect('tasks.tasks');
 REVOKE UPDATE (
   agent_id, agent_version, template_id, source_chat_id, up_to_line_id, dry_run,
   tainted, private_read, runner_owned, claim_token, lease_until, held, reserved, spent,
-  passes, flow, plan_approval, plan, plan_digest, stalls, failures, replanned, last_gap,
+  pause_reason, passes, flow, plan_approval, plan, plan_digest, stalls, failures, replanned, last_gap,
   open_key, open_digest
 ) ON tasks.tasks FROM upmo_app;
 
@@ -2399,6 +2531,7 @@ DROP FUNCTION IF EXISTS tasks.keep_result();
 DROP TRIGGER IF EXISTS tasks_spread_taint ON tasks.tasks;
 DROP TRIGGER IF EXISTS tasks_keep_grant ON tasks.tasks;
 DROP TRIGGER IF EXISTS tasks_budget_notice ON tasks.tasks;
+DROP TRIGGER IF EXISTS tasks_pause_reason_fill ON tasks.tasks;
 DROP TRIGGER IF EXISTS tasks_clear_terminal_claim ON tasks.tasks;
 DROP TRIGGER IF EXISTS tasks_release_escrow ON tasks.tasks;
 DROP TRIGGER IF EXISTS tasks_escrow_child ON tasks.tasks;
@@ -2407,6 +2540,7 @@ DROP TRIGGER IF EXISTS tasks_limit_child ON tasks.tasks;
 DROP FUNCTION IF EXISTS tasks.spread_taint();
 DROP FUNCTION IF EXISTS tasks.keep_grant();
 DROP FUNCTION IF EXISTS tasks.budget_notice();
+DROP FUNCTION IF EXISTS tasks.pause_reason_fill();
 DROP FUNCTION IF EXISTS tasks.clear_terminal_claim();
 DROP FUNCTION IF EXISTS tasks.release_escrow();
 DROP FUNCTION IF EXISTS tasks.escrow_child();
@@ -2431,6 +2565,7 @@ DROP FUNCTION IF EXISTS tasks.run_slot_check();
 DROP FUNCTION IF EXISTS tasks.run_follow();
 DROP FUNCTION IF EXISTS tasks.run_born();
 DROP FUNCTION IF EXISTS tasks.release_runs(uuid, boolean);
+DROP FUNCTION IF EXISTS tasks.end_task(uuid);
 DROP FUNCTION IF EXISTS tasks.cap_run();
 DROP FUNCTION IF EXISTS tasks.keep_event();
 DROP FUNCTION IF EXISTS tasks.follow();
@@ -2443,6 +2578,7 @@ DROP TABLE IF EXISTS tasks.checks;
 DROP TABLE IF EXISTS tasks.chat_events;
 DROP TABLE IF EXISTS tasks.task_events;
 DROP TABLE IF EXISTS tasks.review_findings;
+ALTER TABLE tasks.tasks DROP COLUMN IF EXISTS pause_reason;
 DROP TABLE IF EXISTS tasks.tasks;
 DROP TABLE IF EXISTS tasks.template_deliveries;
 DROP TABLE IF EXISTS tasks.template_steps;
