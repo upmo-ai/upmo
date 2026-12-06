@@ -12,6 +12,7 @@ import (
 	"github.com/upmo-ai/upmo/internal/platform/svcsig"
 	"github.com/upmo-ai/upmo/internal/runtime"
 	"github.com/upmo-ai/upmo/internal/tasks"
+	"github.com/upmo-ai/upmo/internal/testutil/servicetls"
 )
 
 func TestTaskSandboxesWithoutURLHasNoProvider(t *testing.T) {
@@ -68,6 +69,7 @@ func TestBrainTaskGatewayWiring(t *testing.T) {
 		want string
 	}{
 		{"production HTTP", config.Config{Env: config.EnvProduction, GatewayURL: "http://gateway:8082", GatewayKey: key}, "config: UPMO_GATEWAY_URL must be https"},
+		{"unset env HTTP", config.Config{GatewayURL: "http://gateway:8082", GatewayKey: key}, "config: UPMO_GATEWAY_URL must be https"},
 		{"production without CA", config.Config{Env: config.EnvProduction, GatewayURL: "https://gateway:8443", GatewayKey: key}, "tlscheck: UPMO_TLS_CA_FILE must name a readable PEM CA file"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
@@ -117,5 +119,64 @@ func TestBrainServiceTLSWiring(t *testing.T) {
 	converter, err := openConverter(config.Config{Env: config.EnvDevelopment, MarkitdownURL: "http://markitdown:8000", MarkitdownKey: markitdownKey})
 	if err != nil || converter.Sidecar == nil || converter.Sidecar.BaseURL != "http://markitdown:8000" {
 		t.Fatalf("development converter = %+v, %v", converter, err)
+	}
+}
+
+// Brain forwards UPMO_TLS_CA_FILE to the task gateway, sandboxd and markitdown
+// clients: production https opens with the CA file and fails with the pinned
+// CA error once the same config drops it.
+func TestBrainServiceTLSWiringForwardsCAFile(t *testing.T) {
+	ca := servicetls.NewCA(t)
+	gatewayKey := svcsig.KeyPrefix + "gateway_" + base64.RawStdEncoding.EncodeToString(make([]byte, 32))
+	sandboxdKey := svcsig.KeyPrefix + "sandboxd_" + base64.RawStdEncoding.EncodeToString(make([]byte, 32))
+	markitdownKey := svcsig.KeyPrefix + "markitdown_" + base64.RawStdEncoding.EncodeToString(make([]byte, 32))
+	const noCA = "tlscheck: UPMO_TLS_CA_FILE must name a readable PEM CA file"
+	for _, tc := range []struct {
+		name string
+		cfg  config.Config
+		open func(config.Config) error
+		want string
+	}{
+		{
+			"task gateway",
+			config.Config{Env: config.EnvProduction, GatewayURL: "https://gateway:8443", GatewayKey: gatewayKey},
+			func(cfg config.Config) error { _, err := openTaskRunWorker(cfg, tasks.Store{}, nil); return err },
+			noCA,
+		},
+		{
+			"sandboxd",
+			config.Config{Env: config.EnvProduction, SandboxdURL: "https://sandboxd:8443", SandboxdKey: sandboxdKey},
+			func(cfg config.Config) error {
+				boxes, err := taskSandboxes(cfg, nil, nil)
+				if err == nil && !boxes.Ready() {
+					return errors.New("sandboxd provider not set")
+				}
+				return err
+			},
+			"brain: sandboxd: " + noCA,
+		},
+		{
+			"markitdown",
+			config.Config{Env: config.EnvProduction, MarkitdownURL: "https://markitdown:8443", MarkitdownKey: markitdownKey},
+			func(cfg config.Config) error {
+				converter, err := openConverter(cfg)
+				if err == nil && converter.Sidecar == nil {
+					return errors.New("markitdown sidecar not set")
+				}
+				return err
+			},
+			"brain: markitdown: " + noCA,
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			withCA := tc.cfg
+			withCA.TLSCAFile = ca.File
+			if err := tc.open(withCA); err != nil {
+				t.Fatalf("production https with UPMO_TLS_CA_FILE: %v", err)
+			}
+			if err := tc.open(tc.cfg); err == nil || err.Error() != tc.want {
+				t.Fatalf("production https without UPMO_TLS_CA_FILE error = %v, want %q", err, tc.want)
+			}
+		})
 	}
 }

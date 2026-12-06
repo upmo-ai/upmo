@@ -425,13 +425,14 @@ func New(ctx context.Context, cfg Config, opts ...Option) (*App, error) {
 	if err != nil {
 		return nil, err
 	}
+	// Every client below reads the parsed environment, so "Development " is development everywhere.
+	cfg.Env = string(env)
 	// Brain never holds a master key: the worker seals, opens and checks for
 	// it, so a key in brain's environment refuses to start.
 	if err := config.RefuseMasterKey(os.LookupEnv, os.Environ()); err != nil {
 		return nil, err
 	}
 	internal := toInternalConfig(cfg)
-	internal.Env = env
 	if err := config.CheckConfig(internal, false, os.LookupEnv, os.Environ()); err != nil {
 		return nil, err
 	}
@@ -511,7 +512,6 @@ func New(ctx context.Context, cfg Config, opts ...Option) (*App, error) {
 		return maps.Clone(schemaVersions), nil
 	}
 
-	internalCfg := toInternalConfig(cfg)
 	sessions := identity.Sessions(pool, cfg.SessionIdle, cfg.SessionMaxAge)
 	// Brain holds no master key for passwords, credentials or addresses: the
 	// worker wraps every data key, checks every password, computes every
@@ -530,7 +530,7 @@ func New(ctx context.Context, cfg Config, opts ...Option) (*App, error) {
 		cleanupPools()
 		return nil, err
 	}
-	members := identity.WithAvatars(identity.Members(pool, emails, cfg.PublicURL, brainops.LinkMail(env, internalCfg.SMTP), log), cfg.AvatarsDir)
+	members := identity.WithAvatars(identity.Members(pool, emails, cfg.PublicURL, brainops.LinkMail(env, internal.SMTP), log), cfg.AvatarsDir)
 	roles := identity.Roles(pool, log)
 	teams := identity.Teams(pool, log)
 	workspace := identity.Workspace(pool)
@@ -742,7 +742,7 @@ func New(ctx context.Context, cfg Config, opts ...Option) (*App, error) {
 			cleanupPools()
 			return nil, fmt.Errorf("brain: chat reply worker: %w", err)
 		}
-		taskWorker, err := openTaskRunWorker(internalCfg, tasks.NewStore(pool, runner, lazy), agentStore)
+		taskWorker, err := openTaskRunWorker(internal, tasks.NewStore(pool, runner, lazy), agentStore)
 		if err != nil {
 			cleanupPools()
 			return nil, fmt.Errorf("brain: task gateway: %w", err)
@@ -778,7 +778,7 @@ func New(ctx context.Context, cfg Config, opts ...Option) (*App, error) {
 	}
 	deps.Jobs = work
 
-	boxes, err := taskSandboxes(internalCfg, pool, log)
+	boxes, err := taskSandboxes(internal, pool, log)
 	if err != nil {
 		_ = work.Stop(ctx)
 		cleanupPools()

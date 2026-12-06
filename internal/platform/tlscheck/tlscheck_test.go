@@ -19,6 +19,35 @@ import (
 	"time"
 )
 
+// systemCA is the CA the test process treats as a system root, so a service
+// certificate the system roots verify is still refused when UPMO_TLS_CA_FILE
+// names another CA. TestMain points SSL_CERT_FILE at it before any test runs,
+// because crypto/x509 reads the system roots once per process.
+var systemCA = func() serviceCA {
+	ca, err := newServiceCA("localhost")
+	if err != nil {
+		panic(err)
+	}
+	return ca
+}()
+
+func TestMain(m *testing.M) {
+	dir, err := os.MkdirTemp("", "tlscheck-roots")
+	if err != nil {
+		panic(err)
+	}
+	path := filepath.Join(dir, "system-roots.pem")
+	if err := os.WriteFile(path, systemCA.pem, 0o600); err != nil {
+		panic(err)
+	}
+	if err := os.Setenv("SSL_CERT_FILE", path); err != nil {
+		panic(err)
+	}
+	code := m.Run()
+	_ = os.RemoveAll(dir)
+	os.Exit(code)
+}
+
 func TestExemptHost(t *testing.T) {
 	cases := []struct {
 		host string
@@ -141,16 +170,23 @@ func TestServiceTransportCAFile(t *testing.T) {
 	}
 }
 
+// A certificate the system roots trust is still refused when it does not
+// chain to UPMO_TLS_CA_FILE, and the handler never runs.
 func TestServiceTransportRejectsOtherSystemRoot(t *testing.T) {
-	systemFile, systemCert := writeServiceCA(t, "localhost")
-	t.Setenv("SSL_CERT_FILE", systemFile)
+	roots, err := x509.SystemCertPool()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := systemCA.leaf.Verify(x509.VerifyOptions{Roots: roots, DNSName: "localhost"}); err != nil {
+		t.Fatalf("precondition: the system roots do not trust the server certificate: %v", err)
+	}
 	caFile, _ := writeServiceCA(t, "localhost")
 	var handled atomic.Int32
 	server := httptest.NewUnstartedServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
 		handled.Add(1)
 		_, _ = w.Write([]byte("ok"))
 	}))
-	server.TLS = &tls.Config{Certificates: []tls.Certificate{systemCert}}
+	server.TLS = &tls.Config{Certificates: []tls.Certificate{systemCA.cert}}
 	server.StartTLS()
 	defer server.Close()
 	serviceURL := "https://localhost" + strings.TrimPrefix(server.URL, "https://127.0.0.1")
@@ -447,43 +483,55 @@ func writeCAWithLeaf(t *testing.T) (string, *x509.Certificate) {
 	return path, parsed
 }
 
-func writeServiceCA(t *testing.T, host string) (string, tls.Certificate) {
-	t.Helper()
+// serviceCA is a throwaway CA's PEM certificate and a server certificate it
+// signed for one host.
+type serviceCA struct {
+	pem  []byte
+	cert tls.Certificate
+	leaf *x509.Certificate
+}
+
+func newServiceCA(host string) (serviceCA, error) {
 	caKey, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
 	if err != nil {
-		t.Fatal(err)
+		return serviceCA{}, err
 	}
 	ca := &x509.Certificate{SerialNumber: big.NewInt(11), NotBefore: time.Now().Add(-time.Hour), NotAfter: time.Now().Add(time.Hour), IsCA: true, BasicConstraintsValid: true, KeyUsage: x509.KeyUsageCertSign}
 	caDER, err := x509.CreateCertificate(rand.Reader, ca, ca, &caKey.PublicKey, caKey)
 	if err != nil {
-		t.Fatal(err)
+		return serviceCA{}, err
 	}
 	leafKey, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
 	if err != nil {
-		t.Fatal(err)
+		return serviceCA{}, err
 	}
-	leaf := &x509.Certificate{SerialNumber: big.NewInt(12), DNSNames: []string{host}, NotBefore: time.Now().Add(-time.Hour), NotAfter: time.Now().Add(time.Hour), KeyUsage: x509.KeyUsageDigitalSignature, ExtKeyUsage: []x509.ExtKeyUsage{x509.ExtKeyUsageServerAuth}}
-	leafDER, err := x509.CreateCertificate(rand.Reader, leaf, ca, &leafKey.PublicKey, caKey)
+	tmpl := &x509.Certificate{SerialNumber: big.NewInt(12), DNSNames: []string{host}, NotBefore: time.Now().Add(-time.Hour), NotAfter: time.Now().Add(time.Hour), KeyUsage: x509.KeyUsageDigitalSignature, ExtKeyUsage: []x509.ExtKeyUsage{x509.ExtKeyUsageServerAuth}}
+	leafDER, err := x509.CreateCertificate(rand.Reader, tmpl, ca, &leafKey.PublicKey, caKey)
+	if err != nil {
+		return serviceCA{}, err
+	}
+	leaf, err := x509.ParseCertificate(leafDER)
+	if err != nil {
+		return serviceCA{}, err
+	}
+	return serviceCA{
+		pem:  pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: caDER}),
+		cert: tls.Certificate{Certificate: [][]byte{leafDER}, PrivateKey: leafKey, Leaf: leaf},
+		leaf: leaf,
+	}, nil
+}
+
+func writeServiceCA(t *testing.T, host string) (string, tls.Certificate) {
+	t.Helper()
+	ca, err := newServiceCA(host)
 	if err != nil {
 		t.Fatal(err)
 	}
-	caPEM := pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: caDER})
-	leafPEM := pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: leafDER})
-	keyDER, err := x509.MarshalECPrivateKey(leafKey)
-	if err != nil {
+	caPath := filepath.Join(t.TempDir(), "ca.pem")
+	if err := os.WriteFile(caPath, ca.pem, 0o600); err != nil {
 		t.Fatal(err)
 	}
-	keyPEM := pem.EncodeToMemory(&pem.Block{Type: "EC PRIVATE KEY", Bytes: keyDER})
-	dir := t.TempDir()
-	caPath := filepath.Join(dir, "ca.pem")
-	if err := os.WriteFile(caPath, caPEM, 0o600); err != nil {
-		t.Fatal(err)
-	}
-	serverCert, err := tls.X509KeyPair(leafPEM, keyPEM)
-	if err != nil {
-		t.Fatal(err)
-	}
-	return caPath, serverCert
+	return caPath, ca.cert
 }
 
 // writeTestServiceFile writes a Postgres service file whose prod service
