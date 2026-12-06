@@ -193,7 +193,7 @@ func (s Store) loadRouteLinks(ctx context.Context, routeID string, r domain.Rout
 			return domain.Route{}, qerr
 		}
 		if hasAnyLink {
-			return domain.Route{}, domain.WithRouteError(domain.ErrNoLink, fmt.Sprintf("gateway: route %q has no link for this person", r.Name))
+			return domain.Route{}, domain.WithRouteError(domain.ErrNoLink, fmt.Sprintf("gateway: route %q has no links", r.Name))
 		}
 	}
 	if err := r.Check(); err != nil {

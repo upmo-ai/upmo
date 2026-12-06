@@ -3,6 +3,7 @@ package gateway
 import (
 	"encoding/base64"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"net/http"
 	"net/http/httptest"
@@ -43,5 +44,29 @@ func TestClientUsesTaskSourceAndRejectsInvalidIdentity(t *testing.T) {
 	request.AgentID = "not-a-uuid"
 	if _, err := client.Complete(t.Context(), request); err == nil {
 		t.Fatal("invalid task identity accepted")
+	}
+}
+
+func TestClientWrapsTransportError(t *testing.T) {
+	secret := svcsig.KeyPrefix + "gateway_" + base64.RawStdEncoding.EncodeToString([]byte(strings.Repeat("k", 32)))
+	server := httptest.NewServer(http.HandlerFunc(func(http.ResponseWriter, *http.Request) {}))
+	client, err := Open(server.URL, secret)
+	if err != nil {
+		server.Close()
+		t.Fatal(err)
+	}
+	server.Close()
+
+	request := Request{
+		TaskID:   "018f3b2c-7a10-7c4a-8e11-aaaaaaaaaa01",
+		RunID:    "018f3b2c-7a10-7c4a-8e11-aaaaaaaaaa02",
+		AgentID:  "018f3b2c-7a10-7c4a-8e11-aaaaaaaaaa03",
+		UserID:   "018f3b2c-7a10-7c4a-8e11-aaaaaaaaaa04",
+		Route:    "work",
+		Messages: []agentloop.Message{{Role: agentloop.RoleUser, Text: "hello"}},
+	}
+	_, err = client.Complete(t.Context(), request)
+	if !errors.Is(err, ErrTransport) {
+		t.Fatalf("closed server err = %v, want ErrTransport", err)
 	}
 }

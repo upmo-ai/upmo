@@ -3,10 +3,14 @@
 package postgres_test
 
 import (
+	"bytes"
 	"context"
 	"errors"
 	"fmt"
+	"io"
+	"net"
 	"net/http"
+	"strconv"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -20,6 +24,7 @@ import (
 	httpapi "github.com/upmo-ai/upmo/internal/gateway/adapters/http"
 	gatewayapp "github.com/upmo-ai/upmo/internal/gateway/app"
 	gatewaydomain "github.com/upmo-ai/upmo/internal/gateway/domain"
+	"github.com/upmo-ai/upmo/internal/platform/jobs"
 	"github.com/upmo-ai/upmo/internal/tasks/adapters/postgres"
 	taskapp "github.com/upmo-ai/upmo/internal/tasks/app"
 	"github.com/upmo-ai/upmo/internal/tasks/domain"
@@ -352,6 +357,9 @@ func TestFailLostAccessAndRunTaskTurnBusyWithoutAgeCutoff(t *testing.T) {
 }
 
 func TestRunTaskTurnNeverReturnsPlainErrorOnClaimFailure(t *testing.T) {
+	if taskapp.RunMaxAttempts != 2 {
+		t.Fatalf("RunMaxAttempts = %d, want 2", taskapp.RunMaxAttempts)
+	}
 	ctx := context.Background()
 	owner, store, task, run, _ := setupRunnerTask(t, 1_000_000, domain.Working)
 	client, closeServer := openTaskGateway(t, http.HandlerFunc(func(http.ResponseWriter, *http.Request) {}))
@@ -362,7 +370,7 @@ func TestRunTaskTurnNeverReturnsPlainErrorOnClaimFailure(t *testing.T) {
 	}
 
 	worker := postgres.TaskRunWorker{Store: store, Gateway: client, Agents: behaviorAgents{enabled: true}}
-	for attempt := 1; attempt <= taskapp.RunMaxAttempts; attempt++ {
+	for attempt := 1; attempt <= 2; attempt++ {
 		job := taskJob(task, run, 1, time.Now())
 		job.Attempt = attempt
 		err := worker.RunTaskTurn(ctx, job)
@@ -375,6 +383,84 @@ func TestRunTaskTurnNeverReturnsPlainErrorOnClaimFailure(t *testing.T) {
 	if err := owner.QueryRow(ctx, `SELECT state FROM tasks.runs WHERE id = $1::uuid`, run.ID).Scan(&runState); err != nil || runState != string(domain.RunAdmitted) {
 		t.Fatalf("run state = %q, err = %v, want admitted", runState, err)
 	}
+
+	// Verify the registered River worker leaves the persisted job scheduled across both attempts.
+	counted := &countingTaskRunner{inner: worker}
+	workers := river.NewWorkers()
+	taskapp.AddRunWorker(workers, counted)
+	riverClient, err := jobs.Open(owner, jobs.WithWorkers(workers), jobs.WithQueue(taskapp.RunQueue, 1))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := riverClient.Start(ctx); err != nil {
+		t.Fatal(err)
+	}
+	defer func() {
+		stop, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		defer cancel()
+		_ = riverClient.Stop(stop)
+	}()
+
+	args := taskapp.RunJobArgs{TaskID: task.ID, RunID: run.ID, Seq: 1, UserID: ownerUser}
+	opts := args.InsertOpts()
+	if opts.MaxAttempts != 2 {
+		t.Fatalf("InsertOpts.MaxAttempts = %d, want 2", opts.MaxAttempts)
+	}
+	tx, err := owner.Begin(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	inserted, err := riverClient.InsertTx(ctx, tx, args, &opts)
+	if err != nil {
+		_ = tx.Rollback(ctx)
+		t.Fatal(err)
+	}
+	if err := tx.Commit(ctx); err != nil {
+		t.Fatal(err)
+	}
+
+	waitScheduledRun := func(wantCalls int32) {
+		t.Helper()
+		deadline := time.Now().Add(5 * time.Second)
+		for time.Now().Before(deadline) {
+			var state string
+			var snoozedFar bool
+			err := owner.QueryRow(ctx, `SELECT state::text, scheduled_at > now() + interval '15 seconds' FROM platform.river_job WHERE id = $1`, inserted.Job.ID).Scan(&state, &snoozedFar)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if state == "discarded" {
+				t.Fatalf("job %d discarded after %d calls", inserted.Job.ID, counted.calls.Load())
+			}
+			if counted.calls.Load() >= wantCalls && state == "scheduled" && snoozedFar {
+				return
+			}
+			time.Sleep(20 * time.Millisecond)
+		}
+		var state string
+		var attempt int
+		_ = owner.QueryRow(ctx, `SELECT state::text, attempt FROM platform.river_job WHERE id = $1`, inserted.Job.ID).Scan(&state, &attempt)
+		t.Fatalf("job %d state=%q attempt=%d calls=%d, want scheduled after %d calls", inserted.Job.ID, state, attempt, counted.calls.Load(), wantCalls)
+	}
+
+	waitScheduledRun(1)
+	if _, err := owner.Exec(ctx, `UPDATE platform.river_job SET state = 'available', scheduled_at = now() WHERE id = $1`, inserted.Job.ID); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := owner.Exec(ctx, `SELECT pg_notify('platform.river_insert', '{"queue":"task_run"}')`); err != nil {
+		t.Fatal(err)
+	}
+	waitScheduledRun(2)
+}
+
+type countingTaskRunner struct {
+	inner postgres.TaskRunWorker
+	calls atomic.Int32
+}
+
+func (r *countingTaskRunner) RunTaskTurn(ctx context.Context, job *river.Job[taskapp.RunJobArgs]) error {
+	defer r.calls.Add(1)
+	return r.inner.RunTaskTurn(ctx, job)
 }
 
 func TestRunTaskTurnAgentErrorClassification(t *testing.T) {
@@ -609,11 +695,19 @@ func TestRunTaskTurnUnboundedRetries(t *testing.T) {
 				return gateway.TaskModelMeta{Route: "test", PlanKind: "subscription", ContextWindow: 8192}, nil
 			},
 		}
-		for i := 0; i < 6; i++ {
+		wantDelays := []time.Duration{
+			30 * time.Second,
+			time.Minute,
+			2 * time.Minute,
+			4 * time.Minute,
+			8 * time.Minute,
+			15 * time.Minute,
+		}
+		for i, want := range wantDelays {
 			err := worker.RunTaskTurn(ctx, taskJob(task, run, 1, time.Now()))
 			var snooze *river.JobSnoozeError
-			if !errors.As(err, &snooze) {
-				t.Fatalf("transport #%d = %v, want JobSnoozeError", i+1, err)
+			if !errors.As(err, &snooze) || snooze.Duration != want {
+				t.Fatalf("transport #%d = %v, want %v", i+1, err, want)
 			}
 		}
 		if got := taskStatus(t, owner, task.ID); got != string(domain.Working) {
@@ -750,6 +844,45 @@ func TestRunTaskTurnBoundedRetriesFailUnknownOnSixth(t *testing.T) {
 		}
 		if err := worker.RunTaskTurn(ctx, taskJob(task, run, 1, time.Now())); err != nil {
 			t.Fatalf("6th caller = %v, want nil", err)
+		}
+		if got := taskStatus(t, owner, task.ID); got != string(domain.Failed) {
+			t.Fatalf("status = %q, want Failed", got)
+		}
+		var cause string
+		if err := owner.QueryRow(ctx, `SELECT cause FROM tasks.tasks WHERE id = $1::uuid`, task.ID).Scan(&cause); err != nil || cause != domain.CauseUnknown {
+			t.Fatalf("cause = %q, err = %v, want unknown", cause, err)
+		}
+	})
+
+	t.Run("database net.OpError on CheckClaim fails unknown on sixth", func(t *testing.T) {
+		ctx := context.Background()
+		owner, store, task, run, _ := setupRunnerTask(t, 1_000_000, domain.Working)
+		store.Runner = openResettingRunnerPool(t, store.Runner)
+		var calls atomic.Int32
+		client, closeServer := openTaskGateway(t, http.HandlerFunc(func(http.ResponseWriter, *http.Request) {
+			calls.Add(1)
+		}))
+		defer closeServer()
+		worker := postgres.TaskRunWorker{
+			Store:   store,
+			Gateway: client,
+			Agents:  behaviorAgents{enabled: true},
+			ResolveModel: func(context.Context, string, agentapp.Agent, []string) (gateway.TaskModelMeta, error) {
+				return gateway.TaskModelMeta{Route: "test", PlanKind: "subscription", ContextWindow: 8192}, nil
+			},
+		}
+		for i, want := range []time.Duration{30 * time.Second, time.Minute, 2 * time.Minute, 4 * time.Minute, 8 * time.Minute} {
+			err := worker.RunTaskTurn(ctx, taskJob(task, run, 1, time.Now()))
+			var snooze *river.JobSnoozeError
+			if !errors.As(err, &snooze) || snooze.Duration != want {
+				t.Fatalf("db reset #%d = %v, want %v", i+1, err, want)
+			}
+		}
+		if err := worker.RunTaskTurn(ctx, taskJob(task, run, 1, time.Now())); err != nil {
+			t.Fatalf("6th db reset = %v, want nil", err)
+		}
+		if calls.Load() != 0 {
+			t.Fatalf("gateway calls = %d, want 0", calls.Load())
 		}
 		if got := taskStatus(t, owner, task.ID); got != string(domain.Failed) {
 			t.Fatalf("status = %q, want Failed", got)
@@ -903,4 +1036,191 @@ func TestSweepWorkerLostAndRestoredAccess(t *testing.T) {
 			t.Fatalf("task_run jobs for run C = %d, want 1", got)
 		}
 	})
+}
+
+func TestRunTaskTurnAndSweepLeavePausedTaskOnLostAccess(t *testing.T) {
+	t.Run("RunTaskTurn leaves limit-paused Working task paused and admitted when owner disabled", func(t *testing.T) {
+		ctx := context.Background()
+		owner, store, task, run, _ := setupRunnerTask(t, 1_000_000, domain.Working)
+		claim, err := store.ClaimRun(ctx, ownerAccess, task.ID, run.ID, 1)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := store.PauseLimitRunner(ctx, ownerAccess, task.ID, claim.Token); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := owner.Exec(ctx, `UPDATE identity.users SET disabled_at = now() WHERE id = $1::uuid`, ownerUser); err != nil {
+			t.Fatal(err)
+		}
+
+		client, closeServer := openTaskGateway(t, http.HandlerFunc(func(http.ResponseWriter, *http.Request) {}))
+		defer closeServer()
+		worker := postgres.TaskRunWorker{Store: store, Gateway: client, Agents: behaviorAgents{enabled: true}}
+		if err := worker.RunTaskTurn(ctx, taskJob(task, run, 1, time.Now())); err != nil {
+			t.Fatalf("RunTaskTurn(paused, disabled owner) = %v, want nil", err)
+		}
+		if got := taskStatus(t, owner, task.ID); got != string(domain.Working) {
+			t.Fatalf("status = %q, want Working", got)
+		}
+		if !taskBool(t, owner, `SELECT paused FROM tasks.tasks WHERE id = $1::uuid`, task.ID) {
+			t.Fatal("paused became false")
+		}
+		var cause string
+		if err := owner.QueryRow(ctx, `SELECT cause FROM tasks.tasks WHERE id = $1::uuid`, task.ID).Scan(&cause); err != nil || cause != "" {
+			t.Fatalf("cause = %q, err = %v, want empty", cause, err)
+		}
+		var runState string
+		if err := owner.QueryRow(ctx, `SELECT state FROM tasks.runs WHERE id = $1::uuid`, run.ID).Scan(&runState); err != nil || runState != string(domain.RunAdmitted) {
+			t.Fatalf("run state = %q, err = %v, want admitted", runState, err)
+		}
+		if got := taskInt(t, owner, `SELECT count(*) FROM tasks.task_events WHERE task_id = $1::uuid AND to_status = 'Failed'`, task.ID); got != 0 {
+			t.Fatalf("failure events = %d, want 0", got)
+		}
+	})
+
+	t.Run("SweepWorker leaves paused queued task paused and queued when owner disabled", func(t *testing.T) {
+		ctx := context.Background()
+		owner := up(t)
+		store, _, stop := openRunnerSweepRig(t, owner)
+		defer stop()
+		taskA := createRunnerWorkingTask(t, owner, store, "Paused sweep slot A")
+		taskB := createRunnerWorkingTask(t, owner, store, "Paused sweep slot B")
+		taskC := createRunnerWorkingTask(t, owner, store, "Paused sweep queued C")
+		if _, err := taskapp.Admit(ctx, store, ownerAccess, taskA.ID, ""); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := taskapp.Admit(ctx, store, ownerAccess, taskB.ID, ""); err != nil {
+			t.Fatal(err)
+		}
+		runC, err := taskapp.Admit(ctx, store, ownerAccess, taskC.ID, "")
+		if err != nil || runC.State != domain.RunQueued {
+			t.Fatalf("admit C = %+v, %v", runC, err)
+		}
+		if _, err := owner.Exec(ctx, `UPDATE tasks.tasks SET paused = true WHERE id = $1::uuid`, taskC.ID); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := owner.Exec(ctx, `UPDATE identity.users SET disabled_at = now() WHERE id = $1::uuid`, ownerUser); err != nil {
+			t.Fatal(err)
+		}
+
+		if err := (postgres.SweepWorker{Store: store}).Work(ctx, &river.Job[taskapp.SweepJobArgs]{
+			Args: taskapp.SweepJobArgs{UserID: ownerUser},
+		}); err != nil {
+			t.Fatalf("SweepWorker.Work = %v, want nil", err)
+		}
+		if got := taskStatus(t, owner, taskC.ID); got != string(domain.Working) {
+			t.Fatalf("task C status = %q, want Working", got)
+		}
+		if !taskBool(t, owner, `SELECT paused FROM tasks.tasks WHERE id = $1::uuid`, taskC.ID) {
+			t.Fatal("task C paused became false")
+		}
+		var runState string
+		if err := owner.QueryRow(ctx, `SELECT state FROM tasks.runs WHERE id = $1::uuid`, runC.ID).Scan(&runState); err != nil || runState != string(domain.RunQueued) {
+			t.Fatalf("run C state = %q, err = %v, want queued", runState, err)
+		}
+		if got := taskInt(t, owner, `SELECT count(*) FROM tasks.task_events WHERE task_id = $1::uuid AND to_status = 'Failed'`, taskC.ID); got != 0 {
+			t.Fatalf("task C failure events = %d, want 0", got)
+		}
+	})
+}
+
+func TestRunTaskTurnRecordSnoozeFencedReturns30sSnooze(t *testing.T) {
+	ctx := context.Background()
+	owner, store, task, run, _ := setupRunnerTask(t, 1_000_000, domain.Working)
+	client, closeServer := openTaskGateway(t, http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		if _, err := owner.Exec(ctx, `UPDATE tasks.tasks SET claim_token = gen_random_uuid() WHERE id = $1::uuid`, task.ID); err != nil {
+			t.Errorf("fence claim token: %v", err)
+		}
+		http.Error(w, "unavailable", http.StatusServiceUnavailable)
+	}))
+	defer closeServer()
+
+	worker := postgres.TaskRunWorker{
+		Store:   store,
+		Gateway: client,
+		Agents:  behaviorAgents{enabled: true},
+		ResolveModel: func(context.Context, string, agentapp.Agent, []string) (gateway.TaskModelMeta, error) {
+			return gateway.TaskModelMeta{Route: "test", PlanKind: "subscription", ContextWindow: 8192}, nil
+		},
+	}
+	err := worker.RunTaskTurn(ctx, taskJob(task, run, 1, time.Now()))
+	var snooze *river.JobSnoozeError
+	if !errors.As(err, &snooze) || snooze.Duration != 30*time.Second {
+		t.Fatalf("RunTaskTurn(fenced RecordSnooze) = %v, want JobSnooze(30s)", err)
+	}
+	if got := taskInt(t, owner, `SELECT snoozes FROM tasks.runs WHERE id = $1::uuid`, run.ID); got != 0 {
+		t.Fatalf("snoozes = %d, want 0", got)
+	}
+	if got := taskStatus(t, owner, task.ID); got != string(domain.Working) {
+		t.Fatalf("status = %q, want Working", got)
+	}
+}
+
+func openResettingRunnerPool(t *testing.T, base *pgxpool.Pool) *pgxpool.Pool {
+	t.Helper()
+	cfg := base.Config()
+	upstream := net.JoinHostPort(cfg.ConnConfig.Host, strconv.Itoa(int(cfg.ConnConfig.Port)))
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = ln.Close() })
+	go func() {
+		for {
+			client, err := ln.Accept()
+			if err != nil {
+				return
+			}
+			go func(c net.Conn) {
+				up, err := net.Dial("tcp", upstream)
+				if err != nil {
+					_ = c.Close()
+					return
+				}
+				defer func() {
+					_ = c.Close()
+					_ = up.Close()
+				}()
+				go func() {
+					_, _ = io.Copy(c, up)
+					_ = c.Close()
+				}()
+				buf := make([]byte, 32*1024)
+				for {
+					n, rerr := c.Read(buf)
+					if n > 0 {
+						pkt := buf[:n]
+						if bytes.Contains(pkt, []byte("lease_until >= now()")) && !bytes.Contains(pkt, []byte("FOR UPDATE")) {
+							if tc, ok := c.(*net.TCPConn); ok {
+								_ = tc.SetLinger(0)
+							}
+							return
+						}
+						if _, werr := up.Write(pkt); werr != nil {
+							return
+						}
+					}
+					if rerr != nil {
+						return
+					}
+				}
+			}(client)
+		}
+	}()
+	host, portStr, err := net.SplitHostPort(ln.Addr().String())
+	if err != nil {
+		t.Fatal(err)
+	}
+	port, err := strconv.ParseUint(portStr, 10, 16)
+	if err != nil {
+		t.Fatal(err)
+	}
+	cfg.ConnConfig.Host = host
+	cfg.ConnConfig.Port = uint16(port)
+	proxyPool, err := pgxpool.NewWithConfig(context.Background(), cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(proxyPool.Close)
+	return proxyPool
 }

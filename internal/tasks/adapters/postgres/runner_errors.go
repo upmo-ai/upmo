@@ -42,13 +42,13 @@ func (s Store) FailLostAccess(ctx context.Context, userID, taskID, runID, token 
 	defer func() { _ = tx.Rollback(ctx) }()
 
 	var owner, status, claimToken string
-	var runnerOwned, leaseLive bool
+	var runnerOwned, paused, leaseLive bool
 	err = tx.QueryRow(ctx, `
-		SELECT owner_user_id::text, runner_owned, status,
+		SELECT owner_user_id::text, runner_owned, status, paused,
 		       COALESCE(claim_token::text, ''), COALESCE(lease_until >= now(), false)
 		FROM tasks.tasks
 		WHERE id = $1::uuid
-		FOR UPDATE`, taskID).Scan(&owner, &runnerOwned, &status, &claimToken, &leaseLive)
+		FOR UPDATE`, taskID).Scan(&owner, &runnerOwned, &status, &paused, &claimToken, &leaseLive)
 	if errors.Is(err, pgx.ErrNoRows) {
 		return LostObsolete, nil
 	}
@@ -74,7 +74,7 @@ func (s Store) FailLostAccess(ctx context.Context, userID, taskID, runID, token 
 	if domain.RunState(runState) != domain.RunAdmitted && domain.RunState(runState) != domain.RunQueued {
 		return LostObsolete, nil
 	}
-	if !runnerOwned || (domain.Status(status) != domain.Planning && domain.Status(status) != domain.Working) {
+	if !runnerOwned || paused || (domain.Status(status) != domain.Planning && domain.Status(status) != domain.Working) {
 		return LostObsolete, nil
 	}
 	if token == "" && claimToken != "" && leaseLive {

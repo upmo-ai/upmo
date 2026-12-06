@@ -6,8 +6,6 @@ import (
 	"errors"
 	"log/slog"
 	"math"
-	"net"
-	"net/url"
 	"strings"
 	"time"
 
@@ -220,7 +218,7 @@ func (w TaskRunWorker) RunTaskTurn(ctx context.Context, job *river.Job[app.RunJo
 			return w.failAndRelease(ctx, access, args.TaskID, claim.Token, domain.CauseUnknown)
 		}
 	}
-	if errors.Is(err, taskgateway.ErrCut) || isGatewayTransportErr(err) {
+	if errors.Is(err, taskgateway.ErrCut) || errors.Is(err, taskgateway.ErrTransport) {
 		return w.snoozeOrFail(ctx, access, args, claim.Token, false)
 	}
 	return w.snoozeOrFail(ctx, access, args, claim.Token, true)
@@ -262,12 +260,6 @@ func (m reserveBeforeCall) Complete(ctx context.Context, req agentloop.PromptReq
 	return m.model.Complete(ctx, req)
 }
 
-func isGatewayTransportErr(err error) bool {
-	var urlErr *url.Error
-	var netErr net.Error
-	return errors.As(err, &urlErr) || errors.As(err, &netErr)
-}
-
 func (w TaskRunWorker) handleLostAccess(ctx context.Context, args app.RunJobArgs, token string, onIntact func() error) error {
 	cleanup, cancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
 	defer cancel()
@@ -298,9 +290,6 @@ func (w TaskRunWorker) snoozeOrFail(ctx context.Context, access app.Access, args
 	defer cancel()
 	count, err := w.Store.RecordSnooze(cleanup, access, args.TaskID, args.RunID, token, bounded)
 	if err != nil {
-		if errors.Is(err, app.ErrFenced) {
-			return nil
-		}
 		return river.JobSnooze(app.SnoozeBase)
 	}
 	if bounded && count > app.MaxSnoozes {
