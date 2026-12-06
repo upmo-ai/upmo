@@ -379,13 +379,14 @@ async function newTaskFlow(page) {
   await dialog.getByLabel("Goal").fill("Tidy the shared drive");
   await dialog.getByText("21 of 200 characters").waitFor();
 
-  if ((await dialog.getByLabel("Repository").count()) !== 0) {
+  const repository = dialog.getByLabel("Repository", { exact: true });
+  if ((await repository.count()) !== 0) {
     throw new Error("the repository field showed before Advanced was opened");
   }
   await dialog.getByRole("button", { name: "Advanced" }).click();
-  await dialog.getByLabel("Repository").fill("not a repo");
+  await repository.fill("not a repo");
   await dialog.getByText("Use owner/name or an https URL.", { exact: true }).waitFor();
-  await dialog.getByLabel("Repository").fill("upmo-ai/upmo");
+  await repository.fill("upmo-ai/upmo");
   await dialog.getByRole("button", { name: "Create task" }).click();
 
   await dialog
@@ -468,6 +469,74 @@ async function autoRunApiFlow(page) {
   ) {
     throw new Error(`unexpected repeat auto_run body: ${JSON.stringify(repeatBody)}`);
   }
+  return { id: agentId, name: agentName };
+}
+
+async function autoRunUiFlow(page, agent) {
+  await openTasks(page);
+  await page.getByRole("button", { name: "New task" }).click();
+  const dialog = page.getByRole("dialog", { name: "New task" });
+  const pickedAgent = dialog.getByLabel("Agent", { exact: true });
+  await pickedAgent.waitFor();
+  if (!(await dialog.getByRole("switch", { name: /^Auto run\b/ }).isChecked()) || (await pickedAgent.inputValue()) !== agent.name) {
+    throw new Error("Auto run did not start with the usable agent selected");
+  }
+  const goal = "Open an auto-run task from the web";
+  await dialog.getByLabel("Goal").fill(goal);
+  const opened = page.waitForResponse((response) =>
+    response.url() === pageUrl("/api/tasks") && response.request().method() === "POST",
+  );
+  await dialog.getByRole("button", { name: "Create task" }).click();
+  const response = await opened;
+  if (response.status() !== 201) throw new Error(`opening from the dialog answered ${response.status()}: ${await response.text()}`);
+  const task = await response.json();
+  if (task.runner_owned !== true || task.can_edit !== true || task.agent_id !== agent.id || task.budget_micro_usd !== 2_000_000) {
+    throw new Error(`unexpected auto-run task from the dialog: ${JSON.stringify(task)}`);
+  }
+  await page.waitForURL(pageUrl(`/tasks/${task.id}`));
+  await page.getByRole("heading", { level: 1, name: goal }).waitFor();
+  await page.getByRole("button", { name: "Fail", exact: true }).waitFor();
+  if (await page.getByRole("button", { name: "Next phase" }).count()) {
+    throw new Error("Next phase showed on a runner-owned task");
+  }
+  if (await page.getByRole("textbox", { name: "Message this task" }).count()) {
+    throw new Error("the manual composer showed on a runner-owned task");
+  }
+
+  const taskPath = pageUrl(`/api/tasks/${task.id}`);
+  const readTask = async () => {
+    const viewed = await page.request.get(taskPath);
+    if (!viewed.ok()) throw new Error(`reading the runner task answered ${viewed.status()}`);
+    return viewed.json();
+  };
+  const ended = page.getByText("Ended by the owner. Resume to continue.", { exact: true });
+  const resume = page.getByRole("button", { name: "Resume", exact: true });
+  await page.getByRole("button", { name: "End", exact: true }).click();
+  await ended.waitFor();
+  await resume.waitFor();
+  const afterEnd = await readTask();
+  if (afterEnd.pause_reason !== "ended" || afterEnd.run_state !== "ended") {
+    throw new Error(`unexpected ended task: ${JSON.stringify(afterEnd)}`);
+  }
+
+  await page.getByRole("button", { name: "Fund", exact: true }).click();
+  const fund = page.getByRole("dialog", { name: "Fund task" });
+  const amount = fund.getByLabel("Amount to add (USD)");
+  if (await amount.inputValue() !== "2.00") throw new Error("Fund did not default to 2.00 USD");
+  await amount.fill("1.25");
+  await fund.getByRole("button", { name: "Add funds", exact: true }).click();
+  await fund.waitFor({ state: "hidden" });
+  const afterFund = await readTask();
+  if (afterFund.budget_micro_usd !== 3_250_000 || afterFund.pause_reason !== "ended") {
+    throw new Error(`unexpected funded task: ${JSON.stringify(afterFund)}`);
+  }
+
+  await resume.click();
+  await ended.waitFor({ state: "detached" });
+  const afterResume = await readTask();
+  if (afterResume.pause_reason !== null) {
+    throw new Error(`unexpected resumed task: ${JSON.stringify(afterResume)}`);
+  }
 }
 
 const browser = await chromium.launch({
@@ -490,7 +559,8 @@ try {
   await changeFlow(page);
   await approvalFlow(page);
   await newTaskFlow(page);
-  await autoRunApiFlow(page);
+  const agent = await autoRunApiFlow(page);
+  await autoRunUiFlow(page, agent);
 
   console.log("task flow passed");
 } finally {

@@ -33,7 +33,7 @@ function headerStatus() {
   return document.querySelector(".task-header .upmo-status-badge")?.textContent;
 }
 
-const approvalName = "Send the daily finance digest";
+const approvalName = "Approve the plan: Send the daily finance digest";
 
 function approvalCard() {
   return screen.findByRole("group", { name: approvalName });
@@ -41,6 +41,11 @@ function approvalCard() {
 
 function taskList() {
   return screen.getByRole("list", { name: "Tasks" });
+}
+
+async function openNewTask() {
+  fireEvent.click(await screen.findByRole("button", { name: "New task" }));
+  return within(await screen.findByRole("dialog", { name: "New task" }));
 }
 
 describe("tasks", () => {
@@ -372,6 +377,9 @@ describe("tasks", () => {
     });
     const dialog = await screen.findByRole("dialog", { name: "New task" });
     const goal = within(dialog).getByLabelText(/Goal/);
+    const auto = within(dialog).getByRole<HTMLInputElement>("switch", { name: /^Auto run\b/ });
+    await waitFor(() => expect(auto.checked).toBe(true));
+    fireEvent.click(auto);
     expect(within(dialog).getByText("0 of 200 characters")).toBeTruthy();
     expect((within(dialog).getByRole("button", { name: "Create task" }) as HTMLButtonElement).disabled).toBe(true);
 
@@ -520,6 +528,9 @@ describe("tasks", () => {
       screen.getByRole("button", { name: "New task" }).click();
     });
     const dialog = await screen.findByRole("dialog", { name: "New task" });
+    const auto = within(dialog).getByRole<HTMLInputElement>("switch", { name: /^Auto run\b/ });
+    await waitFor(() => expect(auto.checked).toBe(true));
+    fireEvent.click(auto);
     fireEvent.change(within(dialog).getByLabelText(/Goal/), { target: { value: "  Plain goal  " } });
     act(() => {
       within(dialog).getByRole("button", { name: "Create task" }).click();
@@ -542,6 +553,9 @@ describe("tasks", () => {
       screen.getByRole("button", { name: "New task" }).click();
     });
     const dialog = await screen.findByRole("dialog", { name: "New task" });
+    const auto = within(dialog).getByRole<HTMLInputElement>("switch", { name: /^Auto run\b/ });
+    await waitFor(() => expect(auto.checked).toBe(true));
+    fireEvent.click(auto);
     fireEvent.change(within(dialog).getByLabelText(/Goal/), { target: { value: "Fix the build" } });
     act(() => {
       within(dialog).getByRole("button", { name: "Create task" }).click();
@@ -551,6 +565,225 @@ describe("tasks", () => {
     expect(alert.textContent).not.toContain("503");
     expect(screen.getByRole("dialog", { name: "New task" })).toBeTruthy();
     expect(screen.getByRole("heading", { level: 1, name: "Tasks" })).toBeTruthy();
+  });
+
+  it("disables Auto run with a repository and leaves it off when cleared", async () => {
+    renderAt("/tasks");
+    const dialog = await openNewTask();
+    const auto = dialog.getByRole<HTMLInputElement>("switch", { name: /^Auto run\b/ });
+    await waitFor(() => expect(auto.checked).toBe(true));
+    fireEvent.click(dialog.getByRole("button", { name: "Advanced" }));
+    const repo = dialog.getByLabelText("Repository");
+    fireEvent.change(repo, { target: { value: "upmo-ai/upmo" } });
+    expect(auto.disabled).toBe(true);
+    expect(auto.checked).toBe(false);
+    expect(dialog.queryByLabelText("Agent")).toBeNull();
+    expect(dialog.getByText("Auto run cannot use a repository yet.")).toBeTruthy();
+    fireEvent.change(repo, { target: { value: "" } });
+    expect(auto.disabled).toBe(false);
+    expect(auto.checked).toBe(false);
+    fireEvent.click(auto);
+    expect(dialog.getByLabelText("Agent")).toBeTruthy();
+  });
+
+  it("hides manual and owner controls on a runner task shared with an editor", async () => {
+    const stub = createStubApi();
+    renderAt("/tasks/aster-mail", {
+      ...stub,
+      getTask: async (id) => ({
+        ...await stub.getTask(id),
+        phase: "Planning",
+        runner_owned: true,
+        can_control: false,
+        can_edit: true,
+        pause_reason: "limit",
+        budgetMicroUsd: 2_000_000,
+        spentMicroUsd: 0,
+      }),
+    });
+    expect(await screen.findByRole("button", { name: "Fail" })).toBeTruthy();
+    expect(screen.getByText("Only the owner can fund, resume or end this task.").closest("aside")).toBeTruthy();
+    for (const name of ["Next phase", "Pause", "Fund", "Resume", "End"]) {
+      expect(screen.queryByRole("button", { name })).toBeNull();
+    }
+    expect(screen.queryByTestId("next-phase-note")).toBeNull();
+    expect(screen.queryByRole("textbox", { name: "Message this task" })).toBeNull();
+  });
+
+  it("shows a queued runner task in the list row and detail", async () => {
+    const stub = createStubApi();
+    const queued: Task = { ...await stub.getTask("aster-mail"), runner_owned: true, run_state: "queued" };
+    renderAt("/tasks", {
+      ...stub,
+      listTasks: async () => [queued, { ...queued, id: "closed", title: "Closed task", status: "Failed" }],
+      getTask: async () => queued,
+    });
+    const row = await screen.findByRole("link", { name: /Mail triage/ });
+    expect(within(row).getByText("Queued")).toBeTruthy();
+    expect(within(row).getByText("Waiting for a free run slot.")).toBeTruthy();
+    expect(within(screen.getByRole("link", { name: /Closed task/ })).queryByText("Queued")).toBeNull();
+    fireEvent.click(row);
+    await screen.findByRole("heading", { name: "Mail triage", level: 1 });
+    expect(screen.getByText("Queued")).toBeTruthy();
+    expect(screen.getByText("Waiting for a free run slot.")).toBeTruthy();
+  });
+
+  it.each([
+    ["budget", "Paused: the budget is spent. Add funds to continue."],
+    ["limit", "Paused at the run limit. Resume to continue."],
+    ["ended", "Ended by the owner. Resume to continue."],
+  ] as const)("shows the %s sentence and Paused status while working", async (pause_reason, sentence) => {
+    const stub = createStubApi();
+    renderAt("/tasks/aster-mail", {
+      ...stub,
+      getTask: async (id) => ({ ...await stub.getTask(id), runner_owned: true, pause_reason }),
+    });
+    expect(await screen.findByText(sentence)).toBeTruthy();
+    expect(headerStatus()).toBe("Paused");
+  });
+
+  it("hides the pause sentence after a runner task fails", async () => {
+    const stub = createStubApi();
+    renderAt("/tasks/aster-mail", {
+      ...stub,
+      getTask: async (id) => ({
+        ...await stub.getTask(id), status: "Failed", runner_owned: true, pause_reason: "ended",
+      }),
+    });
+    await screen.findByRole("heading", { name: "Mail triage", level: 1 });
+    expect(headerStatus()).toBe("Failed");
+    expect(screen.queryByText("Ended by the owner. Resume to continue.")).toBeNull();
+  });
+
+  it("funds a runner with the new total and rejects invalid amounts or totals", async () => {
+    const stub = createStubApi();
+    const opened = await stub.createTask("File the receipts", undefined, {
+      agentId: "agent-research", budgetMicroUsd: 999_000_000, idempotencyKey: "01990000-0000-7000-8000-000000000022",
+    });
+    renderAt(`/tasks/${opened.id}`, stub);
+    fireEvent.click(await screen.findByRole("button", { name: "Fund" }));
+    const dialog = within(await screen.findByRole("dialog", { name: "Fund task" }));
+    const amount = dialog.getByLabelText<HTMLInputElement>("Amount to add (USD)");
+    const add = dialog.getByRole<HTMLButtonElement>("button", { name: "Add funds" });
+    expect(amount.value).toBe("2.00");
+    expect(dialog.getByText("The budget cannot go above 1000.00 USD.")).toBeTruthy();
+    expect(add.disabled).toBe(true);
+    fireEvent.change(amount, { target: { value: "0.015" } });
+    expect(dialog.getByText("Enter an amount from 0.01 to 1000.00 USD.")).toBeTruthy();
+    fireEvent.submit(add.form!);
+    expect((await stub.getTask(opened.id)).budgetMicroUsd).toBe(999_000_000);
+    fireEvent.change(amount, { target: { value: "1.00" } });
+    fireEvent.click(add);
+    await waitFor(() => expect(screen.queryByRole("dialog", { name: "Fund task" })).toBeNull());
+    expect((await stub.getTask(opened.id)).budgetMicroUsd).toBe(1_000_000_000);
+  });
+
+  it("enforces owner access and keeps an ended task paused after funding in the stub", async () => {
+    const stub = createStubApi();
+    const { id } = await stub.createTask("File the receipts", undefined, {
+      agentId: "agent-research", budgetMicroUsd: 2_000_000, idempotencyKey: "01990000-0000-7000-8000-000000000023",
+    });
+    await expect(stub.resumeTask(id)).rejects.toMatchObject({ status: 409 });
+    await expect(stub.fundTask(id, 1_000_000_001)).rejects.toMatchObject({ status: 400 });
+    const ended = await stub.endTask(id);
+    expect(ended).toMatchObject({ run_state: "ended", pause_reason: "ended" });
+    expect(await stub.endTask(id)).toEqual(ended);
+    expect(await stub.fundTask(id, 3_250_000)).toMatchObject({ budgetMicroUsd: 3_250_000, pause_reason: "ended" });
+    expect(await stub.resumeTask(id)).toMatchObject({ run_state: "admitted", pause_reason: null });
+    await stub.me.viewAs("member");
+    expect((await stub.getTask(id)).can_control).toBe(false);
+    for (const write of [stub.endTask(id), stub.resumeTask(id), stub.fundTask(id, 4_000_000)]) {
+      await expect(write).rejects.toMatchObject({ status: 403 });
+    }
+  });
+
+  it("blocks auto-run submission for an amount with more than two decimal places", async () => {
+    const stub = createStubApi();
+    const createTask = vi.fn<ApiClient["createTask"]>(stub.createTask);
+    renderAt("/tasks", { ...stub, createTask });
+    const dialog = await openNewTask();
+    const budget = await dialog.findByLabelText<HTMLInputElement>("Budget (USD)");
+    expect(budget.value).toBe("2.00");
+    fireEvent.change(dialog.getByLabelText(/Goal/), { target: { value: "File the receipts" } });
+    const submit = dialog.getByRole<HTMLButtonElement>("button", { name: "Create task" });
+    expect(submit.disabled).toBe(false);
+    fireEvent.change(budget, { target: { value: "1.005" } });
+    expect(dialog.getByText("Enter an amount from 0.01 to 1000.00 USD.")).toBeTruthy();
+    expect(submit.disabled).toBe(true);
+    fireEvent.submit(submit.form!);
+    expect(createTask).not.toHaveBeenCalled();
+  });
+
+  it("explains when the agent selected for auto-run becomes unusable", async () => {
+    const stub = createStubApi();
+    renderAt("/tasks", {
+      ...stub,
+      createTask: async () => {
+        throw new BrainError(400, "agent not usable");
+      },
+    });
+    const dialog = await openNewTask();
+    expect(await dialog.findByLabelText("Agent")).toBeTruthy();
+    fireEvent.change(dialog.getByLabelText(/Goal/), { target: { value: "File the receipts" } });
+    fireEvent.click(dialog.getByRole("button", { name: "Create task" }));
+    expect((await dialog.findByRole("alert")).textContent).toBe("That agent cannot run tasks right now. Pick another.");
+  });
+
+  it("opens and fails a runner task in the stub with the supplied budget", async () => {
+    const stub = createStubApi();
+    const auto = { agentId: "agent-research", budgetMicroUsd: 10_000, idempotencyKey: "01990000-0000-7000-8000-000000000021" };
+    const opened = await stub.createTask("File the receipts", undefined, auto);
+    expect(await stub.createTask("File the receipts", undefined, auto)).toEqual(opened);
+    await expect(stub.createTask("File the invoices", undefined, auto)).rejects.toMatchObject({ status: 409 });
+    expect(await stub.getTask(opened.id)).toMatchObject({
+      runner_owned: true, can_control: true, can_edit: true, run_state: "admitted", budgetMicroUsd: 10_000,
+    });
+    expect(await stub.failTask(opened.id)).toMatchObject({ status: "Failed", run_state: "ended" });
+    await expect(stub.failTask(opened.id)).rejects.toMatchObject({ status: 409 });
+  });
+
+  it.each([
+    ["preferred", "Preferred"],
+    ["unusable", "Research"],
+  ])("picks %s only if usable and shows %s", async (defaultId, name) => {
+    const stub = createStubApi();
+    const [first] = await stub.agents.list();
+    renderAt("/tasks", {
+      ...stub,
+      agents: {
+        ...stub.agents,
+        list: async () => [
+          { ...first!, id: "unusable", name: "Unusable", usable: false },
+          first!,
+          { ...first!, id: "preferred", name: "Preferred" },
+        ],
+      },
+      defaultAgentId: async () => defaultId,
+    });
+    const dialog = await openNewTask();
+    expect((await dialog.findByLabelText<HTMLInputElement>("Agent")).value).toBe(name);
+  });
+
+  it.each(["no usable agents", "workspace lookup failed"])("disables Auto run when %s", async (scenario) => {
+    const stub = createStubApi();
+    const [first] = await stub.agents.list();
+    renderAt("/tasks", {
+      ...stub,
+      agents: {
+        ...stub.agents,
+        list: async () => [{ ...first!, can_use: scenario !== "no usable agents" }],
+      },
+      defaultAgentId: async () => {
+        if (scenario === "workspace lookup failed") throw new BrainError(503, "workspace unavailable");
+        return first!.id;
+      },
+    });
+    const dialog = await openNewTask();
+    expect(await dialog.findByText("Add an agent to use Auto run.")).toBeTruthy();
+    const auto = dialog.getByRole<HTMLInputElement>("switch", { name: /^Auto run\b/ });
+    expect(auto.disabled).toBe(true);
+    expect(auto.checked).toBe(false);
+    expect(dialog.queryByLabelText("Agent")).toBeNull();
   });
 
   it("UPM-199 opens the New task dialog from the empty state", async () => {
@@ -834,12 +1067,16 @@ describe("tasks", () => {
     expect(await screen.findByText("1 task underway")).toBeTruthy();
   });
 
-  it("announces an approval that arrives after the first render", () => {
+  it.each([
+    ["ask", "Approval needed: Send 3 replies"],
+    ["plan", "Approval needed: Approve the plan: Send 3 replies"],
+  ])("announces a fresh %s approval", (reason, announcement) => {
     const approval = {
       id: "late",
       taskId: "aster-mail",
       title: "Approve the replies",
       action: "Send 3 replies",
+      reason,
       state: "pending" as const,
     };
     const { rerender } = render(<ApprovalAnnouncer pending={undefined} />, { wrapper: AppProviders });
@@ -848,7 +1085,7 @@ describe("tasks", () => {
     rerender(<ApprovalAnnouncer pending={[]} />);
     expect(region.textContent).toBe("");
     rerender(<ApprovalAnnouncer pending={[approval]} />);
-    expect(region.textContent).toBe("Approval needed: Send 3 replies");
+    expect(region.textContent).toBe(announcement);
   });
 
   it("stays quiet about approvals already there on first render", () => {
@@ -857,6 +1094,7 @@ describe("tasks", () => {
       taskId: "aster-mail",
       title: "Approve the replies",
       action: "Send 3 replies",
+      reason: "ask",
       state: "pending" as const,
     };
     render(<ApprovalAnnouncer pending={[approval]} />, { wrapper: AppProviders });

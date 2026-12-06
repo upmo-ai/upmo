@@ -25,6 +25,11 @@ type Stored = {
   detail: string;
   subtasks: { id: string; title: string; status: string }[];
   events: Event[];
+  runner_owned?: boolean;
+  can_edit?: boolean;
+  can_control?: boolean;
+  agent_id?: string;
+  run_state?: string;
 };
 
 function stored(id: string, title: string, status: string, phase: string, extra: Partial<Stored> = {}): Stored {
@@ -121,6 +126,11 @@ function brain(options: { list?: () => Response; refuseCreate?: boolean } = {}) 
         serial += 1;
         task.phase = "Working";
         task.events.push(event(`ev-${serial}`, "Working", "advance", "Moved on to Working"));
+        return Response.json({ ...task, ...head(task) });
+      }
+      if (step.kind === "fail" && task.can_edit) {
+        task.status = "Failed";
+        task.run_state = "ended";
         return Response.json({ ...task, ...head(task) });
       }
       return Response.json({ error: "the task cannot take that step" }, { status: 409 });
@@ -326,6 +336,7 @@ describe("tasks from the brain", () => {
       screen.getByRole("button", { name: "New task" }).click();
     });
     const dialog = await screen.findByRole("dialog", { name: "New task" });
+    await within(dialog).findByText("Add an agent to use Auto run.");
     fireEvent.change(within(dialog).getByLabelText(/Goal/), { target: { value: "Tidy the shared drive" } });
     act(() => {
       within(dialog).getByRole("button", { name: "Create task" }).click();
@@ -342,6 +353,80 @@ describe("tasks from the brain", () => {
     const list = screen.getByRole("list", { name: "Tasks" });
     expect(await within(list).findByText("Tidy the shared drive")).toBeTruthy();
     expect(badges()).toEqual(["Working", "Planning", "Done", "Failed"]);
+  });
+
+  it("reuses an auto-run key on retry, replaces it after an edit, and confirms Fail through the API", async () => {
+    const { fetcher, calls, tasks } = brain();
+    const agent = {
+      id: "01990000-0000-7000-8000-000000000010", name: "Research", description: "", prompt_overlay: "",
+      route: "", model_provider: "", model_id: "", enabled: true, usable: true, visibility: "everyone",
+      team_ids: [], team_names: [], can_use: true, can_manage: false,
+    };
+    const posts: { key: string | null; contentType: string | null; body: unknown }[] = [];
+    const taskId = "01990000-0000-7000-8000-000000000020";
+    vi.stubGlobal("fetch", vi.fn<typeof fetch>(async (path, init) => {
+      if (path === "/api/agents") return Response.json([agent]);
+      if (path === "/api/workspace") return Response.json({ default_agent_id: agent.id });
+      if (path === "/api/tasks" && init?.method === "POST") {
+        const headers = new Headers(init.headers);
+        const body = JSON.parse(String(init.body)) as { goal: string };
+        posts.push({ key: headers.get("Idempotency-Key"), contentType: headers.get("content-type"), body });
+        if (posts.length <= 2) return Response.json({ error: "task runner unavailable" }, { status: 503 });
+        const task = stored(taskId, body.goal, "Working", "Planning", {
+          runner_owned: true, can_control: true, can_edit: true,
+          agent_id: agent.id, run_state: "admitted", budget_micro_usd: 2_000_000,
+        });
+        tasks.push(task);
+        return Response.json(task, { status: 201 });
+      }
+      return fetcher(path, init);
+    }));
+    const history = renderAt("/tasks");
+    fireEvent.click(await screen.findByRole("button", { name: "New task" }));
+    const dialog = within(await screen.findByRole("dialog", { name: "New task" }));
+    expect((await dialog.findByLabelText<HTMLInputElement>("Agent")).value).toBe("Research");
+    const goal = dialog.getByLabelText(/Goal/);
+    const create = dialog.getByRole<HTMLButtonElement>("button", { name: "Create task" });
+    fireEvent.change(goal, { target: { value: "  File the receipts  " } });
+    for (const attempt of [1, 2]) {
+      fireEvent.click(create);
+      await waitFor(() => {
+        expect(posts).toHaveLength(attempt);
+        expect(dialog.getByRole("alert").textContent).toBe("The task runner is not available. Try again in a minute.");
+        expect(create.disabled).toBe(false);
+      });
+    }
+    expect(posts[0]?.key).toMatch(/^[\da-f]{8}-[\da-f]{4}-4[\da-f]{3}-[89ab][\da-f]{3}-[\da-f]{12}$/i);
+    expect(posts[0]?.contentType).toBe("application/json");
+    expect(posts[0]?.body).toEqual({ goal: "File the receipts", auto_run: true, agent_id: agent.id, budget: 2_000_000 });
+    expect(posts[1]).toEqual(posts[0]);
+
+    fireEvent.change(goal, { target: { value: "File the invoices" } });
+    fireEvent.click(create);
+    expect(await screen.findByRole("heading", { name: "File the invoices", level: 1 })).toBeTruthy();
+    expect(history.location.pathname).toBe(`/tasks/${taskId}`);
+    expect(posts[2]?.key).not.toBe(posts[0]?.key);
+    expect(posts[2]?.body).toEqual({ goal: "File the invoices", auto_run: true, agent_id: agent.id, budget: 2_000_000 });
+    expect(screen.queryByRole("button", { name: "Next phase" })).toBeNull();
+    expect(screen.queryByRole("button", { name: "Pause" })).toBeNull();
+    expect(screen.queryByRole("textbox", { name: "Message this task" })).toBeNull();
+
+    const fail = screen.getByRole("button", { name: "Fail" });
+    fireEvent.click(fail);
+    const confirmation = within(await screen.findByRole("dialog", { name: "Fail this task?" }));
+    expect(confirmation.getByText("It stops for good and cannot be resumed.")).toBeTruthy();
+    expect(calls.filter((call) => call.method === "POST")).toHaveLength(0);
+    fireEvent.click(confirmation.getByRole("button", { name: "Cancel" }));
+    expect(calls.filter((call) => call.method === "POST")).toHaveLength(0);
+    fireEvent.click(fail);
+    fireEvent.click(within(await screen.findByRole("dialog", { name: "Fail this task?" })).getByRole("button", { name: "Fail task" }));
+    await waitFor(() => {
+      expect(document.querySelector(".task-header .upmo-status-badge")?.textContent).toBe("Failed");
+      expect(screen.queryByRole("button", { name: "Fail" })).toBeNull();
+    });
+    expect(calls.filter((call) => call.method === "POST")).toEqual([
+      { method: "POST", path: `/api/tasks/${taskId}`, body: { kind: "fail" } },
+    ]);
   });
 
   it.each([

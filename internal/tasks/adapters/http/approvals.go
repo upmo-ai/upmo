@@ -13,6 +13,7 @@ type approvalJSON struct {
 	TaskID string `json:"task_id"`
 	Title  string `json:"title"`
 	Action string `json:"action"`
+	Reason string `json:"reason"`
 	State  string `json:"state"`
 }
 
@@ -22,6 +23,7 @@ func approvalBody(approval app.Approval) approvalJSON {
 		TaskID: approval.TaskID,
 		Title:  approval.Title,
 		Action: approval.Action,
+		Reason: approval.Reason,
 		State:  string(approval.State),
 	}
 }

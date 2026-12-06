@@ -19,6 +19,7 @@ type summaryJSON struct {
 	AgentID        *string `json:"agent_id"`
 	RunState       *string `json:"run_state"`
 	CanControl     bool    `json:"can_control"`
+	CanEdit        bool    `json:"can_edit"`
 }
 
 // taskViewJSON is one task in full.
@@ -68,6 +69,7 @@ func summaryBody(task app.TaskSummary) summaryJSON {
 		AgentID:        agentID,
 		RunState:       runState,
 		CanControl:     task.CanControl,
+		CanEdit:        task.CanEdit,
 	}
 }
 

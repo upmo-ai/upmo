@@ -1166,6 +1166,11 @@ func TestAutoRunPlanDecisionsOwnerOnly(t *testing.T) {
 	served := newAutoRunTestHTTP(t, owner, appPool, riverClient, allowAgents(), &caller)
 	for _, nonOwner := range nonOwners {
 		caller = nonOwner.access
+		listed := httptest.NewRecorder()
+		served.ServeHTTP(listed, httptest.NewRequest(http.MethodGet, "/api/approvals", nil))
+		if listed.Code != http.StatusOK || strings.TrimSpace(listed.Body.String()) != `[]` {
+			t.Fatalf("%s approvals = %d %s, want 200 []", nonOwner.name, listed.Code, listed.Body.String())
+		}
 		for _, action := range []string{"approve", "deny"} {
 			req := httptest.NewRequest(http.MethodPost, "/api/approvals/"+approvalID+"/"+action, strings.NewReader(`{}`))
 			rec := httptest.NewRecorder()
@@ -1191,12 +1196,24 @@ func TestAutoRunPlanDecisionsOwnerOnly(t *testing.T) {
 
 	// 4. Owner approve -> 200 and continues existing admitted run (next task_run job enqueued).
 	caller = ownerAccess
+	listed := httptest.NewRecorder()
+	served.ServeHTTP(listed, httptest.NewRequest(http.MethodGet, "/api/approvals", nil))
+	if listed.Code != http.StatusOK {
+		t.Fatalf("owner approvals = %d %s", listed.Code, listed.Body.String())
+	}
+	pending := decode[[]approvalJSON](t, listed.Body.Bytes())
+	if len(pending) != 1 || pending[0].ID != approvalID || pending[0].TaskID != taskID || pending[0].Reason != "plan" || pending[0].State != "pending" {
+		t.Fatalf("owner approvals = %+v, want pending plan approval %s", pending, approvalID)
+	}
 	jobsBefore := taskInt(t, owner, `SELECT count(*) FROM platform.river_job WHERE kind = 'task_run' AND args->>'task_id' = $1`, taskID)
 	reqOK := httptest.NewRequest(http.MethodPost, "/api/approvals/"+approvalID+"/approve", strings.NewReader(`{}`))
 	recOK := httptest.NewRecorder()
 	served.ServeHTTP(recOK, reqOK)
 	if recOK.Code != http.StatusOK {
 		t.Fatalf("owner approve = %d %s, want 200", recOK.Code, recOK.Body.String())
+	}
+	if got := decode[approvalJSON](t, recOK.Body.Bytes()); got.ID != approvalID || got.Reason != "plan" || got.State != "approved" {
+		t.Fatalf("owner approve = %+v, want approved plan approval %s", got, approvalID)
 	}
 	if got := taskStatus(t, owner, taskID); got != string(domain.Working) {
 		t.Fatalf("status after owner approve = %s, want Working", got)

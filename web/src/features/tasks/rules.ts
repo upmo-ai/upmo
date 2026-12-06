@@ -1,7 +1,18 @@
+import { usdToMicro } from "../providers/models";
+
 export const goalMax = 200;
 export const messageMax = 4000;
+export const taskBudgetMax = 1_000_000_000;
 
 const repoSlug = /^[A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+$/;
+
+export function budgetProblem(text: string): string | null {
+  const micro = usdToMicro(text);
+  if (micro === null || micro < 10_000 || micro > taskBudgetMax || /\.\d{3}/.test(text.trim())) {
+    return "Enter an amount from 0.01 to 1000.00 USD.";
+  }
+  return null;
+}
 
 /** Why a goal cannot be sent, or null when it can. Length counts what was typed. */
 export function goalProblem(goal: string): string | null {

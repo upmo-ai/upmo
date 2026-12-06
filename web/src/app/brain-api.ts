@@ -213,6 +213,14 @@ export function toTask(value: unknown): Task {
   const source = record(value, "task");
   const spent = micro(source, "spent_micro_usd");
   const limit = micro(source, "budget_micro_usd");
+  const runState = source.run_state ?? null;
+  if (runState !== null && runState !== "queued" && runState !== "admitted" && runState !== "ended") {
+    throw new Error("The brain sent an unknown run state.");
+  }
+  const pauseReason = source.pause_reason ?? null;
+  if (pauseReason !== null && pauseReason !== "budget" && pauseReason !== "limit" && pauseReason !== "ended") {
+    throw new Error("The brain sent an unknown pause reason.");
+  }
   const task: Task = {
     id: text(source, "id"),
     title: text(source, "title"),
@@ -220,6 +228,12 @@ export function toTask(value: unknown): Task {
     phase: phaseOf(source),
     result: "",
     detail: "",
+    runner_owned: source.runner_owned === true,
+    can_control: source.can_control === true,
+    can_edit: source.can_edit === true,
+    agent_id: "agent_id" in source ? textOrNull(source, "agent_id") : null,
+    run_state: runState,
+    pause_reason: pauseReason,
   };
   // No budget is no figure: a task without a limit has nothing to show against.
   if (limit > 0) {
@@ -253,6 +267,7 @@ export function toApproval(value: unknown): Approval {
     taskId: text(source, "task_id"),
     title: text(source, "title"),
     action: text(source, "action"),
+    reason: source.reason === undefined ? "" : text(source, "reason"),
     state: stateOf(source),
   };
 }
@@ -833,25 +848,28 @@ export function providerTestBody(config: ProviderProbe): Json {
   };
 }
 
-async function call(path: string, init?: { method: "POST" | "PUT" | "PATCH" | "DELETE"; body?: unknown }): Promise<unknown> {
+type WriteRequest = {
+  method: "POST" | "PUT" | "PATCH" | "DELETE";
+  body?: unknown;
+  headers?: Record<string, string>;
+};
+
+async function call(path: string, init?: WriteRequest): Promise<unknown> {
   // Writes may be gated on a recent passkey; reads never are.
   return init ? withStepUp(() => send(path, init)) : send(path);
 }
 
-async function send(path: string, init?: { method: "POST" | "PUT" | "PATCH" | "DELETE"; body?: unknown }): Promise<unknown> {
-  const isForm = typeof FormData !== "undefined" && init?.body instanceof FormData;
+async function send(path: string, init?: WriteRequest): Promise<unknown> {
+  const requestBody = init?.body;
+  const isForm = typeof FormData !== "undefined" && requestBody instanceof FormData;
+  const headers = requestBody !== undefined && !isForm
+    ? { "content-type": "application/json", ...init?.headers }
+    : init?.headers;
   const response = await fetch(path, {
     credentials: "include",
-    ...(init
-      ? {
-          method: init.method,
-          ...(init.body !== undefined
-            ? isForm
-              ? { body: init.body as FormData }
-              : { headers: { "content-type": "application/json" }, body: JSON.stringify(init.body) }
-            : {}),
-        }
-      : {}),
+    ...(init ? { method: init.method } : {}),
+    ...(headers ? { headers } : {}),
+    ...(requestBody !== undefined ? { body: isForm ? requestBody : JSON.stringify(requestBody) } : {}),
   });
   // 202 Accepted and 204 No Content: a stored chat line (202) and a dismissed
   // notification (204) both answer with no body to read.
@@ -1219,9 +1237,37 @@ export function createBrainApi(stub: ApiClient = createStubApi()): ApiClient {
       if ((await chosen()) === "stub") return stub.nextPhase(taskId);
       return toTask(await call(taskPath(taskId), { method: "POST", body: { kind: "advance" } }));
     },
-    async createTask(goal, repo) {
-      if ((await chosen()) === "stub") return stub.createTask(goal, repo);
+    async failTask(taskId) {
+      if ((await chosen()) === "stub") return stub.failTask(taskId);
+      return toTask(await call(taskPath(taskId), { method: "POST", body: { kind: "fail" } }));
+    },
+    async fundTask(taskId, budgetMicroUsd) {
+      if ((await chosen()) === "stub") return stub.fundTask(taskId, budgetMicroUsd);
+      return toTask(await call(taskPath(taskId), { method: "POST", body: { kind: "fund", amount: budgetMicroUsd } }));
+    },
+    async endTask(taskId) {
+      if ((await chosen()) === "stub") return stub.endTask(taskId);
+      return toTask(await call(`${taskPath(taskId)}/end`, { method: "POST" }));
+    },
+    async resumeTask(taskId) {
+      if ((await chosen()) === "stub") return stub.resumeTask(taskId);
+      return toTask(await call(`${taskPath(taskId)}/resume`, { method: "POST" }));
+    },
+    async createTask(goal, repo, auto) {
+      if ((await chosen()) === "stub") return auto ? stub.createTask(goal, repo, auto) : stub.createTask(goal, repo);
+      if (auto) {
+        const task = toTask(await call("/api/tasks", {
+          method: "POST",
+          body: { goal, auto_run: true, agent_id: auto.agentId, budget: auto.budgetMicroUsd },
+          headers: { "Idempotency-Key": auto.idempotencyKey },
+        }));
+        return { id: task.id, status: task.phase, goal: task.title };
+      }
       return toNewTask(await call("/api/tasks", { method: "POST", body: { goal, ...(repo ? { repo } : {}) } }));
+    },
+    async defaultAgentId() {
+      if ((await chosen()) === "stub") return stub.defaultAgentId();
+      return textOrNull(record(await call("/api/workspace"), "workspace"), "default_agent_id");
     },
     async postTaskMessage(taskId, body) {
       if ((await chosen()) === "stub") return stub.postTaskMessage(taskId, body);
