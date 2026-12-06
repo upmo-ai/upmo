@@ -1339,7 +1339,7 @@ func TestAdmitWithWorkerSettleAndSnooze(t *testing.T) {
 		snoozeErr := make(chan error, 1)
 		snoozeDone := make(chan struct{})
 		go func() {
-			_, serr := store.RecordSnooze(ctx, ownerAccess, task.ID, run.ID, claim.Token)
+			_, serr := store.RecordSnooze(ctx, ownerAccess, task.ID, run.ID, claim.Token, true)
 			close(snoozeDone)
 			snoozeErr <- serr
 		}()

@@ -4,14 +4,105 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"strings"
 
+	"github.com/google/uuid"
 	"github.com/jackc/pgx/v5"
 
 	"github.com/upmo-ai/upmo/internal/tasks/app"
 	"github.com/upmo-ai/upmo/internal/tasks/domain"
 )
 
-func (s Store) RecordSnooze(ctx context.Context, access app.Access, taskID, runID, token string) (int, error) {
+// LostAccess is the outcome of a locked lost-access recheck.
+type LostAccess int
+
+const (
+	LostFailed LostAccess = iota + 1
+	LostIntact
+	LostObsolete
+	LostBusy
+)
+
+// FailLostAccess checks in one runner transaction whether userID lost access
+// to taskID/runID and fails the task with CauseAccess when confirmed.
+func (s Store) FailLostAccess(ctx context.Context, userID, taskID, runID, token string) (LostAccess, error) {
+	if _, err := uuid.Parse(userID); err != nil {
+		return LostObsolete, app.ErrAccess
+	}
+	if _, err := uuid.Parse(taskID); err != nil {
+		return LostObsolete, nil
+	}
+	if _, err := uuid.Parse(runID); err != nil {
+		return LostObsolete, nil
+	}
+	tx, err := s.beginRunner(ctx, app.Access{UserID: userID})
+	if err != nil {
+		return 0, err
+	}
+	defer func() { _ = tx.Rollback(ctx) }()
+
+	var owner, status, claimToken string
+	var runnerOwned, paused, leaseLive bool
+	err = tx.QueryRow(ctx, `
+		SELECT owner_user_id::text, runner_owned, status, paused,
+		       COALESCE(claim_token::text, ''), COALESCE(lease_until >= now(), false)
+		FROM tasks.tasks
+		WHERE id = $1::uuid
+		FOR UPDATE`, taskID).Scan(&owner, &runnerOwned, &status, &paused, &claimToken, &leaseLive)
+	if errors.Is(err, pgx.ErrNoRows) {
+		return LostObsolete, nil
+	}
+	if err != nil {
+		return 0, err
+	}
+	if owner != userID {
+		return LostObsolete, app.ErrAccess
+	}
+
+	var runState string
+	err = tx.QueryRow(ctx, `
+		SELECT state
+		FROM tasks.runs
+		WHERE id = $1::uuid AND task_id = $2::uuid
+		FOR UPDATE`, runID, taskID).Scan(&runState)
+	if errors.Is(err, pgx.ErrNoRows) {
+		return LostObsolete, nil
+	}
+	if err != nil {
+		return 0, err
+	}
+	if domain.RunState(runState) != domain.RunAdmitted && domain.RunState(runState) != domain.RunQueued {
+		return LostObsolete, nil
+	}
+	if !runnerOwned || paused || (domain.Status(status) != domain.Planning && domain.Status(status) != domain.Working) {
+		return LostObsolete, nil
+	}
+	if token == "" && claimToken != "" && leaseLive {
+		return LostBusy, nil
+	}
+	if token != "" && claimToken != token {
+		return LostObsolete, nil
+	}
+
+	var active bool
+	var allow []string
+	err = tx.QueryRow(ctx, `SELECT active, allow FROM identity.runner_access($1::uuid)`, userID).Scan(&active, &allow)
+	if err != nil && !errors.Is(err, pgx.ErrNoRows) {
+		return 0, err
+	}
+	if !errors.Is(err, pgx.ErrNoRows) && active && hasPermission(strings.Join(allow, ","), "task:edit") {
+		return LostIntact, nil
+	}
+	if err := failRunnerTx(ctx, tx, taskID, status, domain.CauseAccess); err != nil {
+		return 0, err
+	}
+	if err := tx.Commit(ctx); err != nil {
+		return 0, err
+	}
+	return LostFailed, nil
+}
+
+func (s Store) RecordSnooze(ctx context.Context, access app.Access, taskID, runID, token string, bounded bool) (int, error) {
 	tx, err := s.beginRunner(ctx, access)
 	if err != nil {
 		return 0, err
@@ -32,13 +123,13 @@ func (s Store) RecordSnooze(ctx context.Context, access app.Access, taskID, runI
 		return 0, app.ErrFenced
 	}
 	var count int
-	if err := tx.QueryRow(ctx, `UPDATE tasks.runs SET snoozes=snoozes+1 WHERE id=$1::uuid AND task_id=$2::uuid RETURNING snoozes`, runID, taskID).Scan(&count); err != nil {
+	if err := tx.QueryRow(ctx, `UPDATE tasks.runs SET snoozes=LEAST(snoozes, 5)+1 WHERE id=$1::uuid AND task_id=$2::uuid RETURNING snoozes`, runID, taskID).Scan(&count); err != nil {
 		if errors.Is(err, pgx.ErrNoRows) {
 			return 0, app.ErrNotRunnable
 		}
 		return 0, err
 	}
-	if count > app.MaxSnoozes {
+	if bounded && count > app.MaxSnoozes {
 		if err := failRunnerTx(ctx, tx, taskID, status, domain.CauseUnknown); err != nil {
 			return 0, err
 		}

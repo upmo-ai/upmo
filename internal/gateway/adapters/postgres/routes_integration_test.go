@@ -4,10 +4,16 @@ package postgres_test
 
 import (
 	"context"
+	"errors"
+	"fmt"
+	"net/http"
+	"net/http/httptest"
+	"strings"
 	"testing"
 	"time"
 
 	"github.com/upmo-ai/upmo/internal/gateway"
+	httpapi "github.com/upmo-ai/upmo/internal/gateway/adapters/http"
 	"github.com/upmo-ai/upmo/internal/gateway/adapters/postgres"
 	"github.com/upmo-ai/upmo/internal/gateway/app"
 	"github.com/upmo-ai/upmo/internal/gateway/domain"
@@ -246,5 +252,113 @@ func TestStoreByNameForWorkerUserAndTeamIsolation(t *testing.T) {
 	}
 	if sink.done == nil || sink.done.Model != "m-alice" {
 		t.Fatalf("Dispatch used wrong hop: done=%+v fail=%+v", sink.done, sink.fail)
+	}
+}
+
+func TestChatStreamRPCNoUsableLink400Body(t *testing.T) {
+	ctx := context.Background()
+	pool := pgtest.New(t)
+	if err := migrate.Up(ctx, pool, gateway.Schema, gateway.Migrations()); err != nil {
+		t.Fatal(err)
+	}
+	store := postgres.Store{Pool: pool}
+
+	addUser := func(name, role string) string {
+		var id string
+		if err := pool.QueryRow(ctx, `
+			INSERT INTO identity.users (email, email_hash, email_hash_key_id, name, role_id, joined_at)
+			VALUES ($1, sha256(convert_to($1, 'UTF8')), 'k1', $2, (SELECT id FROM identity.roles WHERE key = $3), now())
+			RETURNING id::text`, name+"@example.com", name, role).Scan(&id); err != nil {
+			t.Fatal(err)
+		}
+		return id
+	}
+	_ = addUser("founder", "owner")
+	alice := addUser("alice", "member")
+	bob := addUser("bob", "member")
+
+	var retiredAcctID, hiddenAcctID string
+	if err := pool.QueryRow(ctx, `
+		INSERT INTO gateway.provider_accounts (owner_user_id, visibility, team_ids, name, provider, adapter, credential_ref, plan_kind, house, status)
+		VALUES ($1::uuid, 'private', '{}'::uuid[], 'bob-retired', 'fake', 'fake', 'ref_bob_ret', 'subscription', false, 'Connected')
+		RETURNING id::text`, bob).Scan(&retiredAcctID); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := pool.Exec(ctx, `
+		INSERT INTO gateway.provider_models (account_id, model, position, retired)
+		VALUES ($1::uuid, 'm-retired', 1, true)`, retiredAcctID); err != nil {
+		t.Fatal(err)
+	}
+	if err := pool.QueryRow(ctx, `
+		INSERT INTO gateway.provider_accounts (owner_user_id, visibility, team_ids, name, provider, adapter, credential_ref, plan_kind, house, status)
+		VALUES ($1::uuid, 'private', '{}'::uuid[], 'bob-hidden', 'fake', 'fake', 'ref_bob_hid', 'subscription', false, 'Connected')
+		RETURNING id::text`, bob).Scan(&hiddenAcctID); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := pool.Exec(ctx, `
+		INSERT INTO gateway.provider_models (account_id, model, position, retired)
+		VALUES ($1::uuid, 'm-hidden', 1, false)`, hiddenAcctID); err != nil {
+		t.Fatal(err)
+	}
+
+	addRoute := func(name, acctID, model string) {
+		var routeID string
+		if err := pool.QueryRow(ctx, `
+			INSERT INTO gateway.routes (name, capability, visibility, installed)
+			VALUES ($1, 'chat', 'everyone', true)
+			RETURNING id::text`, name).Scan(&routeID); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := pool.Exec(ctx, `
+			INSERT INTO gateway.route_links (route_id, position, provider_account_id, model, retry_budget)
+			VALUES ($1::uuid, 1, $2::uuid, $3, 0)`, routeID, acctID, model); err != nil {
+			t.Fatal(err)
+		}
+	}
+	addRoute("retired-only-link", retiredAcctID, "m-retired")
+	addRoute("private-only-link", hiddenAcctID, "m-hidden")
+
+	if _, err := store.ByNameFor(ctx, "retired-only-link", domain.Principal{User: alice}); !errors.Is(err, domain.ErrNoLink) {
+		t.Fatalf("ByNameFor(retired-only-link) = %v, want ErrNoLink", err)
+	}
+
+	disp := app.Dispatch{
+		Routes:  store,
+		Teams:   store,
+		Ledger:  store,
+		Secrets: pinSecrets{"ref_bob_ret": "k1", "ref_bob_hid": "k2"},
+		Stream:  map[string]app.StreamChatter{domain.AdapterFake: &pinAdapter{}},
+	}
+	mux := http.NewServeMux()
+	httpapi.Handler{Dispatch: disp}.Mount(mux)
+
+	for _, tc := range []struct {
+		name     string
+		route    string
+		wantBody string
+	}{
+		{
+			name:     "retired only link preserves exact has no links 400 body",
+			route:    "retired-only-link",
+			wantBody: fmt.Sprintf("gateway: route %q has no links\n", "retired-only-link"),
+		},
+		{
+			name:     "private only link preserves exact has no link for this person 400 body",
+			route:    "private-only-link",
+			wantBody: fmt.Sprintf("gateway: route %q has no link for this person\n", "private-only-link"),
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			body := fmt.Sprintf(`{"route":%q,"prompt":"hi","user_id":%q,"source":"chat","source_id":%q}`, tc.route, alice, alice)
+			req := httptest.NewRequest(http.MethodPost, httpapi.PathChatStream, strings.NewReader(body))
+			rec := httptest.NewRecorder()
+			mux.ServeHTTP(rec, req)
+			if rec.Code != http.StatusBadRequest {
+				t.Fatalf("status = %d body = %q, want 400", rec.Code, rec.Body.String())
+			}
+			if rec.Body.String() != tc.wantBody {
+				t.Fatalf("400 body = %q, want %q", rec.Body.String(), tc.wantBody)
+			}
+		})
 	}
 }

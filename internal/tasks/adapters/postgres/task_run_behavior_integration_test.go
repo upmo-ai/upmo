@@ -108,27 +108,37 @@ func TestTaskRunSnoozeCapAndBusyBounds(t *testing.T) {
 	worker := postgres.TaskRunWorker{Store: store, Gateway: client, Agents: behaviorAgents{enabled: true}, ResolveModel: func(context.Context, string, agentapp.Agent, []string) (gateway.TaskModelMeta, error) {
 		return gateway.TaskModelMeta{Route: "test", PlanKind: "subscription", ContextWindow: 8192}, nil
 	}}
-	for n, want := range []time.Duration{10 * time.Second, 20 * time.Second, 40 * time.Second, 80 * time.Second, 160 * time.Second} {
+	for n, want := range []time.Duration{
+		30 * time.Second,
+		time.Minute,
+		2 * time.Minute,
+		4 * time.Minute,
+		8 * time.Minute,
+		15 * time.Minute,
+		15 * time.Minute,
+		15 * time.Minute,
+	} {
 		err := worker.RunTaskTurn(context.Background(), taskJob(task, run, 1, time.Now()))
 		var snooze *river.JobSnoozeError
 		if !errors.As(err, &snooze) || snooze.Duration != want {
 			t.Fatalf("snooze %d = %v, want %v", n+1, err, want)
 		}
-		if got := taskInt(t, owner, `SELECT snoozes FROM tasks.runs WHERE id=$1::uuid`, run.ID); got != int64(n+1) {
-			t.Fatalf("snoozes = %d, want %d", got, n+1)
+		wantCount := int64(n + 1)
+		if wantCount > 6 {
+			wantCount = 6
+		}
+		if got := taskInt(t, owner, `SELECT snoozes FROM tasks.runs WHERE id=$1::uuid`, run.ID); got != wantCount {
+			t.Fatalf("snoozes = %d, want %d", got, wantCount)
 		}
 	}
-	if err := worker.RunTaskTurn(context.Background(), taskJob(task, run, 1, time.Now())); err != nil {
-		t.Fatalf("sixth transient result = %v, want completed job", err)
+	if got := taskStatus(t, owner, task.ID); got != string(domain.Planning) {
+		t.Fatalf("status = %s, want Planning", got)
 	}
-	if got := taskStatus(t, owner, task.ID); got != string(domain.Failed) {
-		t.Fatalf("status = %s, want Failed", got)
+	if got := taskInt(t, owner, `SELECT count(*) FROM tasks.task_events WHERE task_id=$1::uuid AND to_status='Failed' AND actor='core'`, task.ID); got != 0 {
+		t.Fatalf("core failure events = %d, want 0", got)
 	}
-	if got := taskInt(t, owner, `SELECT count(*) FROM tasks.task_events WHERE task_id=$1::uuid AND to_status='Failed' AND actor='core'`, task.ID); got != 1 {
-		t.Fatalf("core failure events = %d, want 1", got)
-	}
-	if calls.Load() != 6 {
-		t.Fatalf("gateway calls = %d, want 6", calls.Load())
+	if calls.Load() != 8 {
+		t.Fatalf("gateway calls = %d, want 8", calls.Load())
 	}
 
 	owner, store, task, run, _ = setupRunnerTask(t, 1_000_000, domain.Planning)
@@ -147,9 +157,8 @@ func TestTaskRunSnoozeCapAndBusyBounds(t *testing.T) {
 	}
 	job := taskJob(task, run, 1, time.Now().Add(-13*time.Minute))
 	err = worker.RunTaskTurn(context.Background(), job)
-	var cancel *river.JobCancelError
-	if !errors.As(err, &cancel) || !errors.Is(err, taskapp.ErrBusy) {
-		t.Fatalf("stale busy result = %v, want JobCancel(ErrBusy)", err)
+	if !errors.As(err, &snooze) || snooze.Duration != taskpostgresBusySnooze {
+		t.Fatalf("stale busy result = %v, want JobSnooze(%s)", err, taskpostgresBusySnooze)
 	}
 	if got := taskStatus(t, owner, task.ID); got != string(domain.Planning) {
 		t.Fatalf("busy task status = %s, want Planning", got)
@@ -196,23 +205,45 @@ func TestTaskRunFailClosedAndReserveAndLimitReached(t *testing.T) {
 		}
 	})
 	t.Run("route", func(t *testing.T) {
-		owner, store, task, run, _ := setupRunnerTask(t, 1_000_000, domain.Planning)
-		var calls atomic.Int32
-		client, closeServer := openTaskGateway(t, http.HandlerFunc(func(http.ResponseWriter, *http.Request) { calls.Add(1) }))
-		defer closeServer()
-		worker := postgres.TaskRunWorker{Store: store, Gateway: client, Agents: behaviorAgents{enabled: true}, ResolveModel: func(context.Context, string, agentapp.Agent, []string) (gateway.TaskModelMeta, error) {
-			return gateway.TaskModelMeta{}, errors.New("missing route")
-		}}
-		if err := worker.RunTaskTurn(context.Background(), taskJob(task, run, 1, time.Now())); err != nil {
-			t.Fatal(err)
-		}
-		var cause string
-		if got := taskStatus(t, owner, task.ID); got != string(domain.Failed) || calls.Load() != 0 {
-			t.Fatalf("route failure status=%s calls=%d", got, calls.Load())
-		}
-		if err := owner.QueryRow(context.Background(), `SELECT cause FROM tasks.tasks WHERE id=$1::uuid`, task.ID).Scan(&cause); err != nil || cause != domain.CauseUnknown {
-			t.Fatalf("cause=%q err=%v, want unknown", cause, err)
-		}
+		t.Run("untyped route error snoozes bounded", func(t *testing.T) {
+			owner, store, task, run, _ := setupRunnerTask(t, 1_000_000, domain.Planning)
+			var calls atomic.Int32
+			client, closeServer := openTaskGateway(t, http.HandlerFunc(func(http.ResponseWriter, *http.Request) { calls.Add(1) }))
+			defer closeServer()
+			worker := postgres.TaskRunWorker{Store: store, Gateway: client, Agents: behaviorAgents{enabled: true}, ResolveModel: func(context.Context, string, agentapp.Agent, []string) (gateway.TaskModelMeta, error) {
+				return gateway.TaskModelMeta{}, errors.New("missing route")
+			}}
+			err := worker.RunTaskTurn(context.Background(), taskJob(task, run, 1, time.Now()))
+			var snooze *river.JobSnoozeError
+			if !errors.As(err, &snooze) || snooze.Duration != 30*time.Second || calls.Load() != 0 {
+				t.Fatalf("untyped route err=%v calls=%d, want 30s snooze", err, calls.Load())
+			}
+			if got := taskStatus(t, owner, task.ID); got != string(domain.Planning) {
+				t.Fatalf("status=%s, want Planning", got)
+			}
+			if got := taskInt(t, owner, `SELECT snoozes FROM tasks.runs WHERE id=$1::uuid`, run.ID); got != 1 {
+				t.Fatalf("snoozes=%d, want 1", got)
+			}
+		})
+		t.Run("typed ErrTaskModelUnavailable fails with access", func(t *testing.T) {
+			owner, store, task, run, _ := setupRunnerTask(t, 1_000_000, domain.Planning)
+			var calls atomic.Int32
+			client, closeServer := openTaskGateway(t, http.HandlerFunc(func(http.ResponseWriter, *http.Request) { calls.Add(1) }))
+			defer closeServer()
+			worker := postgres.TaskRunWorker{Store: store, Gateway: client, Agents: behaviorAgents{enabled: true}, ResolveModel: func(context.Context, string, agentapp.Agent, []string) (gateway.TaskModelMeta, error) {
+				return gateway.TaskModelMeta{}, fmt.Errorf("lost route: %w", gateway.ErrTaskModelUnavailable)
+			}}
+			if err := worker.RunTaskTurn(context.Background(), taskJob(task, run, 1, time.Now())); err != nil {
+				t.Fatal(err)
+			}
+			var cause string
+			if got := taskStatus(t, owner, task.ID); got != string(domain.Failed) || calls.Load() != 0 {
+				t.Fatalf("route failure status=%s calls=%d", got, calls.Load())
+			}
+			if err := owner.QueryRow(context.Background(), `SELECT cause FROM tasks.tasks WHERE id=$1::uuid`, task.ID).Scan(&cause); err != nil || cause != domain.CauseAccess {
+				t.Fatalf("cause=%q err=%v, want access", cause, err)
+			}
+		})
 	})
 	t.Run("reserve", func(t *testing.T) {
 		owner, store, task, run, _ := setupRunnerTask(t, 1, domain.Planning)
@@ -271,7 +302,7 @@ func TestTaskRunFailClosedAndReserveAndLimitReached(t *testing.T) {
 			t.Fatal("stream limit response did not pause cleanly")
 		}
 	})
-	t.Run("unexpected client error fails", func(t *testing.T) {
+	t.Run("unexpected client error bounded fails on sixth", func(t *testing.T) {
 		owner, store, task, run, _ := setupRunnerTask(t, domain.DefaultBudget, domain.Planning)
 		var calls atomic.Int32
 		client, closeServer := openTaskGateway(t, http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
@@ -282,10 +313,17 @@ func TestTaskRunFailClosedAndReserveAndLimitReached(t *testing.T) {
 		worker := postgres.TaskRunWorker{Store: store, Gateway: client, Agents: behaviorAgents{enabled: true}, ResolveModel: func(context.Context, string, agentapp.Agent, []string) (gateway.TaskModelMeta, error) {
 			return gateway.TaskModelMeta{Route: "test", PlanKind: "subscription", ContextWindow: 8192}, nil
 		}}
+		for n, want := range []time.Duration{30 * time.Second, time.Minute, 2 * time.Minute, 4 * time.Minute, 8 * time.Minute} {
+			err := worker.RunTaskTurn(context.Background(), taskJob(task, run, 1, time.Now()))
+			var snooze *river.JobSnoozeError
+			if !errors.As(err, &snooze) || snooze.Duration != want {
+				t.Fatalf("caller snooze %d = %v, want %v", n+1, err, want)
+			}
+		}
 		if err := worker.RunTaskTurn(context.Background(), taskJob(task, run, 1, time.Now())); err != nil {
 			t.Fatal(err)
 		}
-		if got := taskStatus(t, owner, task.ID); got != string(domain.Failed) || calls.Load() != 1 {
+		if got := taskStatus(t, owner, task.ID); got != string(domain.Failed) || calls.Load() != 6 {
 			t.Fatalf("caller failure status=%s calls=%d", got, calls.Load())
 		}
 	})
@@ -311,7 +349,7 @@ func TestTaskRunTransientAndNonRetryableErrors(t *testing.T) {
 			}}
 			err := worker.RunTaskTurn(context.Background(), taskJob(task, run, 1, time.Now()))
 			var snooze *river.JobSnoozeError
-			if !errors.As(err, &snooze) || snooze.Duration != 10*time.Second || taskInt(t, owner, `SELECT snoozes FROM tasks.runs WHERE id=$1::uuid`, run.ID) != 1 {
+			if !errors.As(err, &snooze) || snooze.Duration != 30*time.Second || taskInt(t, owner, `SELECT snoozes FROM tasks.runs WHERE id=$1::uuid`, run.ID) != 1 {
 				t.Fatalf("transient err=%v snooze=%v", err, snooze)
 			}
 		})
@@ -336,26 +374,45 @@ func TestTaskRunTransientAndNonRetryableErrors(t *testing.T) {
 		err := worker.RunTaskTurn(ctx, taskJob(task, run, 1, time.Now()))
 		<-started
 		var snooze *river.JobSnoozeError
-		if !errors.As(err, &snooze) || snooze.Duration != 10*time.Second || taskInt(t, owner, `SELECT snoozes FROM tasks.runs WHERE id=$1::uuid`, run.ID) != 1 {
+		if !errors.As(err, &snooze) || snooze.Duration != 30*time.Second || taskInt(t, owner, `SELECT snoozes FROM tasks.runs WHERE id=$1::uuid`, run.ID) != 1 {
 			t.Fatalf("deadline err=%v snooze=%v", err, snooze)
 		}
 	})
-	for _, class := range []string{"credential", "model_access"} {
-		t.Run(class+" fails", func(t *testing.T) {
-			owner, store, task, run, _ := setupRunnerTask(t, domain.DefaultBudget, domain.Planning)
-			client, closeServer := openTaskGateway(t, http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
-				w.Header().Set("Content-Type", "application/x-ndjson")
-				_, _ = fmt.Fprintf(w, `{"error":{"failure_class":%q,"message":"denied"}}`+"\n", class)
-			}))
-			defer closeServer()
-			worker := postgres.TaskRunWorker{Store: store, Gateway: client, Agents: behaviorAgents{enabled: true}, ResolveModel: func(context.Context, string, agentapp.Agent, []string) (gateway.TaskModelMeta, error) {
-				return gateway.TaskModelMeta{Route: "test", PlanKind: "subscription", ContextWindow: 8192}, nil
-			}}
-			if err := worker.RunTaskTurn(context.Background(), taskJob(task, run, 1, time.Now())); err != nil || taskStatus(t, owner, task.ID) != string(domain.Failed) {
-				t.Fatalf("class %s err=%v status=%s", class, err, taskStatus(t, owner, task.ID))
+	t.Run("credential fails immediately", func(t *testing.T) {
+		owner, store, task, run, _ := setupRunnerTask(t, domain.DefaultBudget, domain.Planning)
+		client, closeServer := openTaskGateway(t, http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+			w.Header().Set("Content-Type", "application/x-ndjson")
+			_, _ = fmt.Fprintf(w, `{"error":{"failure_class":%q,"message":"denied"}}`+"\n", "credential")
+		}))
+		defer closeServer()
+		worker := postgres.TaskRunWorker{Store: store, Gateway: client, Agents: behaviorAgents{enabled: true}, ResolveModel: func(context.Context, string, agentapp.Agent, []string) (gateway.TaskModelMeta, error) {
+			return gateway.TaskModelMeta{Route: "test", PlanKind: "subscription", ContextWindow: 8192}, nil
+		}}
+		if err := worker.RunTaskTurn(context.Background(), taskJob(task, run, 1, time.Now())); err != nil || taskStatus(t, owner, task.ID) != string(domain.Failed) {
+			t.Fatalf("class credential err=%v status=%s", err, taskStatus(t, owner, task.ID))
+		}
+	})
+	t.Run("model_access snoozes bounded and fails on sixth", func(t *testing.T) {
+		owner, store, task, run, _ := setupRunnerTask(t, domain.DefaultBudget, domain.Planning)
+		client, closeServer := openTaskGateway(t, http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+			w.Header().Set("Content-Type", "application/x-ndjson")
+			_, _ = fmt.Fprintf(w, `{"error":{"failure_class":%q,"message":"denied"}}`+"\n", "model_access")
+		}))
+		defer closeServer()
+		worker := postgres.TaskRunWorker{Store: store, Gateway: client, Agents: behaviorAgents{enabled: true}, ResolveModel: func(context.Context, string, agentapp.Agent, []string) (gateway.TaskModelMeta, error) {
+			return gateway.TaskModelMeta{Route: "test", PlanKind: "subscription", ContextWindow: 8192}, nil
+		}}
+		for n, want := range []time.Duration{30 * time.Second, time.Minute, 2 * time.Minute, 4 * time.Minute, 8 * time.Minute} {
+			err := worker.RunTaskTurn(context.Background(), taskJob(task, run, 1, time.Now()))
+			var snooze *river.JobSnoozeError
+			if !errors.As(err, &snooze) || snooze.Duration != want {
+				t.Fatalf("model_access snooze %d = %v, want %v", n+1, err, want)
 			}
-		})
-	}
+		}
+		if err := worker.RunTaskTurn(context.Background(), taskJob(task, run, 1, time.Now())); err != nil || taskStatus(t, owner, task.ID) != string(domain.Failed) {
+			t.Fatalf("class model_access err=%v status=%s", err, taskStatus(t, owner, task.ID))
+		}
+	})
 	t.Run("context exceeded fails before call", func(t *testing.T) {
 		owner, store, task, run, _ := setupRunnerTask(t, domain.DefaultBudget, domain.Planning)
 		var calls atomic.Int32
@@ -470,8 +527,9 @@ func TestTaskRunGracefulCancellationReleasesClaim(t *testing.T) {
 	go func() { done <- worker.RunTaskTurn(ctx, taskJob(task, run, 1, time.Now())) }()
 	<-started
 	cancel()
-	if err := <-done; !errors.Is(err, context.Canceled) {
-		t.Fatalf("canceled turn=%v, want context.Canceled", err)
+	var snooze *river.JobSnoozeError
+	if err := <-done; !errors.As(err, &snooze) || snooze.Duration != 30*time.Second {
+		t.Fatalf("canceled turn=%v, want JobSnooze(30s)", err)
 	}
 	close(release)
 	if got := taskStatus(t, owner, task.ID); got != string(domain.Planning) {

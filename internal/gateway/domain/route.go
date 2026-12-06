@@ -1,6 +1,7 @@
 package domain
 
 import (
+	"errors"
 	"fmt"
 	"regexp"
 	"slices"
@@ -8,6 +9,26 @@ import (
 	"strings"
 	"unicode/utf8"
 )
+
+var (
+	// ErrNoRoute indicates a named route could not be found for the caller.
+	ErrNoRoute = errors.New("gateway: no route")
+	// ErrNoLink indicates a route has no usable link for the caller.
+	ErrNoLink = errors.New("gateway: no link for this person")
+)
+
+type routeSentinelError struct {
+	err error
+	msg string
+}
+
+func (e routeSentinelError) Error() string { return e.msg }
+func (e routeSentinelError) Unwrap() error { return e.err }
+
+// WithRouteError wraps sentinel while preserving msg as the error string.
+func WithRouteError(sentinel error, msg string) error {
+	return routeSentinelError{err: sentinel, msg: msg}
+}
 
 // Limits on what a person may save on a route.
 const (
@@ -353,7 +374,7 @@ func (r Route) LinksForUser(userID string, teamIDs []string) ([]Link, error) {
 	}
 	out := append(append(append(own, team...), everyone...), house...)
 	if len(out) == 0 {
-		return nil, fmt.Errorf("gateway: route %q has no link for this person", r.Name)
+		return nil, WithRouteError(ErrNoLink, fmt.Sprintf("gateway: route %q has no link for this person", r.Name))
 	}
 	return out, nil
 }

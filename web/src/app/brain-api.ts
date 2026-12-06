@@ -179,6 +179,7 @@ function clock(stamp: string): string {
 
 const causeSentences: Readonly<Record<string, string>> = {
   parent_canceled: "The parent task was canceled.",
+  access: "The task owner lost access.",
 };
 
 /** The brain sends the cause of a failed task as a code. Known codes read as a sentence; an unknown one is shown as sent. */

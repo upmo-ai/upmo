@@ -23,8 +23,7 @@ import (
 )
 
 const (
-	BusySnooze = 30 * time.Second
-	BusyMaxAge = app.ClaimLease + time.Minute
+	BusySnooze = app.SnoozeBase
 	firstNudge = "Continue by calling submit_plan or task_done."
 )
 
@@ -55,37 +54,55 @@ func (w TaskRunWorker) RunTaskTurn(ctx context.Context, job *river.Job[app.RunJo
 	access := app.Access{UserID: args.UserID, Allow: "task:edit"}
 	claim, err := w.Store.ClaimRun(ctx, access, args.TaskID, args.RunID, args.Seq)
 	if errors.Is(err, app.ErrBusy) {
-		if time.Since(job.CreatedAt) <= BusyMaxAge {
-			return river.JobSnooze(BusySnooze)
-		}
-		return river.JobCancel(app.ErrBusy)
+		return river.JobSnooze(BusySnooze)
 	}
-	if errors.Is(err, app.ErrAlready) || errors.Is(err, app.ErrNotRunnable) {
+	if errors.Is(err, app.ErrAlready) || errors.Is(err, app.ErrNotRunnable) || errors.Is(err, app.ErrGone) {
 		return nil
 	}
 	if errors.Is(err, app.ErrAccess) {
-		return river.JobCancel(err)
+		return w.handleLostAccess(ctx, args, "", func() error {
+			return river.JobSnooze(app.SnoozeBase)
+		})
 	}
 	if err != nil {
-		return err
+		return river.JobSnooze(app.SnoozeBase)
 	}
 	allow, teams, err := w.Store.liveRunnerAccess(ctx, args.UserID)
+	if errors.Is(err, app.ErrAccess) || (err == nil && !hasPermission(strings.Join(allow, ","), "task:edit")) {
+		return w.handleLostAccess(ctx, args, claim.Token, func() error {
+			w.release(ctx, access, args.TaskID, claim.Token)
+			return river.JobSnooze(app.SnoozeBase)
+		})
+	}
 	if err != nil {
 		w.release(ctx, access, args.TaskID, claim.Token)
-		return err
+		return river.JobSnooze(app.SnoozeBase)
 	}
 	access.Allow = strings.Join(allow, ",")
 	access.Teams = "{" + strings.Join(teams, ",") + "}"
 	snapshot, err := w.loadTask(ctx, access, args, claim.Status, teams)
-	if err != nil {
-		w.release(ctx, access, args.TaskID, claim.Token)
-		return err
+	if errors.Is(err, pgx.ErrNoRows) {
+		return w.handleLostAccess(ctx, args, claim.Token, func() error {
+			return w.snoozeOrFail(ctx, access, args, claim.Token, true)
+		})
 	}
-	if snapshot.AgentID == "" || w.Agents == nil {
+	if err != nil {
+		return w.snoozeOrFail(ctx, access, args, claim.Token, true)
+	}
+	if snapshot.AgentID == "" {
 		return w.failAndRelease(ctx, access, args.TaskID, claim.Token, domain.CauseAccess)
 	}
+	if w.Agents == nil {
+		return w.snoozeOrFail(ctx, access, args, claim.Token, true)
+	}
 	agent, err := w.Agents.GetAgent(ctx, agents.Access{UserID: args.UserID, Allow: access.Allow, Teams: access.Teams}, snapshot.AgentID)
-	if err != nil || !agent.Share.CanUse || !agent.Enabled {
+	if errors.Is(err, agents.ErrAgentNotFound) {
+		return w.failAndRelease(ctx, access, args.TaskID, claim.Token, domain.CauseAccess)
+	}
+	if err != nil {
+		return w.snoozeOrFail(ctx, access, args, claim.Token, true)
+	}
+	if !agent.Share.CanUse || !agent.Enabled {
 		return w.failAndRelease(ctx, access, args.TaskID, claim.Token, domain.CauseAccess)
 	}
 	var meta gatewayapi.TaskModelMeta
@@ -98,15 +115,17 @@ func (w TaskRunWorker) RunTaskTurn(ctx context.Context, job *river.Job[app.RunJo
 		}
 		meta, err = gatewayapi.ResolveTaskModel(ctx, w.Store.Pool, args.UserID, teams, snapshot.TeamID, route, agent.DefaultModelProvider, agent.DefaultModelID)
 	}
+	if errors.Is(err, gatewayapi.ErrTaskModelUnavailable) {
+		return w.failAndRelease(ctx, access, args.TaskID, claim.Token, domain.CauseAccess)
+	}
 	if err != nil || strings.TrimSpace(meta.Route) == "" {
-		return w.failAndRelease(ctx, access, args.TaskID, claim.Token, domain.CauseUnknown)
+		return w.snoozeOrFail(ctx, access, args, claim.Token, true)
 	}
 	var locked []domain.Criterion
 	if len(snapshot.Plan) > 0 {
 		var plan domain.TaskPlan
 		if err := json.Unmarshal(snapshot.Plan, &plan); err != nil {
-			w.release(ctx, access, args.TaskID, claim.Token)
-			return err
+			return w.snoozeOrFail(ctx, access, args, claim.Token, true)
 		}
 		for _, unit := range plan.Units {
 			for _, criterion := range unit.Criteria {
@@ -119,8 +138,7 @@ func (w TaskRunWorker) RunTaskTurn(ctx context.Context, job *river.Job[app.RunJo
 	tools, handlers := app.StageTools(claim.Status, domain.Flow(snapshot.Flow), locked)
 	history, err := w.Store.LoadHistory(ctx, access, args.TaskID, args.RunID)
 	if err != nil {
-		w.release(ctx, access, args.TaskID, claim.Token)
-		return err
+		return w.snoozeOrFail(ctx, access, args, claim.Token, true)
 	}
 	if len(history) == 0 {
 		history = []agentloop.Message{{Role: agentloop.RoleUser, Text: snapshot.Goal}}
@@ -156,14 +174,20 @@ func (w TaskRunWorker) RunTaskTurn(ctx context.Context, job *river.Job[app.RunJo
 		w.settleOrphan(ctx, access, args.TaskID, claim.Token, paidCost)
 	}
 	if errors.Is(err, app.ErrFenced) {
-		return nil
+		return river.JobSnooze(app.SnoozeBase)
 	}
 	if errors.Is(ctx.Err(), context.Canceled) {
 		w.release(ctx, access, args.TaskID, claim.Token)
-		return ctx.Err()
+		return river.JobSnooze(app.SnoozeBase)
+	}
+	if errors.Is(err, app.ErrAccess) {
+		return w.handleLostAccess(ctx, args, claim.Token, func() error {
+			w.release(ctx, access, args.TaskID, claim.Token)
+			return river.JobSnooze(app.SnoozeBase)
+		})
 	}
 	if errors.Is(ctx.Err(), context.DeadlineExceeded) || errors.Is(err, context.DeadlineExceeded) {
-		return w.snoozeOrFail(ctx, access, args, claim.Token)
+		return w.snoozeOrFail(ctx, access, args, claim.Token, false)
 	}
 	if errors.Is(err, app.ErrReserve) {
 		w.release(ctx, access, args.TaskID, claim.Token)
@@ -183,19 +207,21 @@ func (w TaskRunWorker) RunTaskTurn(ctx context.Context, job *river.Job[app.RunJo
 			err := w.Store.PauseLimitRunner(cleanup, access, args.TaskID, claim.Token)
 			cancel()
 			if err != nil && !errors.Is(err, app.ErrFenced) {
-				return err
+				return river.JobSnooze(app.SnoozeBase)
 			}
 			return nil
 		case "transient", "rate_limit", "overloaded", "timeout":
-			return w.snoozeOrFail(ctx, access, args, claim.Token)
+			return w.snoozeOrFail(ctx, access, args, claim.Token, false)
+		case "caller", "model_access":
+			return w.snoozeOrFail(ctx, access, args, claim.Token, true)
 		default:
 			return w.failAndRelease(ctx, access, args.TaskID, claim.Token, domain.CauseUnknown)
 		}
 	}
-	if errors.Is(err, taskgateway.ErrCut) || errors.Is(err, context.DeadlineExceeded) {
-		return w.snoozeOrFail(ctx, access, args, claim.Token)
+	if errors.Is(err, taskgateway.ErrCut) || errors.Is(err, taskgateway.ErrTransport) {
+		return w.snoozeOrFail(ctx, access, args, claim.Token, false)
 	}
-	return w.snoozeOrFail(ctx, access, args, claim.Token)
+	return w.snoozeOrFail(ctx, access, args, claim.Token, true)
 }
 
 type taskStageWritePolicy struct{}
@@ -234,30 +260,55 @@ func (m reserveBeforeCall) Complete(ctx context.Context, req agentloop.PromptReq
 	return m.model.Complete(ctx, req)
 }
 
-func (w TaskRunWorker) snoozeOrFail(ctx context.Context, access app.Access, args app.RunJobArgs, token string) error {
+func (w TaskRunWorker) handleLostAccess(ctx context.Context, args app.RunJobArgs, token string, onIntact func() error) error {
 	cleanup, cancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
 	defer cancel()
-	count, err := w.Store.RecordSnooze(cleanup, access, args.TaskID, args.RunID, token)
+	outcome, err := w.Store.FailLostAccess(cleanup, args.UserID, args.TaskID, args.RunID, token)
 	if err != nil {
-		if errors.Is(err, app.ErrFenced) {
+		if errors.Is(err, app.ErrAccess) {
 			return nil
 		}
-		return err
+		return river.JobSnooze(app.SnoozeBase)
 	}
-	if count > app.MaxSnoozes {
+	switch outcome {
+	case LostFailed, LostObsolete:
+		return nil
+	case LostBusy:
+		return river.JobSnooze(app.SnoozeBase)
+	case LostIntact:
+		if onIntact != nil {
+			return onIntact()
+		}
+		return river.JobSnooze(app.SnoozeBase)
+	default:
+		return river.JobSnooze(app.SnoozeBase)
+	}
+}
+
+func (w TaskRunWorker) snoozeOrFail(ctx context.Context, access app.Access, args app.RunJobArgs, token string, bounded bool) error {
+	cleanup, cancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
+	defer cancel()
+	count, err := w.Store.RecordSnooze(cleanup, access, args.TaskID, args.RunID, token, bounded)
+	if err != nil {
+		return river.JobSnooze(app.SnoozeBase)
+	}
+	if bounded && count > app.MaxSnoozes {
 		return nil
 	}
-	return river.JobSnooze(time.Duration(10<<(count-1)) * time.Second)
+	return river.JobSnooze(app.SnoozeDelay(count))
 }
 
 func (w TaskRunWorker) failAndRelease(ctx context.Context, access app.Access, taskID, token, cause string) error {
 	cleanup, cancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
 	defer cancel()
 	err := w.fail(cleanup, access, taskID, token, cause)
-	if errors.Is(err, app.ErrFenced) {
-		return nil
+	if err != nil {
+		if errors.Is(err, app.ErrFenced) {
+			return nil
+		}
+		return river.JobSnooze(app.SnoozeBase)
 	}
-	return err
+	return nil
 }
 
 func (w TaskRunWorker) fail(ctx context.Context, access app.Access, taskID, token, cause string) error {

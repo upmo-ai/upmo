@@ -143,6 +143,9 @@ describe("toTask", () => {
     expect(toTask({ ...head, status: "Failed", detail: "parent_canceled" }).detail).toBe(
       "The parent task was canceled.",
     );
+    expect(toTask({ ...head, status: "Failed", detail: "access" }).detail).toBe(
+      "The task owner lost access.",
+    );
     expect(toTask({ ...head, status: "Done", detail: "parent_canceled" }).detail).toBe("parent_canceled");
   });
 });
@@ -212,6 +215,7 @@ describe("toNotification", () => {
 describe("causeSentence", () => {
   it("turns a known cause code into a sentence", () => {
     expect(causeSentence("parent_canceled")).toBe("The parent task was canceled.");
+    expect(causeSentence("access")).toBe("The task owner lost access.");
   });
 
   it("shows an unknown code as it is, including names that exist on every object", () => {

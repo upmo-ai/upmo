@@ -22,6 +22,7 @@ import (
 const pathChatStream = "/upmo.gateway.v1.Gateway/ChatStream"
 
 var ErrCut = errors.New("tasks: gateway stream was cut")
+var ErrTransport = errors.New("tasks: gateway transport failed")
 
 const ClassLimitReached = "limit_reached"
 
@@ -125,7 +126,7 @@ func (c Client) Complete(ctx context.Context, req Request) (Done, error) {
 	httpReq.Header.Set("Content-Type", "application/json")
 	res, err := c.http.Do(httpReq)
 	if err != nil {
-		return Done{}, err
+		return Done{}, fmt.Errorf("%w: %w", ErrTransport, err)
 	}
 	defer func() { _ = res.Body.Close() }()
 	if res.StatusCode != http.StatusOK {

@@ -68,7 +68,7 @@ func (s Store) ByName(ctx context.Context, name string) (domain.Route, error) {
 		LIMIT 1`, name).Scan(&routeID, &r.Name, &cap, &decision)
 	if err != nil {
 		if errors.Is(err, pgx.ErrNoRows) {
-			return domain.Route{}, fmt.Errorf("gateway: no route %q", name)
+			return domain.Route{}, domain.WithRouteError(domain.ErrNoRoute, fmt.Sprintf("gateway: no route %q", name))
 		}
 		return domain.Route{}, err
 	}
@@ -128,7 +128,7 @@ func (s Store) ByNameFor(ctx context.Context, name string, who domain.Principal)
 	}
 	if err != nil {
 		if errors.Is(err, pgx.ErrNoRows) {
-			return domain.Route{}, fmt.Errorf("gateway: no route %q", name)
+			return domain.Route{}, domain.WithRouteError(domain.ErrNoRoute, fmt.Sprintf("gateway: no route %q", name))
 		}
 		return domain.Route{}, err
 	}
@@ -186,6 +186,15 @@ func (s Store) loadRouteLinks(ctx context.Context, routeID string, r domain.Rout
 	}
 	if err := rows.Err(); err != nil {
 		return domain.Route{}, err
+	}
+	if len(r.Links) == 0 && who.User != "" {
+		var hasAnyLink bool
+		if qerr := tx.QueryRow(ctx, `SELECT EXISTS (SELECT 1 FROM gateway.route_links WHERE route_id = $1::uuid)`, routeID).Scan(&hasAnyLink); qerr != nil {
+			return domain.Route{}, qerr
+		}
+		if hasAnyLink {
+			return domain.Route{}, domain.WithRouteError(domain.ErrNoLink, fmt.Sprintf("gateway: route %q has no links", r.Name))
+		}
 	}
 	if err := r.Check(); err != nil {
 		return domain.Route{}, err
