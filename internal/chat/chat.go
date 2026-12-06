@@ -97,9 +97,10 @@ func NewStore(pool *pgxpool.Pool, enqueuer jobs.Enqueuer) Store {
 }
 
 // OpenTurns returns the model of a multi-round reply: the gateway at baseURL,
-// signed with serviceKey.
-func OpenTurns(baseURL, serviceKey string) (app.Turns, error) {
-	client, err := gateway.Open(baseURL, serviceKey)
+// signed with serviceKey. development and caFile (UPMO_TLS_CA_FILE) decide the
+// TLS the gateway must offer.
+func OpenTurns(baseURL, serviceKey string, development bool, caFile string) (app.Turns, error) {
+	client, err := gateway.Open(baseURL, serviceKey, development, caFile)
 	if err != nil {
 		return nil, err
 	}

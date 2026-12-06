@@ -10,6 +10,7 @@ import (
 	"net/http"
 	"os"
 	"os/signal"
+	"strings"
 	"syscall"
 
 	"github.com/jackc/pgx/v5/pgxpool"
@@ -106,7 +107,7 @@ func openWorkerKeys(ctx context.Context, cfg config.Config) (*keys.Client, error
 		Key:         cfg.WorkerGatewayKey,
 		Audience:    svcsig.AudienceWorkerGateway,
 		Development: cfg.Env == config.EnvDevelopment,
-		CAFile:      os.Getenv("UPMO_TLS_CA_FILE"),
+		CAFile:      strings.TrimSpace(os.Getenv("UPMO_TLS_CA_FILE")),
 	})
 	if err != nil {
 		return nil, err

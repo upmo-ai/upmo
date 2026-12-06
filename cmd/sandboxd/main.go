@@ -13,6 +13,7 @@ import (
 	"net/http"
 	"os"
 	"os/signal"
+	"strings"
 	"syscall"
 	"time"
 
@@ -124,7 +125,7 @@ func openWorkerKeys(ctx context.Context, cfg config.Sandboxd) (*workerkeys.Clien
 		Key:         cfg.WorkerSandboxdKey,
 		Audience:    svcsig.AudienceWorkerSandboxd,
 		Development: cfg.Env == config.EnvDevelopment,
-		CAFile:      os.Getenv("UPMO_TLS_CA_FILE"),
+		CAFile:      strings.TrimSpace(os.Getenv("UPMO_TLS_CA_FILE")),
 	})
 	if err != nil {
 		return nil, err

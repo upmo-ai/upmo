@@ -616,7 +616,7 @@ func TestFeature_UPM353_EachSourceWritesItsSourceAndPayer(t *testing.T) {
 	t.Cleanup(srv.Close)
 	serviceKey := "upmo_svc_gateway_" + base64.RawStdEncoding.EncodeToString(bytes.Repeat([]byte{1}, 32))
 
-	chat, err := chatgateway.Open(srv.URL, serviceKey)
+	chat, err := chatgateway.Open(srv.URL, serviceKey, true, "")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -626,7 +626,7 @@ func TestFeature_UPM353_EachSourceWritesItsSourceAndPayer(t *testing.T) {
 	}, nil, nil); err != nil {
 		t.Fatal(err)
 	}
-	memory, err := memorygateway.Open(srv.URL, serviceKey, "pin-house", "pin-ledger-embed")
+	memory, err := memorygateway.Open(srv.URL, serviceKey, "pin-house", "pin-ledger-embed", true, "")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -636,7 +636,7 @@ func TestFeature_UPM353_EachSourceWritesItsSourceAndPayer(t *testing.T) {
 	if _, err := memory.ForTask(pinAuthor).Propose(context.Background(), "task"); err != nil {
 		t.Fatal(err)
 	}
-	knowledge, err := knowledgegateway.Open(srv.URL, serviceKey, "pin-ledger-embed")
+	knowledge, err := knowledgegateway.Open(srv.URL, serviceKey, "pin-ledger-embed", true, "")
 	if err != nil {
 		t.Fatal(err)
 	}

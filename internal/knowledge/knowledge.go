@@ -76,14 +76,17 @@ func NewStore(pool *pgxpool.Pool, enqueuer jobs.Enqueuer) Store {
 func NewFetcher() Fetcher { return fetch.New() }
 
 // OpenSidecar returns the conversion sidecar at baseURL, its calls signed
-// with the markitdown key.
-func OpenSidecar(baseURL, markitdownKey string) (*Sidecar, error) {
-	return convert.OpenSidecar(baseURL, markitdownKey)
+// with the markitdown key. development and caFile (UPMO_TLS_CA_FILE) decide
+// the TLS the sidecar must offer.
+func OpenSidecar(baseURL, markitdownKey string, development bool, caFile string) (*Sidecar, error) {
+	return convert.OpenSidecar(baseURL, markitdownKey, development, caFile)
 }
 
-// OpenEmbedder returns a gateway embed client on embedRoute, signed with the gateway key.
-func OpenEmbedder(baseURL, serviceKey, embedRoute string) (EmbedClient, error) {
-	return gateway.Open(baseURL, serviceKey, embedRoute)
+// OpenEmbedder returns a gateway embed client on embedRoute, signed with the
+// gateway key. development and caFile (UPMO_TLS_CA_FILE) decide the TLS the
+// gateway must offer.
+func OpenEmbedder(baseURL, serviceKey, embedRoute string, development bool, caFile string) (EmbedClient, error) {
+	return gateway.Open(baseURL, serviceKey, embedRoute, development, caFile)
 }
 
 // ListFolders returns the folders access may see.

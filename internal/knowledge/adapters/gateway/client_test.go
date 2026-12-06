@@ -2,6 +2,7 @@ package gateway
 
 import (
 	"context"
+	"crypto/tls"
 	"encoding/base64"
 	"encoding/json"
 	"net/http"
@@ -10,6 +11,7 @@ import (
 	"testing"
 
 	"github.com/upmo-ai/upmo/internal/platform/svcsig"
+	"github.com/upmo-ai/upmo/internal/testutil/servicetls"
 )
 
 func TestCallEmbed(t *testing.T) {
@@ -42,7 +44,7 @@ func TestCallEmbed(t *testing.T) {
 		})
 	})))
 	t.Cleanup(srv.Close)
-	client, err := Open(srv.URL, secret, "knowledge-embed")
+	client, err := Open(srv.URL, secret, "knowledge-embed", true, "")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -66,7 +68,7 @@ func TestCallEmbedGatewayError(t *testing.T) {
 		http.Error(w, "unavailable", http.StatusServiceUnavailable)
 	})))
 	t.Cleanup(srv.Close)
-	client, err := Open(srv.URL, secret, "knowledge-embed")
+	client, err := Open(srv.URL, secret, "knowledge-embed", true, "")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -76,13 +78,13 @@ func TestCallEmbedGatewayError(t *testing.T) {
 }
 
 func TestOpenRejectsRelativeURL(t *testing.T) {
-	if _, err := Open("gateway:8080", serviceKey(t, 'k'), "knowledge-embed"); err == nil {
+	if _, err := Open("gateway:8080", serviceKey(t, 'k'), "knowledge-embed", true, ""); err == nil {
 		t.Fatal("relative url")
 	}
 }
 
 func TestOpenRejectsEmptyRoute(t *testing.T) {
-	if _, err := Open("http://gateway:8080", serviceKey(t, 'k'), ""); err == nil {
+	if _, err := Open("http://gateway:8080", serviceKey(t, 'k'), "", true, ""); err == nil {
 		t.Fatal("empty route")
 	}
 }
@@ -107,4 +109,40 @@ func serviceKey(t *testing.T, b byte) string {
 		raw[i] = b
 	}
 	return svcsig.KeyPrefix + "gateway_" + base64.RawStdEncoding.EncodeToString(raw)
+}
+
+// TestKnowledgeGatewayServiceTLS runs the client against real TLS listeners: only a certificate
+// for the URL host from UPMO_TLS_CA_FILE reaches the handler.
+func TestKnowledgeGatewayServiceTLS(t *testing.T) {
+	secret := serviceKey(t, 'k')
+	ca1, ca2 := servicetls.NewCA(t), servicetls.NewCA(t)
+	for _, tc := range []struct {
+		name    string
+		cert    tls.Certificate
+		wantErr string
+	}{
+		{"trusted", ca1.Leaf(t, "localhost"), ""},
+		{"other CA", ca2.Leaf(t, "localhost"), "not trusted by UPMO_TLS_CA_FILE"},
+		{"wrong name", ca1.Leaf(t, "other"), "not trusted by UPMO_TLS_CA_FILE"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			url, handled := servicetls.Serve(t, tc.cert, mustGateway(t, secret, http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+				_ = json.NewEncoder(w).Encode(map[string]any{"model": "known-model", "vectors": [][]float64{{1, 0}}})
+			})))
+			client, err := Open(url, secret, "knowledge-embed", false, ca1.File)
+			if err != nil {
+				t.Fatal(err)
+			}
+			got, _, err := client.For("018f3b2c-7a10-7c4a-8e11-111111111111").Embed(t.Context(), []string{"Ada prefers tea"})
+			if tc.wantErr == "" {
+				if err != nil || got != "known-model" || handled.Load() != 1 {
+					t.Fatalf("call = %q, %v, handler count %d", got, err, handled.Load())
+				}
+				return
+			}
+			if err == nil || !strings.Contains(err.Error(), tc.wantErr) || handled.Load() != 0 {
+				t.Fatalf("call err = %v, handler count %d, want %q before the handler", err, handled.Load(), tc.wantErr)
+			}
+		})
+	}
 }

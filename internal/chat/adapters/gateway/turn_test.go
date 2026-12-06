@@ -33,7 +33,7 @@ func TestTurnsCompleteMapsPromptAndResponse(t *testing.T) {
 		_, _ = fmt.Fprintf(w, "%s\n%s\n%s\n", `{"delta":"Hel"}`, `{"delta":"lo"}`, done)
 	})))
 	t.Cleanup(srv.Close)
-	client, err := Open(srv.URL, secret)
+	client, err := Open(srv.URL, secret, true, "")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -115,7 +115,7 @@ func TestTurnsCompleteMapsGatewayFailuresToModelError(t *testing.T) {
 		_, _ = fmt.Fprintf(w, "%s\n", `{"error":{"failure_class":"rate_limit","model":"m1","message":"the provider rate limited the request"}}`)
 	})))
 	t.Cleanup(srv.Close)
-	client, err := Open(srv.URL, secret)
+	client, err := Open(srv.URL, secret, true, "")
 	if err != nil {
 		t.Fatal(err)
 	}

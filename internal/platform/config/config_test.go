@@ -145,10 +145,10 @@ func TestLoadGatewayURL(t *testing.T) {
 
 func TestLoadTLSCAFileTrims(t *testing.T) {
 	cfg, err := load(lookupFrom(map[string]string{
-		"UPMO_DATABASE_URL":  pgtls.URL(t, "upmo"),
-		"UPMO_PUBLIC_URL":    "http://localhost:5173",
-		"UPMO_ENV":           "development",
-		"UPMO_TLS_CA_FILE":   "  /run/upmo/ca.pem \t",
+		"UPMO_DATABASE_URL": pgtls.URL(t, "upmo"),
+		"UPMO_PUBLIC_URL":   "http://localhost:5173",
+		"UPMO_ENV":          "development",
+		"UPMO_TLS_CA_FILE":  "  /run/upmo/ca.pem \t",
 	}))
 	if err != nil {
 		t.Fatal(err)
@@ -1063,6 +1063,36 @@ func TestLoadSandboxd(t *testing.T) {
 	} {
 		if _, err := loadSandboxd(lookupFrom(env)); err == nil {
 			t.Errorf("%s: want an error", name)
+		}
+	}
+}
+
+func TestLoadEditorBaseURLRequireHTTPSProduction(t *testing.T) {
+	values := []string{"http://editor.example:8084", "http://editor:8084", "http://127.0.0.1:8084"}
+	for envName, envValue := range map[string]string{"unset": "", "production": "production"} {
+		for _, value := range values {
+			env := map[string]string{"UPMO_SANDBOXD_KEY": sbxKey, "UPMO_EDITOR_KEY": edKey, "UPMO_EDITOR_BASE_URL": value}
+			if envName != "unset" {
+				env["UPMO_ENV"] = envValue
+			}
+			want := "config: UPMO_EDITOR_BASE_URL must be https"
+			if _, err := loadSandboxd(lookupFrom(env)); err == nil || err.Error() != want {
+				t.Errorf("env=%s URL=%s: err=%v, want %q", envName, value, err, want)
+			}
+		}
+		env := map[string]string{"UPMO_SANDBOXD_KEY": sbxKey, "UPMO_EDITOR_KEY": edKey}
+		if envName != "unset" {
+			env["UPMO_ENV"] = envValue
+		}
+		cfg, err := loadSandboxd(lookupFrom(env))
+		if err != nil || cfg.EditorBaseURL != "http://127.0.0.1:8084" {
+			t.Errorf("env=%s unset editor URL: %q, %v", envName, cfg.EditorBaseURL, err)
+		}
+	}
+	for _, value := range values {
+		cfg, err := loadSandboxd(lookupFrom(map[string]string{"UPMO_ENV": "development", "UPMO_SANDBOXD_KEY": sbxKey, "UPMO_EDITOR_KEY": edKey, "UPMO_EDITOR_BASE_URL": value}))
+		if err != nil || cfg.EditorBaseURL != value {
+			t.Errorf("development URL=%s: %q, %v", value, cfg.EditorBaseURL, err)
 		}
 	}
 }

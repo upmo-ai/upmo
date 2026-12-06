@@ -13,6 +13,7 @@ import (
 
 	"github.com/upmo-ai/upmo/internal/knowledge/app"
 	"github.com/upmo-ai/upmo/internal/platform/svcsig"
+	"github.com/upmo-ai/upmo/internal/platform/tlscheck"
 )
 
 // Sidecar POSTs raw bytes to the conversion service and returns markdown.
@@ -23,13 +24,18 @@ type Sidecar struct {
 
 // OpenSidecar builds a sidecar whose calls carry the v2 bearer for the
 // markitdown audience. A missing or malformed key is an error, so brain
-// cannot hold a sidecar that will never authenticate.
-func OpenSidecar(baseURL, markitdownKey string) (*Sidecar, error) {
+// cannot hold a sidecar that will never authenticate. development and caFile
+// (UPMO_TLS_CA_FILE) decide the TLS the sidecar must offer.
+func OpenSidecar(baseURL, markitdownKey string, development bool, caFile string) (*Sidecar, error) {
 	key, err := svcsig.ParseAudienceKey(markitdownKey, svcsig.AudienceMarkitdown)
 	if err != nil {
 		return nil, err
 	}
-	transport, err := svcsig.Transport(nil, key, svcsig.AudienceMarkitdown)
+	base, err := tlscheck.ServiceTransport(baseURL, "UPMO_MARKITDOWN_URL", development, caFile)
+	if err != nil {
+		return nil, err
+	}
+	transport, err := svcsig.Transport(base, key, svcsig.AudienceMarkitdown)
 	if err != nil {
 		return nil, err
 	}

@@ -628,8 +628,18 @@ func loadSandboxd(lookup func(string) (string, bool)) (Sandboxd, error) {
 	if v, ok := lookup("UPMO_EDITOR_ADDR"); ok && v != "" {
 		cfg.EditorAddr = v
 	}
+	envValue, _ := lookup("UPMO_ENV")
+	env, err := ParseEnv(envValue)
+	if err != nil {
+		return Sandboxd{}, err
+	}
+	cfg.Env = env
 	if v, ok := lookup("UPMO_EDITOR_BASE_URL"); ok && strings.TrimSpace(v) != "" {
 		u, err := url.Parse(strings.TrimSpace(v))
+		// Production refuses a plain editor origin; the https editor is a later card.
+		if err == nil && u.Scheme == "http" && env != EnvDevelopment {
+			return Sandboxd{}, fmt.Errorf("config: UPMO_EDITOR_BASE_URL must be https")
+		}
 		if err != nil || u.Scheme != "http" || u.Hostname() == "" || u.User != nil ||
 			(u.Path != "" && u.Path != "/") || u.RawQuery != "" || u.Fragment != "" || u.Opaque != "" {
 			return Sandboxd{}, fmt.Errorf("config: UPMO_EDITOR_BASE_URL must be http://host[:port]")
@@ -667,7 +677,6 @@ func loadSandboxd(lookup func(string) (string, bool)) (Sandboxd, error) {
 	if v, ok := lookup("UPMO_LOG_LEVEL"); ok && v != "" {
 		cfg.LogLevel = v
 	}
-	var err error
 	if cfg.SandboxdKey, cfg.SandboxdKeyPrevious, err = readKeys(lookup, "UPMO_SANDBOXD_KEY", audienceKey(svcsig.AudienceSandboxd)); err != nil {
 		return Sandboxd{}, err
 	}
@@ -683,12 +692,6 @@ func loadSandboxd(lookup func(string) (string, bool)) (Sandboxd, error) {
 	if cfg.MetricsToken, err = readMetricsToken(lookup, cfg.MetricsAddr); err != nil {
 		return Sandboxd{}, err
 	}
-	envValue, _ := lookup("UPMO_ENV")
-	env, err := ParseEnv(envValue)
-	if err != nil {
-		return Sandboxd{}, err
-	}
-	cfg.Env = env
 	for _, k := range workerKeys[:2] {
 		if err := refuseWorkerKey(lookup, k.name, -1); err != nil {
 			return Sandboxd{}, err

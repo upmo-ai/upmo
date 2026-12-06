@@ -2,6 +2,7 @@ package gateway
 
 import (
 	"context"
+	"crypto/tls"
 	"encoding/base64"
 	"encoding/json"
 	"errors"
@@ -14,6 +15,7 @@ import (
 	"time"
 
 	"github.com/upmo-ai/upmo/internal/platform/svcsig"
+	"github.com/upmo-ai/upmo/internal/testutil/servicetls"
 )
 
 func TestChatStreamParsesAttemptDeltaAndDoneFrames(t *testing.T) {
@@ -36,7 +38,7 @@ func TestChatStreamParsesAttemptDeltaAndDoneFrames(t *testing.T) {
 			`{"done":{"model":"m2","input_tokens":1,"output_tokens":2,"cost_micro_usd":10000}}`)
 	})))
 	t.Cleanup(srv.Close)
-	client, err := Open(srv.URL, secret)
+	client, err := Open(srv.URL, secret, true, "")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -89,7 +91,7 @@ func TestChatStreamSendsTheSystemTextAndAPinByAccountOrByProvider(t *testing.T) 
 		_, _ = fmt.Fprintf(w, "%s\n", `{"done":{"model":"m","input_tokens":1,"output_tokens":1}}`)
 	})))
 	t.Cleanup(srv.Close)
-	client, err := Open(srv.URL, secret)
+	client, err := Open(srv.URL, secret, true, "")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -132,7 +134,7 @@ func TestChatStreamHandsADeltaOverBeforeTheFinalFrame(t *testing.T) {
 		_, _ = fmt.Fprintf(w, "%s\n%s\n", `{"delta":"two"}`, `{"done":{"model":"m2","input_tokens":1,"output_tokens":2}}`)
 	})))
 	t.Cleanup(srv.Close)
-	client, err := Open(srv.URL, secret)
+	client, err := Open(srv.URL, secret, true, "")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -188,7 +190,7 @@ func TestChatStreamErrorFrameIsAFailure(t *testing.T) {
 		_, _ = fmt.Fprintf(w, "%s\n%s\n", `{"delta":"one "}`, `{"error":{"failure_class":"transient","model":"m1","message":"boom"}}`)
 	})))
 	t.Cleanup(srv.Close)
-	client, err := Open(srv.URL, secret)
+	client, err := Open(srv.URL, secret, true, "")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -216,7 +218,7 @@ func TestChatStreamCutWithoutAFinalFrame(t *testing.T) {
 		_, _ = fmt.Fprintf(w, "%s\n", `{"delta":"x"}`)
 	})))
 	t.Cleanup(srv.Close)
-	client, err := Open(srv.URL, secret)
+	client, err := Open(srv.URL, secret, true, "")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -236,7 +238,7 @@ func TestChatStreamRefusalBeforeTheStreamIsAPlainError(t *testing.T) {
 		http.Error(w, "bad request", http.StatusBadRequest)
 	})))
 	t.Cleanup(srv.Close)
-	client, err := Open(srv.URL, secret)
+	client, err := Open(srv.URL, secret, true, "")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -260,7 +262,7 @@ func TestChatStreamStopsOnCanceledContext(t *testing.T) {
 		<-r.Context().Done()
 	})))
 	t.Cleanup(srv.Close)
-	client, err := Open(srv.URL, secret)
+	client, err := Open(srv.URL, secret, true, "")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -277,19 +279,19 @@ func TestChatStreamStopsOnCanceledContext(t *testing.T) {
 }
 
 func TestOpenRejectsRelativeURL(t *testing.T) {
-	if _, err := Open("gateway:8080", serviceKey(t, 'k')); err == nil {
+	if _, err := Open("gateway:8080", serviceKey(t, 'k'), true, ""); err == nil {
 		t.Fatal("relative url")
 	}
 }
 
 func TestOpenRejectsBadKey(t *testing.T) {
-	if _, err := Open("http://gateway:8080", "not-a-key"); err == nil {
+	if _, err := Open("http://gateway:8080", "not-a-key", true, ""); err == nil {
 		t.Fatal("bad key")
 	}
 }
 
 func TestChatStreamRejectsMissingRouteBeforeTheRequest(t *testing.T) {
-	client, err := Open("http://gateway:8080", serviceKey(t, 'k'))
+	client, err := Open("http://gateway:8080", serviceKey(t, 'k'), true, "")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -302,7 +304,7 @@ func TestChatStreamRejectsMissingRouteBeforeTheRequest(t *testing.T) {
 }
 
 func TestChatStreamRejectsEmptyInput(t *testing.T) {
-	client, err := Open("http://gateway:8080", serviceKey(t, 'k'))
+	client, err := Open("http://gateway:8080", serviceKey(t, 'k'), true, "")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -322,7 +324,7 @@ func TestChatStreamSendsToolsAndToolHistory(t *testing.T) {
 		_, _ = fmt.Fprintf(w, "%s\n", `{"done":{"model":"m","input_tokens":1,"output_tokens":1}}`)
 	})))
 	t.Cleanup(srv.Close)
-	client, err := Open(srv.URL, secret)
+	client, err := Open(srv.URL, secret, true, "")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -384,7 +386,7 @@ func TestChatStreamTakesToolCallFramesAndDoneToolCalls(t *testing.T) {
 			`{"done":{"model":"m","input_tokens":1,"output_tokens":2,"tool_calls":[{"id":"t1","name":"lookup","arguments":{"q":1}},{"id":"t2","name":"search","arguments":{"q":2},"thought_signature":"s2"}],"stop_reason":"tool_calls"}}`)
 	})))
 	t.Cleanup(srv.Close)
-	client, err := Open(srv.URL, secret)
+	client, err := Open(srv.URL, secret, true, "")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -428,7 +430,7 @@ func TestChatStreamDecodesCostMicroUSD(t *testing.T) {
 				_, _ = fmt.Fprintf(w, "%s\n", tc.done)
 			})))
 			t.Cleanup(srv.Close)
-			client, err := Open(srv.URL, secret)
+			client, err := Open(srv.URL, secret, true, "")
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -456,7 +458,7 @@ func TestChatStreamDecodesDoneCountersAndWindow(t *testing.T) {
 		_, _ = fmt.Fprintf(w, "%s\n", `{"done":{"model":"m","input_tokens":100,"output_tokens":50,"cache_read":25,"cache_write":10,"reasoning":5,"context_window":200000}}`)
 	})))
 	t.Cleanup(srv.Close)
-	client, err := Open(srv.URL, secret)
+	client, err := Open(srv.URL, secret, true, "")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -478,7 +480,7 @@ func TestChatStreamLimitReachedBeforeTheStreamIsAFailure(t *testing.T) {
 		_, _ = fmt.Fprint(w, "gateway: person monthly spend limit reached\n")
 	})))
 	t.Cleanup(srv.Close)
-	client, err := Open(srv.URL, secret)
+	client, err := Open(srv.URL, secret, true, "")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -501,7 +503,7 @@ func TestChatStreamLimitReachedBeforeTheStreamIsAFailure(t *testing.T) {
 		http.Error(w, "bad request", http.StatusBadRequest)
 	})))
 	t.Cleanup(bad.Close)
-	refused, err := Open(bad.URL, secret)
+	refused, err := Open(bad.URL, secret, true, "")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -519,7 +521,7 @@ func TestChatStreamLimitReachedFrameKeepsEarlierDeltas(t *testing.T) {
 			`{"error":{"failure_class":"limit_reached","model":"","message":"gateway: person monthly spend limit reached"}}`)
 	})))
 	t.Cleanup(srv.Close)
-	client, err := Open(srv.URL, secret)
+	client, err := Open(srv.URL, secret, true, "")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -548,7 +550,7 @@ func TestChatStreamRefusesNonUUIDRunOrAgent(t *testing.T) {
 		_, _ = fmt.Fprintf(w, "%s\n", `{"done":{"model":"m","input_tokens":1,"output_tokens":1}}`)
 	})))
 	t.Cleanup(srv.Close)
-	client, err := Open(srv.URL, secret)
+	client, err := Open(srv.URL, secret, true, "")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -587,4 +589,42 @@ func serviceKey(t *testing.T, b byte) string {
 		raw[i] = b
 	}
 	return svcsig.KeyPrefix + "gateway_" + base64.RawStdEncoding.EncodeToString(raw)
+}
+
+// TestChatGatewayServiceTLS runs the client against real TLS listeners: only a certificate
+// for the URL host from UPMO_TLS_CA_FILE reaches the handler.
+func TestChatGatewayServiceTLS(t *testing.T) {
+	secret := serviceKey(t, 'k')
+	ca1, ca2 := servicetls.NewCA(t), servicetls.NewCA(t)
+	for _, tc := range []struct {
+		name    string
+		cert    tls.Certificate
+		wantErr string
+	}{
+		{"trusted", ca1.Leaf(t, "localhost"), ""},
+		{"other CA", ca2.Leaf(t, "localhost"), "not trusted by UPMO_TLS_CA_FILE"},
+		{"wrong name", ca1.Leaf(t, "other"), "not trusted by UPMO_TLS_CA_FILE"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			url, handled := servicetls.Serve(t, tc.cert, mustGateway(t, secret, http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+				w.Header().Set("Content-Type", "application/x-ndjson")
+				_, _ = fmt.Fprintln(w, `{"done":{"model":"known-model","input_tokens":1,"output_tokens":2,"cost_micro_usd":17}}`)
+			})))
+			client, err := Open(url, secret, false, ca1.File)
+			if err != nil {
+				t.Fatal(err)
+			}
+			done, err := client.ChatStream(t.Context(), Request{Route: "draft", ChatID: "chat-1", UserID: "u", Prompt: "hi"}, nil, nil)
+			got := done.Model
+			if tc.wantErr == "" {
+				if err != nil || got != "known-model" || handled.Load() != 1 {
+					t.Fatalf("call = %q, %v, handler count %d", got, err, handled.Load())
+				}
+				return
+			}
+			if err == nil || !strings.Contains(err.Error(), tc.wantErr) || handled.Load() != 0 {
+				t.Fatalf("call err = %v, handler count %d, want %q before the handler", err, handled.Load(), tc.wantErr)
+			}
+		})
+	}
 }

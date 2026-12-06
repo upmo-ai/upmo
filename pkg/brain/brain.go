@@ -684,7 +684,7 @@ func New(ctx context.Context, cfg Config, opts ...Option) (*App, error) {
 		if embedRoute == "" {
 			embedRoute = "memory-embed"
 		}
-		gw, err := memory.OpenGateway(cfg.GatewayURL, cfg.GatewayKey, "memory-extract", embedRoute)
+		gw, err := memory.OpenGateway(cfg.GatewayURL, cfg.GatewayKey, "memory-extract", embedRoute, env == config.EnvDevelopment, cfg.TLSCAFile)
 		if err != nil {
 			cleanupPools()
 			return nil, fmt.Errorf("brain: memory gateway: %w", err)
@@ -708,7 +708,7 @@ func New(ctx context.Context, cfg Config, opts ...Option) (*App, error) {
 			func(userID string) memory.Proposer { return gw.For(userID) },
 			func(userID string) memory.Embedder { return gw.For(userID) },
 		)
-		chatTurns, err := chat.OpenTurns(cfg.GatewayURL, cfg.GatewayKey)
+		chatTurns, err := chat.OpenTurns(cfg.GatewayURL, cfg.GatewayKey, env == config.EnvDevelopment, cfg.TLSCAFile)
 		if err != nil {
 			cleanupPools()
 			return nil, fmt.Errorf("brain: chat gateway: %w", err)
@@ -981,13 +981,9 @@ func buildHandler(
 		return identity.RequireSession(sessions, next)
 	})
 
-	knowledgeConverter := knowledge.Converter{Text: knowledge.PassThroughText{}}
-	if cfg.MarkitdownURL != "" && cfg.MarkitdownKey != "" {
-		sidecar, err := knowledge.OpenSidecar(cfg.MarkitdownURL, cfg.MarkitdownKey)
-		if err != nil {
-			return nil, fmt.Errorf("brain: markitdown: %w", err)
-		}
-		knowledgeConverter.Sidecar = sidecar
+	knowledgeConverter, err := openConverter(toInternalConfig(cfg))
+	if err != nil {
+		return nil, err
 	}
 
 	chatBook := chat.NewStore(pool, work)
@@ -1028,7 +1024,7 @@ func buildHandler(
 	knowledgeBook := knowledge.NewStore(pool, work)
 	var knowledgeEmbedFor func(userID string) knowledge.Embedder
 	if cfg.GatewayURL != "" && cfg.GatewayKey != "" && cfg.EmbedRoute != "" {
-		embedClient, err := knowledge.OpenEmbedder(cfg.GatewayURL, cfg.GatewayKey, cfg.EmbedRoute)
+		embedClient, err := knowledge.OpenEmbedder(cfg.GatewayURL, cfg.GatewayKey, cfg.EmbedRoute, cfg.Env == string(config.EnvDevelopment), cfg.TLSCAFile)
 		if err != nil {
 			return nil, fmt.Errorf("brain: knowledge embedder: %w", err)
 		}
@@ -1276,12 +1272,27 @@ func taskSandboxes(cfg config.Config, pool *pgxpool.Pool, log *slog.Logger) (*ru
 	if cfg.SandboxdURL == "" {
 		return boxes, nil
 	}
-	provider, err := runtime.Open(cfg.SandboxdURL, cfg.SandboxdKey)
+	provider, err := runtime.Open(cfg.SandboxdURL, cfg.SandboxdKey, cfg.Env == config.EnvDevelopment, cfg.TLSCAFile)
 	if err != nil {
 		return nil, fmt.Errorf("brain: sandboxd: %w", err)
 	}
 	boxes.Provider = provider
 	return boxes, nil
+}
+
+// openConverter builds the knowledge converter, with the markitdown sidecar
+// when UPMO_MARKITDOWN_URL and its key are set.
+func openConverter(cfg config.Config) (knowledge.Converter, error) {
+	converter := knowledge.Converter{Text: knowledge.PassThroughText{}}
+	if cfg.MarkitdownURL == "" || cfg.MarkitdownKey == "" {
+		return converter, nil
+	}
+	sidecar, err := knowledge.OpenSidecar(cfg.MarkitdownURL, cfg.MarkitdownKey, cfg.Env == config.EnvDevelopment, cfg.TLSCAFile)
+	if err != nil {
+		return knowledge.Converter{}, fmt.Errorf("brain: markitdown: %w", err)
+	}
+	converter.Sidecar = sidecar
+	return converter, nil
 }
 
 func openTaskRunWorker(cfg config.Config, store tasks.Store, agents tasks.RunAgentLookup) (tasks.TaskRunner, error) {
