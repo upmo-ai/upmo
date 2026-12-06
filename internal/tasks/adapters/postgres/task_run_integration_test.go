@@ -92,7 +92,7 @@ func TestTaskRunPlanningWorkingVerifying(t *testing.T) {
 	}))
 	t.Cleanup(server.Close)
 	secret := "upmo_svc_gateway_" + base64.RawStdEncoding.EncodeToString([]byte(strings.Repeat("g", 32)))
-	modelClient, err := taskgateway.Open(server.URL, secret)
+	modelClient, err := taskgateway.Open(server.URL, secret, true, "")
 	if err != nil {
 		t.Fatal(err)
 	}

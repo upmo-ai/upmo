@@ -11,6 +11,7 @@ import (
 	"github.com/upmo-ai/upmo/internal/platform/config"
 	"github.com/upmo-ai/upmo/internal/platform/svcsig"
 	"github.com/upmo-ai/upmo/internal/runtime"
+	"github.com/upmo-ai/upmo/internal/tasks"
 )
 
 func TestTaskSandboxesWithoutURLHasNoProvider(t *testing.T) {
@@ -56,5 +57,23 @@ func TestTaskSandboxesWithURLNeedsTheSandboxdKey(t *testing.T) {
 	gatewayKey := svcsig.KeyPrefix + "gateway_" + base64.RawStdEncoding.EncodeToString(make([]byte, 32))
 	if _, err := taskSandboxes(config.Config{SandboxdURL: "http://sandboxd:8083", SandboxdKey: gatewayKey}, nil, nil); err == nil {
 		t.Fatal("opened sandboxd with a gateway key")
+	}
+}
+
+func TestBrainTaskGatewayWiring(t *testing.T) {
+	key := svcsig.KeyPrefix + "gateway_" + base64.RawStdEncoding.EncodeToString(make([]byte, 32))
+	for _, tc := range []struct {
+		name string
+		cfg  config.Config
+		want string
+	}{
+		{"production HTTP", config.Config{Env: config.EnvProduction, GatewayURL: "http://gateway:8082", GatewayKey: key}, "config: UPMO_GATEWAY_URL must be https"},
+		{"production without CA", config.Config{Env: config.EnvProduction, GatewayURL: "https://gateway:8443", GatewayKey: key}, "tlscheck: UPMO_TLS_CA_FILE must name a readable PEM CA file"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			if _, err := openTaskRunWorker(tc.cfg, tasks.Store{}, nil); err == nil || err.Error() != tc.want {
+				t.Fatalf("openTaskRunWorker error = %v, want %q", err, tc.want)
+			}
+		})
 	}
 }

@@ -47,6 +47,8 @@ type Config struct {
 	// development for the local stack. Production refuses the development
 	// keys and passwords compose.yml embeds.
 	Env Env
+	// TLSCAFile is the private CA bundle used by service clients.
+	TLSCAFile string
 	// DatabaseURL is the privileged Postgres URL (UPMO_DATABASE_URL): a
 	// superuser or BYPASSRLS role that owns the tables. Only the worker and
 	// the upmo commands read it; brain, gateway and sandboxd never do.
@@ -310,6 +312,9 @@ func loadWith(lookup func(string) (string, bool), refusal string, brain bool, db
 		return Config{}, err
 	}
 	cfg.Env = env
+	if caFile, ok := lookup("UPMO_TLS_CA_FILE"); ok {
+		cfg.TLSCAFile = strings.TrimSpace(caFile)
+	}
 	if err := readDatabaseURLs(lookup, &cfg, db); err != nil {
 		return Config{}, err
 	}
@@ -404,7 +409,7 @@ func loadWith(lookup func(string) (string, bool), refusal string, brain bool, db
 		if err != nil || parsed.Host == "" || (parsed.Scheme != "https" && parsed.Scheme != "http") {
 			return Config{}, fmt.Errorf("config: UPMO_GATEWAY_URL must be an absolute http(s) URL")
 		}
-		if err := checkServiceURL("UPMO_GATEWAY_URL", parsed); err != nil {
+		if err := checkServiceURL("UPMO_GATEWAY_URL", parsed, env == EnvDevelopment); err != nil {
 			return Config{}, err
 		}
 		cfg.GatewayURL = strings.TrimRight(v, "/")
@@ -459,7 +464,7 @@ func loadWith(lookup func(string) (string, bool), refusal string, brain bool, db
 		if err != nil || parsed.Host == "" || (parsed.Scheme != "https" && parsed.Scheme != "http") {
 			return Config{}, fmt.Errorf("config: UPMO_SANDBOXD_URL must be an absolute http(s) URL")
 		}
-		if err := checkServiceURL("UPMO_SANDBOXD_URL", parsed); err != nil {
+		if err := checkServiceURL("UPMO_SANDBOXD_URL", parsed, env == EnvDevelopment); err != nil {
 			return Config{}, err
 		}
 		cfg.SandboxdURL = strings.TrimRight(v, "/")
@@ -469,7 +474,7 @@ func loadWith(lookup func(string) (string, bool), refusal string, brain bool, db
 		if err != nil || parsed.Host == "" || (parsed.Scheme != "https" && parsed.Scheme != "http") {
 			return Config{}, fmt.Errorf("config: UPMO_MARKITDOWN_URL must be an absolute http(s) URL")
 		}
-		if err := checkServiceURL("UPMO_MARKITDOWN_URL", parsed); err != nil {
+		if err := checkServiceURL("UPMO_MARKITDOWN_URL", parsed, env == EnvDevelopment); err != nil {
 			return Config{}, err
 		}
 		cfg.MarkitdownURL = strings.TrimRight(v, "/")
@@ -496,7 +501,7 @@ func loadWith(lookup func(string) (string, bool), refusal string, brain bool, db
 	if err != nil {
 		return Config{}, fmt.Errorf("config: UPMO_AVATARS_DIR %w", err)
 	}
-	smtp, err := loadSMTP(lookup)
+	smtp, err := loadSMTP(lookup, cfg.TLSCAFile)
 	if err != nil {
 		return Config{}, err
 	}
@@ -949,7 +954,7 @@ func readMetricsToken(lookup func(string) (string, bool), metricsAddr string) (s
 
 // loadSMTP reads UPMO_SMTP_*. None set is mail unset; any set needs a host
 // and a sender.
-func loadSMTP(lookup func(string) (string, bool)) (SMTP, error) {
+func loadSMTP(lookup func(string) (string, bool), caFile string) (SMTP, error) {
 	get := func(key string) string {
 		v, _ := lookup(key)
 		return v
@@ -987,15 +992,15 @@ func loadSMTP(lookup func(string) (string, bool)) (SMTP, error) {
 	if _, err := netmail.ParseAddress(s.From); err != nil || strings.ContainsAny(s.From, "\r\n") {
 		return SMTP{}, fmt.Errorf("config: UPMO_SMTP_FROM must be an email address")
 	}
-	s.CAFile = strings.TrimSpace(get("UPMO_TLS_CA_FILE"))
+	s.CAFile = caFile
 	return s, nil
 }
 
 // checkServiceURL refuses an http service URL whose host is not exempt: the
 // internal services may be plain only on loopback or a Compose service name.
-func checkServiceURL(name string, u *url.URL) error {
-	if u.Scheme == "http" && !tlscheck.ExemptHost(u.Hostname()) {
-		return fmt.Errorf("config: %s must be https unless the host is loopback or one DNS label", name)
+func checkServiceURL(name string, u *url.URL, development bool) error {
+	if u.Scheme == "http" && !tlscheck.PlaintextAllowed(development, u.Hostname()) {
+		return fmt.Errorf("config: %s must be https", name)
 	}
 	return nil
 }

@@ -8,8 +8,6 @@ package keys
 import (
 	"bytes"
 	"context"
-	"crypto/tls"
-	"crypto/x509"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -234,15 +232,10 @@ func Open(o Options) (Client, error) {
 	if err != nil {
 		return Client{}, err
 	}
-	var pool *x509.CertPool
-	if u.Scheme == "https" && (!o.Development || o.CAFile != "") {
-		if pool, err = tlscheck.RootCAs(o.CAFile); err != nil {
-			return Client{}, err
-		}
+	base, err := tlscheck.ServiceTransport(o.URL, "UPMO_WORKER_URL", o.Development, o.CAFile)
+	if err != nil {
+		return Client{}, err
 	}
-	base := http.DefaultTransport.(*http.Transport).Clone()
-	base.TLSClientConfig = &tls.Config{RootCAs: pool, MinVersion: tls.VersionTLS12}
-	base.Proxy = nil
 	transport, err := svcsig.Transport(base, derived, o.Audience)
 	if err != nil {
 		return Client{}, err

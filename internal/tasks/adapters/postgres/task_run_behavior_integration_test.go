@@ -89,7 +89,7 @@ func openTaskGateway(t *testing.T, handler http.Handler) (taskgateway.Client, fu
 	t.Helper()
 	server := httptest.NewServer(handler)
 	secret := "upmo_svc_gateway_" + base64.RawStdEncoding.EncodeToString([]byte(strings.Repeat("g", 32)))
-	client, err := taskgateway.Open(server.URL, secret)
+	client, err := taskgateway.Open(server.URL, secret, true, "")
 	if err != nil {
 		server.Close()
 		t.Fatal(err)

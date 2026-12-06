@@ -76,8 +76,8 @@ const (
 type RunAgentLookup = postgres.TaskRunAgentLookup
 
 // OpenRunWorker creates a task runner backed by the signed gateway client.
-func OpenRunWorker(baseURL, serviceKey string, store Store, agentLookup RunAgentLookup, defaultRoute string) (TaskRunner, error) {
-	client, err := gateway.Open(baseURL, serviceKey)
+func OpenRunWorker(baseURL, serviceKey string, development bool, caFile string, store Store, agentLookup RunAgentLookup, defaultRoute string) (TaskRunner, error) {
+	client, err := gateway.Open(baseURL, serviceKey, development, caFile)
 	if err != nil {
 		return nil, err
 	}

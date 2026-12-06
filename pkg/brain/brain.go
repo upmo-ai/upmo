@@ -742,7 +742,7 @@ func New(ctx context.Context, cfg Config, opts ...Option) (*App, error) {
 			cleanupPools()
 			return nil, fmt.Errorf("brain: chat reply worker: %w", err)
 		}
-		taskWorker, err := tasks.OpenRunWorker(cfg.GatewayURL, cfg.GatewayKey, tasks.NewStore(pool, runner, lazy), agentStore, cfg.ChatRoute)
+		taskWorker, err := openTaskRunWorker(internalCfg, tasks.NewStore(pool, runner, lazy), agentStore)
 		if err != nil {
 			cleanupPools()
 			return nil, fmt.Errorf("brain: task gateway: %w", err)
@@ -1284,6 +1284,10 @@ func taskSandboxes(cfg config.Config, pool *pgxpool.Pool, log *slog.Logger) (*ru
 	return boxes, nil
 }
 
+func openTaskRunWorker(cfg config.Config, store tasks.Store, agents tasks.RunAgentLookup) (tasks.TaskRunner, error) {
+	return tasks.OpenRunWorker(cfg.GatewayURL, cfg.GatewayKey, cfg.Env == config.EnvDevelopment, cfg.TLSCAFile, store, agents, cfg.ChatRoute)
+}
+
 type auditCallers struct {
 	sessions identity.SessionService
 	tokens   identity.TokenService
@@ -1821,7 +1825,7 @@ func workerClient(ctx context.Context, cfg Config) (*keys.Client, error) {
 		Key:         cfg.WorkerBrainKey,
 		Audience:    svcsig.AudienceWorkerBrain,
 		Development: cfg.Env == string(config.EnvDevelopment),
-		CAFile:      os.Getenv("UPMO_TLS_CA_FILE"),
+		CAFile:      cfg.TLSCAFile,
 	})
 	if err != nil {
 		return nil, err

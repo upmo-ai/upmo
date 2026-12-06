@@ -9,6 +9,7 @@ import (
 	"crypto/x509"
 	"errors"
 	"fmt"
+	"net/http"
 	"net/url"
 	"os"
 	"regexp"
@@ -65,6 +66,41 @@ func RootCAs(path string) (*x509.CertPool, error) {
 		return nil, errCAFile
 	}
 	return pool, nil
+}
+
+// ServiceTransport builds the isolated TLS transport used for calls between
+// Upmo services. Production service certificates must chain to the configured
+// CA file; no system roots or proxy are inherited.
+func ServiceTransport(rawURL, name string, development bool, caFile string) (http.RoundTripper, error) {
+	u, err := url.Parse(strings.TrimSpace(rawURL))
+	if err != nil || u.Host == "" || (u.Scheme != "https" && u.Scheme != "http") {
+		return nil, fmt.Errorf("config: %s must be https", name)
+	}
+	if u.Scheme == "http" && !PlaintextAllowed(development, u.Hostname()) {
+		return nil, fmt.Errorf("config: %s must be https", name)
+	}
+	caFile = strings.TrimSpace(caFile)
+	var roots *x509.CertPool
+	if u.Scheme == "https" && (!development || caFile != "") {
+		if roots, err = RootCAs(caFile); err != nil {
+			return nil, err
+		}
+	}
+	base := http.DefaultTransport.(*http.Transport).Clone()
+	base.TLSClientConfig = &tls.Config{RootCAs: roots, MinVersion: tls.VersionTLS12}
+	base.Proxy = nil
+	return serviceRoundTripper{base: base}, nil
+}
+
+type serviceRoundTripper struct{ base *http.Transport }
+
+func (t serviceRoundTripper) RoundTrip(req *http.Request) (*http.Response, error) {
+	res, err := t.base.RoundTrip(req)
+	var certErr *tls.CertificateVerificationError
+	if errors.As(err, &certErr) {
+		return nil, fmt.Errorf("service: certificate is not trusted by UPMO_TLS_CA_FILE: %w", err)
+	}
+	return res, err
 }
 
 // PostgresURL refuses a Postgres connection string unless every target pgx
