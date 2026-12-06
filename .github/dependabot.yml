@@ -12,6 +12,12 @@ updates:
       interval: weekly
     cooldown:
       default-days: 7
+  - package-ecosystem: gomod
+    directory: /deploy/web/caddy
+    schedule:
+      interval: weekly
+    cooldown:
+      default-days: 7
   - package-ecosystem: npm
     directory: /web
     schedule:
@@ -32,6 +38,18 @@ updates:
       default-days: 7
   - package-ecosystem: docker
     directory: /deploy/sandbox
+    schedule:
+      interval: weekly
+    cooldown:
+      default-days: 7
+  - package-ecosystem: docker
+    directory: /deploy/upmo
+    schedule:
+      interval: weekly
+    cooldown:
+      default-days: 7
+  - package-ecosystem: docker
+    directory: /deploy/web
     schedule:
       interval: weekly
     cooldown:
