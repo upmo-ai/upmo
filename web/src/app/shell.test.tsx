@@ -313,6 +313,7 @@ describe("app shell", () => {
 
   afterEach(() => {
     cleanup();
+    vi.unstubAllEnvs();
     vi.unstubAllGlobals();
     vi.restoreAllMocks();
     setWidth(1024);
@@ -366,7 +367,14 @@ describe("app shell", () => {
     expect(screen.getByText("Kodeeo Limited")).toBeTruthy();
     expect(screen.queryByRole("menu", { name: "Workspaces" })).toBeNull();
     expect(screen.getByTestId("theme-switch")).toBeTruthy();
-    expect(screen.getByText("v0.1.0")).toBeTruthy();
+    expect(screen.getByText("dev")).toBeTruthy();
+  });
+
+  it("renders a trimmed VITE_VERSION in the sidebar footer", async () => {
+    vi.stubEnv("VITE_VERSION", "  v0.1.0  ");
+    renderAt("/");
+    await screen.findByRole("heading", { level: 1, name: "Home" });
+    expect(screen.getByText("v0.1.0").textContent).toBe("v0.1.0");
   });
 
   it("opens the Management group under /admin and from its button", async () => {

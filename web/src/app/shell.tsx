@@ -418,7 +418,7 @@ function ShellFooter({ user }: { user: ShellUser }) {
       {account}
       <ThemeSwitch />
       <Text size="xs" ta="center" c="dimmed" ff="monospace">
-        v0.1.0
+        {(import.meta.env.VITE_VERSION as string | undefined)?.trim() || "dev"}
       </Text>
     </>
   );

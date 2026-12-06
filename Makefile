@@ -106,13 +106,16 @@ workflows: ## Lint the workflow files with actionlint and zizmor
 	$(TOOL) actionlint
 	$(TOOL) zizmor
 
-# Builds the two images, runs the markitdown tests in its image, then lints the Dockerfiles and scans the images.
-images: ## Test the markitdown image, lint the Dockerfiles with hadolint and scan the built images with trivy
+# Builds the images, runs image tests, lints the Dockerfiles and scans the built images.
+images: ## Build and test the deploy images, lint the Dockerfiles with hadolint and scan the built images with trivy
 	$(COMPOSE) build --pull markitdown sandbox-image
+	docker build --pull -t upmo/upmo:dev -f deploy/upmo/Dockerfile .
 	$(COMPOSE) run --rm --no-deps -v ./deploy/markitdown/test_main.py:/app/test_main.py:ro --entrypoint python markitdown -m unittest -v test_main
+	sh deploy/upmo/test.sh
 	$(TOOL) hadolint
 	$(TOOL) trivy upmo/markitdown:dev
 	$(TOOL) trivy upmo/sandbox:base
+	$(TOOL) trivy upmo/upmo:dev
 
 commits: ## Check Conventional Commit subjects on this branch
 	$(GO) go run ./tools/repolint commits -range $(COMMITS_RANGE)

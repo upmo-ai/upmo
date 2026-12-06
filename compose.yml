@@ -336,6 +336,7 @@ services:
       COREPACK_ENABLE_DOWNLOAD_PROMPT: "0"
       # Absolute site origin for the og:image tags; empty leaves them out.
       VITE_SITE_ORIGIN: ${VITE_SITE_ORIGIN:-}
+      VITE_VERSION: ${VERSION:-dev}
       pnpm_config_store_dir: /root/.local/share/pnpm/store
       GIT_CONFIG_COUNT: "1"
       GIT_CONFIG_KEY_0: safe.directory
@@ -440,7 +441,7 @@ services:
     working_dir: /src
     volumes:
       - .:/src:ro
-    command: ["hadolint", "deploy/markitdown/Dockerfile", "deploy/sandbox/Dockerfile"]
+    command: ["hadolint", "deploy/markitdown/Dockerfile", "deploy/sandbox/Dockerfile", "deploy/upmo/Dockerfile"]
 
   trivy:
     image: aquasec/trivy:0.76.2@sha256:8f6bb947dbc528902e11f2f5be52f7b519f6a39d5d148f41166f2040499768fb
