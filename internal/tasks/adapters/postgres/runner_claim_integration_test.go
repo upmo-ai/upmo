@@ -274,17 +274,8 @@ func TestRunnerClaim(t *testing.T) {
 		t.Fatalf("settle turn 2 = %v", err)
 	}
 
-	// Replay check MUST precede runnable checks: move task to Verifying with turn_seq=2;
-	// Claim(turn 2) -> ErrAlready, Claim(turn 3) -> ErrNotRunnable.
-	if _, err := owner.Exec(ctx, `
-		INSERT INTO tasks.run_events (run_id, seq, from_state, to_state, input)
-		SELECT $1::uuid, COALESCE(MAX(seq), 0) + 1, 'admitted', 'ended', 'end'
-		FROM tasks.run_events WHERE run_id = $1::uuid`, run.ID); err != nil {
-		t.Fatal(err)
-	}
-	if _, err := owner.Exec(ctx, `UPDATE tasks.runs SET state = 'ended' WHERE id = $1::uuid`, run.ID); err != nil {
-		t.Fatal(err)
-	}
+	// Replay check MUST precede runnable checks. Verifying retains the admitted run,
+	// so its next turn can claim while the earlier sequence remains a replay.
 	if _, err := owner.Exec(ctx, `
 		INSERT INTO tasks.task_events (task_id, seq, from_status, to_status, input, actor)
 		SELECT $1::uuid, COALESCE(MAX(seq), 0) + 1, 'Working', 'Verifying', 'advance', 'core'
@@ -297,8 +288,12 @@ func TestRunnerClaim(t *testing.T) {
 	if _, err := store.ClaimRun(ctx, ownerAccess, task.ID, run.ID, 2); !errors.Is(err, app.ErrAlready) {
 		t.Fatalf("replay Claim(turn 2) on Verifying task = %v, want ErrAlready", err)
 	}
-	if _, err := store.ClaimRun(ctx, ownerAccess, task.ID, run.ID, 3); !errors.Is(err, app.ErrNotRunnable) {
-		t.Fatalf("Claim(turn 3) on Verifying task = %v, want ErrNotRunnable", err)
+	claimTurn3, err := store.ClaimRun(ctx, ownerAccess, task.ID, run.ID, 3)
+	if err != nil || claimTurn3.TurnSeq != 2 {
+		t.Fatalf("Claim(turn 3) on Verifying task = %+v, %v", claimTurn3, err)
+	}
+	if err := store.Release(ctx, ownerAccess, task.ID, claimTurn3.Token); err != nil {
+		t.Fatalf("release verifier claim = %v", err)
 	}
 
 	// Refusal cases: each returns the typed error and leaves claim_token NULL.

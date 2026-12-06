@@ -55,6 +55,19 @@ func TestStageToolsValidateStageVerdictAndNeutralizeText(t *testing.T) {
 	if err != nil || !second.IsError {
 		t.Fatalf("second stage tool call=%+v err=%v, want per-turn refusal", second, err)
 	}
+	defs, verdictHandlers := StageTools(domain.Verifying, domain.FlowLight, nil, &plan)
+	if len(defs) != 1 || defs[0].Name != "submit_verdict" || len(verdictHandlers) != 1 || verdictHandlers["submit_verdict"] == nil {
+		t.Fatalf("verifying tools = %#v, %#v", defs, verdictHandlers)
+	}
+	verdict, _ := json.Marshal(SubmitVerdictInput{Verdicts: []VerdictInput{{Unit: plan.Units[0].Unit, Criterion: plan.Units[0].Criteria[0].Criterion, Verdict: domain.VerdictPass, Reason: "checked"}}})
+	accepted, err := verdictHandlers["submit_verdict"](t.Context(), &agentloop.RunState{}, agentloop.ToolCall{Arguments: verdict})
+	if err != nil || accepted.IsError || accepted.Output != "verdict recorded" {
+		t.Fatalf("verdict result=%+v err=%v", accepted, err)
+	}
+	refused, err := verdictHandlers["submit_verdict"](t.Context(), &agentloop.RunState{}, agentloop.ToolCall{Arguments: verdict})
+	if err != nil || !refused.IsError {
+		t.Fatalf("second verdict=%+v err=%v", refused, err)
+	}
 }
 
 func TestAcceptVerdict(t *testing.T) {

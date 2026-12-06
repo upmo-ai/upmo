@@ -2091,7 +2091,7 @@ func TestConcurrencyEndVsPaidTurn(t *testing.T) {
 		if err := worker.RunTaskTurn(ctx, taskJob(task, run, 1, time.Now())); err != nil {
 			t.Fatalf("worker = %v", err)
 		}
-		// Turn committed (spent=1234, status=Verifying, run ended by release_runs on Verifying).
+		// Turn committed (spent=1234, status=Verifying, and the admitted run continues).
 		if got := taskInt(t, owner, `SELECT spent FROM tasks.tasks WHERE id = $1::uuid`, task.ID); got != 1234 {
 			t.Fatalf("spent = %d, want 1234", got)
 		}

@@ -5,6 +5,7 @@ package postgres_test
 import (
 	"context"
 	"encoding/base64"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"net/http"
@@ -543,6 +544,114 @@ func TestTaskRunGracefulCancellationReleasesClaim(t *testing.T) {
 	}
 }
 
+func prepareVerifierFixture(t *testing.T, owner *pgxpool.Pool, store postgres.Store, task taskapp.Task, withPlan, withResult bool) {
+	t.Helper()
+	ctx := context.Background()
+	if withPlan {
+		plan, digest, err := domain.AcceptPlan(domain.FlowLight, []domain.Unit{{Unit: 1, Title: "Plan", Criteria: []domain.Criterion{{Criterion: 1, Text: "Review source data", Kind: domain.CheckRule}}}}, nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := store.SavePlan(ctx, ownerAccess, task.ID, plan, digest); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if withResult {
+		if _, err := owner.Exec(ctx, `UPDATE tasks.tasks SET result = '{"summary":"complete","detail":"worker detail"}'::jsonb WHERE id = $1::uuid`, task.ID); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if _, err := owner.Exec(ctx, `
+		INSERT INTO tasks.task_events (task_id, seq, from_status, to_status, input, actor)
+		SELECT $1::uuid, COALESCE(MAX(seq), 0) + 1, 'Working', 'Verifying', 'advance', 'worker'
+		FROM tasks.task_events WHERE task_id = $1::uuid`, task.ID); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := owner.Exec(ctx, `UPDATE tasks.tasks SET status = 'Verifying' WHERE id = $1::uuid`, task.ID); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func verifierWorker(store postgres.Store, client taskgateway.Client) postgres.TaskRunWorker {
+	return postgres.TaskRunWorker{Store: store, Gateway: client, Agents: behaviorAgents{enabled: true}, ResolveModel: func(context.Context, string, agentapp.Agent, []string) (gateway.TaskModelMeta, error) {
+		return gateway.TaskModelMeta{Route: "test", PlanKind: "subscription", ContextWindow: 8192}, nil
+	}}
+}
+
+func TestVerifierMissingInputsFailClosed(t *testing.T) {
+	for _, test := range []struct {
+		name       string
+		withPlan   bool
+		withResult bool
+	}{
+		{name: "null plan", withResult: true},
+		{name: "null result", withPlan: true},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			owner, store, task, run, _ := setupRunnerTask(t, domain.DefaultBudget, domain.Working)
+			prepareVerifierFixture(t, owner, store, task, test.withPlan, test.withResult)
+			var calls atomic.Int32
+			client, closeServer := openTaskGateway(t, http.HandlerFunc(func(http.ResponseWriter, *http.Request) { calls.Add(1) }))
+			defer closeServer()
+			if err := verifierWorker(store, client).RunTaskTurn(context.Background(), taskJob(task, run, 1, time.Now())); err != nil {
+				t.Fatal(err)
+			}
+			if got := taskStatus(t, owner, task.ID); got != string(domain.Failed) {
+				t.Fatalf("status=%s, want Failed", got)
+			}
+			var cause string
+			if err := owner.QueryRow(context.Background(), `SELECT cause FROM tasks.tasks WHERE id=$1::uuid`, task.ID).Scan(&cause); err != nil || cause != domain.CauseUnknown {
+				t.Fatalf("cause=%q err=%v, want unknown", cause, err)
+			}
+			if calls.Load() != 0 || taskInt(t, owner, `SELECT count(*) FROM tasks.checks WHERE task_id=$1::uuid`, task.ID) != 0 {
+				t.Fatalf("gateway calls=%d checks=%d, want zero", calls.Load(), taskInt(t, owner, `SELECT count(*) FROM tasks.checks WHERE task_id=$1::uuid`, task.ID))
+			}
+		})
+	}
+}
+
+func TestVerifierNoToolRecordsUnknownWithoutNudge(t *testing.T) {
+	owner, store, task, run, _ := setupRunnerTask(t, domain.DefaultBudget, domain.Working)
+	prepareVerifierFixture(t, owner, store, task, true, true)
+	var request map[string]any
+	client, closeServer := openTaskGateway(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if err := json.NewDecoder(r.Body).Decode(&request); err != nil {
+			http.Error(w, err.Error(), http.StatusBadRequest)
+			return
+		}
+		w.Header().Set("Content-Type", "application/x-ndjson")
+		_, _ = fmt.Fprintln(w, `{"done":{"model":"fake","input_tokens":10,"output_tokens":2,"cost_micro_usd":100,"text":"no verdict"}}`)
+	}))
+	defer closeServer()
+	if err := verifierWorker(store, client).RunTaskTurn(context.Background(), taskJob(task, run, 1, time.Now())); err != nil {
+		t.Fatal(err)
+	}
+	if got := taskStatus(t, owner, task.ID); got != string(domain.Working) {
+		t.Fatalf("status=%s, want Working", got)
+	}
+	if got := taskInt(t, owner, `SELECT count(*) FROM tasks.checks WHERE task_id=$1::uuid AND verdict='unknown' AND excerpt='no valid verdict'`, task.ID); got != 1 {
+		t.Fatalf("unknown checks=%d, want 1", got)
+	}
+	if got := taskInt(t, owner, `SELECT count(*) FROM tasks.chat_events WHERE task_id=$1::uuid AND body='Continue by calling submit_plan or task_done.'`, task.ID); got != 0 {
+		t.Fatalf("worker nudges=%d, want 0", got)
+	}
+	if got := taskText(t, owner, `SELECT body FROM tasks.chat_events WHERE task_id=$1::uuid ORDER BY seq DESC LIMIT 1`, task.ID); got != "Checks failed: 1 of 1: u1c1 unknown: no valid verdict" {
+		t.Fatalf("chat=%q", got)
+	}
+	messages, ok := request["messages"].([]any)
+	if !ok || len(messages) != 1 {
+		t.Fatalf("verifier messages=%#v, want one", request["messages"])
+	}
+	message, ok := messages[0].(map[string]any)
+	if !ok || message["role"] != "user" {
+		t.Fatalf("verifier message=%#v", messages[0])
+	}
+	text, _ := message["text"].(string)
+	if !strings.Contains(text, "Prepare a report") || !strings.Contains(text, "u1c1 [rule] Review source data") || !strings.Contains(text, "<untrust source=\"task-result\">") || strings.Contains(text, "no verdict") {
+		t.Fatalf("verifier prompt=%q", text)
+	}
+}
+
 func TestWakeAndFundRequeueCompletedSeqOne(t *testing.T) {
 	for _, mode := range []string{"reserve", "limit_reached"} {
 		t.Run(mode, func(t *testing.T) {
@@ -564,7 +673,11 @@ func TestWakeAndFundRequeueCompletedSeqOne(t *testing.T) {
 					_, _ = fmt.Fprintln(w, `{"done":{"model":"fake","input_tokens":10,"output_tokens":2,"cost_micro_usd":100,"tool_calls":[{"id":"plan","name":"submit_plan","arguments":{"units":[{"unit":1,"title":"Plan","criteria":[{"criterion":1,"text":"Review source data","kind":"rule"}] }]}}]}}`)
 					return
 				}
-				_, _ = fmt.Fprintln(w, `{"done":{"model":"fake","input_tokens":10,"output_tokens":2,"cost_micro_usd":100,"tool_calls":[{"id":"done","name":"task_done","arguments":{"summary":"complete"}}]}}`)
+				if (mode == "reserve" && call == 2) || (mode == "limit_reached" && call == 3) {
+					_, _ = fmt.Fprintln(w, `{"done":{"model":"fake","input_tokens":10,"output_tokens":2,"cost_micro_usd":100,"tool_calls":[{"id":"done","name":"task_done","arguments":{"summary":"complete"}}]}}`)
+					return
+				}
+				_, _ = fmt.Fprintln(w, `{"done":{"model":"fake","input_tokens":10,"output_tokens":2,"cost_micro_usd":100,"tool_calls":[{"id":"verdict","name":"submit_verdict","arguments":{"verdicts":[{"unit":1,"criterion":1,"verdict":"pass","reason":"reviewed"}]}}]}}`)
 			}))
 			defer closeServer()
 			planKind := "subscription"
@@ -629,7 +742,14 @@ func TestWakeAndFundRequeueCompletedSeqOne(t *testing.T) {
 				defer cancel()
 				_ = riverClient.Stop(stop)
 			})
-			waitForTaskStatus(t, owner, task.ID, domain.Verifying)
+			waitForTaskStatus(t, owner, task.ID, domain.Done)
+			wantCalls := int32(3)
+			if mode == "limit_reached" {
+				wantCalls = 4
+			}
+			if calls.Load() != wantCalls {
+				t.Fatalf("gateway calls=%d, want %d", calls.Load(), wantCalls)
+			}
 			if got := taskInt(t, owner, `SELECT count(*) FROM platform.river_job WHERE kind='task_run' AND args->>'task_id'=$1 AND args->>'seq'='1'`, task.ID); got != 2 {
 				t.Fatalf("seq 1 River rows=%d, want completed original plus retried row", got)
 			}
