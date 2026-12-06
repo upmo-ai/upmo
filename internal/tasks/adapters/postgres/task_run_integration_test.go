@@ -201,6 +201,43 @@ func TestTaskRunPlanningWorkingVerifying(t *testing.T) {
 	}
 }
 
+func TestVerifierTerminalSettlementOrdering(t *testing.T) {
+	ctx := context.Background()
+	owner, store, task, run, _ := setupRunnerTask(t, domain.DefaultBudget, domain.Working)
+	prepareVerifierFixture(t, owner, store, task, true, true)
+	if _, err := owner.Exec(ctx, `UPDATE tasks.tasks SET failures=2, stalls=1, last_gap='u1c2', spent=300 WHERE id=$1::uuid`, task.ID); err != nil {
+		t.Fatal(err)
+	}
+	claims := make(chan string, 1)
+	client, closeServer := openTaskGateway(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		var claim string
+		if err := owner.QueryRow(r.Context(), `SELECT claim_token::text FROM tasks.tasks WHERE id=$1::uuid`, task.ID).Scan(&claim); err != nil {
+			http.Error(w, err.Error(), http.StatusInternalServerError)
+			return
+		}
+		claims <- claim
+		w.Header().Set("Content-Type", "application/x-ndjson")
+		_, _ = fmt.Fprintln(w, `{"done":{"model":"fake","input_tokens":10,"output_tokens":2,"cost_micro_usd":750,"tool_calls":[{"id":"terminal","name":"submit_verdict","arguments":{"verdicts":[{"unit":1,"criterion":1,"verdict":"fail","reason":"requires source data"}]}}]}}`)
+	}))
+	t.Cleanup(closeServer)
+	worker := verifierWorker(store, client)
+	if err := worker.RunTaskTurn(ctx, taskJob(task, run, 1, time.Now())); err != nil {
+		t.Fatal(err)
+	}
+	if !taskBool(t, owner, `SELECT status='Failed' AND cause='failing' AND spent=1050 AND claim_token IS NULL FROM tasks.tasks WHERE id=$1::uuid`, task.ID) {
+		t.Fatal("terminal verifier turn did not fail with 1050 micro-USD spent and a cleared claim")
+	}
+	select {
+	case claim := <-claims:
+		var amount int64
+		if err := owner.QueryRow(ctx, `SELECT amount FROM tasks.settlements WHERE task_id=$1::uuid AND claim_token=$2::uuid`, task.ID, claim).Scan(&amount); err != nil || amount != 750 {
+			t.Fatalf("terminal claim settlement=%d err=%v, want 750", amount, err)
+		}
+	default:
+		t.Fatal("terminal verifier never reached the gateway")
+	}
+}
+
 func waitForTaskStatus(t *testing.T, pool *pgxpool.Pool, taskID string, want domain.Status) {
 	t.Helper()
 	deadline := time.Now().Add(15 * time.Second)

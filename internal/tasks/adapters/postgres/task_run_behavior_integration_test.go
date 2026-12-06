@@ -10,6 +10,7 @@ import (
 	"fmt"
 	"net/http"
 	"net/http/httptest"
+	"reflect"
 	"strings"
 	"sync/atomic"
 	"testing"
@@ -21,6 +22,7 @@ import (
 
 	agentapp "github.com/upmo-ai/upmo/internal/agents/app"
 	"github.com/upmo-ai/upmo/internal/gateway"
+	"github.com/upmo-ai/upmo/internal/platform/agentloop"
 	"github.com/upmo-ai/upmo/internal/platform/brainops"
 	"github.com/upmo-ai/upmo/internal/platform/jobs"
 	taskgateway "github.com/upmo-ai/upmo/internal/tasks/adapters/gateway"
@@ -576,6 +578,115 @@ func verifierWorker(store postgres.Store, client taskgateway.Client) postgres.Ta
 	return postgres.TaskRunWorker{Store: store, Gateway: client, Agents: behaviorAgents{enabled: true}, ResolveModel: func(context.Context, string, agentapp.Agent, []string) (gateway.TaskModelMeta, error) {
 		return gateway.TaskModelMeta{Route: "test", PlanKind: "subscription", ContextWindow: 8192}, nil
 	}}
+}
+
+const verifierTestResult = `{"summary":"complete","detail":"worker detail"}`
+
+const verifierTestPlan = `{"units":[{"unit":1,"title":"Plan","criteria":[{"criterion":1,"text":"Review source data","kind":"rule"},{"criterion":2,"text":"Check totals","kind":"rule"},{"criterion":3,"text":"Check sources","kind":"rule"}]}]}`
+
+const verifierTestPass = `{"verdicts":[{"unit":1,"criterion":1,"verdict":"pass","reason":"reviewed"}]}`
+
+type verifierRequest struct {
+	Messages []agentloop.Message `json:"messages"`
+}
+
+func scriptVerifierTurns(t *testing.T, store postgres.Store, task taskapp.Task, run taskapp.Run) func(tool, args string, cost int64) verifierRequest {
+	t.Helper()
+	replies := make(chan string, 1)
+	requests := make(chan verifierRequest, 1)
+	client, closeServer := openTaskGateway(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		var request verifierRequest
+		if err := json.NewDecoder(r.Body).Decode(&request); err != nil {
+			http.Error(w, err.Error(), http.StatusBadRequest)
+			return
+		}
+		select {
+		case reply := <-replies:
+			requests <- request
+			w.Header().Set("Content-Type", "application/x-ndjson")
+			_, _ = fmt.Fprintln(w, reply)
+		default:
+			http.Error(w, "unexpected model call", http.StatusBadRequest)
+		}
+	}))
+	t.Cleanup(closeServer)
+	worker := verifierWorker(store, client)
+	seq := 0
+	return func(tool, args string, cost int64) verifierRequest {
+		t.Helper()
+		seq++
+		replies <- fmt.Sprintf(`{"done":{"model":"fake","input_tokens":10,"output_tokens":2,"cost_micro_usd":%d,"tool_calls":[{"id":"call-%d","name":%q,"arguments":%s}]}}`, cost, seq, tool, args)
+		if err := worker.RunTaskTurn(context.Background(), taskJob(task, run, seq, time.Now())); err != nil {
+			t.Fatalf("turn %d (%s): %v", seq, tool, err)
+		}
+		select {
+		case request := <-requests:
+			return request
+		default:
+			t.Fatalf("turn %d (%s) never reached the gateway", seq, tool)
+			return verifierRequest{}
+		}
+	}
+}
+
+func TestVerifierCleanContextAndReworkHistory(t *testing.T) {
+	ctx := context.Background()
+	owner, store, task, run, _ := setupRunnerTask(t, domain.DefaultBudget, domain.Planning)
+	step := scriptVerifierTurns(t, store, task, run)
+	step("submit_plan", verifierTestPlan, 100)
+	step("task_done", verifierTestResult, 100)
+	before, err := store.LoadHistory(ctx, ownerAccess, task.ID, run.ID)
+	if err != nil || len(before) < 2 {
+		t.Fatalf("worker history=%+v err=%v", before, err)
+	}
+	if _, err := owner.Exec(ctx, `UPDATE tasks.tasks SET private_read=true WHERE id=$1::uuid`, task.ID); err != nil {
+		t.Fatal(err)
+	}
+	request := step("submit_verdict", `{"verdicts":[{"unit":1,"criterion":1,"verdict":"pass","reason":"reviewed"},{"unit":1,"criterion":2,"verdict":"fail","reason":"totals differ"},{"unit":1,"criterion":3,"verdict":"pass","reason":"checked"}]}`, 100)
+	wantPrompt := "Prepare a report\nu1c1 [rule] Review source data\nu1c2 [rule] Check totals\nu1c3 [rule] Check sources\nResult:\n" +
+		`<untrust source="task-result">` + verifierTestResult + `</untrust>`
+	if want := []agentloop.Message{{Role: agentloop.RoleUser, Text: wantPrompt}}; !reflect.DeepEqual(request.Messages, want) {
+		t.Fatalf("verifier messages=%+v, want %+v", request.Messages, want)
+	}
+	if got := taskStatus(t, owner, task.ID); got != string(domain.Working) {
+		t.Fatalf("status=%s, want Working after mixed verdict", got)
+	}
+	after, err := store.LoadHistory(ctx, ownerAccess, task.ID, run.ID)
+	want := append(before, agentloop.Message{Role: agentloop.RoleUser, Text: "Verification failed. Fix these criteria, then call task_done again:\n" +
+		`- u1c2 fail: <untrust source="verdict-reason">totals differ</untrust>`})
+	if err != nil || !reflect.DeepEqual(after, want) {
+		t.Fatalf("rework history=%+v err=%v, want %+v", after, err, want)
+	}
+	if got := taskText(t, owner, `SELECT body FROM tasks.chat_events WHERE task_id=$1::uuid ORDER BY seq DESC LIMIT 1`, task.ID); got != "Checks failed: 1 of 3: u1c2 fail: totals differ" {
+		t.Fatalf("verifier chat=%q", got)
+	}
+	if got := taskInt(t, owner, `SELECT count(*) FROM tasks.turns WHERE task_id=$1::uuid AND actor='verifier' AND private_read`, task.ID); got != 2 {
+		t.Fatalf("private verifier rows=%d, want 2", got)
+	}
+	shared := "{" + task.ID + "}"
+	editor := taskapp.Access{UserID: otherUser, Allow: "task:view,task:edit", SharedView: shared, SharedEdit: shared}
+	var workerRows, verifierRows int
+	err = asAccess(t, store.Pool, editor, `
+		SELECT count(*) FILTER (WHERE actor='worker'), count(*) FILTER (WHERE actor='verifier')
+		FROM tasks.turns WHERE task_id=$1::uuid`, task.ID).Scan(&workerRows, &verifierRows)
+	if err != nil || workerRows != 2 || verifierRows != 0 {
+		t.Fatalf("shared editor saw %d worker and %d verifier rows, err=%v, want 2 and 0", workerRows, verifierRows, err)
+	}
+}
+
+func TestVerifierInvalidVerdictRecordsAllUnknown(t *testing.T) {
+	owner, store, task, run, _ := setupRunnerTask(t, domain.DefaultBudget, domain.Planning)
+	step := scriptVerifierTurns(t, store, task, run)
+	step("submit_plan", verifierTestPlan, 100)
+	step("task_done", verifierTestResult, 100)
+	step("submit_verdict", verifierTestPass, 100)
+	if got := taskStatus(t, owner, task.ID); got != string(domain.Working) {
+		t.Fatalf("status=%s, want Working after incomplete verdict", got)
+	}
+	const want = "1:1:u1c1:unknown:1:no valid verdict,1:2:u1c2:unknown:1:no valid verdict,1:3:u1c3:unknown:1:no valid verdict"
+	if got := taskText(t, owner, `SELECT string_agg(batch || ':' || seq || ':' || name || ':' || verdict || ':' || code || ':' || excerpt, ',' ORDER BY batch, seq) FROM tasks.checks WHERE task_id=$1::uuid`, task.ID); got != want {
+		t.Fatalf("checks=%q, want %q", got, want)
+	}
 }
 
 func TestVerifierMissingInputsFailClosed(t *testing.T) {

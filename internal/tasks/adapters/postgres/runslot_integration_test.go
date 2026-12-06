@@ -32,6 +32,56 @@ import (
 	"github.com/upmo-ai/upmo/internal/testutil/pgtest"
 )
 
+func TestVerifyingRunnerLifecycle(t *testing.T) {
+	t.Run("retains slot until End", func(t *testing.T) {
+		ctx := context.Background()
+		owner, store, task, run, _ := setupRunnerTask(t, domain.DefaultBudget, domain.Working)
+		scriptVerifierTurns(t, store, task, run)("task_done", verifierTestResult, 100)
+		if got := taskStatus(t, owner, task.ID); got != string(domain.Verifying) {
+			t.Fatalf("status=%s, want Verifying", got)
+		}
+		if got := taskText(t, owner, `SELECT state FROM tasks.runs WHERE id=$1::uuid`, run.ID); got != string(domain.RunAdmitted) {
+			t.Fatalf("verifier run state=%s, want admitted", got)
+		}
+		second := createRunnerTaskWithAgent(t, owner, store, domain.Working, "Second task")
+		if secondRun, err := taskapp.Admit(ctx, store, ownerAccess, second.ID, ""); err != nil || secondRun.State != domain.RunAdmitted {
+			t.Fatalf("second admission=%+v err=%v, want admitted", secondRun, err)
+		}
+		third := createRunnerTaskWithAgent(t, owner, store, domain.Working, "Third task")
+		if thirdRun, err := taskapp.Admit(ctx, store, ownerAccess, third.ID, ""); err != nil || thirdRun.State != domain.RunQueued {
+			t.Fatalf("third admission=%+v err=%v, want queued", thirdRun, err)
+		}
+		if _, err := taskapp.EndTask(ctx, store, ownerAccess, task.ID); err != nil {
+			t.Fatal(err)
+		}
+		assertRunEndedWithAudit(t, owner, run.ID, string(domain.RunAdmitted), 2)
+		if !taskBool(t, owner, `SELECT status='Verifying' AND paused AND pause_reason='ended' FROM tasks.tasks WHERE id=$1::uuid`, task.ID) {
+			t.Fatal("End did not leave the Verifying task paused with reason ended")
+		}
+	})
+	t.Run("Wake and Fund", testVerifyingRunnerResume)
+	t.Run("lost access", func(t *testing.T) {
+		ctx := context.Background()
+		owner, store, task, run, _ := setupRunnerTask(t, domain.DefaultBudget, domain.Working)
+		prepareVerifierFixture(t, owner, store, task, true, true)
+		if _, err := owner.Exec(ctx, `UPDATE identity.users SET disabled_at=now() WHERE id=$1::uuid`, ownerUser); err != nil {
+			t.Fatal(err)
+		}
+		worker := postgres.TaskRunWorker{Store: store}
+		if err := worker.RunTaskTurn(ctx, taskJob(task, run, 1, time.Now())); err != nil {
+			t.Fatal(err)
+		}
+		if got := taskStatus(t, owner, task.ID); got != string(domain.Failed) {
+			t.Fatalf("status=%s, want Failed", got)
+		}
+		if got := taskText(t, owner, `SELECT cause FROM tasks.tasks WHERE id=$1::uuid`, task.ID); got != domain.CauseAccess {
+			t.Fatalf("cause=%q, want access", got)
+		}
+		assertRunEndedWithAudit(t, owner, run.ID, string(domain.RunAdmitted), 2)
+		assertClaimCleared(t, owner, task.ID)
+	})
+}
+
 func assertRunEndedWithAudit(t *testing.T, owner *pgxpool.Pool, runID, wantFrom string, wantSeq int) {
 	t.Helper()
 	ctx := context.Background()

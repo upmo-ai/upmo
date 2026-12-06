@@ -783,6 +783,8 @@ DECLARE
   latest_verdict text;
   latest_code int;
   latest_digest text;
+  result_json text;
+  result_digest text;
   evt_input text;
   has_criteria boolean := false;
 BEGIN
@@ -815,6 +817,14 @@ BEGIN
       IF jsonb_typeof(NEW.plan->'units') IS DISTINCT FROM 'array'
          OR jsonb_array_length(NEW.plan->'units') < 1 THEN
         RAISE EXCEPTION 'tasks: evidence';
+      END IF;
+      IF NEW.runner_owned AND NEW.result IS NOT NULL THEN
+        -- Match Go's json.Marshal field order and string escaping for domain.Result.
+        result_json := '{"summary":' || to_json(NEW.result->>'summary')::text ||
+                       ',"detail":' || to_json(NEW.result->>'detail')::text || '}';
+        result_json := replace(replace(replace(result_json, '&', E'\\u0026'), '<', E'\\u003c'), '>', E'\\u003e');
+        result_json := replace(replace(result_json, chr(8232), E'\\u2028'), chr(8233), E'\\u2029');
+        result_digest := encode(sha256(convert_to(result_json, 'UTF8')), 'hex');
       END IF;
       FOR unit_rec IN
         SELECT value AS unit_obj, ordinality::int AS u_idx
@@ -859,7 +869,10 @@ BEGIN
             IF latest_verdict IS DISTINCT FROM 'pass'
                OR latest_code IS DISTINCT FROM 0
                OR latest_digest !~ '^[0-9a-f]{64}$'
-               OR latest_digest IS DISTINCT FROM COALESCE(crit_rec.crit_obj->>'digest', '') THEN
+               OR latest_digest IS DISTINCT FROM COALESCE(crit_rec.crit_obj->>'digest', '')
+               OR (result_digest IS NOT NULL AND latest_digest IS DISTINCT FROM encode(sha256(convert_to(
+                 (crit_rec.crit_obj->>'kind') || chr(10) || (crit_rec.crit_obj->>'text') || chr(10) ||
+                 COALESCE(crit_rec.crit_obj->>'target', '') || chr(10) || result_digest, 'UTF8')), 'hex')) THEN
               RAISE EXCEPTION 'tasks: evidence';
             END IF;
           END IF;
