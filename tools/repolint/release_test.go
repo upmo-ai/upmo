@@ -1,0 +1,136 @@
+package main
+
+import (
+	"slices"
+	"strings"
+	"testing"
+
+	"go.yaml.in/yaml/v3"
+)
+
+type releaseWorkflow struct {
+	Permissions map[string]string `yaml:"permissions"`
+	Jobs        map[string]struct {
+		Needs       any               `yaml:"needs"`
+		Permissions map[string]string `yaml:"permissions"`
+		Steps       []struct {
+			Name string         `yaml:"name"`
+			Uses string         `yaml:"uses"`
+			With map[string]any `yaml:"with"`
+			Run  string         `yaml:"run"`
+		} `yaml:"steps"`
+	} `yaml:"jobs"`
+}
+
+func parseReleaseWorkflow(t *testing.T) releaseWorkflow {
+	t.Helper()
+	var wf releaseWorkflow
+	if err := yaml.Unmarshal(readRepoFile(t, ".github/workflows/release.yml"), &wf); err != nil {
+		t.Fatal(err)
+	}
+	return wf
+}
+
+func parseNeeds(t *testing.T, v any) []string {
+	t.Helper()
+	switch x := v.(type) {
+	case nil:
+		return nil
+	case string:
+		return []string{x}
+	case []any:
+		out := make([]string, 0, len(x))
+		for _, item := range x {
+			s, ok := item.(string)
+			if !ok {
+				t.Fatalf("non-string needs entry %T", item)
+			}
+			out = append(out, s)
+		}
+		return out
+	default:
+		t.Fatalf("unexpected needs type %T", v)
+		return nil
+	}
+}
+
+func assertPermissionsEqual(t *testing.T, label string, got, want map[string]string) {
+	t.Helper()
+	if len(got) != len(want) {
+		t.Fatalf("%s permissions = %v, want %v", label, got, want)
+	}
+	for k, wv := range want {
+		if gv, ok := got[k]; !ok || gv != wv {
+			t.Fatalf("%s permissions = %v, want %v", label, got, want)
+		}
+	}
+}
+
+func TestReleaseWorkflowPermissions(t *testing.T) {
+	wf := parseReleaseWorkflow(t)
+	assertPermissionsEqual(t, "top-level", wf.Permissions, map[string]string{"contents": "read"})
+	assertPermissionsEqual(t, "build", wf.Jobs["build"].Permissions, map[string]string{"contents": "read", "packages": "write"})
+	assertPermissionsEqual(t, "release", wf.Jobs["release"].Permissions, map[string]string{"contents": "write"})
+}
+
+func TestReleaseWorkflowMainGuard(t *testing.T) {
+	wf := parseReleaseWorkflow(t)
+	testJob, ok := wf.Jobs["test"]
+	if !ok {
+		t.Fatal("test job missing")
+	}
+	if len(testJob.Steps) == 0 {
+		t.Fatal("test job has no steps")
+	}
+	first := testJob.Steps[0]
+	if !strings.Contains(first.Run, `"$GITHUB_REF" != "refs/heads/main"`) || !strings.Contains(first.Run, "exit 1") {
+		t.Fatalf("test job first step does not enforce main-ref guard: %q", first.Run)
+	}
+}
+
+func TestReleaseWorkflowNeedsAndCheckout(t *testing.T) {
+	wf := parseReleaseWorkflow(t)
+
+	buildJob, ok := wf.Jobs["build"]
+	if !ok {
+		t.Fatal("build job missing")
+	}
+	if got := parseNeeds(t, buildJob.Needs); !slices.Equal(got, []string{"test"}) {
+		t.Fatalf("build needs = %v, want [test]", got)
+	}
+
+	releaseJob, ok := wf.Jobs["release"]
+	if !ok {
+		t.Fatal("release job missing")
+	}
+	relNeeds := parseNeeds(t, releaseJob.Needs)
+	if !slices.Contains(relNeeds, "test") || !slices.Contains(relNeeds, "build") || len(relNeeds) != 2 {
+		t.Fatalf("release needs = %v, want [test build]", relNeeds)
+	}
+
+	const pinnedCheckout = "actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1"
+	for jobName, job := range wf.Jobs {
+		for _, step := range job.Steps {
+			if step.Uses != "" && step.Uses != pinnedCheckout {
+				t.Fatalf("job %s step %q uses %q, want only %q", jobName, step.Name, step.Uses, pinnedCheckout)
+			}
+		}
+	}
+
+	var buildCheckoutFound bool
+	for _, step := range buildJob.Steps {
+		if step.Uses != pinnedCheckout {
+			continue
+		}
+		buildCheckoutFound = true
+		if gotRef, _ := step.With["ref"].(string); gotRef != "${{ needs.test.outputs.commit }}" {
+			t.Fatalf("build checkout ref = %q, want ${{ needs.test.outputs.commit }}", gotRef)
+		}
+		if pc, ok := step.With["persist-credentials"].(bool); !ok || pc {
+			t.Fatalf("build checkout persist-credentials = %v, want false", step.With["persist-credentials"])
+		}
+	}
+	if !buildCheckoutFound {
+		t.Fatal("build job checkout step missing")
+	}
+}

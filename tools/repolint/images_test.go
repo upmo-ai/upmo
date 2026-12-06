@@ -132,6 +132,7 @@ func TestRepoImagePins(t *testing.T) {
 		"deploy/sandbox/Dockerfile",
 		"deploy/markitdown/Dockerfile",
 		"deploy/upmo/Dockerfile",
+		"deploy/web/Dockerfile",
 	} {
 		if got := unpinnedImage(rel, readRepoFile(t, rel)); got != "" {
 			t.Errorf("%s", got)

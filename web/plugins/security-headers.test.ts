@@ -1,3 +1,4 @@
+import { readFileSync } from "node:fs";
 import { describe, expect, it } from "vitest";
 import { DEVELOPMENT_CSP, PRODUCTION_CSP, documentHeaders } from "./security-headers";
 
@@ -47,5 +48,20 @@ describe("UPM-282 document security headers", () => {
     expect(plain["Referrer-Policy"]).toBe("strict-origin-when-cross-origin");
     expect(plain["Permissions-Policy"]).toContain("publickey-credentials-get=(self)");
     expect(plain["Permissions-Policy"]).not.toContain("publickey-credentials-get=()");
+  });
+
+  it("matches deploy/web/Caddyfile document headers exactly", () => {
+    const caddyfile = readFileSync("../deploy/web/Caddyfile", "utf8");
+    const blockMatch = caddyfile.match(/\bheader\s*\{([\s\S]*?)\}/);
+    expect(blockMatch).not.toBeNull();
+    const caddyHeaders: Record<string, string> = {};
+    for (const rawLine of blockMatch![1].split("\n")) {
+      const line = rawLine.trim();
+      if (!line) continue;
+      const lineMatch = line.match(/^([A-Za-z-]+)\s+"([^"]*)"$/);
+      expect(lineMatch).not.toBeNull();
+      caddyHeaders[lineMatch![1]] = lineMatch![2];
+    }
+    expect(caddyHeaders).toEqual(documentHeaders(PRODUCTION_CSP, true));
   });
 });
