@@ -479,7 +479,7 @@ BEGIN
   IF NOT FOUND THEN
     RAISE EXCEPTION 'tasks: slot';
   END IF;
-  IF task_rec.status NOT IN ('Needs approval', 'Verifying', 'Done', 'Failed') THEN
+  IF task_rec.status NOT IN ('Needs approval', 'Done', 'Failed') THEN
     RAISE EXCEPTION 'tasks: slot';
   END IF;
   caller_id := NULLIF(current_setting('upmo.user_id', true), '')::uuid;
@@ -558,7 +558,7 @@ BEGIN
   IF NOT COALESCE(identity.may('edit', task_rec.object_type, task_rec.owner_user_id, task_rec.visibility, task_rec.visibility_team_id, task_rec.id) IS TRUE, false) THEN
     RAISE EXCEPTION 'tasks: end';
   END IF;
-  IF NOT COALESCE(task_rec.status IN ('Planning', 'Working'), false) THEN
+  IF NOT COALESCE(task_rec.status IN ('Planning', 'Working', 'Verifying'), false) THEN
     RAISE EXCEPTION 'tasks: end';
   END IF;
   IF task_rec.pause_reason = 'ended' THEN
@@ -635,19 +635,19 @@ BEGIN
   FROM tasks.runs AS run
   WHERE run.task_id = target_id
     AND run.state IN ('queued', 'admitted');
-  IF task_status IN ('Needs approval', 'Verifying', 'Done', 'Failed') AND live_runs > 0 THEN
+  IF task_status IN ('Needs approval', 'Done', 'Failed') AND live_runs > 0 THEN
     RAISE EXCEPTION 'tasks: slot';
   END IF;
   IF TG_TABLE_NAME = 'tasks' THEN
     IF task_runner_owned
-       AND OLD.status IN ('Needs approval', 'Verifying', 'Done', 'Failed')
-       AND task_status IN ('Planning', 'Working')
+       AND OLD.status IN ('Needs approval', 'Done', 'Failed')
+       AND task_status IN ('Planning', 'Working', 'Verifying')
        AND live_runs <> 1 THEN
       RAISE EXCEPTION 'tasks: slot';
     END IF;
     IF task_runner_owned
        AND OLD.paused AND NOT NEW.paused
-       AND task_status IN ('Planning', 'Working')
+       AND task_status IN ('Planning', 'Working', 'Verifying')
        AND live_runs <> 1 THEN
       RAISE EXCEPTION 'tasks: slot';
     END IF;
@@ -2328,7 +2328,7 @@ GRANT USAGE ON SCHEMA tasks TO upmo_runner;
 GRANT EXECUTE ON FUNCTION identity.may(text, text, uuid, text, uuid, uuid) TO upmo_runner;
 GRANT SELECT ON tasks.tasks TO upmo_runner;
 GRANT UPDATE (
-  status, cause, passes, plan, plan_digest, stalls, failures, replanned, last_gap,
+  status, cause, passes, plan, plan_digest, result, stalls, failures, replanned, last_gap,
   spent, reserved, paused, tainted, private_read, claim_token, lease_until, updated_at
 ) ON tasks.tasks TO upmo_runner;
 GRANT SELECT, INSERT ON tasks.checks TO upmo_runner;

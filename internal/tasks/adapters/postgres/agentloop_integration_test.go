@@ -684,8 +684,13 @@ func TestCommitRunnerTurnContinueAndEnqueue(t *testing.T) {
 				EnqueueNext: func(context.Context, pgx.Tx, agentloop.TurnCommit) error { called++; return nil },
 			}
 			result, err := turnStore.CommitRunnerTurn(ctx, commit)
-			if err != nil || result.Continue || called != 0 {
-				t.Fatalf("CommitRunnerTurn = %+v calls=%d err=%v, want stop without enqueue", result, called, err)
+			wantContinue := test.name == "verifying"
+			wantCalls := 0
+			if wantContinue {
+				wantCalls = 1
+			}
+			if err != nil || result.Continue != wantContinue || called != wantCalls {
+				t.Fatalf("CommitRunnerTurn = %+v calls=%d err=%v, want continue=%v calls=%d", result, called, err, wantContinue, wantCalls)
 			}
 		})
 	}

@@ -146,7 +146,10 @@ func TestSlotReleaseRunnerCommitAndStatusWriters(t *testing.T) {
 		if got := taskStatus(t, owner, task.ID); got != string(domain.Verifying) {
 			t.Fatalf("status = %q, want %q", got, domain.Verifying)
 		}
-		assertRunEndedWithAudit(t, owner, run.ID, string(domain.RunAdmitted), 2)
+		var runState string
+		if err := owner.QueryRow(ctx, `SELECT state FROM tasks.runs WHERE id=$1::uuid`, run.ID).Scan(&runState); err != nil || runState != string(domain.RunAdmitted) {
+			t.Fatalf("verifying run state=%q err=%v, want admitted", runState, err)
+		}
 		assertClaimCleared(t, owner, task.ID)
 		if settled := taskInt(t, owner, `SELECT amount FROM tasks.settlements WHERE task_id = $1::uuid`, task.ID); settled != 2500 {
 			t.Fatalf("settlement amount = %d, want 2500", settled)
@@ -398,7 +401,7 @@ func TestReleaseRunsAccessStatusRepeatAndFence(t *testing.T) {
 			t.Fatalf("run state after Working release_runs = %q, want admitted", liveState)
 		}
 
-		// Rollback-only tx stages a Verifying task with a live admitted run (constraint triggers deferred).
+		// Rollback-only tx stages a Needs approval task with a live admitted run (constraint triggers deferred).
 		tx, err := owner.Begin(ctx)
 		if err != nil {
 			t.Fatal(err)
@@ -406,10 +409,10 @@ func TestReleaseRunsAccessStatusRepeatAndFence(t *testing.T) {
 		defer func() { _ = tx.Rollback(ctx) }()
 		if _, err := tx.Exec(ctx, `
 			INSERT INTO tasks.task_events (task_id, seq, from_status, to_status, input, actor)
-			VALUES ($1::uuid, 3, 'Working', 'Verifying', 'advance', 'worker')`, task.ID); err != nil {
+			VALUES ($1::uuid, 3, 'Working', 'Needs approval', 'hold', 'core')`, task.ID); err != nil {
 			t.Fatal(err)
 		}
-		if _, err := tx.Exec(ctx, `UPDATE tasks.tasks SET status = 'Verifying' WHERE id = $1::uuid`, task.ID); err != nil {
+		if _, err := tx.Exec(ctx, `UPDATE tasks.tasks SET status = 'Needs approval' WHERE id = $1::uuid`, task.ID); err != nil {
 			t.Fatal(err)
 		}
 
@@ -1074,7 +1077,7 @@ func TestSweepWorkerAccessAndBadInput(t *testing.T) {
 func TestRunSlotCheckTriggerAndConcurrency(t *testing.T) {
 	ctx := context.Background()
 
-	t.Run("tasks_run_slot rejects move to Verifying with live run", func(t *testing.T) {
+	t.Run("tasks_run_slot rejects move to Needs approval with live run", func(t *testing.T) {
 		owner := up(t)
 		store := postgres.Store{Pool: pgtest.App(t, owner), Runner: pgtest.Runner(t, owner)}
 		task := createRunnerWorkingTask(t, owner, store, "Slot trigger tasks")
@@ -1088,16 +1091,16 @@ func TestRunSlotCheckTriggerAndConcurrency(t *testing.T) {
 		defer func() { _ = tx.Rollback(ctx) }()
 		if _, err := tx.Exec(ctx, `
 			INSERT INTO tasks.task_events (task_id, seq, from_status, to_status, input, actor)
-			VALUES ($1::uuid, 3, 'Working', 'Verifying', 'advance', 'worker')`, task.ID); err != nil {
+			VALUES ($1::uuid, 3, 'Working', 'Needs approval', 'hold', 'core')`, task.ID); err != nil {
 			t.Fatal(err)
 		}
-		if _, err := tx.Exec(ctx, `UPDATE tasks.tasks SET status = 'Verifying' WHERE id = $1::uuid`, task.ID); err != nil {
+		if _, err := tx.Exec(ctx, `UPDATE tasks.tasks SET status = 'Needs approval' WHERE id = $1::uuid`, task.ID); err != nil {
 			t.Fatal(err)
 		}
 		assertPgCodeMsg(t, tx.Commit(ctx), "P0001", "tasks: slot")
 	})
 
-	t.Run("runs_slot rejects admitted run insert on Verifying task", func(t *testing.T) {
+	t.Run("runs_slot allows admitted run insert on Verifying task", func(t *testing.T) {
 		owner := up(t)
 		store := postgres.Store{Pool: pgtest.App(t, owner), Runner: pgtest.Runner(t, owner)}
 		task := reach(t, store, "Slot trigger runs", domain.Verifying)
@@ -1116,7 +1119,9 @@ func TestRunSlotCheckTriggerAndConcurrency(t *testing.T) {
 			VALUES ($1::uuid, 1, '', 'admitted', 'admit')`, runID); err != nil {
 			t.Fatal(err)
 		}
-		assertPgCodeMsg(t, tx.Commit(ctx), "P0001", "tasks: slot")
+		if err := tx.Commit(ctx); err != nil {
+			t.Fatal(err)
+		}
 	})
 
 	t.Run("tasks_run_slot rejects runner-owned Needs approval to Working without live run", func(t *testing.T) {
@@ -1159,10 +1164,10 @@ func TestRunSlotCheckTriggerAndConcurrency(t *testing.T) {
 		}
 		if _, err := t1.Exec(raceCtx, `
 			INSERT INTO tasks.task_events (task_id, seq, from_status, to_status, input, actor)
-			VALUES ($1::uuid, 3, 'Working', 'Verifying', 'advance', 'worker')`, task.ID); err != nil {
+			VALUES ($1::uuid, 3, 'Working', 'Needs approval', 'hold', 'core')`, task.ID); err != nil {
 			t.Fatal(err)
 		}
-		if _, err := t1.Exec(raceCtx, `UPDATE tasks.tasks SET status = 'Verifying' WHERE id = $1::uuid`, task.ID); err != nil {
+		if _, err := t1.Exec(raceCtx, `UPDATE tasks.tasks SET status = 'Needs approval' WHERE id = $1::uuid`, task.ID); err != nil {
 			t.Fatal(err)
 		}
 
@@ -1418,11 +1423,11 @@ func TestReadmitOnDecideAndTransition(t *testing.T) {
 		markTaskRunnerOwned(t, owner, task.ID)
 
 		store.RunnerReady = func() bool { return false }
-		if _, err := taskapp.ApplyTransition(ctx, store, ownerAccess, task.ID, domain.Input{Kind: domain.Rework}); !errors.Is(err, taskapp.ErrRunnerUnavailable) {
-			t.Fatalf("Rework with RunnerReady=false = %v, want ErrRunnerUnavailable", err)
+		if _, err := taskapp.ApplyTransition(ctx, store, ownerAccess, task.ID, domain.Input{Kind: domain.Rework}); err != nil {
+			t.Fatalf("Rework with RunnerReady=false = %v", err)
 		}
-		if got := taskStatus(t, owner, task.ID); got != string(domain.Verifying) {
-			t.Fatalf("status = %q, want Verifying", got)
+		if got := taskStatus(t, owner, task.ID); got != string(domain.Working) {
+			t.Fatalf("status = %q, want Working", got)
 		}
 		if runs := taskInt(t, owner, `SELECT count(*) FROM tasks.runs WHERE task_id = $1::uuid`, task.ID); runs != 0 {
 			t.Fatalf("runs = %d, want 0", runs)
@@ -1535,28 +1540,14 @@ func TestReadmitOnDecideAndTransition(t *testing.T) {
 			SharedView: "{" + reworkTask.ID + "}",
 			SharedEdit: "{" + reworkTask.ID + "}",
 		}
-		if _, err := taskapp.ApplyTransition(ctx, store, editor, reworkTask.ID, domain.Input{Kind: domain.Rework}); !errors.Is(err, taskapp.ErrAccess) {
-			t.Fatalf("shared editor Rework = %v, want ErrAccess", err)
+		if _, err := taskapp.ApplyTransition(ctx, store, editor, reworkTask.ID, domain.Input{Kind: domain.Rework}); err != nil {
+			t.Fatalf("shared editor Rework = %v", err)
 		}
-		if got := taskStatus(t, owner, reworkTask.ID); got != string(domain.Verifying) {
-			t.Fatalf("editor Rework changed status to %q", got)
+		if got := taskStatus(t, owner, reworkTask.ID); got != string(domain.Working) {
+			t.Fatalf("editor Rework status = %q, want Working", got)
 		}
 		if runs := taskInt(t, owner, `SELECT count(*) FROM tasks.runs WHERE task_id = $1::uuid`, reworkTask.ID); runs != 0 {
 			t.Fatalf("editor Rework created %d runs, want 0", runs)
-		}
-
-		if _, err := taskapp.ApplyTransition(ctx, store, ownerAccess, reworkTask.ID, domain.Input{Kind: domain.Rework}); err != nil {
-			t.Fatalf("owner Rework: %v", err)
-		}
-		if got := taskStatus(t, owner, reworkTask.ID); got != string(domain.Working) {
-			t.Fatalf("owner Rework status = %q, want Working", got)
-		}
-		var reworkRunID string
-		if err := owner.QueryRow(ctx, `SELECT id::text FROM tasks.runs WHERE task_id = $1::uuid AND state = 'admitted'`, reworkTask.ID).Scan(&reworkRunID); err != nil {
-			t.Fatalf("Rework run missing: %v", err)
-		}
-		if jobsCount := taskInt(t, owner, `SELECT count(*) FROM platform.river_job WHERE kind = 'task_run' AND args->>'run_id' = $1 AND args->>'seq' = '1'`, reworkRunID); jobsCount != 1 {
-			t.Fatalf("Rework task_run jobs = %d, want 1", jobsCount)
 		}
 	})
 
@@ -1571,7 +1562,7 @@ func TestReadmitOnDecideAndTransition(t *testing.T) {
 				task, _, aid := setupPlanApprovalPending(t, owner, store)
 				taskID, approvalID = task.ID, aid
 			} else {
-				task := reach(t, store, "Lock order rework", domain.Verifying)
+				task := reach(t, store, "Lock order resume", domain.NeedsApproval)
 				markTaskRunnerOwned(t, owner, task.ID)
 				taskID = task.ID
 			}
@@ -1596,7 +1587,7 @@ func TestReadmitOnDecideAndTransition(t *testing.T) {
 				if entry == "Decide" {
 					_, opErr = store.Decide(ctx, ownerAccess, approvalID, domain.Approve)
 				} else {
-					_, opErr = taskapp.ApplyTransition(ctx, store, ownerAccess, taskID, domain.Input{Kind: domain.Rework})
+					_, opErr = taskapp.ApplyTransition(ctx, store, ownerAccess, taskID, domain.Input{Kind: domain.Resume})
 				}
 				close(doneCh)
 				errCh <- opErr

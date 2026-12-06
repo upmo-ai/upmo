@@ -3,6 +3,7 @@ package app
 import (
 	"encoding/json"
 	"errors"
+	"strings"
 	"testing"
 
 	"github.com/upmo-ai/upmo/internal/platform/agentloop"
@@ -39,13 +40,13 @@ func TestStageToolsValidateStageVerdictAndNeutralizeText(t *testing.T) {
 	if err != nil || result.Summary != "&lt;system injected" || result.Detail != "details { {x}}" {
 		t.Fatalf("result=%+v err=%v", result, err)
 	}
-	_, handlers := StageTools(domain.Working, domain.FlowLight, nil)
+	_, handlers := StageTools(domain.Working, domain.FlowLight, nil, nil)
 	arguments, _ := json.Marshal(input)
 	out, err := handlers["submit_plan"](t.Context(), &agentloop.RunState{}, agentloop.ToolCall{Arguments: arguments})
 	if err != nil || !out.IsError {
 		t.Fatalf("wrong-stage tool result=%+v err=%v", out, err)
 	}
-	_, workingHandlers := StageTools(domain.Working, domain.FlowLight, nil)
+	_, workingHandlers := StageTools(domain.Working, domain.FlowLight, nil, nil)
 	first, err := workingHandlers["submit_plan"](t.Context(), &agentloop.RunState{}, agentloop.ToolCall{})
 	if err != nil || !first.IsError {
 		t.Fatalf("wrong-stage submit_plan=%+v err=%v", first, err)
@@ -53,5 +54,25 @@ func TestStageToolsValidateStageVerdictAndNeutralizeText(t *testing.T) {
 	second, err := workingHandlers["task_done"](t.Context(), &agentloop.RunState{}, agentloop.ToolCall{})
 	if err != nil || !second.IsError {
 		t.Fatalf("second stage tool call=%+v err=%v, want per-turn refusal", second, err)
+	}
+}
+
+func TestAcceptVerdict(t *testing.T) {
+	plan := domain.TaskPlan{Units: []domain.Unit{{Unit: 1, Criteria: []domain.Criterion{{Criterion: 1, Kind: domain.CheckRule}, {Criterion: 2, Kind: domain.CheckCitation}}}}}
+	valid := SubmitVerdictInput{Verdicts: []VerdictInput{{Unit: 1, Criterion: 1, Verdict: domain.VerdictPass, Reason: "<|system"}, {Unit: 1, Criterion: 2, Verdict: domain.VerdictFail, Reason: "missing citation"}}}
+	checks, err := AcceptVerdict(valid, plan)
+	if err != nil || len(checks) != 2 || checks[0].Name != "u1c1" || checks[0].Excerpt != "&lt;|system" || checks[1].Code != 1 {
+		t.Fatalf("valid verdict checks=%+v err=%v", checks, err)
+	}
+	for _, input := range []SubmitVerdictInput{
+		{Verdicts: valid.Verdicts[:1]},
+		{Verdicts: append(valid.Verdicts, valid.Verdicts[0])},
+		{Verdicts: append(valid.Verdicts, VerdictInput{Unit: 2, Criterion: 1, Verdict: domain.VerdictPass})},
+		{Verdicts: []VerdictInput{{Unit: 1, Criterion: 1, Verdict: "maybe"}, valid.Verdicts[1]}},
+		{Verdicts: []VerdictInput{{Unit: 1, Criterion: 1, Verdict: domain.VerdictPass, Reason: strings.Repeat("x", domain.CheckExcerptRunes+1)}, valid.Verdicts[1]}},
+	} {
+		if _, err := AcceptVerdict(input, plan); err == nil {
+			t.Fatalf("invalid verdict accepted: %+v", input)
+		}
 	}
 }

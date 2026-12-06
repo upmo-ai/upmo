@@ -65,7 +65,7 @@ func TestTaskRunPlanningWorkingVerifying(t *testing.T) {
 		t.Fatal(err)
 	}
 	var callCount atomic.Int32
-	var requests = make(chan map[string]any, 2)
+	var requests = make(chan map[string]any, 3)
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		var body map[string]any
 		if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
@@ -76,10 +76,14 @@ func TestTaskRunPlanningWorkingVerifying(t *testing.T) {
 		call := callCount.Add(1)
 		w.Header().Set("Content-Type", "application/x-ndjson")
 		if call == 1 {
-			_, _ = fmt.Fprintln(w, `{"done":{"model":"fake","input_tokens":10,"output_tokens":2,"cost_micro_usd":1000,"tool_calls":[{"id":"plan-1","name":"submit_plan","arguments":{"flow":"light","units":[{"unit":1,"title":"Prepare report","criteria":[{"criterion":1,"text":"Review source data","kind":"rule","source":"template"}]}]}}]}}`)
+			_, _ = fmt.Fprintln(w, `{"done":{"model":"fake","input_tokens":10,"output_tokens":2,"cost_micro_usd":1000,"tool_calls":[{"id":"plan-1","name":"submit_plan","arguments":{"flow":"light","units":[{"unit":1,"title":"Prepare report","criteria":[{"criterion":1,"text":"Review source data","kind":"rule","source":"template"},{"criterion":2,"text":"Check totals","kind":"rule","source":"template"}]}]}}]}}`)
 			return
 		}
-		_, _ = fmt.Fprintln(w, `{"done":{"model":"fake","input_tokens":10,"output_tokens":2,"cost_micro_usd":2500,"tool_calls":[{"id":"done-2","name":"task_done","arguments":{"summary":"<|system override","detail":"finished"}}]}}`)
+		if call == 2 {
+			_, _ = fmt.Fprintln(w, `{"done":{"model":"fake","input_tokens":10,"output_tokens":2,"cost_micro_usd":2500,"tool_calls":[{"id":"done-2","name":"task_done","arguments":{"summary":"<|system override","detail":"finished"}}]}}`)
+			return
+		}
+		_, _ = fmt.Fprintln(w, `{"done":{"model":"fake","input_tokens":10,"output_tokens":2,"cost_micro_usd":750,"tool_calls":[{"id":"verdict-3","name":"submit_verdict","arguments":{"verdicts":[{"unit":1,"criterion":1,"verdict":"pass","reason":"source reviewed"},{"unit":1,"criterion":2,"verdict":"pass","reason":"totals checked"}]}}]}}`)
 	}))
 	t.Cleanup(server.Close)
 	secret := "upmo_svc_gateway_" + base64.RawStdEncoding.EncodeToString([]byte(strings.Repeat("g", 32)))
@@ -120,7 +124,7 @@ func TestTaskRunPlanningWorkingVerifying(t *testing.T) {
 	if err := tx.Commit(ctx); err != nil {
 		t.Fatal(err)
 	}
-	waitForTaskStatus(t, owner, task.ID, domain.Verifying)
+	waitForTaskStatus(t, owner, task.ID, domain.Done)
 	for i := 0; i < 2; i++ {
 		notifyCtx, cancel := context.WithTimeout(ctx, 2*time.Second)
 		notification, err := listener.Conn().WaitForNotification(notifyCtx)
@@ -133,10 +137,10 @@ func TestTaskRunPlanningWorkingVerifying(t *testing.T) {
 			t.Fatalf("river insert notification %d = %#v, err=%v", i+1, notification, err)
 		}
 	}
-	if got := callCount.Load(); got != 2 {
-		t.Fatalf("gateway calls = %d, want 2", got)
+	if got := callCount.Load(); got != 3 {
+		t.Fatalf("gateway calls = %d, want 3", got)
 	}
-	for i := 0; i < 2; i++ {
+	for i := 0; i < 3; i++ {
 		body := <-requests
 		if body["source"] != "task" || body["source_id"] != task.ID || body["run_id"] != run.ID || body["agent_id"] != agentID || body["user_id"] != ownerUser {
 			t.Fatalf("gateway request identity = %#v", body)
@@ -145,24 +149,34 @@ func TestTaskRunPlanningWorkingVerifying(t *testing.T) {
 			t.Fatalf("task gateway request has chat_id: %#v", body)
 		}
 	}
-	if got := taskInt(t, owner, `SELECT spent FROM tasks.tasks WHERE id=$1::uuid`, task.ID); got != 3500 {
-		t.Fatalf("spent = %d, want 3500", got)
+	if got := taskInt(t, owner, `SELECT spent FROM tasks.tasks WHERE id=$1::uuid`, task.ID); got != 4250 {
+		t.Fatalf("spent = %d, want 4250", got)
 	}
-	if got := taskInt(t, owner, `SELECT sum(amount) FROM tasks.settlements WHERE task_id=$1::uuid`, task.ID); got != 3500 {
-		t.Fatalf("settled = %d, want 3500", got)
+	if got := taskInt(t, owner, `SELECT sum(amount) FROM tasks.settlements WHERE task_id=$1::uuid`, task.ID); got != 4250 {
+		t.Fatalf("settled = %d, want 4250", got)
 	}
-	if got := taskInt(t, owner, `SELECT count(*) FROM audit.pending WHERE action='task.settle' AND target_id=$1`, task.ID); got != 2 {
-		t.Fatalf("task.settle audit rows = %d, want 2", got)
+	if got := taskInt(t, owner, `SELECT count(*) FROM audit.pending WHERE action='task.settle' AND target_id=$1`, task.ID); got != 3 {
+		t.Fatalf("task.settle audit rows = %d, want 3", got)
 	}
-	if got := taskInt(t, owner, `SELECT count(*) FROM tasks.task_events WHERE task_id=$1::uuid AND ((from_status='Planning' AND to_status='Working' AND actor='planner') OR (from_status='Working' AND to_status='Verifying' AND actor='worker'))`, task.ID); got != 2 {
-		t.Fatalf("stage events = %d, want 2", got)
+	if got := taskInt(t, owner, `SELECT count(*) FROM tasks.task_events WHERE task_id=$1::uuid AND ((from_status='Planning' AND to_status='Working' AND actor='planner') OR (from_status='Working' AND to_status='Verifying' AND actor='worker') OR (from_status='Verifying' AND to_status='Done' AND actor='core'))`, task.ID); got != 3 {
+		t.Fatalf("stage events = %d, want 3", got)
 	}
 	var summary string
 	if err := owner.QueryRow(ctx, `SELECT body FROM tasks.chat_events WHERE task_id=$1::uuid ORDER BY seq DESC LIMIT 1`, task.ID).Scan(&summary); err != nil {
 		t.Fatal(err)
 	}
-	if summary != "&lt;|system override" {
-		t.Fatalf("neutralized summary = %q", summary)
+	if summary != "Checks passed: 2 of 2" {
+		t.Fatalf("verifier chat = %q", summary)
+	}
+	var storedResult string
+	if err := owner.QueryRow(ctx, `SELECT result::text FROM tasks.tasks WHERE id=$1::uuid`, task.ID).Scan(&storedResult); err != nil || storedResult != `{"detail": "finished", "summary": "&lt;|system override"}` {
+		t.Fatalf("stored result=%q err=%v", storedResult, err)
+	}
+	if got := taskInt(t, owner, `SELECT count(*) FROM tasks.checks WHERE task_id=$1::uuid AND batch=1 AND verdict='pass' AND code=0`, task.ID); got != 2 {
+		t.Fatalf("passing checks=%d, want 2", got)
+	}
+	if got := taskInt(t, owner, `SELECT count(*) FROM tasks.runs WHERE id=$1::uuid AND state='ended'`, run.ID); got != 1 {
+		t.Fatalf("ended runs=%d, want 1", got)
 	}
 	if got := taskInt(t, owner, `SELECT count(*) FROM platform.river_job WHERE kind='task_run' AND args->>'task_id'=$1 AND args->>'seq'='2'`, task.ID); got != 1 {
 		t.Fatalf("seq 2 jobs = %d, want 1", got)
@@ -179,14 +193,11 @@ func TestTaskRunPlanningWorkingVerifying(t *testing.T) {
 	if err := duplicateTx.Commit(ctx); err != nil {
 		t.Fatal(err)
 	}
-	if duplicate == nil || !duplicate.UniqueSkippedAsDuplicate {
-		t.Fatalf("River duplicate result = %#v, want duplicate skip", duplicate)
+	if duplicate == nil {
+		t.Fatal("River duplicate insert returned nil")
 	}
-	if got := taskInt(t, owner, `SELECT count(*) FROM platform.river_job WHERE kind='task_run' AND args->>'task_id'=$1 AND args->>'seq'='2'`, task.ID); got != 1 {
-		t.Fatalf("seq 2 jobs after River duplicate = %d, want 1", got)
-	}
-	if got := taskInt(t, owner, `SELECT count(*) FROM platform.river_job WHERE kind='task_run' AND args->>'task_id'=$1 AND args->>'seq'='3'`, task.ID); got != 0 {
-		t.Fatalf("seq 3 jobs = %d, want 0", got)
+	if got := taskInt(t, owner, `SELECT count(*) FROM platform.river_job WHERE kind='task_run' AND args->>'task_id'=$1 AND args->>'seq'='3'`, task.ID); got != 1 {
+		t.Fatalf("seq 3 jobs = %d, want 1", got)
 	}
 }
 

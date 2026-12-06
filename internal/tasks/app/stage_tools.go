@@ -3,7 +3,9 @@ package app
 import (
 	"context"
 	"encoding/json"
+	"fmt"
 	"strings"
+	"unicode/utf8"
 
 	"github.com/upmo-ai/upmo/internal/platform/agentloop"
 	"github.com/upmo-ai/upmo/internal/platform/trustfence"
@@ -18,6 +20,17 @@ type SubmitPlanInput struct {
 type TaskDoneInput struct {
 	Summary string `json:"summary"`
 	Detail  string `json:"detail"`
+}
+
+type SubmitVerdictInput struct {
+	Verdicts []VerdictInput `json:"verdicts"`
+}
+
+type VerdictInput struct {
+	Unit      int            `json:"unit"`
+	Criterion int            `json:"criterion"`
+	Verdict   domain.Verdict `json:"verdict"`
+	Reason    string         `json:"reason"`
 }
 
 func AcceptSubmitPlan(input SubmitPlanInput, flow domain.Flow, locked []domain.Criterion) (domain.TaskPlan, string, error) {
@@ -52,11 +65,48 @@ func AcceptTaskDone(input TaskDoneInput) (domain.Result, error) {
 	return domain.AcceptResult(trustfence.NeutralizeSlot(input.Summary), trustfence.NeutralizeSlot(input.Detail))
 }
 
-func StageTools(status domain.Status, flow domain.Flow, locked []domain.Criterion) ([]agentloop.ToolDef, map[string]agentloop.ToolHandler) {
-	defs := []agentloop.ToolDef{
-		{Name: "submit_plan", Description: "submit the task plan", Schema: json.RawMessage(`{"type":"object","properties":{"units":{"type":"array"},"has_impact":{"type":"boolean"}},"required":["units"]}`), Category: agentloop.CategoryDirect, Op: agentloop.OpChange},
-		{Name: "task_done", Description: "submit the completed task result", Schema: json.RawMessage(`{"type":"object","properties":{"summary":{"type":"string"},"detail":{"type":"string"}},"required":["summary"]}`), Category: agentloop.CategoryDirect, Op: agentloop.OpChange},
+func AcceptVerdict(input SubmitVerdictInput, plan domain.TaskPlan) ([]domain.Check, error) {
+	type pair struct{ unit, criterion int }
+	verdicts := make(map[pair]VerdictInput, len(input.Verdicts))
+	for _, item := range input.Verdicts {
+		key := pair{item.Unit, item.Criterion}
+		if _, exists := verdicts[key]; exists {
+			return nil, domain.ErrPlan
+		}
+		if item.Verdict != domain.VerdictPass && item.Verdict != domain.VerdictFail && item.Verdict != domain.VerdictUnknown {
+			return nil, domain.ErrPlan
+		}
+		item.Reason = strings.TrimSpace(trustfence.NeutralizeSlot(item.Reason))
+		if utf8.RuneCountInString(item.Reason) > domain.CheckExcerptRunes {
+			return nil, domain.ErrPlan
+		}
+		verdicts[key] = item
 	}
+	checks := make([]domain.Check, 0, len(input.Verdicts))
+	for _, unit := range plan.Units {
+		for _, criterion := range unit.Criteria {
+			item, ok := verdicts[pair{unit.Unit, criterion.Criterion}]
+			if !ok {
+				return nil, domain.ErrPlan
+			}
+			code := 1
+			if item.Verdict == domain.VerdictPass {
+				code = 0
+			}
+			checks = append(checks, domain.Check{
+				Name: fmt.Sprintf("u%dc%d", unit.Unit, criterion.Criterion), Unit: unit.Unit, Criterion: criterion.Criterion,
+				Kind: criterion.Kind, Verdict: item.Verdict, Code: code, Excerpt: item.Reason,
+			})
+			delete(verdicts, pair{unit.Unit, criterion.Criterion})
+		}
+	}
+	if len(checks) == 0 || len(verdicts) != 0 {
+		return nil, domain.ErrPlan
+	}
+	return checks, nil
+}
+
+func StageTools(status domain.Status, flow domain.Flow, locked []domain.Criterion, plan *domain.TaskPlan) ([]agentloop.ToolDef, map[string]agentloop.ToolHandler) {
 	called := false
 	guard := func() bool {
 		if called {
@@ -64,6 +114,32 @@ func StageTools(status domain.Status, flow domain.Flow, locked []domain.Criterio
 		}
 		called = true
 		return true
+	}
+	if status == domain.Verifying {
+		defs := []agentloop.ToolDef{{Name: "submit_verdict", Description: "submit the verification verdict", Schema: json.RawMessage(`{"type":"object","properties":{"verdicts":{"type":"array","items":{"type":"object","properties":{"unit":{"type":"integer"},"criterion":{"type":"integer"},"verdict":{"type":"string","enum":["pass","fail","unknown"]},"reason":{"type":"string"}},"required":["unit","criterion","verdict","reason"]}}},"required":["verdicts"]}`), Category: agentloop.CategoryDirect, Op: agentloop.OpChange}}
+		handlers := map[string]agentloop.ToolHandler{
+			"submit_verdict": func(_ context.Context, _ *agentloop.RunState, call agentloop.ToolCall) (agentloop.ToolResult, error) {
+				if !guard() {
+					return agentloop.ToolResult{Output: "only one stage tool call is allowed per turn", IsError: true}, nil
+				}
+				if plan == nil {
+					return agentloop.ToolResult{Output: "invalid verdict", IsError: true}, nil
+				}
+				var input SubmitVerdictInput
+				if err := json.Unmarshal(call.Arguments, &input); err != nil {
+					return agentloop.ToolResult{Output: "invalid verdict", IsError: true}, nil
+				}
+				if _, err := AcceptVerdict(input, *plan); err != nil {
+					return agentloop.ToolResult{Output: "invalid verdict", IsError: true}, nil
+				}
+				return agentloop.ToolResult{Output: "verdict recorded"}, nil
+			},
+		}
+		return defs, handlers
+	}
+	defs := []agentloop.ToolDef{
+		{Name: "submit_plan", Description: "submit the task plan", Schema: json.RawMessage(`{"type":"object","properties":{"units":{"type":"array"},"has_impact":{"type":"boolean"}},"required":["units"]}`), Category: agentloop.CategoryDirect, Op: agentloop.OpChange},
+		{Name: "task_done", Description: "submit the completed task result", Schema: json.RawMessage(`{"type":"object","properties":{"summary":{"type":"string"},"detail":{"type":"string"}},"required":["summary"]}`), Category: agentloop.CategoryDirect, Op: agentloop.OpChange},
 	}
 	handlers := map[string]agentloop.ToolHandler{
 		"submit_plan": func(_ context.Context, _ *agentloop.RunState, call agentloop.ToolCall) (agentloop.ToolResult, error) {
