@@ -21,5 +21,6 @@ export interface Approval {
   taskId: string;
   title: string;
   action: string;
+  reason: string;
   state: ApprovalState;
 }

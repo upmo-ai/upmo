@@ -22,6 +22,7 @@ type TaskSummary struct {
 	AgentID        string
 	RunState       domain.RunState
 	CanControl     bool
+	CanEdit        bool
 }
 
 // TaskView is the read model of one task for the person who can see it.

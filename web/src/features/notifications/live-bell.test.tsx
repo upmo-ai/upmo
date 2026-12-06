@@ -17,7 +17,7 @@ const approvalAction = "Send the weekly summary to the finance list";
 const approvalTitle = "Email the weekly summary";
 
 type StoredTask = { id: string; title: string; status: string; phase: string; spent_micro_usd: number; budget_micro_usd: number };
-type StoredApproval = { id: string; task_id: string; title: string; action: string; state: string };
+type StoredApproval = { id: string; task_id: string; title: string; action: string; reason: string; state: string };
 type StoredNotice = { id: string; kind: string; title: string; task_id?: string };
 
 type Call = { method: string; path: string; body: unknown };
@@ -33,7 +33,7 @@ function brain(options: { refuseDecide?: boolean; refuseNotices?: () => Response
     { id: doneId, title: "Reconcile the accounts", status: "Done", phase: "Verifying", spent_micro_usd: 0, budget_micro_usd: 0 },
   ];
   const approvals: StoredApproval[] = [
-    { id: approvalId, task_id: waitingId, title: approvalTitle, action: approvalAction, state: "pending" },
+    { id: approvalId, task_id: waitingId, title: approvalTitle, action: approvalAction, reason: "ask", state: "pending" },
   ];
   const notices: StoredNotice[] = [
     { id: "01990000-0000-7000-8000-0000000000c1", kind: "failed", title: "The weekly close failed", task_id: failedId },

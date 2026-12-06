@@ -159,7 +159,7 @@ func TestTasksSingleTeamRLSNarrowingAndBatchHoldAndActionLog(t *testing.T) {
 		agentloop.BuildHeldCall(agentloop.ToolCall{ID: "c2", Name: "post_webhook", Arguments: json.RawMessage(`{"target_url":"https://example.com"}`)}, agentloop.ToolDef{Op: agentloop.OpChange}, "hook", true),
 	})
 	approval, err := store.RequestBatchApproval(ctx, ownerAccess, taskA.ID, "send_payment", batch)
-	if err != nil || approval.ID == "" {
+	if err != nil || approval.ID == "" || approval.Reason != "ask" {
 		t.Fatalf("RequestBatchApproval = %+v %v", approval, err)
 	}
 	var callCount int

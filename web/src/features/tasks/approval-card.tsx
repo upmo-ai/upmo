@@ -10,6 +10,10 @@ import {
   type Approval,
 } from "../../app/api";
 
+function approvalAction({ action, reason }: Approval) {
+  return reason === "plan" ? `Approve the plan: ${action}` : action;
+}
+
 export function ApprovalCard({ approval }: { approval: Approval }) {
   const api = useApi();
   const approve = useWrite(
@@ -23,7 +27,7 @@ export function ApprovalCard({ approval }: { approval: Approval }) {
 
   return (
     <UpmoApprovalCard
-      action={approval.action}
+      action={approvalAction(approval)}
       busy={approve.isPending || deny.isPending}
       onApprove={() => approve.mutate()}
       onDeny={() => deny.mutate()}
@@ -47,7 +51,7 @@ export function ApprovalAnnouncer({ pending }: { pending: Approval[] | undefined
     if (!previous) return;
     const fresh = pending.filter((item) => !previous.has(item.id));
     if (fresh.length > 0) {
-      setMessage(fresh.map((item) => `Approval needed: ${item.action}`).join(". "));
+      setMessage(fresh.map((item) => `Approval needed: ${approvalAction(item)}`).join(". "));
     }
   }, [pending]);
 

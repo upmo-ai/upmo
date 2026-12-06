@@ -19,6 +19,7 @@ type Approval struct {
 	TaskID string
 	Title  string
 	Action string
+	Reason string
 	State  domain.ApprovalState
 }
 

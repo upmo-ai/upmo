@@ -1,15 +1,19 @@
 import { Group, Stack, Text, Title } from "@mantine/core";
 import { useQuery } from "@tanstack/react-query";
 import { Link, useParams } from "@tanstack/react-router";
-import { useState, type ReactNode } from "react";
+import { useState, type FormEvent, type ReactNode } from "react";
 import {
   ArtifactViewer,
+  Badge,
   BudgetCard,
   Button,
+  ConfirmDialog,
   DeliveryCard,
+  Dialog,
   EmptyState,
   EventStream,
   IconButton,
+  Input,
   PageHeader,
   PhaseRail,
   SegmentedControl,
@@ -24,6 +28,7 @@ import {
 
 import {
   BrainError,
+  APPROVALS_KEY,
   TASKS_KEY,
   approvalsQueryKey,
   taskQueryKey,
@@ -34,12 +39,14 @@ import {
 } from "../../app/api";
 import { ArtifactsTab } from "../artifacts/artifacts";
 import { ShareDialog } from "../identity/share-dialog";
+import { usdToMicro } from "../providers/models";
 import { CaretIcon, ShellIcon } from "../../ui/icons";
 import { ApprovalAnnouncer, ApprovalCard } from "./approval-card";
+import { taskControls } from "./controls";
 import { NewTaskDialog } from "./new-task-dialog";
 import { preparingPollMs, workingPollMs } from "./preparing";
 import { PreparingBlock } from "./preparing-block";
-import { messageMax, messageProblem } from "./rules";
+import { budgetProblem, messageMax, messageProblem, taskBudgetMax } from "./rules";
 import { taskPhase, taskStatus } from "./status";
 import { useTaskStream } from "./stream";
 import {
@@ -63,6 +70,21 @@ const filters: { label: string; value: TaskFilter }[] = [
   { label: "Done", value: "Done" },
   { label: "Failed", value: "Failed" },
 ];
+
+const pauseSentences = {
+  budget: "Paused: the budget is spent. Add funds to continue.",
+  limit: "Paused at the run limit. Resume to continue.",
+  ended: "Ended by the owner. Resume to continue.",
+};
+
+function QueuedNotice() {
+  return (
+    <Group gap="xs">
+      <Badge variant="light" size="sm">Queued</Badge>
+      <Text size="sm" c="dimmed">Waiting for a free run slot.</Text>
+    </Group>
+  );
+}
 
 function taskCount(count: number) {
   return count === 1 ? "1 task" : `${count} tasks`;
@@ -161,6 +183,7 @@ export function TasksPage() {
                     data-testid="task-status"
                   />
                 </div>
+                {task.status === "Working" && task.run_state === "queued" ? <QueuedNotice /> : null}
                 <TileMeta task={task} />
               </Link>
             </li>
@@ -229,12 +252,59 @@ function streamEvents(events: TaskEvent[], live: boolean): EventItem[] {
   }));
 }
 
+function FundTaskDialog({ task, onClose }: { task: Task; onClose: () => void }) {
+  const api = useApi();
+  const [amount, setAmount] = useState("2.00");
+  const fund = useWrite(
+    (total: number) => api.fundTask(task.id, total),
+    [TASKS_KEY],
+    { shown: true, onSuccess: onClose },
+  );
+  const addition = usdToMicro(amount);
+  const current = task.budgetMicroUsd;
+  const total = addition === null || current === undefined ? null : current + addition;
+  const problem = budgetProblem(amount)
+    ?? (current === undefined ? "The current budget is unavailable." : null)
+    ?? (total !== null && total > taskBudgetMax ? "The budget cannot go above 1000.00 USD." : null);
+  const submit = (event: FormEvent) => {
+    event.preventDefault();
+    if (!problem && total !== null && !fund.isPending) fund.mutate(total);
+  };
+
+  return (
+    <Dialog opened title="Fund task" onClose={() => { if (!fund.isPending) onClose(); }} withCloseButton={false}>
+      <form onSubmit={submit} noValidate>
+        <Stack gap="md">
+          <Input
+            label="Amount to add (USD)"
+            inputMode="decimal"
+            data-autofocus
+            value={amount}
+            error={problem ?? undefined}
+            onChange={(event) => {
+              setAmount(event.currentTarget.value);
+              if (fund.isError) fund.reset();
+            }}
+          />
+          {fund.isError ? <Text role="alert" c="red" size="sm">{fund.error.message}</Text> : null}
+          <Group justify="flex-end">
+            <Button type="button" variant="default" disabled={fund.isPending} onClick={onClose}>Cancel</Button>
+            <Button type="submit" loading={fund.isPending} disabled={problem !== null}>Add funds</Button>
+          </Group>
+        </Stack>
+      </form>
+    </Dialog>
+  );
+}
+
 export function TaskPage() {
   const params = useParams({ strict: false });
   const taskId = typeof params.taskId === "string" ? params.taskId : "";
   const api = useApi();
   const [shareOpen, setShareOpen] = useState(false);
   const [paused, setPaused] = useState(false);
+  const [failTaskId, setFailTaskId] = useState<string | null>(null);
+  const [fundTaskId, setFundTaskId] = useState<string | null>(null);
   const [activityView, setActivityView] = useState<"summary" | "events">("summary");
   const [following, setFollowing] = useState(true);
   const [taskMessage, setTaskMessage] = useState("");
@@ -260,6 +330,14 @@ export function TaskPage() {
   });
   // TASKS_KEY is the front of the task's own key, so a write refreshes the list and this task.
   const next = useWrite(() => api.nextPhase(taskId), [TASKS_KEY]);
+  const fail = useWrite((id: string) => api.failTask(id), [TASKS_KEY, APPROVALS_KEY], {
+    shown: true,
+    onSuccess: () => setFailTaskId(null),
+  });
+  const steer = useWrite(
+    (action: "end" | "resume") => action === "end" ? api.endTask(taskId) : api.resumeTask(taskId),
+    [TASKS_KEY],
+  );
   // The draft is cleared when the message is sent, so anything typed while the post is in
   // flight is a new draft. A failed post puts the unsent text back in front of it.
   const post = useWrite((body: string) => api.postTaskMessage(taskId, body), [TASKS_KEY], {
@@ -282,12 +360,13 @@ export function TaskPage() {
   if (!task || !approvals.data) return null;
 
   const phase = taskPhase(task);
-  const status = taskStatus(task, paused);
-  const working = task.status === "Working" && pending.length === 0;
+  const pauseReason = task.runner_owned && task.status === "Working" ? task.pause_reason : null;
+  const isPaused = task.runner_owned ? pauseReason != null : paused;
+  const status = taskStatus(task, isPaused);
+  const controls = taskControls(task, pending.length > 0);
   // Verifying is the last step. Upmo finishes the task when its checks pass.
-  const checking = working && task.phase === "Verifying";
-  const advance = working && !checking;
-  const live = task.status === "Working" && !paused;
+  const checking = controls.pauseToggle && pending.length === 0 && task.phase === "Verifying";
+  const live = task.status === "Working" && !isPaused;
   const events = task.events ?? [];
   const messages = events.filter(isMessage);
   const messageTooLong = taskMessage.length > messageMax;
@@ -335,12 +414,38 @@ export function TaskPage() {
           cost: task.cost,
         }}
         detail={task.detail}
-        paused={paused}
-        onTogglePause={task.status === "Working" ? () => setPaused(!paused) : undefined}
-        canAdvance={advance && !next.isPending}
-        onNextPhase={() => next.mutate()}
+        paused={isPaused}
+        onTogglePause={controls.pauseToggle ? () => setPaused(!paused) : undefined}
+        canAdvance={controls.advance && !next.isPending}
+        onNextPhase={task.runner_owned ? undefined : () => next.mutate()}
         onShare={() => setShareOpen(true)}
       />
+
+      {task.status === "Working" && task.run_state === "queued" ? <QueuedNotice /> : null}
+      {pauseReason ? <Text size="sm" c="dimmed">{pauseSentences[pauseReason]}</Text> : null}
+
+      {controls.fail ? (
+        <Group>
+          <Button variant="default" disabled={fail.isPending} onClick={() => {
+            fail.reset();
+            setFailTaskId(taskId);
+          }}>
+            Fail
+          </Button>
+          <ConfirmDialog
+            opened={failTaskId === taskId}
+            title="Fail this task?"
+            body="It stops for good and cannot be resumed."
+            action="Fail task"
+            destructive
+            busy={fail.isPending}
+            onClose={() => setFailTaskId(null)}
+            onConfirm={() => fail.mutate(taskId)}
+          >
+            {fail.isError ? <Text role="alert" c="red" size="sm">{fail.error.message}</Text> : null}
+          </ConfirmDialog>
+        </Group>
+      ) : null}
 
       {checking ? (
         <Text size="sm" c="dimmed" data-testid="next-phase-note">
@@ -411,51 +516,53 @@ export function TaskPage() {
                     </Stack>
                   ) : null}
 
-                  <div className="task-composer">
-                    <Textarea
-                      minRows={2}
-                      placeholder="Message this task…"
-                      aria-label="Message this task"
-                      aria-invalid={messageTooLong}
-                      value={taskMessage}
-                      onChange={(e) => {
-                        setTaskMessage(e.currentTarget.value);
-                        if (post.isError) post.reset();
-                      }}
-                      onKeyDown={(e) => {
-                        // Enter confirms an IME candidate; it must not send the message.
-                        // Enter confirms an IME candidate; it must not send the message.
-                        if (e.key === "Enter" && !e.shiftKey && !e.nativeEvent.isComposing) {
-                          e.preventDefault();
-                          send();
-                        }
-                      }}
-                    />
-                    <div className="task-composer-foot">
-                      <Text size="xs" c="dimmed">
-                        Upmo reads it at the next step and replies here.
-                      </Text>
-                      <IconButton
-                        size="sm"
-                        variant="filled"
-                        aria-label="Send message"
-                        disabled={messageProblem(taskMessage) !== null || post.isPending}
-                        onClick={send}
-                      >
-                        <ShellIcon concept="action.send" size={16} />
-                      </IconButton>
+                  {controls.composer ? (
+                    <div className="task-composer">
+                      <Textarea
+                        minRows={2}
+                        placeholder="Message this task…"
+                        aria-label="Message this task"
+                        aria-invalid={messageTooLong}
+                        value={taskMessage}
+                        onChange={(e) => {
+                          setTaskMessage(e.currentTarget.value);
+                          if (post.isError) post.reset();
+                        }}
+                        onKeyDown={(e) => {
+                          // Enter confirms an IME candidate; it must not send the message.
+                          // Enter confirms an IME candidate; it must not send the message.
+                          if (e.key === "Enter" && !e.shiftKey && !e.nativeEvent.isComposing) {
+                            e.preventDefault();
+                            send();
+                          }
+                        }}
+                      />
+                      <div className="task-composer-foot">
+                        <Text size="xs" c="dimmed">
+                          Upmo reads it at the next step and replies here.
+                        </Text>
+                        <IconButton
+                          size="sm"
+                          variant="filled"
+                          aria-label="Send message"
+                          disabled={messageProblem(taskMessage) !== null || post.isPending}
+                          onClick={send}
+                        >
+                          <ShellIcon concept="action.send" size={16} />
+                        </IconButton>
+                      </div>
+                      {messageTooLong ? (
+                        <Text size="xs" c="red" role="alert">
+                          {messageProblem(taskMessage)}
+                        </Text>
+                      ) : null}
+                      {post.isError ? (
+                        <Text size="xs" c="red" role="alert">
+                          {post.error.message}
+                        </Text>
+                      ) : null}
                     </div>
-                    {messageTooLong ? (
-                      <Text size="xs" c="red" role="alert">
-                        {messageProblem(taskMessage)}
-                      </Text>
-                    ) : null}
-                    {post.isError ? (
-                      <Text size="xs" c="red" role="alert">
-                        {post.error.message}
-                      </Text>
-                    ) : null}
-                  </div>
+                  ) : null}
                 </div>
               ) : (
                 events.length > 0 ? (
@@ -525,6 +632,30 @@ export function TaskPage() {
               <Text size="sm">Limit: {task.spendLimit ?? "Unknown"}</Text>
             </div>
           )}
+
+          {controls.fund || controls.end || controls.resume ? (
+            <Group gap="xs">
+              {controls.fund ? (
+                <Button variant="default" disabled={steer.isPending} onClick={() => setFundTaskId(taskId)}>Fund</Button>
+              ) : null}
+              {controls.end ? (
+                <Button variant="default" disabled={steer.isPending} onClick={() => steer.mutate("end")}>End</Button>
+              ) : null}
+              {controls.resume ? (
+                <Button variant="default" disabled={steer.isPending} onClick={() => steer.mutate("resume")}>Resume</Button>
+              ) : null}
+            </Group>
+          ) : null}
+          {controls.fund && fundTaskId === taskId ? (
+            <FundTaskDialog
+              key={taskId}
+              task={task}
+              onClose={() => setFundTaskId((open) => open === taskId ? null : open)}
+            />
+          ) : null}
+          {task.runner_owned && task.can_control !== true ? (
+            <Text size="sm" c="dimmed">Only the owner can fund, resume or end this task.</Text>
+          ) : null}
 
           {task.deliveryChannel ? (
             <DeliveryCard channel={task.deliveryChannel} when={task.deliveryWhen ?? "Unknown"} />

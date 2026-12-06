@@ -43,6 +43,14 @@ FROM identity.users AS person
 JOIN identity.roles AS role ON role.id = person.role_id
 WHERE role.key = 'owner' \gset
 
+-- Keep auto-run tasks open while flows.mjs checks the browser controls. The
+-- real brain still admits runs and enqueues turns in this isolated database.
+BEGIN;
+INSERT INTO platform.river_queue (name, paused_at) VALUES ('task_run', now())
+ON CONFLICT (name) DO UPDATE SET paused_at = EXCLUDED.paused_at;
+SELECT pg_notify('platform.river_control', '{"action":"pause","queue":"task_run"}');
+COMMIT;
+
 -- Delete first. The event tables refuse deletes, so this transaction turns
 -- triggers off (superuser only). Nothing is inserted here.
 BEGIN;
