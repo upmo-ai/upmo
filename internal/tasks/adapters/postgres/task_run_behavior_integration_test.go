@@ -677,6 +677,36 @@ func TestVerifierCleanContextAndReworkHistory(t *testing.T) {
 	}
 }
 
+func TestVerifierReworkWithOversizedHistory(t *testing.T) {
+	ctx := context.Background()
+	owner, store, task, run, _ := setupRunnerTask(t, domain.DefaultBudget, domain.Working)
+	prepareVerifierFixture(t, owner, store, task, true, true)
+
+	const historyLimit = 1_048_576
+	const prefix, suffix = `[{"role":"user","text":"`, `"}]`
+	history := prefix + strings.Repeat("x", historyLimit-len(prefix)-len(suffix)) + suffix
+	var before string
+	if err := owner.QueryRow(ctx, `
+		INSERT INTO tasks.run_history (run_id, history) VALUES ($1::uuid, $2::jsonb)
+		RETURNING history::text`, run.ID, history).Scan(&before); err != nil {
+		t.Fatal(err)
+	}
+	scriptVerifierTurns(t, store, task, run)("submit_verdict", `{"verdicts":[{"unit":1,"criterion":1,"verdict":"fail","reason":"source data missing"}]}`, 100)
+
+	if got := taskText(t, owner, `SELECT status || ':' || cause FROM tasks.tasks WHERE id=$1::uuid`, task.ID); got != "Failed:unknown" {
+		t.Fatalf("status:cause=%q, want Failed:unknown", got)
+	}
+	if after := taskText(t, owner, `SELECT history::text FROM tasks.run_history WHERE run_id=$1::uuid`, run.ID); after != before {
+		t.Fatalf("stored history changed after verifier rework (before %d bytes, after %d bytes)", len(before), len(after))
+	}
+	if got := taskInt(t, owner, `SELECT count(*) FROM tasks.settlements WHERE task_id=$1::uuid`, task.ID); got != 1 {
+		t.Fatalf("verifier settlements=%d, want 1", got)
+	}
+	if got := taskText(t, owner, `SELECT COALESCE(string_agg(batch || ':' || seq || ':' || verdict, ',' ORDER BY batch, seq), '') FROM tasks.checks WHERE task_id=$1::uuid`, task.ID); got != "1:1:fail" {
+		t.Fatalf("verifier checks=%q, want one failed check in batch 1", got)
+	}
+}
+
 func TestVerifierWakeQueuesNewRunAndKeepsGoalForRework(t *testing.T) {
 	ctx := context.Background()
 	owner, store, task, oldRun, _ := setupRunnerTask(t, domain.DefaultBudget, domain.Working)
