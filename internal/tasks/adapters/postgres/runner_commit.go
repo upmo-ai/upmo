@@ -42,18 +42,18 @@ func (s TaskTurnStore) CommitSettledRunnerTurn(ctx context.Context, commit agent
 	scope.UserTeams = liveTeams
 	var result RunnerCommitResult
 	err = s.Store.NarrowedRunnerTx(ctx, scope, func(tx pgx.Tx) error {
-		var owner, status, planApproval, flow, claim, planDigest string
+		var owner, status, goal, planApproval, flow, claim, planDigest string
 		var runnerOwned, tainted, privateRead, replanned bool
 		var budget, held, spent int64
 		var stalls, failures int
 		var lastGap string
 		var planRaw, resultRaw []byte
 		if err := tx.QueryRow(ctx, `
-			SELECT owner_user_id::text, status, runner_owned, tainted, private_read,
+			SELECT owner_user_id::text, status, goal, runner_owned, tainted, private_read,
 			       budget, held, spent, plan_approval, flow, plan, result, plan_digest,
 			       stalls, failures, replanned, last_gap, COALESCE(claim_token::text, '')
 			FROM tasks.tasks WHERE id = $1::uuid FOR UPDATE`, commit.ObjectID).Scan(
-			&owner, &status, &runnerOwned, &tainted, &privateRead, &budget, &held, &spent,
+			&owner, &status, &goal, &runnerOwned, &tainted, &privateRead, &budget, &held, &spent,
 			&planApproval, &flow, &planRaw, &resultRaw, &planDigest, &stalls, &failures, &replanned, &lastGap, &claim); err != nil {
 			if errors.Is(err, pgx.ErrNoRows) {
 				return app.ErrGone
@@ -74,6 +74,7 @@ func (s TaskTurnStore) CommitSettledRunnerTurn(ctx context.Context, commit agent
 			if err != nil {
 				return err
 			}
+			verifier.goal = goal
 		}
 		noTool := !hasRunnerToolCall(commit.Messages)
 		firstNoTool := !verifying && noTool && !runnerHistoryHasNudge(commit.History)
@@ -273,31 +274,27 @@ func prepareVerifierTurn(ctx context.Context, tx pgx.Tx, taskID string, planRaw,
 func acceptedVerdict(commit agentloop.TurnCommit, plan domain.TaskPlan) ([]domain.Check, bool) {
 	results := map[string]bool{}
 	for _, msg := range commit.Messages {
-		if msg.Role == agentloop.RoleTool {
-			results[msg.ToolID] = !msg.IsError
+		if msg.Role == agentloop.RoleTool && !msg.IsError {
+			results[msg.ToolID] = true
 		}
 	}
-	var raw []byte
 	for _, msg := range commit.Messages {
 		if msg.Role != agentloop.RoleAssistant {
 			continue
 		}
 		for _, call := range msg.ToolCalls {
-			if call.Name != "submit_verdict" || !results[call.ID] || raw != nil {
+			if call.Name != "submit_verdict" || !results[call.ID] {
+				continue
+			}
+			var input app.SubmitVerdictInput
+			if err := json.Unmarshal(call.Arguments, &input); err != nil {
 				return nil, false
 			}
-			raw = call.Arguments
+			checks, err := app.AcceptVerdict(input, plan)
+			return checks, err == nil
 		}
 	}
-	if raw == nil {
-		return nil, false
-	}
-	var input app.SubmitVerdictInput
-	if err := json.Unmarshal(raw, &input); err != nil {
-		return nil, false
-	}
-	checks, err := app.AcceptVerdict(input, plan)
-	return checks, err == nil
+	return nil, false
 }
 
 func unknownVerdictChecks(plan domain.TaskPlan) []domain.Check {

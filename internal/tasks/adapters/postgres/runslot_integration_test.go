@@ -1022,7 +1022,7 @@ func TestSweepWorkerAccessAndBadInput(t *testing.T) {
 		}
 	})
 
-	t.Run("inactive or missing owner fails queued task with access", func(t *testing.T) {
+	t.Run("inactive owner fails queued Verifying task with access", func(t *testing.T) {
 		subOwner := up(t)
 		subStore, _, subStop := openRunnerSweepRig(t, subOwner)
 		defer subStop()
@@ -1041,6 +1041,7 @@ func TestSweepWorkerAccessAndBadInput(t *testing.T) {
 		if err != nil || subRunC.State != domain.RunQueued {
 			t.Fatalf("admit C = %+v, %v", subRunC, err)
 		}
+		prepareVerifierFixture(t, subOwner, subStore, subC, true, true)
 		endRunnerRunFixture(t, subOwner, subRunA.ID)
 
 		if _, err := subOwner.Exec(ctx, `
@@ -1465,19 +1466,18 @@ func TestReadmitOnDecideAndTransition(t *testing.T) {
 		}
 	})
 
-	t.Run("Transition owner Rework with RunnerReady false returns ErrRunnerUnavailable", func(t *testing.T) {
+	t.Run("Transition owner Rework returns ErrRunnerOwned", func(t *testing.T) {
 		owner := up(t)
 		store, _, stop := openRunnerSweepRig(t, owner)
 		defer stop()
 		task := reach(t, store, "Rework unavailable", domain.Verifying)
 		markTaskRunnerOwned(t, owner, task.ID)
 
-		store.RunnerReady = func() bool { return false }
-		if _, err := taskapp.ApplyTransition(ctx, store, ownerAccess, task.ID, domain.Input{Kind: domain.Rework}); err != nil {
-			t.Fatalf("Rework with RunnerReady=false = %v", err)
+		if _, err := taskapp.ApplyTransition(ctx, store, ownerAccess, task.ID, domain.Input{Kind: domain.Rework}); !errors.Is(err, taskapp.ErrRunnerOwned) {
+			t.Fatalf("owner Rework = %v, want ErrRunnerOwned", err)
 		}
-		if got := taskStatus(t, owner, task.ID); got != string(domain.Working) {
-			t.Fatalf("status = %q, want Working", got)
+		if got := taskStatus(t, owner, task.ID); got != string(domain.Verifying) {
+			t.Fatalf("status = %q, want Verifying", got)
 		}
 		if runs := taskInt(t, owner, `SELECT count(*) FROM tasks.runs WHERE task_id = $1::uuid`, task.ID); runs != 0 {
 			t.Fatalf("runs = %d, want 0", runs)
@@ -1561,7 +1561,7 @@ func TestReadmitOnDecideAndTransition(t *testing.T) {
 		}
 	})
 
-	t.Run("Transition Resume and Rework re-admit for owner and refuse shared editor", func(t *testing.T) {
+	t.Run("Transition Resume re-admits for owner and Rework refuses shared editor", func(t *testing.T) {
 		owner := up(t)
 		store, _, stop := openRunnerSweepRig(t, owner)
 		defer stop()
@@ -1590,11 +1590,11 @@ func TestReadmitOnDecideAndTransition(t *testing.T) {
 			SharedView: "{" + reworkTask.ID + "}",
 			SharedEdit: "{" + reworkTask.ID + "}",
 		}
-		if _, err := taskapp.ApplyTransition(ctx, store, editor, reworkTask.ID, domain.Input{Kind: domain.Rework}); err != nil {
-			t.Fatalf("shared editor Rework = %v", err)
+		if _, err := taskapp.ApplyTransition(ctx, store, editor, reworkTask.ID, domain.Input{Kind: domain.Rework}); !errors.Is(err, taskapp.ErrRunnerOwned) {
+			t.Fatalf("shared editor Rework = %v, want ErrRunnerOwned", err)
 		}
-		if got := taskStatus(t, owner, reworkTask.ID); got != string(domain.Working) {
-			t.Fatalf("editor Rework status = %q, want Working", got)
+		if got := taskStatus(t, owner, reworkTask.ID); got != string(domain.Verifying) {
+			t.Fatalf("editor Rework status = %q, want Verifying", got)
 		}
 		if runs := taskInt(t, owner, `SELECT count(*) FROM tasks.runs WHERE task_id = $1::uuid`, reworkTask.ID); runs != 0 {
 			t.Fatalf("editor Rework created %d runs, want 0", runs)

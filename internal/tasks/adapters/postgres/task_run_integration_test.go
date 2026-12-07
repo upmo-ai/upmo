@@ -6,6 +6,7 @@ import (
 	"context"
 	"encoding/base64"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"net/http"
 	"net/http/httptest"
@@ -72,8 +73,12 @@ func TestTaskRunPlanningWorkingVerifying(t *testing.T) {
 			http.Error(w, err.Error(), http.StatusBadRequest)
 			return
 		}
-		requests <- body
 		call := callCount.Add(1)
+		if call > 3 {
+			http.Error(w, "unexpected model call", http.StatusBadRequest)
+			return
+		}
+		requests <- body
 		w.Header().Set("Content-Type", "application/x-ndjson")
 		if call == 1 {
 			_, _ = fmt.Fprintln(w, `{"done":{"model":"fake","input_tokens":10,"output_tokens":2,"cost_micro_usd":1000,"tool_calls":[{"id":"plan-1","name":"submit_plan","arguments":{"flow":"light","units":[{"unit":1,"title":"Prepare report","criteria":[{"criterion":1,"text":"Review source data","kind":"rule","source":"template"},{"criterion":2,"text":"Check totals","kind":"rule","source":"template"}]}]}}]}}`)
@@ -181,20 +186,41 @@ func TestTaskRunPlanningWorkingVerifying(t *testing.T) {
 	if got := taskInt(t, owner, `SELECT count(*) FROM platform.river_job WHERE kind='task_run' AND args->>'task_id'=$1 AND args->>'seq'='2'`, task.ID); got != 1 {
 		t.Fatalf("seq 2 jobs = %d, want 1", got)
 	}
-	duplicateTx, err := owner.Begin(ctx)
-	if err != nil {
+	if _, err := store.ClaimRun(ctx, ownerAccess, task.ID, run.ID, 2); !errors.Is(err, taskapp.ErrAlready) {
+		t.Fatalf("ClaimRun replay = %v, want ErrAlready", err)
+	}
+	// Force a second delivery so River's insert-time deduplication can't satisfy the test.
+	var duplicateID int64
+	if err := owner.QueryRow(ctx, `
+		INSERT INTO platform.river_job (args, kind, max_attempts, queue)
+		SELECT args, kind, max_attempts, queue
+		FROM platform.river_job
+		WHERE kind='task_run' AND args->>'run_id'=$1 AND args->>'seq'='2'
+		RETURNING id`, run.ID).Scan(&duplicateID); err != nil {
 		t.Fatal(err)
 	}
-	duplicate, err := riverClient.InsertTx(ctx, duplicateTx, taskapp.RunJobArgs{TaskID: task.ID, RunID: run.ID, Seq: 2, UserID: ownerUser}, nil)
-	if err != nil {
-		_ = duplicateTx.Rollback(ctx)
-		t.Fatal(err)
+	deadline := time.Now().Add(15 * time.Second)
+	for {
+		var state string
+		if err := owner.QueryRow(ctx, `SELECT state FROM platform.river_job WHERE id=$1`, duplicateID).Scan(&state); err != nil {
+			t.Fatal(err)
+		}
+		if state == "completed" {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("duplicate seq 2 job state=%s, want completed", state)
+		}
+		time.Sleep(25 * time.Millisecond)
 	}
-	if err := duplicateTx.Commit(ctx); err != nil {
-		t.Fatal(err)
+	if got := callCount.Load(); got != 3 {
+		t.Fatalf("gateway calls after duplicate = %d, want 3", got)
 	}
-	if duplicate == nil {
-		t.Fatal("River duplicate insert returned nil")
+	if got := taskInt(t, owner, `SELECT count(*) FROM tasks.settlements WHERE task_id=$1::uuid`, task.ID); got != 3 {
+		t.Fatalf("settlements after duplicate = %d, want 3", got)
+	}
+	if got := taskInt(t, owner, `SELECT count(*) FROM platform.river_job WHERE kind='task_run' AND args->>'task_id'=$1 AND args->>'seq'='2'`, task.ID); got != 2 {
+		t.Fatalf("seq 2 jobs after duplicate = %d, want 2", got)
 	}
 	if got := taskInt(t, owner, `SELECT count(*) FROM platform.river_job WHERE kind='task_run' AND args->>'task_id'=$1 AND args->>'seq'='3'`, task.ID); got != 1 {
 		t.Fatalf("seq 3 jobs = %d, want 1", got)

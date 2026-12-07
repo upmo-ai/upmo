@@ -666,6 +666,9 @@ func TestCommitRunnerTurnContinueAndEnqueue(t *testing.T) {
 					t.Fatal(err)
 				}
 				if test.name == "done" {
+					if err := app.SaveResult(ctx, store, ownerAccess, task.ID, "Finished", ""); err != nil {
+						t.Fatal(err)
+					}
 					if _, err := app.RecordChecks(ctx, store, ownerAccess, task.ID, []domain.Check{{Name: "go test", Code: 0}}, nil); err != nil {
 						t.Fatal(err)
 					}

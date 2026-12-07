@@ -787,8 +787,12 @@ DECLARE
   result_digest text;
   evt_input text;
   has_criteria boolean := false;
+  criterion_space CONSTANT text := U&'\0009\000A\000B\000C\000D\0020\0085\00A0';
 BEGIN
   IF NEW.status IS NOT DISTINCT FROM 'Done' AND NEW.passes IS DISTINCT FROM true THEN
+    RAISE EXCEPTION 'tasks: evidence';
+  END IF;
+  IF NEW.runner_owned AND NEW.status = 'Done' AND NEW.result IS NULL THEN
     RAISE EXCEPTION 'tasks: evidence';
   END IF;
   IF NEW.status = 'Working' AND OLD.status = 'Verifying' AND NEW.passes IS DISTINCT FROM false THEN
@@ -871,8 +875,8 @@ BEGIN
                OR latest_digest !~ '^[0-9a-f]{64}$'
                OR latest_digest IS DISTINCT FROM COALESCE(crit_rec.crit_obj->>'digest', '')
                OR (result_digest IS NOT NULL AND latest_digest IS DISTINCT FROM encode(sha256(convert_to(
-                 (crit_rec.crit_obj->>'kind') || chr(10) || (crit_rec.crit_obj->>'text') || chr(10) ||
-                 COALESCE(crit_rec.crit_obj->>'target', '') || chr(10) || result_digest, 'UTF8')), 'hex')) THEN
+                 (crit_rec.crit_obj->>'kind') || chr(10) || btrim(crit_rec.crit_obj->>'text', criterion_space) || chr(10) ||
+                 btrim(COALESCE(crit_rec.crit_obj->>'target', ''), criterion_space) || chr(10) || result_digest, 'UTF8')), 'hex')) THEN
               RAISE EXCEPTION 'tasks: evidence';
             END IF;
           END IF;
@@ -1083,6 +1087,7 @@ BEGIN
   IF TG_OP = 'UPDATE' AND NEW.result IS DISTINCT FROM OLD.result THEN
     IF OLD.status IN ('Done', 'Failed')
        OR NEW.status NOT IN ('Working', 'Verifying')
+       OR (NEW.runner_owned AND current_user <> 'upmo_runner')
        OR NEW.result IS NULL THEN
       RAISE EXCEPTION 'tasks: result';
     END IF;

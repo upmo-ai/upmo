@@ -70,7 +70,7 @@ func (s Store) listQueuedRunnerTasks(ctx context.Context, userID string) ([]queu
 		WHERE task.owner_user_id = $1::uuid
 		  AND task.runner_owned
 		  AND NOT task.paused
-		  AND task.status IN ('Planning', 'Working')
+		  AND task.status IN ('Planning', 'Working', 'Verifying')
 		  AND run.state = 'queued'
 		ORDER BY run.created_at, run.id`, userID)
 	if err != nil {

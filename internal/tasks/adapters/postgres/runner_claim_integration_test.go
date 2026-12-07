@@ -1270,6 +1270,9 @@ func TestRunnerTerminalClear(t *testing.T) {
 		t.Fatal(err)
 	}
 	asRole(t, owner, "upmo_runner", ownerAccess, true, func(tx pgx.Tx) {
+		if _, err := tx.Exec(ctx, `UPDATE tasks.tasks SET result = $2::jsonb WHERE id = $1::uuid`, doneTask.ID, verifierTestResult); err != nil {
+			t.Fatalf("runner result update = %v", err)
+		}
 		if _, err := tx.Exec(ctx, `
 			INSERT INTO tasks.task_events (task_id, seq, from_status, to_status, input, actor)
 			SELECT $1::uuid, COALESCE(MAX(seq), 0) + 1, 'Verifying', 'Done', 'pass', 'verifier'

@@ -27,7 +27,7 @@ import (
 
 func TestVerifierDigestBinding(t *testing.T) {
 	const resultAHash = "21193513ab9b15f878334c9628004458e65240c86df5c823e79ab0fc84e7a329"
-	const resultBHash = "b4456cf37519d4dbca5a297a794e8990e63c75f55d190441b5a4b5bd395543bf"
+	const resultBHash = "29ba200945d695e1979b90c9a9ae85295e19283ae008ba67073e669498ad4d58"
 	ctx := context.Background()
 	owner, store, taskA, runA, _ := setupRunnerTask(t, domain.DefaultBudget, domain.Working)
 	prepareVerifierFixture(t, owner, store, taskA, true, true)
@@ -60,7 +60,7 @@ func TestVerifierDigestBinding(t *testing.T) {
 	}
 	asRole(t, owner, "upmo_runner", ownerAccess, true, func(tx pgx.Tx) {
 		if _, err := tx.Exec(ctx, `UPDATE tasks.tasks SET result=$2::jsonb WHERE id=$1::uuid`, taskB.ID,
-			`{"summary":"revised","detail":"worker <&>\u2028\u2029"}`); err != nil {
+			`{"summary":"revised","detail":"worker <&>\u2028\u2029\b\f\t\n\u0001"}`); err != nil {
 			t.Fatal(err)
 		}
 	})
@@ -83,6 +83,57 @@ func TestVerifierDigestBinding(t *testing.T) {
 	}
 	if got := taskStatus(t, owner, taskB.ID); got != string(domain.Done) {
 		t.Fatalf("result B status=%s, want Done with fresh evidence", got)
+	}
+}
+
+func TestVerifierPassesPersonCriterionWithWhitespace(t *testing.T) {
+	ctx := context.Background()
+	owner, store, task, run, _ := setupRunnerTask(t, domain.DefaultBudget, domain.Working)
+	plan, digest, err := domain.AcceptPlan(domain.FlowLight, []domain.Unit{{Unit: 1, Title: "Plan", Criteria: []domain.Criterion{{
+		Criterion: 1, Text: "Report exists", Kind: domain.CheckExists, Source: domain.SourcePerson, Target: "report.csv",
+	}}}}, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	criterion := &plan.Units[0].Criteria[0]
+	criterion.Text = " \t\n\v\f\r\u0085\u00a0Report exists\u00a0\u0085\r\f\v\n\t "
+	criterion.Target = " \t\n\v\f\r\u0085\u00a0report.csv\u00a0\u0085\r\f\v\n\t "
+	if err := store.SavePlan(ctx, ownerAccess, task.ID, plan, digest); err != nil {
+		t.Fatal(err)
+	}
+	prepareVerifierFixture(t, owner, store, task, false, true)
+	scriptVerifierTurns(t, store, task, run)("submit_verdict", verifierTestPass, 100)
+	if got := taskStatus(t, owner, task.ID); got != string(domain.Done) {
+		t.Fatalf("status=%s, want Done for passing person criterion with whitespace", got)
+	}
+}
+
+func TestRunnerCannotMarkDoneWithoutResult(t *testing.T) {
+	ctx := context.Background()
+	owner, store, task, _, _ := setupRunnerTask(t, domain.DefaultBudget, domain.Working)
+	prepareVerifierFixture(t, owner, store, task, false, false)
+	if _, err := app.EndTask(ctx, store, ownerAccess, task.ID); err != nil {
+		t.Fatal(err)
+	}
+	scope := agentloop.AccessScope{UserID: ownerUser, Allow: ownerAccess.Allow, ObjectID: task.ID}
+	err := store.NarrowedRunnerTx(ctx, scope, func(tx pgx.Tx) error {
+		if _, err := tx.Exec(ctx, `
+			INSERT INTO tasks.checks (task_id,batch,seq,name,code)
+			VALUES ($1::uuid,1,1,'filed',0)`, task.ID); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := tx.Exec(ctx, `
+			INSERT INTO tasks.task_events (task_id,seq,from_status,to_status,input,actor)
+			SELECT $1::uuid,MAX(seq)+1,'Verifying','Done','pass','core'
+			FROM tasks.task_events WHERE task_id=$1::uuid`, task.ID); err != nil {
+			t.Fatal(err)
+		}
+		_, err := tx.Exec(ctx, `UPDATE tasks.tasks SET status='Done', passes=true WHERE id=$1::uuid`, task.ID)
+		return err
+	})
+	var pgErr *pgconn.PgError
+	if !errors.As(err, &pgErr) || pgErr.Message != "tasks: evidence" {
+		t.Fatalf("Done without result = %v, want tasks: evidence", err)
 	}
 }
 
