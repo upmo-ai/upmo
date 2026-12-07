@@ -1,6 +1,7 @@
 package tlscheck
 
 import (
+	"context"
 	"crypto/ecdsa"
 	"crypto/elliptic"
 	"crypto/rand"
@@ -8,7 +9,10 @@ import (
 	"crypto/x509"
 	"crypto/x509/pkix"
 	"encoding/pem"
+	"errors"
+	"io"
 	"math/big"
+	"net"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -262,6 +266,77 @@ func TestServiceTransportNoProxy(t *testing.T) {
 		t.Fatalf("MinVersion = %d, want TLS 1.2", base.TLSClientConfig.MinVersion)
 	}
 }
+
+// The service transport never inherits the process-wide http.DefaultTransport:
+// a TLS dialer a host installs there is never used, so the CA pool still
+// decides, and a DefaultTransport that is not an *http.Transport is no panic.
+func TestServiceTransportIgnoresDefaultTransport(t *testing.T) {
+	saved := http.DefaultTransport
+	t.Cleanup(func() { http.DefaultTransport = saved })
+	var hooked atomic.Int32
+	global := saved.(*http.Transport).Clone()
+	global.DialTLSContext = func(ctx context.Context, network, addr string) (net.Conn, error) {
+		hooked.Add(1)
+		return (&tls.Dialer{Config: &tls.Config{InsecureSkipVerify: true}}).DialContext(ctx, network, addr) // #nosec G402 -- the host's hook the service transport must ignore
+	}
+	http.DefaultTransport = global
+
+	caFile, cert := writeServiceCA(t, "localhost")
+	_, otherCert := writeServiceCA(t, "localhost")
+	for _, tc := range []struct {
+		name    string
+		cert    tls.Certificate
+		wantErr string
+	}{
+		{"trusted", cert, ""},
+		{"wrong CA", otherCert, "not trusted by UPMO_TLS_CA_FILE"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			hooked.Store(0)
+			var handled atomic.Int32
+			server := httptest.NewUnstartedServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+				handled.Add(1)
+				_, _ = w.Write([]byte("ok"))
+			}))
+			server.TLS = &tls.Config{Certificates: []tls.Certificate{tc.cert}}
+			server.StartTLS()
+			defer server.Close()
+			serviceURL := "https://localhost" + strings.TrimPrefix(server.URL, "https://127.0.0.1")
+			transport, err := ServiceTransport(serviceURL, "UPMO_GATEWAY_URL", false, caFile)
+			if err != nil {
+				t.Fatal(err)
+			}
+			client := &http.Client{Transport: transport}
+			res, err := client.Get(serviceURL)
+			if tc.wantErr == "" {
+				if err != nil {
+					t.Fatalf("trusted call: %v", err)
+				}
+				body, _ := io.ReadAll(res.Body)
+				_ = res.Body.Close()
+				if string(body) != "ok" || handled.Load() != 1 || hooked.Load() != 0 {
+					t.Fatalf("trusted call = %q, handler count %d, global TLS dialer calls %d; want ok, 1 and 0", body, handled.Load(), hooked.Load())
+				}
+				return
+			}
+			if err == nil {
+				_ = res.Body.Close()
+			}
+			if err == nil || !strings.Contains(err.Error(), tc.wantErr) || handled.Load() != 0 || hooked.Load() != 0 {
+				t.Fatalf("call err = %v, handler count %d, global TLS dialer calls %d; want %q, 0 and 0", err, handled.Load(), hooked.Load(), tc.wantErr)
+			}
+		})
+	}
+
+	http.DefaultTransport = roundTripperFunc(func(*http.Request) (*http.Response, error) { return nil, errors.New("wrapped") })
+	if _, err := ServiceTransport("https://gateway", "UPMO_GATEWAY_URL", false, caFile); err != nil {
+		t.Fatalf("wrapped DefaultTransport: %v", err)
+	}
+}
+
+type roundTripperFunc func(*http.Request) (*http.Response, error)
+
+func (f roundTripperFunc) RoundTrip(r *http.Request) (*http.Response, error) { return f(r) }
 
 // TestPostgresURLTableRefusesThePlantedRequireRow is the rule table for the
 // Postgres URL check. The planted bug for this ticket accepts sslmode=require

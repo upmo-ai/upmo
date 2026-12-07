@@ -9,11 +9,13 @@ import (
 	"crypto/x509"
 	"errors"
 	"fmt"
+	"net"
 	"net/http"
 	"net/url"
 	"os"
 	"regexp"
 	"strings"
+	"time"
 
 	"github.com/jackc/pgx/v5/pgconn"
 )
@@ -88,9 +90,18 @@ func ServiceTransport(rawURL, name string, development bool, caFile string) (htt
 			return nil, err
 		}
 	}
-	base := http.DefaultTransport.(*http.Transport).Clone()
-	base.TLSClientConfig = &tls.Config{RootCAs: roots, MinVersion: tls.VersionTLS12}
-	base.Proxy = nil
+	// A fresh transport, never a clone of http.DefaultTransport: a host that
+	// embeds brain and swaps the global transport or its TLS dialer cannot
+	// replace the CA pool or the TLS minimum. The limits are net/http's defaults.
+	base := &http.Transport{
+		DialContext:           (&net.Dialer{Timeout: 30 * time.Second, KeepAlive: 30 * time.Second}).DialContext,
+		ForceAttemptHTTP2:     true,
+		MaxIdleConns:          100,
+		IdleConnTimeout:       90 * time.Second,
+		TLSHandshakeTimeout:   10 * time.Second,
+		ExpectContinueTimeout: 1 * time.Second,
+		TLSClientConfig:       &tls.Config{RootCAs: roots, MinVersion: tls.VersionTLS12},
+	}
 	return serviceRoundTripper{base: base, scheme: u.Scheme, host: u.Host}, nil
 }
 

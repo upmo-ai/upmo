@@ -17,9 +17,11 @@ import (
 )
 
 // Sidecar POSTs raw bytes to the conversion service and returns markdown.
+// Only OpenSidecar sets client, so every call carries the service TLS and
+// signing; a zero Sidecar refuses to convert.
 type Sidecar struct {
 	BaseURL string
-	Client  *http.Client
+	client  *http.Client
 }
 
 // OpenSidecar builds a sidecar whose calls carry the v2 bearer for the
@@ -39,7 +41,7 @@ func OpenSidecar(baseURL, markitdownKey string, development bool, caFile string)
 	if err != nil {
 		return nil, err
 	}
-	return &Sidecar{BaseURL: baseURL, Client: &http.Client{Timeout: 120 * time.Second, Transport: transport, CheckRedirect: tlscheck.NoRedirect}}, nil
+	return &Sidecar{BaseURL: baseURL, client: &http.Client{Timeout: 120 * time.Second, Transport: transport, CheckRedirect: tlscheck.NoRedirect}}, nil
 }
 
 // Client converts bodies: text skips the sidecar; other types call it.
@@ -70,8 +72,7 @@ func (s *Sidecar) ToMarkdown(ctx context.Context, contentType string, body []byt
 	if s == nil || strings.TrimSpace(s.BaseURL) == "" {
 		return "", app.ErrConvert
 	}
-	// Only OpenSidecar's client carries the service TLS and signing.
-	client := s.Client
+	client := s.client
 	if client == nil {
 		return "", app.ErrConvert
 	}
