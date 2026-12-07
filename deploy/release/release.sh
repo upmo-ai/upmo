@@ -134,14 +134,32 @@ cmd_prev_tag() {
     return 1
   fi
   version=$1
+  # grep matches per line, so a newline in the argument would let junk through
+  case "$version" in
+    *'
+'*)
+      echo "bad version: $version" >&2
+      return 1
+      ;;
+  esac
   if ! printf '%s\n' "$version" | grep -Eq '^v(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)$'; then
     echo "bad version: $version" >&2
     return 1
   fi
-  {
-    grep -E '^v[0-9]+\.[0-9]+\.[0-9]+$' | grep -Fxv "$version" || true
-    printf '%s\n' "$version"
-  } | sort -V | awk -v ver="$version" '$0 == ver { done = 1 } !done { p = $0 } END { if (p != "") print p }'
+  # each stage is captured so a failure exits nonzero instead of printing an empty result
+  tags=$(awk -v ver="$version" '/^v[0-9]+\.[0-9]+\.[0-9]+$/ && $0 != ver') || {
+    echo "prev-tag: tag filter failed" >&2
+    return 1
+  }
+  sorted=$(printf '%s\n%s\n' "$tags" "$version" | sort -V) || {
+    echo "prev-tag: sort failed" >&2
+    return 1
+  }
+  prev=$(printf '%s\n' "$sorted" | awk -v ver="$version" '$0 == ver { done = 1 } !done && $0 != "" { p = $0 } END { if (p != "") print p }') || {
+    echo "prev-tag: select failed" >&2
+    return 1
+  }
+  [ -z "$prev" ] || printf '%s\n' "$prev"
 }
 
 print_changelog_section() {

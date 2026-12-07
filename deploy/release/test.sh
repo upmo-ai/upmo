@@ -70,6 +70,19 @@ for bad_version in "" "0.3.0" "v0.3" "v0.3.0-rc.1" "v01.0.0"; do
   fi
 done
 
+if printf 'v0.1.0\n' | sh "$rel" prev-tag "$(printf 'v0.3.0\njunk')" >/dev/null 2>&1; then
+  echo "prev-tag multiline version passed" >&2
+  exit 1
+fi
+
+# a failing sort must fail prev-tag, never print an empty result
+mkdir "$tmp/badsort"
+printf '#!/bin/sh\nexit 1\n' > "$tmp/badsort/sort"
+chmod +x "$tmp/badsort/sort"
+status=0
+printf 'v0.1.0\nv0.2.0\n' | PATH="$tmp/badsort:$PATH" sh "$rel" prev-tag v0.3.0 >/dev/null 2>&1 || status=$?
+[ "$status" -eq 1 ] || { echo "prev-tag sort failure: exit $status, want 1" >&2; exit 1; }
+
 # check-platform fixtures
 cat > "$tmp/idx-ok.json" <<'EOF'
 {

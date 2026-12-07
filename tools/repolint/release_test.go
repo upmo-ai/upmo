@@ -230,6 +230,14 @@ func TestReleaseWorkflowBuildAndReleaseSteps(t *testing.T) {
 	if !strings.Contains(releaseRun, `git tag -l | bash deploy/release/release.sh prev-tag "$VERSION"`) {
 		t.Fatal("release step must select the previous tag with release.sh prev-tag")
 	}
+	for _, line := range strings.Split(releaseRun, "\n") {
+		if !strings.Contains(line, "release.sh prev-tag") && !strings.Contains(line, "release.sh changelog") {
+			continue
+		}
+		if strings.Contains(line, "|| true") || strings.Contains(line, "|| :") {
+			t.Fatalf("release step must not mask prev-tag or changelog failures: %q", line)
+		}
+	}
 	changesIdx := strings.Index(releaseRun, "## Changes")
 	changelogIdx := strings.Index(releaseRun, "release.sh changelog")
 	imagesIdx := strings.Index(releaseRun, "## Container images")
