@@ -438,7 +438,7 @@ function ProviderForm({ mode, vendors, existing }: ProviderFormProps) {
                     ? "Paste the Google Cloud service account JSON key. Encrypted at rest and stays on this server."
                     : "Optional on the local plan. Encrypted at rest and stays on this server."
               }
-              placeholder={hasSavedKey ? "Leave blank to keep stored service account JSON" : '{"type": "service_account", "client_email": "...", "private_key": "..."}'}
+              placeholder={hasSavedKey ? "Leave blank to keep stored service account JSON" : "Paste the service account JSON key file"}
               value={apiKey}
               onChange={(e) => {
                 setApiKey(e.target.value);

@@ -36,6 +36,18 @@ updates:
       interval: weekly
     cooldown:
       default-days: 7
+  - package-ecosystem: docker
+    directory: /deploy/upmo
+    schedule:
+      interval: weekly
+    cooldown:
+      default-days: 7
+  - package-ecosystem: docker
+    directory: /deploy/web
+    schedule:
+      interval: weekly
+    cooldown:
+      default-days: 7
   - package-ecosystem: docker-compose
     directory: /
     schedule:

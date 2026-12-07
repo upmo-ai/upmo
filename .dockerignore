@@ -1,0 +1,6 @@
+.git
+**/.work
+**/node_modules
+**/.env*
+**/dist
+e2e

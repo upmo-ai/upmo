@@ -127,6 +127,7 @@ describe("sign in", () => {
 
   afterEach(() => {
     cleanup();
+    vi.unstubAllEnvs();
     vi.unstubAllGlobals();
   });
 
@@ -178,6 +179,7 @@ describe("sign in", () => {
   });
 
   it("puts Log in under the password and keeps the passkey as the other choice", async () => {
+    vi.stubEnv("VITE_VERSION", "");
     renderAt("/login");
     const brand = await screen.findByRole("link", { name: "Upmo" });
     expect(brand.getAttribute("href")).toBe("/login");
@@ -211,7 +213,7 @@ describe("sign in", () => {
       expect(screen.getByRole("link", { name: "Upmo" }).getAttribute("href")).toBe("/");
     });
     expect(screen.getByTestId("theme-switch")).toBeTruthy();
-    expect(screen.getByText("v0.1.0")).toBeTruthy();
+    expect(screen.getByText("dev")).toBeTruthy();
 
     act(() => {
       screen.getByRole("button", { name: /Sam Rivera/i }).click();

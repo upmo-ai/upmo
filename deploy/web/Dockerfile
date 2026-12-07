@@ -1,0 +1,27 @@
+FROM node:24.22.1-bookworm-slim@sha256:be8204d4bd327363357f532187b752ff62759c31bedf98e9e18fc08c9cbd605c AS build
+WORKDIR /src/web
+ENV COREPACK_ENABLE_DOWNLOAD_PROMPT=0
+RUN corepack enable
+
+COPY web/package.json web/pnpm-lock.yaml web/pnpm-workspace.yaml ./
+RUN pnpm install --frozen-lockfile
+
+COPY web/ ./
+ARG VITE_VERSION=dev
+ARG VITE_SITE_ORIGIN=""
+RUN pnpm build
+
+FROM nginxinc/nginx-unprivileged:1.31.7-alpine@sha256:b5047b9b76845eac124358373c6852377c52e4b05834a47647e955dd91cb8f1e
+
+# Pull in Alpine security fixes the base image has not picked up yet.
+USER 0
+RUN apk upgrade --no-cache
+USER 101
+
+ENV UPMO_WEB_TRUSTED_PROXIES=127.0.0.1/32 \
+    NGINX_ENVSUBST_FILTER=^UPMO_WEB_TRUSTED_PROXIES$
+
+COPY --from=build /src/web/dist /srv/web
+COPY deploy/web/nginx.conf.template /etc/nginx/templates/default.conf.template
+
+EXPOSE 8080

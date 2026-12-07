@@ -1,3 +1,4 @@
+import { readFileSync } from "node:fs";
 import { describe, expect, it } from "vitest";
 import { DEVELOPMENT_CSP, PRODUCTION_CSP, documentHeaders } from "./security-headers";
 
@@ -47,5 +48,22 @@ describe("UPM-282 document security headers", () => {
     expect(plain["Referrer-Policy"]).toBe("strict-origin-when-cross-origin");
     expect(plain["Permissions-Policy"]).toContain("publickey-credentials-get=(self)");
     expect(plain["Permissions-Policy"]).not.toContain("publickey-credentials-get=()");
+  });
+
+  it("matches deploy/web/nginx.conf.template document headers exactly", () => {
+    const template = readFileSync("../deploy/web/nginx.conf.template", "utf8");
+    const blockMatch = template.match(/\blocation\s+\/\s*\{([\s\S]*?)\}/);
+    expect(blockMatch).not.toBeNull();
+    const outsideBlock = template.replace(blockMatch![0], "");
+    expect(outsideBlock).not.toMatch(/^\s*add_header\b/m);
+    const nginxHeaders: Record<string, string> = {};
+    for (const rawLine of blockMatch![1].split("\n")) {
+      const line = rawLine.trim();
+      if (!line.startsWith("add_header")) continue;
+      const lineMatch = line.match(/^add_header\s+([A-Za-z-]+)\s+"([^"]*)"\s+always;$/);
+      expect(lineMatch).not.toBeNull();
+      nginxHeaders[lineMatch![1]] = lineMatch![2];
+    }
+    expect(nginxHeaders).toEqual(documentHeaders(PRODUCTION_CSP, true));
   });
 });

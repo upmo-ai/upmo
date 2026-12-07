@@ -106,13 +106,20 @@ workflows: ## Lint the workflow files with actionlint and zizmor
 	$(TOOL) actionlint
 	$(TOOL) zizmor
 
-# Builds the two images, runs the markitdown tests in its image, then lints the Dockerfiles and scans the images.
-images: ## Test the markitdown image, lint the Dockerfiles with hadolint and scan the built images with trivy
+# Builds the images, runs image tests, lints the Dockerfiles and scans the built images.
+images: ## Build and test the deploy images, lint the Dockerfiles with hadolint and scan the built images with trivy
 	$(COMPOSE) build --pull markitdown sandbox-image
+	docker build --pull -t upmo/upmo:dev -f deploy/upmo/Dockerfile .
+	docker build --pull -t upmo/web:dev -f deploy/web/Dockerfile .
 	$(COMPOSE) run --rm --no-deps -v ./deploy/markitdown/test_main.py:/app/test_main.py:ro --entrypoint python markitdown -m unittest -v test_main
+	sh deploy/upmo/test.sh
+	sh deploy/web/test.sh
+	docker run --rm -v "$(CURDIR)":/src:ro -w /src debian:bookworm-slim@sha256:e67eeead736ff7bbe258ef088bff683635c561b1fcfefad0806c1df4ab49ce0e sh -c "apt-get update -qq && apt-get install -y -qq --no-install-recommends jq >/dev/null && sh deploy/release/test.sh"
 	$(TOOL) hadolint
 	$(TOOL) trivy upmo/markitdown:dev
 	$(TOOL) trivy upmo/sandbox:base
+	$(TOOL) trivy upmo/upmo:dev
+	$(TOOL) trivy upmo/web:dev
 
 commits: ## Check Conventional Commit subjects on this branch
 	$(GO) go run ./tools/repolint commits -range $(COMMITS_RANGE)

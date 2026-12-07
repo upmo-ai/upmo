@@ -1,0 +1,191 @@
+name: Release
+
+on:
+  workflow_dispatch:
+    inputs:
+      bump:
+        description: Version bump (patch, minor, major)
+        required: true
+        default: patch
+        type: choice
+        options: [patch, minor, major]
+
+permissions:
+  contents: read
+
+defaults:
+  run:
+    shell: bash
+
+concurrency:
+  group: release-main
+  cancel-in-progress: false
+
+jobs:
+  test:
+    name: Test
+    runs-on: ubuntu-latest
+    timeout-minutes: 90
+    outputs:
+      version: ${{ steps.version.outputs.version }}
+      commit: ${{ steps.version.outputs.commit }}
+      build_time: ${{ steps.version.outputs.build_time }}
+    steps:
+      - name: Require Main
+        run: |
+          if [ "$GITHUB_REF" != "refs/heads/main" ]; then
+            echo "ref is not main" >&2
+            exit 1
+          fi
+      - name: Check Out
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Next Version
+        id: version
+        env:
+          BUMP: ${{ inputs.bump }}
+        run: |
+          version=$(git tag -l | bash deploy/release/release.sh next-version "$BUMP")
+          commit=$(git rev-parse HEAD)
+          bash deploy/release/release.sh check-commit "$commit"
+          build_time=$(date -u +%Y-%m-%dT%H:%M:%SZ)
+          {
+            echo "version=$version"
+            echo "commit=$commit"
+            echo "build_time=$build_time"
+          } >> "$GITHUB_OUTPUT"
+      - name: Install
+        run: make build
+      - name: Test
+        run: make lint test test-integration test-regression canary arch vuln secrets docs workflows images
+
+  build:
+    name: Build
+    needs: test
+    runs-on: ubuntu-24.04-arm
+    timeout-minutes: 45
+    permissions:
+      contents: read
+      packages: write  # Push container images to GHCR
+    outputs:
+      upmo_digest: ${{ steps.images.outputs.upmo_digest }}
+      web_digest: ${{ steps.images.outputs.web_digest }}
+      markitdown_digest: ${{ steps.images.outputs.markitdown_digest }}
+      sandbox_digest: ${{ steps.images.outputs.sandbox_digest }}
+    steps:
+      - name: Check Out
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ needs.test.outputs.commit }}
+          persist-credentials: false
+      - name: Build
+        id: images
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          GHCR_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          ACTOR: ${{ github.actor }}
+          VERSION: ${{ needs.test.outputs.version }}
+          COMMIT: ${{ needs.test.outputs.commit }}
+          BUILD_TIME: ${{ needs.test.outputs.build_time }}
+        run: |
+          bash deploy/release/release.sh check-commit "$COMMIT"
+          head=$(git rev-parse HEAD)
+          if [ "$head" != "$COMMIT" ]; then echo "checkout is not the tested commit" >&2; exit 1; fi
+          if ! printf '%s\n' "$VERSION" | grep -Eq '^v(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)$'; then
+            echo "bad version" >&2; exit 1
+          fi
+          if ! printf '%s\n' "$BUILD_TIME" | grep -Eq '^[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}Z$'; then
+            echo "bad build_time" >&2; exit 1
+          fi
+          status=0
+          git ls-remote --exit-code --tags "https://github.com/${GITHUB_REPOSITORY}.git" "refs/tags/${VERSION}" >/dev/null || status=$?
+          case "$status" in
+            0) echo "git tag ${VERSION} already exists" >&2; exit 1 ;;
+            2) ;;
+            *) echo "git tag lookup failed" >&2; exit 1 ;;
+          esac
+          rel_status=$(gh api --method GET -i "repos/${GITHUB_REPOSITORY}/releases/tags/${VERSION}" 2>/dev/null | awk 'NR==1 { print $2 }' || true)
+          case "$rel_status" in
+            200) echo "GitHub release ${VERSION} already exists" >&2; exit 1 ;;
+            404) ;;
+            *) echo "GitHub release lookup failed" >&2; exit 1 ;;
+          esac
+          printf '%s\n' "$GHCR_TOKEN" | docker login ghcr.io -u "$ACTOR" --password-stdin
+          docker buildx build --platform linux/arm64 --pull \
+            --build-arg VERSION="$VERSION" --build-arg COMMIT="$COMMIT" --build-arg BUILD_TIME="$BUILD_TIME" \
+            --metadata-file /tmp/upmo.json -t "ghcr.io/upmo-ai/upmo:$VERSION" \
+            -f deploy/upmo/Dockerfile --push .
+          docker buildx build --platform linux/arm64 --pull \
+            --build-arg VITE_VERSION="$VERSION" \
+            --metadata-file /tmp/web.json -t "ghcr.io/upmo-ai/upmo-web:$VERSION" \
+            -f deploy/web/Dockerfile --push .
+          docker buildx build --platform linux/arm64 --pull \
+            --metadata-file /tmp/markitdown.json -t "ghcr.io/upmo-ai/upmo-markitdown:$VERSION" \
+            -f deploy/markitdown/Dockerfile --push deploy/markitdown
+          docker buildx build --platform linux/arm64 --pull --target base \
+            --metadata-file /tmp/sandbox.json -t "ghcr.io/upmo-ai/upmo-sandbox:$VERSION" \
+            -f deploy/sandbox/Dockerfile --push .
+          for name in upmo web markitdown sandbox; do
+            image=upmo-$name; [ "$name" = upmo ] && image=upmo
+            d=$(jq -er '."containerimage.digest"' "/tmp/$name.json")
+            bash deploy/release/release.sh check-digest "$d"
+            docker buildx imagetools inspect --raw "ghcr.io/upmo-ai/$image@$d" > "/tmp/$name.raw"
+            docker buildx imagetools inspect --format '{{json .Image}}' "ghcr.io/upmo-ai/$image@$d" > "/tmp/$name.config"
+            bash deploy/release/release.sh check-platform "/tmp/$name.raw" "/tmp/$name.config"
+            echo "${name}_digest=$d" >> "$GITHUB_OUTPUT"
+          done
+
+  release:
+    name: Release
+    needs: [test, build]
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: write  # Create the release tag and GitHub release
+    steps:
+      - name: Release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          VERSION: ${{ needs.test.outputs.version }}
+          COMMIT: ${{ needs.test.outputs.commit }}
+          UPMO_DIGEST: ${{ needs.build.outputs.upmo_digest }}
+          WEB_DIGEST: ${{ needs.build.outputs.web_digest }}
+          MARKITDOWN_DIGEST: ${{ needs.build.outputs.markitdown_digest }}
+          SANDBOX_DIGEST: ${{ needs.build.outputs.sandbox_digest }}
+        run: |
+          set -o pipefail
+          case "$COMMIT" in *[!0-9a-f]*|"") echo "bad commit" >&2; exit 1 ;; esac
+          [ "${#COMMIT}" -eq 40 ] || { echo "bad commit" >&2; exit 1; }
+          if ! printf '%s\n' "$VERSION" | grep -Eq '^v(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)$'; then
+            echo "bad version" >&2; exit 1
+          fi
+          # Drafts are visible to this job's contents: write token; any release (draft included) stops the run.
+          if ! existing=$(gh api --paginate "repos/$GITHUB_REPOSITORY/releases?per_page=100" --jq ".[] | select(.tag_name == \"$VERSION\") | .id"); then
+            echo "GitHub release lookup failed" >&2
+            exit 1
+          fi
+          if [ -n "$existing" ]; then
+            echo "a release named $VERSION already exists" >&2
+            exit 1
+          fi
+          for d in "$UPMO_DIGEST" "$WEB_DIGEST" "$MARKITDOWN_DIGEST" "$SANDBOX_DIGEST"; do
+            case "$d" in sha256:????????????????????????????????????????????????????????????????) ;; *) echo "missing digest" >&2; exit 1 ;; esac
+          done
+          {
+            echo "## Container images"
+            echo
+            echo "- ghcr.io/upmo-ai/upmo:$VERSION"
+            echo "  - ghcr.io/upmo-ai/upmo@$UPMO_DIGEST"
+            echo "- ghcr.io/upmo-ai/upmo-web:$VERSION"
+            echo "  - ghcr.io/upmo-ai/upmo-web@$WEB_DIGEST"
+            echo "- ghcr.io/upmo-ai/upmo-markitdown:$VERSION"
+            echo "  - ghcr.io/upmo-ai/upmo-markitdown@$MARKITDOWN_DIGEST"
+            echo "- ghcr.io/upmo-ai/upmo-sandbox:$VERSION"
+            echo "  - ghcr.io/upmo-ai/upmo-sandbox@$SANDBOX_DIGEST"
+          } > "$RUNNER_TEMP/release-notes.md"
+          gh api --method POST "repos/$GITHUB_REPOSITORY/git/refs" \
+            -f ref="refs/tags/$VERSION" -f sha="$COMMIT" >/dev/null
+          gh release create "$VERSION" --repo "$GITHUB_REPOSITORY" --verify-tag \
+            --title "$VERSION" --notes-file "$RUNNER_TEMP/release-notes.md"
