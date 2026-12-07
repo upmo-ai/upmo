@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"log/slog"
 	"math"
 	"strings"
@@ -17,6 +18,7 @@ import (
 	gatewayapi "github.com/upmo-ai/upmo/internal/gateway"
 	"github.com/upmo-ai/upmo/internal/platform/agentloop"
 	"github.com/upmo-ai/upmo/internal/platform/audit"
+	"github.com/upmo-ai/upmo/internal/platform/trustfence"
 	taskgateway "github.com/upmo-ai/upmo/internal/tasks/adapters/gateway"
 	"github.com/upmo-ai/upmo/internal/tasks/app"
 	"github.com/upmo-ai/upmo/internal/tasks/domain"
@@ -42,7 +44,7 @@ type TaskRunWorker struct {
 type taskRunSnapshot struct {
 	AgentID, TeamID, Goal, Flow, PlanApproval, Status, Visibility string
 	Budget, Spent, Held                                           int64
-	Plan                                                          []byte
+	Plan, Result                                                  []byte
 	Tainted, Paused                                               bool
 }
 
@@ -121,10 +123,14 @@ func (w TaskRunWorker) RunTaskTurn(ctx context.Context, job *river.Job[app.RunJo
 	if err != nil || strings.TrimSpace(meta.Route) == "" {
 		return w.snoozeOrFail(ctx, access, args, claim.Token, true)
 	}
+	var plan *domain.TaskPlan
 	var locked []domain.Criterion
 	if len(snapshot.Plan) > 0 {
-		var plan domain.TaskPlan
-		if err := json.Unmarshal(snapshot.Plan, &plan); err != nil {
+		plan = &domain.TaskPlan{}
+		if err := json.Unmarshal(snapshot.Plan, plan); err != nil {
+			if claim.Status == domain.Verifying {
+				return w.failAndRelease(ctx, access, args.TaskID, claim.Token, domain.CauseUnknown)
+			}
 			return w.snoozeOrFail(ctx, access, args, claim.Token, true)
 		}
 		for _, unit := range plan.Units {
@@ -135,15 +141,48 @@ func (w TaskRunWorker) RunTaskTurn(ctx context.Context, job *river.Job[app.RunJo
 			}
 		}
 	}
-	tools, handlers := app.StageTools(claim.Status, domain.Flow(snapshot.Flow), locked)
-	history, err := w.Store.LoadHistory(ctx, access, args.TaskID, args.RunID)
-	if err != nil {
-		return w.snoozeOrFail(ctx, access, args, claim.Token, true)
+	if claim.Status == domain.Verifying && (plan == nil || !planHasCriteria(*plan) || len(snapshot.Result) == 0) {
+		return w.failAndRelease(ctx, access, args.TaskID, claim.Token, domain.CauseUnknown)
 	}
-	if len(history) == 0 {
-		history = []agentloop.Message{{Role: agentloop.RoleUser, Text: snapshot.Goal}}
-	}
+	tools, handlers := app.StageTools(claim.Status, domain.Flow(snapshot.Flow), locked, plan)
+	var history []agentloop.Message
 	system := "You are executing a task. Use submit_plan while planning or task_done when the work is complete."
+	if claim.Status == domain.Verifying {
+		var result domain.Result
+		if err := json.Unmarshal(snapshot.Result, &result); err != nil {
+			return w.failAndRelease(ctx, access, args.TaskID, claim.Token, domain.CauseUnknown)
+		}
+		if _, err := domain.AcceptResult(result.Summary, result.Detail); err != nil {
+			return w.failAndRelease(ctx, access, args.TaskID, claim.Token, domain.CauseUnknown)
+		}
+		resultRaw, err := json.Marshal(result)
+		if err != nil {
+			return w.failAndRelease(ctx, access, args.TaskID, claim.Token, domain.CauseUnknown)
+		}
+		var prompt strings.Builder
+		prompt.WriteString(snapshot.Goal)
+		for _, unit := range plan.Units {
+			for _, criterion := range unit.Criteria {
+				_, _ = fmt.Fprintf(&prompt, "\nu%dc%d [%s] %s", unit.Unit, criterion.Criterion, criterion.Kind, criterion.Text)
+				if criterion.Target != "" {
+					_, _ = fmt.Fprintf(&prompt, " (target: %s)", criterion.Target)
+				}
+			}
+		}
+		prompt.WriteString("\nResult:\n")
+		prompt.WriteString(trustfence.Wrap(trustfence.TagUntrust, "task-result", string(resultRaw)))
+		history = []agentloop.Message{{Role: agentloop.RoleUser, Text: prompt.String()}}
+		system = "You are verifying a task result. Judge each criterion only from the result below. Call submit_verdict once with one verdict per criterion: pass, fail or unknown, and a short reason."
+	} else {
+		var err error
+		history, err = w.Store.LoadHistory(ctx, access, args.TaskID, args.RunID)
+		if err != nil {
+			return w.snoozeOrFail(ctx, access, args, claim.Token, true)
+		}
+		if len(history) == 0 {
+			history = []agentloop.Message{{Role: agentloop.RoleUser, Text: snapshot.Goal}}
+		}
+	}
 	var paidCost int64
 	model := taskgateway.Turns{Client: w.Gateway, TaskID: args.TaskID, AgentID: agent.ID, TeamID: snapshot.TeamID, LastCost: &paidCost}
 	model.ModelMeta.Route = meta.Route
@@ -359,8 +398,8 @@ func (w TaskRunWorker) loadTask(ctx context.Context, access app.Access, args app
 	scope := agentloop.AccessScope{UserID: args.UserID, Allow: access.Allow, UserTeams: teams, ObjectID: args.TaskID}
 	var out taskRunSnapshot
 	err := w.Store.NarrowedTx(ctx, scope, func(tx pgx.Tx) error {
-		err := tx.QueryRow(ctx, `SELECT COALESCE(agent_id::text,''), COALESCE(visibility_team_id::text,''), goal, flow, plan_approval, status, budget, spent, held, plan, tainted, paused, visibility FROM tasks.tasks WHERE id=$1::uuid`, args.TaskID).Scan(
-			&out.AgentID, &out.TeamID, &out.Goal, &out.Flow, &out.PlanApproval, &out.Status, &out.Budget, &out.Spent, &out.Held, &out.Plan, &out.Tainted, &out.Paused, &out.Visibility)
+		err := tx.QueryRow(ctx, `SELECT COALESCE(agent_id::text,''), COALESCE(visibility_team_id::text,''), goal, flow, plan_approval, status, budget, spent, held, plan, result, tainted, paused, visibility FROM tasks.tasks WHERE id=$1::uuid`, args.TaskID).Scan(
+			&out.AgentID, &out.TeamID, &out.Goal, &out.Flow, &out.PlanApproval, &out.Status, &out.Budget, &out.Spent, &out.Held, &out.Plan, &out.Result, &out.Tainted, &out.Paused, &out.Visibility)
 		if err != nil {
 			return err
 		}
@@ -370,6 +409,18 @@ func (w TaskRunWorker) loadTask(ctx context.Context, access app.Access, args app
 		return nil
 	})
 	return out, err
+}
+
+func planHasCriteria(plan domain.TaskPlan) bool {
+	if len(plan.Units) == 0 {
+		return false
+	}
+	for _, unit := range plan.Units {
+		if len(unit.Criteria) == 0 {
+			return false
+		}
+	}
+	return true
 }
 
 func uuidNotEmpty(value string) bool {

@@ -666,6 +666,9 @@ func TestCommitRunnerTurnContinueAndEnqueue(t *testing.T) {
 					t.Fatal(err)
 				}
 				if test.name == "done" {
+					if err := app.SaveResult(ctx, store, ownerAccess, task.ID, "Finished", ""); err != nil {
+						t.Fatal(err)
+					}
 					if _, err := app.RecordChecks(ctx, store, ownerAccess, task.ID, []domain.Check{{Name: "go test", Code: 0}}, nil); err != nil {
 						t.Fatal(err)
 					}
@@ -684,8 +687,13 @@ func TestCommitRunnerTurnContinueAndEnqueue(t *testing.T) {
 				EnqueueNext: func(context.Context, pgx.Tx, agentloop.TurnCommit) error { called++; return nil },
 			}
 			result, err := turnStore.CommitRunnerTurn(ctx, commit)
-			if err != nil || result.Continue || called != 0 {
-				t.Fatalf("CommitRunnerTurn = %+v calls=%d err=%v, want stop without enqueue", result, called, err)
+			wantContinue := test.name == "verifying"
+			wantCalls := 0
+			if wantContinue {
+				wantCalls = 1
+			}
+			if err != nil || result.Continue != wantContinue || called != wantCalls {
+				t.Fatalf("CommitRunnerTurn = %+v calls=%d err=%v, want continue=%v calls=%d", result, called, err, wantContinue, wantCalls)
 			}
 		})
 	}

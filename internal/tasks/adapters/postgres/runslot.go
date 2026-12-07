@@ -13,11 +13,15 @@ import (
 
 func isSlotFreeStatus(status domain.Status) bool {
 	switch status {
-	case domain.NeedsApproval, domain.Verifying, domain.Done, domain.Failed:
+	case domain.NeedsApproval, domain.Done, domain.Failed:
 		return true
 	default:
 		return false
 	}
+}
+
+func isRunnerActiveStatus(status domain.Status) bool {
+	return status == domain.Planning || status == domain.Working || status == domain.Verifying
 }
 
 func isReAdmittingEdge(runnerOwned bool, from, to domain.Status) bool {

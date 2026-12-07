@@ -73,7 +73,11 @@ func TestBrainAutoRunOpenPlanApproveVerifying(t *testing.T) {
 			_, _ = fmt.Fprintln(w, `{"done":{"model":"fake","input_tokens":10,"output_tokens":2,"cost_micro_usd":null,"tool_calls":[{"id":"plan","name":"submit_plan","arguments":{"units":[{"unit":1,"title":"Plan","criteria":[{"criterion":1,"text":"Check input files","kind":"rule"},{"criterion":2,"text":"Verify output summary","kind":"rule"}]}]}}]}}`)
 			return
 		}
-		_, _ = fmt.Fprintln(w, `{"done":{"model":"fake","input_tokens":10,"output_tokens":2,"cost_micro_usd":null,"tool_calls":[{"id":"done","name":"task_done","arguments":{"summary":"complete"}}]}}`)
+		if call == 2 {
+			_, _ = fmt.Fprintln(w, `{"done":{"model":"fake","input_tokens":10,"output_tokens":2,"cost_micro_usd":null,"tool_calls":[{"id":"done","name":"task_done","arguments":{"summary":"complete"}}]}}`)
+			return
+		}
+		_, _ = fmt.Fprintln(w, `{"done":{"model":"fake","input_tokens":10,"output_tokens":2,"cost_micro_usd":null,"tool_calls":[{"id":"verdict","name":"submit_verdict","arguments":{"verdicts":[{"unit":1,"criterion":1,"verdict":"pass","reason":"input checked"},{"unit":1,"criterion":2,"verdict":"pass","reason":"summary checked"}]}}]}}`)
 	}))
 	defer server.Close()
 
@@ -166,16 +170,16 @@ func TestBrainAutoRunOpenPlanApproveVerifying(t *testing.T) {
 		t.Fatalf("approve = %d %s, want 200", approveRec.Code, approveRec.Body.String())
 	}
 
-	// 4. Wait for worker turn 2 to finish and reach Verifying.
+	// 4. Wait for the verifier turn to finish and reach Done.
 	deadline = time.Now().Add(5 * time.Second)
 	for time.Now().Before(deadline) {
 		var status string
 		if err := owner.QueryRow(ctx, `SELECT status FROM tasks.tasks WHERE id = $1::uuid`, taskID).Scan(&status); err != nil {
 			t.Fatal(err)
 		}
-		if status == string(taskdomain.Verifying) {
-			if calls.Load() != 2 {
-				t.Fatalf("gateway calls = %d, want 2", calls.Load())
+		if status == string(taskdomain.Done) {
+			if calls.Load() != 3 {
+				t.Fatalf("gateway calls = %d, want 3", calls.Load())
 			}
 			getRec := do(http.MethodGet, "/api/tasks/"+taskID, "", "")
 			if getRec.Code != http.StatusOK {
@@ -185,8 +189,8 @@ func TestBrainAutoRunOpenPlanApproveVerifying(t *testing.T) {
 			if err := json.Unmarshal(getRec.Body.Bytes(), &got); err != nil {
 				t.Fatal(err)
 			}
-			if got["phase"] != string(taskdomain.Verifying) || got["runner_owned"] != true || got["agent_id"] != agent.ID || got["run_state"] != "ended" || got["can_control"] != true {
-				t.Fatalf("verifying task JSON = %#v", got)
+			if got["phase"] != string(taskdomain.Verifying) || got["status"] != string(taskdomain.Done) || got["runner_owned"] != true || got["agent_id"] != agent.ID || got["run_state"] != "ended" || got["can_control"] != true {
+				t.Fatalf("done task JSON = %#v", got)
 			}
 			sweepDeadline := time.Now().Add(5 * time.Second)
 			for time.Now().Before(sweepDeadline) {
@@ -207,7 +211,7 @@ func TestBrainAutoRunOpenPlanApproveVerifying(t *testing.T) {
 		}
 		time.Sleep(25 * time.Millisecond)
 	}
-	t.Fatal("task_run worker did not reach Verifying after owner approval")
+	t.Fatal("task_run worker did not reach Done after owner approval")
 }
 
 func TestAutoRunAgentUsabilityAtOpen(t *testing.T) {

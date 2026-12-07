@@ -7,6 +7,7 @@ import (
 	"crypto/rand"
 	"encoding/hex"
 	"errors"
+	"fmt"
 	"net/url"
 	"strings"
 	"testing"
@@ -23,6 +24,220 @@ import (
 	"github.com/upmo-ai/upmo/internal/tasks/domain"
 	"github.com/upmo-ai/upmo/internal/testutil/pgtest"
 )
+
+func TestVerifierDigestBinding(t *testing.T) {
+	const resultAHash = "21193513ab9b15f878334c9628004458e65240c86df5c823e79ab0fc84e7a329"
+	const resultBHash = "29ba200945d695e1979b90c9a9ae85295e19283ae008ba67073e669498ad4d58"
+	ctx := context.Background()
+	owner, store, taskA, runA, _ := setupRunnerTask(t, domain.DefaultBudget, domain.Working)
+	prepareVerifierFixture(t, owner, store, taskA, true, true)
+	scriptVerifierTurns(t, store, taskA, runA)("submit_verdict", verifierTestPass, 100)
+	criterion := domain.Criterion{Kind: domain.CheckRule, Text: "Review source data"}
+	checkDigest := `SELECT digest FROM tasks.checks WHERE task_id=$1::uuid ORDER BY batch DESC LIMIT 1`
+	if got, want := taskText(t, owner, checkDigest, taskA.ID), domain.CheckDigest(criterion, resultAHash); got != want {
+		t.Fatalf("result A check digest=%s, want %s", got, want)
+	}
+	if got := taskStatus(t, owner, taskA.ID); got != string(domain.Done) {
+		t.Fatalf("result A status=%s, want Done", got)
+	}
+
+	taskB := createRunnerTaskWithAgent(t, owner, store, domain.Working, "Verify revised result")
+	runB, err := app.Admit(ctx, store, ownerAccess, taskB.ID, "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	prepareVerifierFixture(t, owner, store, taskB, true, true)
+	if _, err := owner.Exec(ctx, `
+		INSERT INTO tasks.checks (task_id,batch,seq,name,code,unit,criterion,kind,verdict,digest,excerpt)
+		SELECT $1::uuid,batch,seq,name,code,unit,criterion,kind,verdict,digest,excerpt
+		FROM tasks.checks WHERE task_id=$2::uuid`, taskB.ID, taskA.ID); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := owner.Exec(ctx, `
+		UPDATE tasks.tasks SET plan=(SELECT plan FROM tasks.tasks WHERE id=$2::uuid), passes=true
+		WHERE id=$1::uuid`, taskB.ID, taskA.ID); err != nil {
+		t.Fatal(err)
+	}
+	asRole(t, owner, "upmo_runner", ownerAccess, true, func(tx pgx.Tx) {
+		if _, err := tx.Exec(ctx, `UPDATE tasks.tasks SET result=$2::jsonb WHERE id=$1::uuid`, taskB.ID,
+			`{"summary":"revised","detail":"worker <&>\u2028\u2029\b\f\t\n\u0001"}`); err != nil {
+			t.Fatal(err)
+		}
+	})
+	asRole(t, owner, "upmo_runner", ownerAccess, false, func(tx pgx.Tx) {
+		if _, err := tx.Exec(ctx, `
+			INSERT INTO tasks.task_events (task_id,seq,from_status,to_status,input,actor)
+			SELECT $1::uuid,MAX(seq)+1,'Verifying','Done','pass','core'
+			FROM tasks.task_events WHERE task_id=$1::uuid`, taskB.ID); err != nil {
+			t.Fatal(err)
+		}
+		_, err := tx.Exec(ctx, `UPDATE tasks.tasks SET status='Done', passes=true WHERE id=$1::uuid`, taskB.ID)
+		var pgErr *pgconn.PgError
+		if !errors.As(err, &pgErr) || pgErr.Message != "tasks: evidence" {
+			t.Fatalf("Done with result A evidence for result B: %v, want tasks: evidence", err)
+		}
+	})
+	scriptVerifierTurns(t, store, taskB, runB)("submit_verdict", verifierTestPass, 100)
+	if got, want := taskText(t, owner, checkDigest, taskB.ID), domain.CheckDigest(criterion, resultBHash); got != want {
+		t.Fatalf("result B check digest=%s, want %s", got, want)
+	}
+	if got := taskStatus(t, owner, taskB.ID); got != string(domain.Done) {
+		t.Fatalf("result B status=%s, want Done with fresh evidence", got)
+	}
+}
+
+func TestVerifierPassesPersonCriterionWithWhitespace(t *testing.T) {
+	ctx := context.Background()
+	owner, store, task, run, _ := setupRunnerTask(t, domain.DefaultBudget, domain.Working)
+	plan, digest, err := domain.AcceptPlan(domain.FlowLight, []domain.Unit{{Unit: 1, Title: "Plan", Criteria: []domain.Criterion{{
+		Criterion: 1, Text: "Report exists", Kind: domain.CheckExists, Source: domain.SourcePerson, Target: "report.csv",
+	}}}}, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	criterion := &plan.Units[0].Criteria[0]
+	criterion.Text = " \t\n\v\f\r\u0085\u00a0Report exists\u00a0\u0085\r\f\v\n\t "
+	criterion.Target = " \t\n\v\f\r\u0085\u00a0report.csv\u00a0\u0085\r\f\v\n\t "
+	if err := store.SavePlan(ctx, ownerAccess, task.ID, plan, digest); err != nil {
+		t.Fatal(err)
+	}
+	prepareVerifierFixture(t, owner, store, task, false, true)
+	scriptVerifierTurns(t, store, task, run)("submit_verdict", verifierTestPass, 100)
+	if got := taskStatus(t, owner, task.ID); got != string(domain.Done) {
+		t.Fatalf("status=%s, want Done for passing person criterion with whitespace", got)
+	}
+}
+
+func TestRunnerCannotMarkDoneWithoutResult(t *testing.T) {
+	ctx := context.Background()
+	owner, store, task, _, _ := setupRunnerTask(t, domain.DefaultBudget, domain.Working)
+	prepareVerifierFixture(t, owner, store, task, false, false)
+	if _, err := app.EndTask(ctx, store, ownerAccess, task.ID); err != nil {
+		t.Fatal(err)
+	}
+	scope := agentloop.AccessScope{UserID: ownerUser, Allow: ownerAccess.Allow, ObjectID: task.ID}
+	err := store.NarrowedRunnerTx(ctx, scope, func(tx pgx.Tx) error {
+		if _, err := tx.Exec(ctx, `
+			INSERT INTO tasks.checks (task_id,batch,seq,name,code)
+			VALUES ($1::uuid,1,1,'filed',0)`, task.ID); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := tx.Exec(ctx, `
+			INSERT INTO tasks.task_events (task_id,seq,from_status,to_status,input,actor)
+			SELECT $1::uuid,MAX(seq)+1,'Verifying','Done','pass','core'
+			FROM tasks.task_events WHERE task_id=$1::uuid`, task.ID); err != nil {
+			t.Fatal(err)
+		}
+		_, err := tx.Exec(ctx, `UPDATE tasks.tasks SET status='Done', passes=true WHERE id=$1::uuid`, task.ID)
+		return err
+	})
+	var pgErr *pgconn.PgError
+	if !errors.As(err, &pgErr) || pgErr.Message != "tasks: evidence" {
+		t.Fatalf("Done without result = %v, want tasks: evidence", err)
+	}
+}
+
+func TestVerifierBrakeLimits(t *testing.T) {
+	for _, test := range []struct {
+		name    string
+		gaps    []int
+		changed bool
+		cause   string
+	}{
+		{name: "different gaps", gaps: []int{1, 2, 3}, cause: domain.CauseFailing},
+		{name: "identical replan", gaps: []int{1, 1, 1, 1}, cause: domain.CauseStalled},
+		{name: "changed replan", gaps: []int{1, 1}, changed: true},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			owner, store, task, run, _ := setupRunnerTask(t, domain.DefaultBudget, domain.Planning)
+			step := scriptVerifierTurns(t, store, task, run)
+			step("submit_plan", verifierTestPlan, 100)
+			for i, gap := range test.gaps {
+				round := i + 1
+				step("task_done", verifierTestResult, 100)
+				step("submit_verdict", verifierVerdict(gap), 100)
+				wantStatus := domain.Working
+				if round == 2 && test.gaps[0] == test.gaps[1] {
+					wantStatus = domain.Planning
+				} else if round == len(test.gaps) {
+					wantStatus = domain.Failed
+				}
+				if got := taskStatus(t, owner, task.ID); got != string(wantStatus) {
+					t.Fatalf("round %d status=%s, want %s", round, got, wantStatus)
+				}
+				if wantStatus == domain.Planning {
+					if got := taskInt(t, owner, `SELECT count(*) FROM tasks.task_events WHERE task_id=$1::uuid AND from_status='Working' AND to_status='Planning' AND input='replan' AND actor='core'`, task.ID); got != 1 {
+						t.Fatalf("replan events=%d, want 1", got)
+					}
+					if !taskBool(t, owner, `SELECT stalls=0 AND failures=0 AND replanned AND last_gap='' FROM tasks.tasks WHERE id=$1::uuid`, task.ID) {
+						t.Fatal("replan did not reset stalls, failures and last gap")
+					}
+					plan := verifierTestPlan
+					if test.changed {
+						plan = strings.Replace(plan, `"title":"Plan"`, `"title":"Revised plan"`, 1)
+					}
+					step("submit_plan", plan, 100)
+					want := domain.Working
+					if test.changed {
+						want = domain.NeedsApproval
+					}
+					if got := taskStatus(t, owner, task.ID); got != string(want) {
+						t.Fatalf("submitted replan status=%s, want %s", got, want)
+					}
+				}
+				if got := taskText(t, owner, `SELECT string_agg(batch || ':' || size, ',' ORDER BY batch) FROM (SELECT batch,count(*) AS size FROM tasks.checks WHERE task_id=$1::uuid GROUP BY batch) rounds`, task.ID); got != strings.Join([]string{"1:3", "2:3", "3:3", "4:3"}[:round], ",") {
+					t.Fatalf("round %d had unexpected batches and sizes: %s", round, got)
+				}
+			}
+			if got := taskText(t, owner, `SELECT cause FROM tasks.tasks WHERE id=$1::uuid`, task.ID); got != test.cause {
+				t.Fatalf("cause=%q, want %q", got, test.cause)
+			}
+			if test.changed {
+				if got := taskInt(t, owner, `SELECT count(*) FROM tasks.approvals WHERE task_id=$1::uuid AND state='pending' AND reason='plan' AND tool='submit_plan' AND action='Revised plan'`, task.ID); got != 1 {
+					t.Fatalf("pending changed-plan approvals=%d, want 1", got)
+				}
+			} else {
+				want := int64(3)
+				if test.cause == domain.CauseStalled {
+					want = 2
+				}
+				if got := taskInt(t, owner, `SELECT failures FROM tasks.tasks WHERE id=$1::uuid`, task.ID); got != want {
+					t.Fatalf("terminal failures=%d, want %d", got, want)
+				}
+			}
+		})
+	}
+}
+
+func verifierVerdict(gap int) string {
+	verdicts := []string{"pass", "pass", "pass"}
+	if gap != 0 {
+		verdicts[gap-1] = "fail"
+	}
+	return fmt.Sprintf(`{"verdicts":[{"unit":1,"criterion":1,"verdict":%q,"reason":"source data"},{"unit":1,"criterion":2,"verdict":%q,"reason":"totals"},{"unit":1,"criterion":3,"verdict":%q,"reason":"sources"}]}`, verdicts[0], verdicts[1], verdicts[2])
+}
+
+func TestVerifierLatestBatchWins(t *testing.T) {
+	owner, store, task, run, _ := setupRunnerTask(t, domain.DefaultBudget, domain.Planning)
+	step := scriptVerifierTurns(t, store, task, run)
+	step("submit_plan", verifierTestPlan, 100)
+	step("task_done", verifierTestResult, 100)
+	step("submit_verdict", verifierVerdict(2), 100)
+	if got := taskStatus(t, owner, task.ID); got != string(domain.Working) {
+		t.Fatalf("first batch status=%s, want Working", got)
+	}
+	step("task_done", verifierTestResult, 100)
+	step("submit_verdict", verifierVerdict(0), 100)
+	if got := taskStatus(t, owner, task.ID); got != string(domain.Done) {
+		t.Fatalf("second batch status=%s, want Done", got)
+	}
+	if got := taskText(t, owner, `SELECT string_agg(batch || ':' || verdict, ',' ORDER BY batch, seq) FROM tasks.checks WHERE task_id=$1::uuid`, task.ID); got != "1:pass,1:fail,1:pass,2:pass,2:pass,2:pass" {
+		t.Fatalf("check batches=%q", got)
+	}
+	if !taskBool(t, owner, `SELECT passes FROM tasks.tasks WHERE id=$1::uuid`, task.ID) {
+		t.Fatal("latest batch did not set passes")
+	}
+}
 
 func TestOpenPermitsPreparingPlanningAndWorkingAndRefusesVerifyingOrDone(t *testing.T) {
 	owner := up(t)
