@@ -145,6 +145,12 @@ jobs:
     permissions:
       contents: write  # Create the release tag and GitHub release
     steps:
+      - name: Check Out
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ needs.test.outputs.commit }}
+          fetch-depth: 0
+          persist-credentials: false
       - name: Release
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
@@ -158,6 +164,8 @@ jobs:
           set -o pipefail
           case "$COMMIT" in *[!0-9a-f]*|"") echo "bad commit" >&2; exit 1 ;; esac
           [ "${#COMMIT}" -eq 40 ] || { echo "bad commit" >&2; exit 1; }
+          head=$(git rev-parse HEAD)
+          if [ "$head" != "$COMMIT" ]; then echo "checkout is not the tested commit" >&2; exit 1; fi
           if ! printf '%s\n' "$VERSION" | grep -Eq '^v(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)$'; then
             echo "bad version" >&2; exit 1
           fi
@@ -173,7 +181,22 @@ jobs:
           for d in "$UPMO_DIGEST" "$WEB_DIGEST" "$MARKITDOWN_DIGEST" "$SANDBOX_DIGEST"; do
             case "$d" in sha256:????????????????????????????????????????????????????????????????) ;; *) echo "missing digest" >&2; exit 1 ;; esac
           done
+          tags=$(git tag -l)
+          prev=$(
+            {
+              printf '%s\n' "$tags" | grep -E '^v[0-9]+\.[0-9]+\.[0-9]+$' | grep -Fxv "$VERSION" || true
+              printf '%s\n' "$VERSION"
+            } | sort -V | awk -v ver="$VERSION" '$0 == ver { exit } { p = $0 } END { print p }'
+          )
           {
+            echo "## Changes"
+            echo
+            if [ -n "$prev" ]; then
+              git log --format='%H%x09%s' "${prev}..${COMMIT}" | bash deploy/release/release.sh changelog "$GITHUB_REPOSITORY" "$prev" "$VERSION"
+            else
+              bash deploy/release/release.sh changelog "$GITHUB_REPOSITORY" - "$VERSION" </dev/null
+            fi
+            echo
             echo "## Container images"
             echo
             echo "- ghcr.io/upmo-ai/upmo:$VERSION"

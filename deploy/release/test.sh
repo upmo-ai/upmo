@@ -155,3 +155,116 @@ for bad_commit in \
     exit 1
   fi
 done
+
+# changelog fixtures: mixed types, breaking, scoped/unscoped, non-conventional, order preserved
+sha01="1111111111111111111111111111111111111111"
+sha02="2222222222222222222222222222222222222222"
+sha03="3333333333333333333333333333333333333333"
+sha04="4444444444444444444444444444444444444444"
+sha05="5555555555555555555555555555555555555555"
+sha06="6666666666666666666666666666666666666666"
+sha07="7777777777777777777777777777777777777777"
+sha08="8888888888888888888888888888888888888888"
+sha09="9999999999999999999999999999999999999999"
+sha10="aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+sha11="bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
+
+printf '%s\t%s\n%s\t%s\n%s\t%s\n%s\t%s\n%s\t%s\n%s\t%s\n%s\t%s\n%s\t%s\n%s\t%s\n%s\t%s\n%s\t%s\n' \
+  "$sha01" "chore(deps): bump alpine" \
+  "$sha02" "perf(db): index task runs" \
+  "$sha03" "feat!: drop legacy v0 token" \
+  "$sha04" "fix(web): keep sidebar scroll (UPM-102)" \
+  "$sha05" "Merge pull request #12 from upmo-ai/init" \
+  "$sha06" "feat(api): add webhooks (UPM-101)" \
+  "$sha07" "feat: support dark theme" \
+  "$sha08" "fix(web)!: require csrf header" \
+  "$sha09" "fix: handle empty body" \
+  "$sha10" "perf: reuse connection pool" \
+  "$sha11" "docs: add install guide" \
+  | sh "$rel" changelog upmo-ai/upmo v0.1.0 v0.2.0 > "$tmp/changelog-mixed.got"
+
+cat > "$tmp/changelog-mixed.want" <<'EOF'
+### Breaking changes
+
+- drop legacy v0 token ([3333333](https://github.com/upmo-ai/upmo/commit/3333333333333333333333333333333333333333))
+- web: require csrf header ([8888888](https://github.com/upmo-ai/upmo/commit/8888888888888888888888888888888888888888))
+
+### Features
+
+- api: add webhooks (UPM-101) ([6666666](https://github.com/upmo-ai/upmo/commit/6666666666666666666666666666666666666666))
+- support dark theme ([7777777](https://github.com/upmo-ai/upmo/commit/7777777777777777777777777777777777777777))
+
+### Fixes
+
+- web: keep sidebar scroll (UPM-102) ([4444444](https://github.com/upmo-ai/upmo/commit/4444444444444444444444444444444444444444))
+- handle empty body ([9999999](https://github.com/upmo-ai/upmo/commit/9999999999999999999999999999999999999999))
+
+### Performance
+
+- db: index task runs ([2222222](https://github.com/upmo-ai/upmo/commit/2222222222222222222222222222222222222222))
+- reuse connection pool ([aaaaaaa](https://github.com/upmo-ai/upmo/commit/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa))
+
+### Other
+
+- deps: bump alpine ([1111111](https://github.com/upmo-ai/upmo/commit/1111111111111111111111111111111111111111))
+- Merge pull request #12 from upmo-ai/init ([5555555](https://github.com/upmo-ai/upmo/commit/5555555555555555555555555555555555555555))
+- add install guide ([bbbbbbb](https://github.com/upmo-ai/upmo/commit/bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb))
+
+Full changelog: https://github.com/upmo-ai/upmo/compare/v0.1.0...v0.2.0
+EOF
+
+diff -u "$tmp/changelog-mixed.want" "$tmp/changelog-mixed.got"
+
+# empty sections omitted
+printf '%s\t%s\n' "$sha06" "feat(api): add webhooks (UPM-101)" \
+  | sh "$rel" changelog upmo-ai/upmo v0.1.0 v0.1.1 > "$tmp/changelog-feat-only.got"
+cat > "$tmp/changelog-feat-only.want" <<'EOF'
+### Features
+
+- api: add webhooks (UPM-101) ([6666666](https://github.com/upmo-ai/upmo/commit/6666666666666666666666666666666666666666))
+
+Full changelog: https://github.com/upmo-ai/upmo/compare/v0.1.0...v0.1.1
+EOF
+diff -u "$tmp/changelog-feat-only.want" "$tmp/changelog-feat-only.got"
+
+# empty range with previous tag
+printf '' | sh "$rel" changelog upmo-ai/upmo v0.1.0 v0.1.1 > "$tmp/changelog-empty.got"
+cat > "$tmp/changelog-empty.want" <<'EOF'
+No changes.
+
+Full changelog: https://github.com/upmo-ai/upmo/compare/v0.1.0...v0.1.1
+EOF
+diff -u "$tmp/changelog-empty.want" "$tmp/changelog-empty.got"
+
+# first release ignores stdin
+printf '%s\t%s\n' "$sha06" "feat(api): ignored" \
+  | sh "$rel" changelog upmo-ai/upmo - v0.1.0 > "$tmp/changelog-first.got"
+cat > "$tmp/changelog-first.want" <<'EOF'
+First release.
+EOF
+diff -u "$tmp/changelog-first.want" "$tmp/changelog-first.got"
+
+# invalid inputs exit non-zero
+for bad_line in \
+  "0123456	feat: short sha" \
+  "0123456789ABCDEF0123456789abcdef01234567	feat: upper hex" \
+  "0123456789abcdef0123456789abcdef0123456g	feat: bad char" \
+  "no-tab-separator"; do
+  if printf '%s\n' "$bad_line" | sh "$rel" changelog upmo-ai/upmo v0.1.0 v0.1.1 >/dev/null 2>&1; then
+    echo "invalid changelog line passed: $bad_line" >&2
+    exit 1
+  fi
+done
+
+if printf '' | sh "$rel" changelog "" v0.1.0 v0.1.1 >/dev/null 2>&1; then
+  echo "empty repo should fail" >&2
+  exit 1
+fi
+if printf '' | sh "$rel" changelog upmo-ai/upmo "" v0.1.1 >/dev/null 2>&1; then
+  echo "empty prev should fail" >&2
+  exit 1
+fi
+if printf '' | sh "$rel" changelog upmo-ai/upmo v0.1.0 "" >/dev/null 2>&1; then
+  echo "empty version should fail" >&2
+  exit 1
+fi
