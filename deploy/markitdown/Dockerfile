@@ -12,7 +12,10 @@ WORKDIR /app
 COPY requirements.txt .
 # requirements.txt is compiled from requirements.in with every hash:
 # pip-compile --generate-hashes --strip-extras requirements.in
-RUN pip install --no-cache-dir --require-hashes -r requirements.txt
+# pip is dropped after the install: the service never needs it, and its vendored
+# urllib3, msgpack and setuptools copies trail upstream security fixes.
+RUN pip install --no-cache-dir --require-hashes -r requirements.txt \
+  && pip uninstall --yes pip
 
 COPY main.py .
 
