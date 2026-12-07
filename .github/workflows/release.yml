@@ -47,9 +47,9 @@ jobs:
         env:
           BUMP: ${{ inputs.bump }}
         run: |
-          version=$(git tag -l | sh deploy/release/release.sh next-version "$BUMP")
+          version=$(git tag -l | bash deploy/release/release.sh next-version "$BUMP")
           commit=$(git rev-parse HEAD)
-          sh deploy/release/release.sh check-commit "$commit"
+          bash deploy/release/release.sh check-commit "$commit"
           build_time=$(date -u +%Y-%m-%dT%H:%M:%SZ)
           {
             echo "version=$version"
@@ -90,10 +90,15 @@ jobs:
           COMMIT: ${{ needs.test.outputs.commit }}
           BUILD_TIME: ${{ needs.test.outputs.build_time }}
         run: |
-          sh deploy/release/release.sh check-commit "$COMMIT"
+          bash deploy/release/release.sh check-commit "$COMMIT"
           head=$(git rev-parse HEAD)
           if [ "$head" != "$COMMIT" ]; then echo "checkout is not the tested commit" >&2; exit 1; fi
-          case "$VERSION" in v*.*.*) ;; *) echo "bad version" >&2; exit 1 ;; esac
+          if ! printf '%s\n' "$VERSION" | grep -Eq '^v(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)$'; then
+            echo "bad version" >&2; exit 1
+          fi
+          if ! printf '%s\n' "$BUILD_TIME" | grep -Eq '^[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}Z$'; then
+            echo "bad build_time" >&2; exit 1
+          fi
           status=0
           git ls-remote --exit-code --tags "https://github.com/${GITHUB_REPOSITORY}.git" "refs/tags/${VERSION}" >/dev/null || status=$?
           case "$status" in
@@ -125,10 +130,10 @@ jobs:
           for name in upmo web markitdown sandbox; do
             image=upmo-$name; [ "$name" = upmo ] && image=upmo
             d=$(jq -er '."containerimage.digest"' "/tmp/$name.json")
-            sh deploy/release/release.sh check-digest "$d"
+            bash deploy/release/release.sh check-digest "$d"
             docker buildx imagetools inspect --raw "ghcr.io/upmo-ai/$image@$d" > "/tmp/$name.raw"
             docker buildx imagetools inspect --format '{{json .Image}}' "ghcr.io/upmo-ai/$image@$d" > "/tmp/$name.config"
-            sh deploy/release/release.sh check-platform "/tmp/$name.raw" "/tmp/$name.config"
+            bash deploy/release/release.sh check-platform "/tmp/$name.raw" "/tmp/$name.config"
             echo "${name}_digest=$d" >> "$GITHUB_OUTPUT"
           done
 
@@ -150,11 +155,20 @@ jobs:
           MARKITDOWN_DIGEST: ${{ needs.build.outputs.markitdown_digest }}
           SANDBOX_DIGEST: ${{ needs.build.outputs.sandbox_digest }}
         run: |
+          set -o pipefail
           case "$COMMIT" in *[!0-9a-f]*|"") echo "bad commit" >&2; exit 1 ;; esac
           [ "${#COMMIT}" -eq 40 ] || { echo "bad commit" >&2; exit 1; }
-          # Drafts are visible to this job's contents: write token; any release of this tag stops the run.
-          if gh release view "$VERSION" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
-            echo "a release named $VERSION already exists" >&2; exit 1
+          if ! printf '%s\n' "$VERSION" | grep -Eq '^v(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)$'; then
+            echo "bad version" >&2; exit 1
+          fi
+          # Drafts are visible to this job's contents: write token; any release (draft included) stops the run.
+          if ! existing=$(gh api --paginate "repos/$GITHUB_REPOSITORY/releases?per_page=100" --jq ".[] | select(.tag_name == \"$VERSION\") | .id"); then
+            echo "GitHub release lookup failed" >&2
+            exit 1
+          fi
+          if [ -n "$existing" ]; then
+            echo "a release named $VERSION already exists" >&2
+            exit 1
           fi
           for d in "$UPMO_DIGEST" "$WEB_DIGEST" "$MARKITDOWN_DIGEST" "$SANDBOX_DIGEST"; do
             case "$d" in sha256:????????????????????????????????????????????????????????????????) ;; *) echo "missing digest" >&2; exit 1 ;; esac
@@ -171,5 +185,7 @@ jobs:
             echo "- ghcr.io/upmo-ai/upmo-sandbox:$VERSION"
             echo "  - ghcr.io/upmo-ai/upmo-sandbox@$SANDBOX_DIGEST"
           } > "$RUNNER_TEMP/release-notes.md"
-          gh release create "$VERSION" --repo "$GITHUB_REPOSITORY" --target "$COMMIT" \
+          gh api --method POST "repos/$GITHUB_REPOSITORY/git/refs" \
+            -f ref="refs/tags/$VERSION" -f sha="$COMMIT" >/dev/null
+          gh release create "$VERSION" --repo "$GITHUB_REPOSITORY" --verify-tag \
             --title "$VERSION" --notes-file "$RUNNER_TEMP/release-notes.md"

@@ -345,6 +345,7 @@ describe("app shell", () => {
   });
 
   it("lists the primary items, the Workspace section and a closed Management group", async () => {
+    vi.stubEnv("VITE_VERSION", "");
     renderAt("/");
     await screen.findByRole("heading", { level: 1, name: "Home" });
     expect(linkLabels(sidebar())).toEqual([

@@ -1,4 +1,9 @@
-#!/bin/sh
+#!/usr/bin/env bash
+if [ -n "${BASH_VERSION:-}" ]; then
+  :
+else
+  exec bash "$0" "$@"
+fi
 set -eu
 
 check_hex() {
@@ -37,11 +42,28 @@ cmd_next_version() {
   minor=${rest%%.*}
   patch=${rest#*.}
 
+  for comp in "$major" "$minor" "$patch"; do
+    if [ "${#comp}" -gt 9 ]; then
+      echo "version component too long: $comp" >&2
+      return 1
+    fi
+  done
+
+  major=$((10#$major))
+  minor=$((10#$minor))
+  patch=$((10#$patch))
+
   case "$bump" in
-    patch) printf 'v%d.%d.%d\n' "$major" "$minor" "$((patch + 1))" ;;
-    minor) printf 'v%d.%d.0\n' "$major" "$((minor + 1))" ;;
-    major) printf 'v%d.0.0\n' "$((major + 1))" ;;
+    patch) out=$(printf 'v%d.%d.%d' "$major" "$minor" "$((patch + 1))") ;;
+    minor) out=$(printf 'v%d.%d.0' "$major" "$((minor + 1))") ;;
+    major) out=$(printf 'v%d.0.0' "$((major + 1))") ;;
   esac
+
+  if ! printf '%s\n' "$out" | grep -Eq '^v(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)$'; then
+    echo "invalid version: $out" >&2
+    return 1
+  fi
+  printf '%s\n' "$out"
 }
 
 cmd_check_platform() {
@@ -68,7 +90,18 @@ cmd_check_platform() {
     return $?
   fi
 
-  jq -e 'type == "object"' "$raw" >/dev/null 2>&1
+  if ! jq -e '
+    type == "object"
+    and (
+      .mediaType == "application/vnd.oci.image.manifest.v1+json"
+      or .mediaType == "application/vnd.docker.distribution.manifest.v2+json"
+    )
+    and (.config | type == "object")
+    and (.config.digest | type == "string" and test("^sha256:[0-9a-f]{64}$"))
+  ' "$raw" >/dev/null 2>&1; then
+    echo "invalid bare manifest: $raw" >&2
+    return 1
+  fi
   if [ -z "$config" ] || [ ! -f "$config" ]; then
     echo "missing config file for bare manifest" >&2
     return 1

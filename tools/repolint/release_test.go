@@ -134,3 +134,68 @@ func TestReleaseWorkflowNeedsAndCheckout(t *testing.T) {
 		t.Fatal("build job checkout step missing")
 	}
 }
+
+func TestReleaseWorkflowBuildAndReleaseSteps(t *testing.T) {
+	wf := parseReleaseWorkflow(t)
+
+	buildJob, ok := wf.Jobs["build"]
+	if !ok {
+		t.Fatal("build job missing")
+	}
+	var buildRun string
+	for _, step := range buildJob.Steps {
+		if step.Name == "Build" {
+			buildRun = step.Run
+			break
+		}
+	}
+	if buildRun == "" {
+		t.Fatal("build job Build step missing")
+	}
+	if strings.Contains(buildRun, "v*.*.*") {
+		t.Fatal("build step still uses loose v*.*.* glob for VERSION")
+	}
+	const wantVersionRe = `^v(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)$`
+	if !strings.Contains(buildRun, wantVersionRe) {
+		t.Fatalf("build step missing version regex %q", wantVersionRe)
+	}
+	const wantBuildTimeRe = `^[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}Z$`
+	btIdx := strings.Index(buildRun, wantBuildTimeRe)
+	loginIdx := strings.Index(buildRun, "docker login")
+	if btIdx < 0 || loginIdx < 0 || btIdx >= loginIdx {
+		t.Fatalf("build step must validate BUILD_TIME with %q before docker login", wantBuildTimeRe)
+	}
+
+	releaseJob, ok := wf.Jobs["release"]
+	if !ok {
+		t.Fatal("release job missing")
+	}
+	var releaseRun string
+	for _, step := range releaseJob.Steps {
+		if step.Name == "Release" {
+			releaseRun = step.Run
+			break
+		}
+	}
+	if releaseRun == "" {
+		t.Fatal("release job Release step missing")
+	}
+	if !strings.Contains(releaseRun, "set -o pipefail") {
+		t.Fatal("release step must enable pipefail")
+	}
+	if strings.Contains(releaseRun, "gh release view") {
+		t.Fatal("release step must not use gh release view")
+	}
+	if !strings.Contains(releaseRun, "releases?per_page=100") {
+		t.Fatal("release step must list releases via API to catch drafts")
+	}
+	if !strings.Contains(releaseRun, "git/refs") {
+		t.Fatal("release step must create tag atomically via git/refs")
+	}
+	if !strings.Contains(releaseRun, "--verify-tag") {
+		t.Fatal("release step must pass --verify-tag to gh release create")
+	}
+	if strings.Contains(releaseRun, "--target") {
+		t.Fatal("release step must not pass --target to gh release create")
+	}
+}

@@ -109,14 +109,18 @@ start_stub() {
     sh -c "cp -r /work/stub /stub && exec caddy run --config /stub/Caddyfile.$leaf --adapter caddyfile" >/dev/null
 
   want_fp=$(docker run --rm -v "$vol:/work:ro" --entrypoint cat "$helper_img" "/work/stub/$leaf.fp")
-  i=0
-  while [ "$i" -lt 60 ]; do
+  deadline=$(($(date +%s) + 60))
+  got_fp=""
+  while :; do
+    rem=$((deadline - $(date +%s)))
+    if [ "$rem" -le 0 ]; then
+      break
+    fi
     got_fp=$(docker run --rm --network "$net" --entrypoint sh "$helper_img" -c \
-      'openssl s_client -connect brain:8444 -servername brain </dev/null 2>/dev/null | openssl x509 -noout -fingerprint -sha256 2>/dev/null || true')
+      "timeout \"$rem\" openssl s_client -connect brain:8444 -servername brain </dev/null 2>/dev/null | openssl x509 -noout -fingerprint -sha256 2>/dev/null || true")
     if [ "$got_fp" = "$want_fp" ]; then
       return 0
     fi
-    i=$((i + 1))
     sleep 1
   done
   echo "timed out waiting for stub leaf $leaf fingerprint ($want_fp), last got ($got_fp)" >&2
@@ -125,12 +129,15 @@ start_stub() {
 
 wait_web_ready() {
   host=$1
-  i=0
-  while [ "$i" -lt 60 ]; do
-    if docker run --rm --network "$net" --entrypoint curl "$helper_img" -fsS -o /dev/null "http://$host:8080/"; then
+  deadline=$(($(date +%s) + 60))
+  while :; do
+    rem=$((deadline - $(date +%s)))
+    if [ "$rem" -le 0 ]; then
+      break
+    fi
+    if docker run --rm --network "$net" --entrypoint curl "$helper_img" -fsS --max-time "$rem" -o /dev/null "http://$host:8080/"; then
       return 0
     fi
-    i=$((i + 1))
     sleep 1
   done
   echo "timed out waiting for http://$host:8080/" >&2
@@ -155,7 +162,7 @@ docker run --rm --network "$net" --entrypoint sh "$helper_img" -c '
   check_body() {
     path=$1
     want=$2
-    got=$(curl -fsS "$base$path")
+    got=$(curl -fsS --max-time 30 "$base$path")
     if [ "$got" != "$want" ]; then
       echo "$path: got $got, want $want" >&2
       exit 1
@@ -167,8 +174,8 @@ docker run --rm --network "$net" --entrypoint sh "$helper_img" -c '
   check_body /readyz "ready"
   check_body /api/version "{\"version\":\"v9.9.9\"}"
 
-  index_body=$(curl -fsS "$base/index.html")
-  fallback_body=$(curl -fsS "$base/no/such/page")
+  index_body=$(curl -fsS --max-time 30 "$base/index.html")
+  fallback_body=$(curl -fsS --max-time 30 "$base/no/such/page")
   if [ "$fallback_body" != "$index_body" ]; then
     echo "/no/such/page did not match /index.html" >&2
     exit 1
@@ -178,7 +185,7 @@ docker run --rm --network "$net" --entrypoint sh "$helper_img" -c '
     *) echo "index.html does not look like HTML" >&2; exit 1 ;;
   esac
 
-  headers=$(curl -fsS -D - -o /dev/null "$base/" | tr -d "\r")
+  headers=$(curl -fsS --max-time 30 -D - -o /dev/null "$base/" | tr -d "\r")
   check_header() {
     name=$1
     want=$2
@@ -197,7 +204,7 @@ docker run --rm --network "$net" --entrypoint sh "$helper_img" -c '
   check_header "Referrer-Policy" "strict-origin-when-cross-origin"
   check_header "Permissions-Policy" "camera=(), microphone=(), geolocation=(), payment=(), publickey-credentials-get=(self)"
 
-  echo_default=$(curl -fsS -H "X-Forwarded-For: 203.0.113.7" "$base/api/echo")
+  echo_default=$(curl -fsS --max-time 30 -H "X-Forwarded-For: 203.0.113.7" "$base/api/echo")
   case "$echo_default" in
     *203.0.113.7*)
       echo "untrusted client X-Forwarded-For leaked through: $echo_default" >&2
@@ -210,7 +217,7 @@ docker run --rm --network "$net" --entrypoint sh "$helper_img" -c '
 start_stub wrong_ca
 docker run --rm --network "$net" --entrypoint sh "$helper_img" -c '
   set -eu
-  code=$(curl -sS -o /tmp/body -w "%{http_code}" "http://'"$web"':8080/version")
+  code=$(curl -sS --max-time 30 -o /tmp/body -w "%{http_code}" "http://'"$web"':8080/version")
   body=$(cat /tmp/body)
   if [ "$code" != "502" ]; then
     echo "wrong-CA /version status: got $code, want 502" >&2
@@ -226,7 +233,7 @@ docker run --rm --network "$net" --entrypoint sh "$helper_img" -c '
 start_stub wrong_name
 docker run --rm --network "$net" --entrypoint sh "$helper_img" -c '
   set -eu
-  code=$(curl -sS -o /tmp/body -w "%{http_code}" "http://'"$web"':8080/version")
+  code=$(curl -sS --max-time 30 -o /tmp/body -w "%{http_code}" "http://'"$web"':8080/version")
   body=$(cat /tmp/body)
   if [ "$code" != "502" ]; then
     echo "wrong-name /version status: got $code, want 502" >&2
@@ -240,13 +247,12 @@ docker run --rm --network "$net" --entrypoint sh "$helper_img" -c '
 
 # Missing CA file: web image exits nonzero within 60 s.
 docker run -d --name "$web_noca" "$tag" >/dev/null
-i=0
-while [ "$i" -lt 60 ]; do
+deadline=$(($(date +%s) + 60))
+while [ "$(date +%s)" -lt "$deadline" ]; do
   running=$(docker inspect -f '{{.State.Running}}' "$web_noca")
   if [ "$running" = "false" ]; then
     break
   fi
-  i=$((i + 1))
   sleep 1
 done
 running=$(docker inspect -f '{{.State.Running}}' "$web_noca")
@@ -271,7 +277,7 @@ docker run -d --name "$web_trusted" \
 wait_web_ready "$web_trusted"
 docker run --rm --network "$net" --entrypoint sh "$helper_img" -c '
   set -eu
-  echo_trusted=$(curl -fsS -H "X-Forwarded-For: 203.0.113.7" "http://'"$web_trusted"':8080/api/echo")
+  echo_trusted=$(curl -fsS --max-time 30 -H "X-Forwarded-For: 203.0.113.7" "http://'"$web_trusted"':8080/api/echo")
   case "$echo_trusted" in
     *203.0.113.7*) ;;
     *)

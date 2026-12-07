@@ -127,6 +127,7 @@ describe("sign in", () => {
 
   afterEach(() => {
     cleanup();
+    vi.unstubAllEnvs();
     vi.unstubAllGlobals();
   });
 
@@ -178,6 +179,7 @@ describe("sign in", () => {
   });
 
   it("puts Log in under the password and keeps the passkey as the other choice", async () => {
+    vi.stubEnv("VITE_VERSION", "");
     renderAt("/login");
     const brand = await screen.findByRole("link", { name: "Upmo" });
     expect(brand.getAttribute("href")).toBe("/login");
