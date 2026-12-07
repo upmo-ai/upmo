@@ -128,8 +128,175 @@ cmd_check_commit() {
   check_hex "$1" 40
 }
 
+cmd_prev_tag() {
+  if [ "$#" -ne 1 ]; then
+    echo "usage: release.sh prev-tag <version>" >&2
+    return 1
+  fi
+  version=$1
+  # grep matches per line, so a newline in the argument would let junk through
+  case "$version" in
+    *'
+'*)
+      echo "bad version: $version" >&2
+      return 1
+      ;;
+  esac
+  if ! printf '%s\n' "$version" | grep -Eq '^v(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)$'; then
+    echo "bad version: $version" >&2
+    return 1
+  fi
+  # each stage is captured so a failure exits nonzero instead of printing an empty result
+  tags=$(awk -v ver="$version" '/^v[0-9]+\.[0-9]+\.[0-9]+$/ && $0 != ver') || {
+    echo "prev-tag: tag filter failed" >&2
+    return 1
+  }
+  sorted=$(printf '%s\n%s\n' "$tags" "$version" | sort -V) || {
+    echo "prev-tag: sort failed" >&2
+    return 1
+  }
+  prev=$(printf '%s\n' "$sorted" | awk -v ver="$version" '$0 == ver { done = 1 } !done && $0 != "" { p = $0 } END { if (p != "") print p }') || {
+    echo "prev-tag: select failed" >&2
+    return 1
+  }
+  [ -z "$prev" ] || printf '%s\n' "$prev"
+}
+
+print_changelog_section() {
+  title=$1
+  body=$2
+  [ -n "$body" ] || return 0
+  printf '### %s\n\n%s\n\n' "$title" "$body"
+}
+
+cmd_changelog() {
+  if [ "$#" -ne 3 ]; then
+    echo "usage: release.sh changelog <repo> <prev-tag|-> <version>" >&2
+    return 1
+  fi
+  repo=$1
+  prev=$2
+  version=$3
+  if [ -z "$repo" ] || [ -z "$prev" ] || [ -z "$version" ]; then
+    echo "usage: release.sh changelog <repo> <prev-tag|-> <version>" >&2
+    return 1
+  fi
+  if [ "$prev" = "-" ]; then
+    printf 'First release.\n'
+    return 0
+  fi
+
+  tab=$(printf '\t')
+  nl='
+'
+  breaking=''
+  features=''
+  fixes=''
+  perf=''
+  other=''
+  has_commits=0
+
+  while IFS= read -r line || [ -n "$line" ]; do
+    case "$line" in
+      *"$tab"*)
+        sha=${line%%"$tab"*}
+        subject=${line#*"$tab"}
+        ;;
+      *)
+        echo "invalid changelog line: $line" >&2
+        return 1
+        ;;
+    esac
+    if ! check_hex "$sha" 40; then
+      echo "invalid commit sha: $sha" >&2
+      return 1
+    fi
+
+    has_commits=1
+    short=$(printf '%.7s' "$sha")
+    link="([${short}](https://github.com/${repo}/commit/${sha}))"
+
+    is_cc=0
+    breaking_mark=0
+    scope=''
+    type=''
+    desc=''
+
+    case "$subject" in
+      *": "*)
+        prefix=${subject%%": "*}
+        desc=${subject#*": "}
+        if [ -n "$desc" ]; then
+          case "$prefix" in
+            *!)
+              breaking_mark=1
+              head=${prefix%!}
+              ;;
+            *)
+              head=$prefix
+              ;;
+          esac
+          case "$head" in
+            *"("*")")
+              type=${head%%"("*}
+              scope=${head#"${type}("}
+              scope=${scope%")"}
+              ;;
+            *)
+              type=$head
+              ;;
+          esac
+          is_cc=1
+          case "$type" in
+            ""|[!a-z]*|*[!a-z0-9_-]*) is_cc=0 ;;
+          esac
+          case "$head" in
+            *"("*")")
+              case "$scope" in
+                ""|*[!A-Za-z0-9._/-]*) is_cc=0 ;;
+              esac
+              ;;
+          esac
+        fi
+        ;;
+    esac
+
+    if [ "$is_cc" -eq 1 ]; then
+      if [ -n "$scope" ]; then
+        entry="- ${scope}: ${desc} ${link}"
+      else
+        entry="- ${desc} ${link}"
+      fi
+      if [ "$breaking_mark" -eq 1 ]; then
+        breaking="${breaking:+${breaking}${nl}}${entry}"
+      else
+        case "$type" in
+          feat) features="${features:+${features}${nl}}${entry}" ;;
+          fix) fixes="${fixes:+${fixes}${nl}}${entry}" ;;
+          perf) perf="${perf:+${perf}${nl}}${entry}" ;;
+          *) other="${other:+${other}${nl}}${entry}" ;;
+        esac
+      fi
+    else
+      entry="- ${subject} ${link}"
+      other="${other:+${other}${nl}}${entry}"
+    fi
+  done
+
+  if [ "$has_commits" -eq 0 ]; then
+    printf 'No changes.\n\n'
+  else
+    print_changelog_section "Breaking changes" "$breaking"
+    print_changelog_section "Features" "$features"
+    print_changelog_section "Fixes" "$fixes"
+    print_changelog_section "Performance" "$perf"
+    print_changelog_section "Other" "$other"
+  fi
+  printf 'Full changelog: https://github.com/%s/compare/%s...%s\n' "$repo" "$prev" "$version"
+}
+
 if [ "$#" -lt 1 ]; then
-  echo "usage: release.sh <next-version|check-platform|check-digest|check-commit> ..." >&2
+  echo "usage: release.sh <next-version|check-platform|check-digest|check-commit|prev-tag|changelog> ..." >&2
   exit 1
 fi
 
@@ -140,6 +307,8 @@ case "$sub" in
   check-platform) cmd_check_platform "$@" ;;
   check-digest) cmd_check_digest "$@" ;;
   check-commit) cmd_check_commit "$@" ;;
+  prev-tag) cmd_prev_tag "$@" ;;
+  changelog) cmd_changelog "$@" ;;
   *)
     echo "unknown subcommand: $sub" >&2
     exit 1

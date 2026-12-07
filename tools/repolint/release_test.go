@@ -133,6 +133,32 @@ func TestReleaseWorkflowNeedsAndCheckout(t *testing.T) {
 	if !buildCheckoutFound {
 		t.Fatal("build job checkout step missing")
 	}
+
+	var releaseCheckoutIdx = -1
+	var releaseStepIdx = -1
+	for i, step := range releaseJob.Steps {
+		if step.Uses == pinnedCheckout {
+			releaseCheckoutIdx = i
+			if gotRef, _ := step.With["ref"].(string); gotRef != "${{ needs.test.outputs.commit }}" {
+				t.Fatalf("release checkout ref = %q, want ${{ needs.test.outputs.commit }}", gotRef)
+			}
+			if fd, ok := step.With["fetch-depth"].(int); !ok || fd != 0 {
+				t.Fatalf("release checkout fetch-depth = %v (%T), want 0", step.With["fetch-depth"], step.With["fetch-depth"])
+			}
+			if pc, ok := step.With["persist-credentials"].(bool); !ok || pc {
+				t.Fatalf("release checkout persist-credentials = %v, want false", step.With["persist-credentials"])
+			}
+		}
+		if step.Name == "Release" {
+			releaseStepIdx = i
+		}
+	}
+	if releaseCheckoutIdx < 0 {
+		t.Fatal("release job checkout step missing")
+	}
+	if releaseStepIdx < 0 || releaseCheckoutIdx >= releaseStepIdx {
+		t.Fatalf("release checkout index %d must precede Release step index %d", releaseCheckoutIdx, releaseStepIdx)
+	}
 }
 
 func TestReleaseWorkflowBuildAndReleaseSteps(t *testing.T) {
@@ -197,5 +223,28 @@ func TestReleaseWorkflowBuildAndReleaseSteps(t *testing.T) {
 	}
 	if strings.Contains(releaseRun, "--target") {
 		t.Fatal("release step must not pass --target to gh release create")
+	}
+	if strings.Contains(releaseRun, "${{") {
+		t.Fatal("release step must pass values through env, never ${{ }} in run")
+	}
+	if !strings.Contains(releaseRun, `git tag -l | bash deploy/release/release.sh prev-tag "$VERSION"`) {
+		t.Fatal("release step must select the previous tag with release.sh prev-tag")
+	}
+	for _, line := range strings.Split(releaseRun, "\n") {
+		if !strings.Contains(line, "release.sh prev-tag") && !strings.Contains(line, "release.sh changelog") {
+			continue
+		}
+		if strings.Contains(line, "|| true") || strings.Contains(line, "|| :") {
+			t.Fatalf("release step must not mask prev-tag or changelog failures: %q", line)
+		}
+	}
+	changesIdx := strings.Index(releaseRun, "## Changes")
+	changelogIdx := strings.Index(releaseRun, "release.sh changelog")
+	imagesIdx := strings.Index(releaseRun, "## Container images")
+	if changesIdx < 0 || changelogIdx < 0 || imagesIdx < 0 {
+		t.Fatal("release step must build ## Changes with release.sh changelog and ## Container images")
+	}
+	if changesIdx >= imagesIdx || changelogIdx >= imagesIdx {
+		t.Fatalf("release step must build ## Changes (%d) with release.sh changelog (%d) before ## Container images (%d)", changesIdx, changelogIdx, imagesIdx)
 	}
 }
