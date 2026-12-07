@@ -50,18 +50,20 @@ describe("UPM-282 document security headers", () => {
     expect(plain["Permissions-Policy"]).not.toContain("publickey-credentials-get=()");
   });
 
-  it("matches deploy/web/Caddyfile document headers exactly", () => {
-    const caddyfile = readFileSync("../deploy/web/Caddyfile", "utf8");
-    const blockMatch = caddyfile.match(/\bheader\s*\{([\s\S]*?)\}/);
+  it("matches deploy/web/nginx.conf.template document headers exactly", () => {
+    const template = readFileSync("../deploy/web/nginx.conf.template", "utf8");
+    const blockMatch = template.match(/\blocation\s+\/\s*\{([\s\S]*?)\}/);
     expect(blockMatch).not.toBeNull();
-    const caddyHeaders: Record<string, string> = {};
+    const outsideBlock = template.replace(blockMatch![0], "");
+    expect(outsideBlock).not.toMatch(/^\s*add_header\b/m);
+    const nginxHeaders: Record<string, string> = {};
     for (const rawLine of blockMatch![1].split("\n")) {
       const line = rawLine.trim();
-      if (!line) continue;
-      const lineMatch = line.match(/^([A-Za-z-]+)\s+"([^"]*)"$/);
+      if (!line.startsWith("add_header")) continue;
+      const lineMatch = line.match(/^add_header\s+([A-Za-z-]+)\s+"([^"]*)"\s+always;$/);
       expect(lineMatch).not.toBeNull();
-      caddyHeaders[lineMatch![1]] = lineMatch![2];
+      nginxHeaders[lineMatch![1]] = lineMatch![2];
     }
-    expect(caddyHeaders).toEqual(documentHeaders(PRODUCTION_CSP, true));
+    expect(nginxHeaders).toEqual(documentHeaders(PRODUCTION_CSP, true));
   });
 });

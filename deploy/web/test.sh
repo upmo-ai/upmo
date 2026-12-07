@@ -8,15 +8,16 @@ net="upmo-web-test-net-$$"
 vol="upmo-web-test-vol-$$"
 ca_vol="upmo-web-test-ca-$$"
 stub="upmo-web-test-stub-$$"
+holder="upmo-web-test-holder-$$"
 web="upmo-web-test-web-$$"
 web_trusted="upmo-web-test-web-trusted-$$"
 web_noca="upmo-web-test-web-noca-$$"
 
-caddy_img="caddy:2.11.9-alpine@sha256:003a97808e781aa9f7e75cc2f43d34d461099031faf5e20faefb9f61126836f0"
+nginx_img="nginxinc/nginx-unprivileged:1.31.7-alpine@sha256:b5047b9b76845eac124358373c6852377c52e4b05834a47647e955dd91cb8f1e"
 helper_img="mcr.microsoft.com/playwright:v1.65.2-noble@sha256:d25b33f3d4d72b7cdc149823ebe8ced8df5d9cd2ceb543cfc92e1bfac071d2e5"
 
 cleanup() {
-  docker rm -f "$stub" "$web" "$web_trusted" "$web_noca" >/dev/null 2>&1 || true
+  docker rm -f "$stub" "$holder" "$web" "$web_trusted" "$web_noca" >/dev/null 2>&1 || true
   docker network rm "$net" >/dev/null 2>&1 || true
   docker volume rm "$vol" "$ca_vol" >/dev/null 2>&1 || true
   docker rmi -f "$tag" >/dev/null 2>&1 || true
@@ -39,7 +40,7 @@ fi
 docker volume create "$vol" >/dev/null
 docker volume create "$ca_vol" >/dev/null
 
-# Generate CA1, CA2, and three leaves (good, wrong-CA, wrong-name) plus stub Caddyfiles.
+# Generate CA1, CA2, and three leaves (good, wrong-CA, wrong-name) plus stub nginx configs.
 docker run --rm -v "$vol:/work" -v "$ca_vol:/ca" --entrypoint sh "$helper_img" -c '
   set -eu
   umask 022
@@ -66,29 +67,37 @@ docker run --rm -v "$vol:/work" -v "$ca_vol:/ca" --entrypoint sh "$helper_img" -
     openssl x509 -req -in "/work/stub/$name.csr" -CA "$ca_crt" -CAkey "$ca_key" -CAcreateserial \
       -out "/work/stub/$name.crt" -days 2 -sha256 -extfile "/work/stub/$name.ext" 2>/dev/null
     openssl x509 -in "/work/stub/$name.crt" -noout -fingerprint -sha256 > "/work/stub/$name.fp"
-    cat > "/work/stub/Caddyfile.$name" <<EOF
-{
-	auto_https off
-	admin off
-}
+    cat > "/work/stub/nginx.$name.conf" <<EOF
+server {
+    listen 8444 ssl;
+    ssl_certificate /tmp/stub/$name.crt;
+    ssl_certificate_key /tmp/stub/$name.key;
 
-:8444 {
-	tls /stub/$name.crt /stub/$name.key
-	handle /version {
-		respond "{\"version\":\"v9.9.9\"}" 200
-	}
-	handle /healthz {
-		respond "ok" 200
-	}
-	handle /readyz {
-		respond "ready" 200
-	}
-	handle /api/version {
-		respond "{\"version\":\"v9.9.9\"}" 200
-	}
-	handle /api/echo {
-		respond "{http.request.header.X-Forwarded-For}" 200
-	}
+    location = /version {
+        default_type application/json;
+        return 200 '\''{"version":"v9.9.9"}'\'';
+    }
+    location = /healthz {
+        default_type text/plain;
+        return 200 '\''ok'\'';
+    }
+    location = /readyz {
+        default_type text/plain;
+        return 200 '\''ready'\'';
+    }
+    location = /api/version {
+        default_type application/json;
+        return 200 '\''{"version":"v9.9.9"}'\'';
+    }
+    location = /api/echo {
+        default_type text/plain;
+        return 200 '\''\$http_x_forwarded_for'\'';
+    }
+    location = /api/upload-probe {
+        client_max_body_size 64m;
+        default_type text/plain;
+        return 200 '\''probe-ok'\'';
+    }
 }
 EOF
   }
@@ -105,8 +114,8 @@ start_stub() {
   docker run -d --name "$stub" \
     --network "$net" --network-alias brain \
     -v "$vol:/work:ro" \
-    "$caddy_img" \
-    sh -c "cp -r /work/stub /stub && exec caddy run --config /stub/Caddyfile.$leaf --adapter caddyfile" >/dev/null
+    "$nginx_img" \
+    sh -c "cp -r /work/stub /tmp/stub && cp /tmp/stub/nginx.$leaf.conf /etc/nginx/conf.d/default.conf && exec nginx -g 'daemon off;'" >/dev/null
 
   want_fp=$(docker run --rm -v "$vol:/work:ro" --entrypoint cat "$helper_img" "/work/stub/$leaf.fp")
   deadline=$(($(date +%s) + 60))
@@ -211,7 +220,53 @@ docker run --rm --network "$net" --entrypoint sh "$helper_img" -c '
       exit 1
       ;;
   esac
+
+  dd if=/dev/zero bs=1048576 count=2 of=/tmp/body2m 2>/dev/null
+  probe_code=$(curl -sS --max-time 30 -o /tmp/probe_body -w "%{http_code}" -X POST --data-binary @/tmp/body2m "$base/api/upload-probe")
+  probe_body=$(cat /tmp/probe_body)
+  if [ "$probe_code" = "413" ]; then
+    echo "/api/upload-probe 2 MiB POST returned 413" >&2
+    exit 1
+  fi
+  if [ "$probe_code" != "200" ] || [ "$probe_body" != "probe-ok" ]; then
+    echo "/api/upload-probe 2 MiB POST: status=$probe_code body=[$probe_body], want 200 probe-ok" >&2
+    exit 1
+  fi
 '
+
+# Request-time DNS resolution: restart the stub so it gets a new address, /version still answers.
+old_stub_ip=$(docker inspect -f "{{(index .NetworkSettings.Networks \"$net\").IPAddress}}" "$stub")
+if [ -z "$old_stub_ip" ]; then
+  echo "failed to read initial stub IP" >&2
+  exit 1
+fi
+docker rm -f "$stub" >/dev/null
+docker run -d --name "$holder" --network "$net" --entrypoint sh "$nginx_img" -c "sleep 120" >/dev/null
+start_stub good
+new_stub_ip=$(docker inspect -f "{{(index .NetworkSettings.Networks \"$net\").IPAddress}}" "$stub")
+if [ -z "$new_stub_ip" ] || [ "$new_stub_ip" = "$old_stub_ip" ]; then
+  echo "stub did not get a new IP address (old=$old_stub_ip, new=$new_stub_ip)" >&2
+  exit 1
+fi
+deadline=$(($(date +%s) + 60))
+dns_ok=0
+while :; do
+  rem=$((deadline - $(date +%s)))
+  if [ "$rem" -le 0 ]; then
+    break
+  fi
+  got=$(docker run --rm --network "$net" --entrypoint curl "$helper_img" -fsS --max-time 5 "http://$web:8080/version" 2>/dev/null || true)
+  if [ "$got" = '{"version":"v9.9.9"}' ]; then
+    dns_ok=1
+    break
+  fi
+  sleep 1
+done
+if [ "$dns_ok" -ne 1 ]; then
+  echo "timed out waiting for /version after stub moved from $old_stub_ip to $new_stub_ip" >&2
+  docker logs "$web" >&2 || true
+  exit 1
+fi
 
 # Wrong-CA leaf: /version returns 502 and not the stub body.
 start_stub wrong_ca
@@ -244,6 +299,7 @@ docker run --rm --network "$net" --entrypoint sh "$helper_img" -c '
     exit 1
   fi
 '
+docker rm -f "$holder" >/dev/null
 
 # Missing CA file: web image exits nonzero within 60 s.
 docker run -d --name "$web_noca" "$tag" >/dev/null
