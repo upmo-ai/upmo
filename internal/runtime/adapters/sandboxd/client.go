@@ -27,6 +27,7 @@ import (
 	"time"
 
 	"github.com/upmo-ai/upmo/internal/platform/svcsig"
+	"github.com/upmo-ai/upmo/internal/platform/tlscheck"
 	"github.com/upmo-ai/upmo/internal/runtime/app"
 	"github.com/upmo-ai/upmo/internal/runtime/domain"
 )
@@ -84,8 +85,9 @@ var _ app.SandboxProvider = Client{}
 // Open builds a client. baseURL is the install setting and serviceKey the
 // sandboxd key (UPMO_SANDBOXD_KEY).
 // A missing or malformed key is an error, so brain cannot hold a client that
-// will never authenticate.
-func Open(baseURL, serviceKey string) (Client, error) {
+// will never authenticate. development and caFile (UPMO_TLS_CA_FILE) decide
+// the TLS sandboxd must offer.
+func Open(baseURL, serviceKey string, development bool, caFile string) (Client, error) {
 	parsed, err := url.Parse(baseURL)
 	if err != nil || parsed.Host == "" || (parsed.Scheme != "http" && parsed.Scheme != "https") {
 		return Client{}, fmt.Errorf("runtime: sandboxd url")
@@ -94,14 +96,18 @@ func Open(baseURL, serviceKey string) (Client, error) {
 	if err != nil {
 		return Client{}, err
 	}
-	transport, err := svcsig.Transport(nil, derived, svcsig.AudienceSandboxd)
+	base, err := tlscheck.ServiceTransport(baseURL, "UPMO_SANDBOXD_URL", development, caFile)
+	if err != nil {
+		return Client{}, err
+	}
+	transport, err := svcsig.Transport(base, derived, svcsig.AudienceSandboxd)
 	if err != nil {
 		return Client{}, err
 	}
 	return Client{
 		base:   strings.TrimRight(baseURL, "/"),
-		http:   &http.Client{Transport: transport, Timeout: unaryTimeout},
-		stream: &http.Client{Transport: transport},
+		http:   &http.Client{Transport: transport, Timeout: unaryTimeout, CheckRedirect: tlscheck.NoRedirect},
+		stream: &http.Client{Transport: transport, CheckRedirect: tlscheck.NoRedirect},
 	}, nil
 }
 

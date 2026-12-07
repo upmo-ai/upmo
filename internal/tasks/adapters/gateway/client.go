@@ -17,6 +17,7 @@ import (
 	gatewayapi "github.com/upmo-ai/upmo/internal/gateway"
 	"github.com/upmo-ai/upmo/internal/platform/agentloop"
 	"github.com/upmo-ai/upmo/internal/platform/svcsig"
+	"github.com/upmo-ai/upmo/internal/platform/tlscheck"
 )
 
 const pathChatStream = "/upmo.gateway.v1.Gateway/ChatStream"
@@ -42,7 +43,7 @@ type Client struct {
 	http *http.Client
 }
 
-func Open(baseURL, serviceKey string) (Client, error) {
+func Open(baseURL, serviceKey string, development bool, caFile string) (Client, error) {
 	parsed, err := url.Parse(baseURL)
 	if err != nil || parsed.Host == "" || (parsed.Scheme != "http" && parsed.Scheme != "https") {
 		return Client{}, fmt.Errorf("tasks: gateway url")
@@ -51,11 +52,15 @@ func Open(baseURL, serviceKey string) (Client, error) {
 	if err != nil {
 		return Client{}, err
 	}
-	transport, err := svcsig.Transport(nil, key, svcsig.AudienceGateway)
+	base, err := tlscheck.ServiceTransport(baseURL, "UPMO_GATEWAY_URL", development, caFile)
 	if err != nil {
 		return Client{}, err
 	}
-	return Client{base: strings.TrimRight(baseURL, "/"), http: &http.Client{Transport: transport}}, nil
+	transport, err := svcsig.Transport(base, key, svcsig.AudienceGateway)
+	if err != nil {
+		return Client{}, err
+	}
+	return Client{base: strings.TrimRight(baseURL, "/"), http: &http.Client{Transport: transport, CheckRedirect: tlscheck.NoRedirect}}, nil
 }
 
 type Request struct {

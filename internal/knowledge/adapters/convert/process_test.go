@@ -66,7 +66,7 @@ func TestProcessFilePDFUsesSidecar(t *testing.T) {
 	t.Cleanup(srv.Close)
 	store := &book{}
 	access := app.Access{UserID: userID, Allow: "folder:edit"}
-	conv := convert.Client{Sidecar: &convert.Sidecar{BaseURL: srv.URL}}
+	conv := convert.Client{Sidecar: openSidecar(t, srv.URL)}
 	err := app.ProcessFile(context.Background(), store, store, access, conv, nil, nil,
 		folderID, sourceID, "guide.pdf", "Guide", []byte("%PDF-1.4 fixture"))
 	if err != nil || store.failed != "" || store.body != "Ada prefers oolong tea." {
@@ -77,7 +77,7 @@ func TestProcessFilePDFUsesSidecar(t *testing.T) {
 func TestProcessFilePDFFailsWhenSidecarDown(t *testing.T) {
 	store := &book{}
 	access := app.Access{UserID: userID, Allow: "folder:edit"}
-	conv := convert.Client{Sidecar: &convert.Sidecar{BaseURL: "http://127.0.0.1:1"}}
+	conv := convert.Client{Sidecar: openSidecar(t, "http://127.0.0.1:1")}
 	err := app.ProcessFile(context.Background(), store, store, access, conv, nil, nil,
 		folderID, sourceID, "guide.pdf", "Guide", []byte("%PDF-1.4 fixture"))
 	if err != nil || store.failed != sourceID || store.body != "" {

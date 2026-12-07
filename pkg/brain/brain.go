@@ -425,13 +425,14 @@ func New(ctx context.Context, cfg Config, opts ...Option) (*App, error) {
 	if err != nil {
 		return nil, err
 	}
+	// Every client below reads the parsed environment, so "Development " is development everywhere.
+	cfg.Env = string(env)
 	// Brain never holds a master key: the worker seals, opens and checks for
 	// it, so a key in brain's environment refuses to start.
 	if err := config.RefuseMasterKey(os.LookupEnv, os.Environ()); err != nil {
 		return nil, err
 	}
 	internal := toInternalConfig(cfg)
-	internal.Env = env
 	if err := config.CheckConfig(internal, false, os.LookupEnv, os.Environ()); err != nil {
 		return nil, err
 	}
@@ -511,7 +512,6 @@ func New(ctx context.Context, cfg Config, opts ...Option) (*App, error) {
 		return maps.Clone(schemaVersions), nil
 	}
 
-	internalCfg := toInternalConfig(cfg)
 	sessions := identity.Sessions(pool, cfg.SessionIdle, cfg.SessionMaxAge)
 	// Brain holds no master key for passwords, credentials or addresses: the
 	// worker wraps every data key, checks every password, computes every
@@ -530,7 +530,7 @@ func New(ctx context.Context, cfg Config, opts ...Option) (*App, error) {
 		cleanupPools()
 		return nil, err
 	}
-	members := identity.WithAvatars(identity.Members(pool, emails, cfg.PublicURL, brainops.LinkMail(env, internalCfg.SMTP), log), cfg.AvatarsDir)
+	members := identity.WithAvatars(identity.Members(pool, emails, cfg.PublicURL, brainops.LinkMail(env, internal.SMTP), log), cfg.AvatarsDir)
 	roles := identity.Roles(pool, log)
 	teams := identity.Teams(pool, log)
 	workspace := identity.Workspace(pool)
@@ -684,7 +684,7 @@ func New(ctx context.Context, cfg Config, opts ...Option) (*App, error) {
 		if embedRoute == "" {
 			embedRoute = "memory-embed"
 		}
-		gw, err := memory.OpenGateway(cfg.GatewayURL, cfg.GatewayKey, "memory-extract", embedRoute)
+		gw, err := memory.OpenGateway(cfg.GatewayURL, cfg.GatewayKey, "memory-extract", embedRoute, env == config.EnvDevelopment, cfg.TLSCAFile)
 		if err != nil {
 			cleanupPools()
 			return nil, fmt.Errorf("brain: memory gateway: %w", err)
@@ -708,7 +708,7 @@ func New(ctx context.Context, cfg Config, opts ...Option) (*App, error) {
 			func(userID string) memory.Proposer { return gw.For(userID) },
 			func(userID string) memory.Embedder { return gw.For(userID) },
 		)
-		chatTurns, err := chat.OpenTurns(cfg.GatewayURL, cfg.GatewayKey)
+		chatTurns, err := chat.OpenTurns(cfg.GatewayURL, cfg.GatewayKey, env == config.EnvDevelopment, cfg.TLSCAFile)
 		if err != nil {
 			cleanupPools()
 			return nil, fmt.Errorf("brain: chat gateway: %w", err)
@@ -742,7 +742,7 @@ func New(ctx context.Context, cfg Config, opts ...Option) (*App, error) {
 			cleanupPools()
 			return nil, fmt.Errorf("brain: chat reply worker: %w", err)
 		}
-		taskWorker, err := tasks.OpenRunWorker(cfg.GatewayURL, cfg.GatewayKey, tasks.NewStore(pool, runner, lazy), agentStore, cfg.ChatRoute)
+		taskWorker, err := openTaskRunWorker(internal, tasks.NewStore(pool, runner, lazy), agentStore)
 		if err != nil {
 			cleanupPools()
 			return nil, fmt.Errorf("brain: task gateway: %w", err)
@@ -778,7 +778,7 @@ func New(ctx context.Context, cfg Config, opts ...Option) (*App, error) {
 	}
 	deps.Jobs = work
 
-	boxes, err := taskSandboxes(internalCfg, pool, log)
+	boxes, err := taskSandboxes(internal, pool, log)
 	if err != nil {
 		_ = work.Stop(ctx)
 		cleanupPools()
@@ -981,13 +981,9 @@ func buildHandler(
 		return identity.RequireSession(sessions, next)
 	})
 
-	knowledgeConverter := knowledge.Converter{Text: knowledge.PassThroughText{}}
-	if cfg.MarkitdownURL != "" && cfg.MarkitdownKey != "" {
-		sidecar, err := knowledge.OpenSidecar(cfg.MarkitdownURL, cfg.MarkitdownKey)
-		if err != nil {
-			return nil, fmt.Errorf("brain: markitdown: %w", err)
-		}
-		knowledgeConverter.Sidecar = sidecar
+	knowledgeConverter, err := openConverter(toInternalConfig(cfg))
+	if err != nil {
+		return nil, err
 	}
 
 	chatBook := chat.NewStore(pool, work)
@@ -1028,7 +1024,7 @@ func buildHandler(
 	knowledgeBook := knowledge.NewStore(pool, work)
 	var knowledgeEmbedFor func(userID string) knowledge.Embedder
 	if cfg.GatewayURL != "" && cfg.GatewayKey != "" && cfg.EmbedRoute != "" {
-		embedClient, err := knowledge.OpenEmbedder(cfg.GatewayURL, cfg.GatewayKey, cfg.EmbedRoute)
+		embedClient, err := knowledge.OpenEmbedder(cfg.GatewayURL, cfg.GatewayKey, cfg.EmbedRoute, cfg.Env == string(config.EnvDevelopment), cfg.TLSCAFile)
 		if err != nil {
 			return nil, fmt.Errorf("brain: knowledge embedder: %w", err)
 		}
@@ -1276,12 +1272,31 @@ func taskSandboxes(cfg config.Config, pool *pgxpool.Pool, log *slog.Logger) (*ru
 	if cfg.SandboxdURL == "" {
 		return boxes, nil
 	}
-	provider, err := runtime.Open(cfg.SandboxdURL, cfg.SandboxdKey)
+	provider, err := runtime.Open(cfg.SandboxdURL, cfg.SandboxdKey, cfg.Env == config.EnvDevelopment, cfg.TLSCAFile)
 	if err != nil {
 		return nil, fmt.Errorf("brain: sandboxd: %w", err)
 	}
 	boxes.Provider = provider
 	return boxes, nil
+}
+
+// openConverter builds the knowledge converter, with the markitdown sidecar
+// when UPMO_MARKITDOWN_URL and its key are set.
+func openConverter(cfg config.Config) (knowledge.Converter, error) {
+	converter := knowledge.Converter{Text: knowledge.PassThroughText{}}
+	if cfg.MarkitdownURL == "" || cfg.MarkitdownKey == "" {
+		return converter, nil
+	}
+	sidecar, err := knowledge.OpenSidecar(cfg.MarkitdownURL, cfg.MarkitdownKey, cfg.Env == config.EnvDevelopment, cfg.TLSCAFile)
+	if err != nil {
+		return knowledge.Converter{}, fmt.Errorf("brain: markitdown: %w", err)
+	}
+	converter.Sidecar = sidecar
+	return converter, nil
+}
+
+func openTaskRunWorker(cfg config.Config, store tasks.Store, agents tasks.RunAgentLookup) (tasks.TaskRunner, error) {
+	return tasks.OpenRunWorker(cfg.GatewayURL, cfg.GatewayKey, cfg.Env == config.EnvDevelopment, cfg.TLSCAFile, store, agents, cfg.ChatRoute)
 }
 
 type auditCallers struct {
@@ -1821,7 +1836,7 @@ func workerClient(ctx context.Context, cfg Config) (*keys.Client, error) {
 		Key:         cfg.WorkerBrainKey,
 		Audience:    svcsig.AudienceWorkerBrain,
 		Development: cfg.Env == string(config.EnvDevelopment),
-		CAFile:      os.Getenv("UPMO_TLS_CA_FILE"),
+		CAFile:      cfg.TLSCAFile,
 	})
 	if err != nil {
 		return nil, err

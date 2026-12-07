@@ -123,7 +123,7 @@ func newStreamRig(t *testing.T, writeTimeout time.Duration, flaky, solid app.Str
 
 func rigClient(t *testing.T, srv *httptest.Server) chatgateway.Client {
 	t.Helper()
-	client, err := chatgateway.Open(srv.URL, serviceKey(t, 'k'))
+	client, err := chatgateway.Open(srv.URL, serviceKey(t, 'k'), true, "")
 	if err != nil {
 		t.Fatal(err)
 	}

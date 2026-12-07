@@ -125,6 +125,7 @@ func TestLoadGatewayURL(t *testing.T) {
 	cfg, err := load(lookupFrom(map[string]string{
 		"UPMO_DATABASE_URL": pgtls.URL(t, "upmo"),
 		"UPMO_PUBLIC_URL":   "http://localhost:5173",
+		"UPMO_ENV":          "development",
 		"UPMO_GATEWAY_URL":  "http://gateway:8080/",
 	}))
 	if err != nil {
@@ -139,6 +140,21 @@ func TestLoadGatewayURL(t *testing.T) {
 		"UPMO_GATEWAY_URL":  "gateway:8080",
 	})); err == nil {
 		t.Fatal("relative gateway url")
+	}
+}
+
+func TestLoadTLSCAFileTrims(t *testing.T) {
+	cfg, err := load(lookupFrom(map[string]string{
+		"UPMO_DATABASE_URL": pgtls.URL(t, "upmo"),
+		"UPMO_PUBLIC_URL":   "http://localhost:5173",
+		"UPMO_ENV":          "development",
+		"UPMO_TLS_CA_FILE":  "  /run/upmo/ca.pem \t",
+	}))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if cfg.TLSCAFile != "/run/upmo/ca.pem" {
+		t.Fatalf("TLSCAFile = %q", cfg.TLSCAFile)
 	}
 }
 
@@ -635,26 +651,38 @@ func writeTestPKI(t *testing.T) (string, string, string) {
 }
 
 func TestLoadServiceURLsRequireHTTPSOffLocalhost(t *testing.T) {
-	for _, name := range []string{"UPMO_GATEWAY_URL", "UPMO_SANDBOXD_URL", "UPMO_MARKITDOWN_URL"} {
-		base := map[string]string{
-			"UPMO_DATABASE_URL": pgtls.URL(t, "upmo"),
-			"UPMO_PUBLIC_URL":   "http://localhost:5173",
-			name:                "http://gateway.internal.example",
+	databaseURL := pgtls.URL(t, "upmo")
+	urls := map[string]string{
+		"UPMO_GATEWAY_URL":    "http://gateway:8082",
+		"UPMO_SANDBOXD_URL":   "http://sandboxd:8083",
+		"UPMO_MARKITDOWN_URL": "http://markitdown:8000",
+	}
+	for envName, envValue := range map[string]string{"unset": "", "production": "production"} {
+		for name, rawURL := range urls {
+			for _, value := range []string{rawURL, "http://127.0.0.1:8082"} {
+				base := map[string]string{"UPMO_DATABASE_URL": databaseURL, "UPMO_PUBLIC_URL": "http://localhost:5173", name: value}
+				if envName != "unset" {
+					base["UPMO_ENV"] = envValue
+				}
+				_, err := load(lookupFrom(base))
+				want := "config: " + name + " must be https"
+				if err == nil || err.Error() != want {
+					t.Errorf("%s env=%s URL=%s: err=%v, want %q", name, envName, value, err, want)
+				}
+			}
 		}
-		if _, err := load(lookupFrom(base)); err == nil || !strings.Contains(err.Error(), name) {
-			t.Errorf("%s over http: err = %v, want it to name %s", name, err, name)
+	}
+	for name, rawURL := range urls {
+		for _, value := range []string{rawURL, "http://127.0.0.1:8082"} {
+			base := map[string]string{"UPMO_ENV": "development", "UPMO_DATABASE_URL": databaseURL, "UPMO_PUBLIC_URL": "http://localhost:5173", name: value}
+			if _, err := load(lookupFrom(base)); err != nil {
+				t.Errorf("%s development URL=%s: %v", name, value, err)
+			}
 		}
-		base[name] = "http://gateway:8080"
-		if _, err := load(lookupFrom(base)); err != nil {
-			t.Errorf("%s on one label: %v", name, err)
-		}
-		base[name] = "http://127.0.0.1:8082"
-		if _, err := load(lookupFrom(base)); err != nil {
-			t.Errorf("%s on loopback: %v", name, err)
-		}
-		base[name] = "https://gateway.example.com"
-		if _, err := load(lookupFrom(base)); err != nil {
-			t.Errorf("%s over https: %v", name, err)
+		base := map[string]string{"UPMO_ENV": "development", "UPMO_DATABASE_URL": databaseURL, "UPMO_PUBLIC_URL": "http://localhost:5173", name: "http://gateway.internal.example"}
+		want := "config: " + name + " must be https"
+		if _, err := load(lookupFrom(base)); err == nil || err.Error() != want {
+			t.Errorf("%s development dotted host error = %v, want %q", name, err, want)
 		}
 	}
 }
@@ -663,6 +691,7 @@ func TestLoadMarkitdownURLEmptySkipsTheSidecar(t *testing.T) {
 	base := map[string]string{
 		"UPMO_DATABASE_URL": pgtls.URL(t, "upmo"),
 		"UPMO_PUBLIC_URL":   "http://localhost:5173",
+		"UPMO_ENV":          "development",
 	}
 	cfg, err := load(lookupFrom(base))
 	if err != nil {
@@ -826,6 +855,7 @@ func TestLoadSandboxdURL(t *testing.T) {
 	base := map[string]string{
 		"UPMO_DATABASE_URL": pgtls.URL(t, "upmo"),
 		"UPMO_PUBLIC_URL":   "http://localhost:5173",
+		"UPMO_ENV":          "development",
 	}
 	cfg, err := load(lookupFrom(base))
 	if err != nil {
@@ -1033,6 +1063,36 @@ func TestLoadSandboxd(t *testing.T) {
 	} {
 		if _, err := loadSandboxd(lookupFrom(env)); err == nil {
 			t.Errorf("%s: want an error", name)
+		}
+	}
+}
+
+func TestLoadEditorBaseURLRequireHTTPSProduction(t *testing.T) {
+	values := []string{"http://editor.example:8084", "http://editor:8084", "http://127.0.0.1:8084"}
+	for envName, envValue := range map[string]string{"unset": "", "production": "production"} {
+		for _, value := range values {
+			env := map[string]string{"UPMO_SANDBOXD_KEY": sbxKey, "UPMO_EDITOR_KEY": edKey, "UPMO_EDITOR_BASE_URL": value}
+			if envName != "unset" {
+				env["UPMO_ENV"] = envValue
+			}
+			want := "config: UPMO_EDITOR_BASE_URL must be https"
+			if _, err := loadSandboxd(lookupFrom(env)); err == nil || err.Error() != want {
+				t.Errorf("env=%s URL=%s: err=%v, want %q", envName, value, err, want)
+			}
+		}
+		env := map[string]string{"UPMO_SANDBOXD_KEY": sbxKey, "UPMO_EDITOR_KEY": edKey}
+		if envName != "unset" {
+			env["UPMO_ENV"] = envValue
+		}
+		cfg, err := loadSandboxd(lookupFrom(env))
+		if err != nil || cfg.EditorBaseURL != "http://127.0.0.1:8084" {
+			t.Errorf("env=%s unset editor URL: %q, %v", envName, cfg.EditorBaseURL, err)
+		}
+	}
+	for _, value := range values {
+		cfg, err := loadSandboxd(lookupFrom(map[string]string{"UPMO_ENV": "development", "UPMO_SANDBOXD_KEY": sbxKey, "UPMO_EDITOR_KEY": edKey, "UPMO_EDITOR_BASE_URL": value}))
+		if err != nil || cfg.EditorBaseURL != value {
+			t.Errorf("development URL=%s: %q, %v", value, cfg.EditorBaseURL, err)
 		}
 	}
 }

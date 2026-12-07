@@ -74,9 +74,10 @@ func AddFact(ctx context.Context, editor Editor, userID, claim string, at time.T
 func NewFacts(pool *pgxpool.Pool) Facts { return postgres.Facts{Pool: pool} }
 
 // OpenGateway returns a gateway client that proposes on proposeRoute and
-// embeds on embedRoute, signed with serviceKey.
-func OpenGateway(baseURL, serviceKey, proposeRoute, embedRoute string) (GatewayClient, error) {
-	return gateway.Open(baseURL, serviceKey, proposeRoute, embedRoute)
+// embeds on embedRoute, signed with serviceKey. development and caFile
+// (UPMO_TLS_CA_FILE) decide the TLS the gateway must offer.
+func OpenGateway(baseURL, serviceKey, proposeRoute, embedRoute string, development bool, caFile string) (GatewayClient, error) {
+	return gateway.Open(baseURL, serviceKey, proposeRoute, embedRoute, development, caFile)
 }
 
 // AddExtractWorker registers the memory extract worker on workers.

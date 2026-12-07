@@ -19,6 +19,7 @@ import (
 
 	gatewayapi "github.com/upmo-ai/upmo/internal/gateway"
 	"github.com/upmo-ai/upmo/internal/platform/svcsig"
+	"github.com/upmo-ai/upmo/internal/platform/tlscheck"
 )
 
 // pathChatStream mirrors the gateway's ChatStream path. The signature covers
@@ -134,8 +135,9 @@ type Client struct {
 }
 
 // Open builds a client. baseURL is the install setting and serviceKey the
-// gateway key (UPMO_GATEWAY_KEY).
-func Open(baseURL, serviceKey string) (Client, error) {
+// gateway key (UPMO_GATEWAY_KEY). development and caFile (UPMO_TLS_CA_FILE)
+// decide the TLS the gateway must offer.
+func Open(baseURL, serviceKey string, development bool, caFile string) (Client, error) {
 	parsed, err := url.Parse(baseURL)
 	if err != nil || parsed.Host == "" || (parsed.Scheme != "http" && parsed.Scheme != "https") {
 		return Client{}, fmt.Errorf("chat: gateway url")
@@ -144,13 +146,17 @@ func Open(baseURL, serviceKey string) (Client, error) {
 	if err != nil {
 		return Client{}, err
 	}
-	transport, err := svcsig.Transport(nil, derived, svcsig.AudienceGateway)
+	base, err := tlscheck.ServiceTransport(baseURL, "UPMO_GATEWAY_URL", development, caFile)
+	if err != nil {
+		return Client{}, err
+	}
+	transport, err := svcsig.Transport(base, derived, svcsig.AudienceGateway)
 	if err != nil {
 		return Client{}, err
 	}
 	return Client{
 		base: strings.TrimRight(baseURL, "/"),
-		http: &http.Client{Transport: transport},
+		http: &http.Client{Transport: transport, CheckRedirect: tlscheck.NoRedirect},
 	}, nil
 }
 

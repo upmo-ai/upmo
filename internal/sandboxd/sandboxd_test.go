@@ -67,7 +67,7 @@ func start(t *testing.T, current, previous string) *httptest.Server {
 func TestBrainClientCreatesAndDestroys(t *testing.T) {
 	key := serviceKey('k')
 	srv := start(t, key, "")
-	provider, err := runtime.Open(srv.URL, key)
+	provider, err := runtime.Open(srv.URL, key, true, "")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -190,7 +190,7 @@ func TestBrainClientExecAndFiles(t *testing.T) {
 	}
 	srv := httptest.NewServer(h)
 	t.Cleanup(srv.Close)
-	provider, err := runtime.Open(srv.URL, key)
+	provider, err := runtime.Open(srv.URL, key, true, "")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -256,7 +256,7 @@ func TestBrainTaskSandboxesProvisionAndRelease(t *testing.T) {
 	}
 	srv := httptest.NewServer(h)
 	t.Cleanup(srv.Close)
-	provider, err := runtime.Open(srv.URL, key)
+	provider, err := runtime.Open(srv.URL, key, true, "")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -306,7 +306,7 @@ func TestBrainTaskSandboxesProvisionAndRelease(t *testing.T) {
 func TestBrainSeatsProvisionOnTheStubFails(t *testing.T) {
 	key := serviceKey('k')
 	srv := start(t, key, "")
-	provider, err := runtime.Open(srv.URL, key)
+	provider, err := runtime.Open(srv.URL, key, true, "")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -414,7 +414,7 @@ func TestRoutesAcceptPreviousKey(t *testing.T) {
 	current, previous := serviceKey('k'), serviceKey('p')
 	srv := start(t, current, previous)
 	for _, key := range []string{current, previous} {
-		provider, err := runtime.Open(srv.URL, key)
+		provider, err := runtime.Open(srv.URL, key, true, "")
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -422,7 +422,7 @@ func TestRoutesAcceptPreviousKey(t *testing.T) {
 			t.Fatalf("key %c: %v", key[len(key)-1], err)
 		}
 	}
-	other, err := runtime.Open(srv.URL, serviceKey('x'))
+	other, err := runtime.Open(srv.URL, serviceKey('x'), true, "")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -662,7 +662,7 @@ func TestRoutesWithMetricsTracksActiveSeatsAndHidesMetricsPath(t *testing.T) {
 		t.Fatalf("initial active seats != 0:\n%s", body)
 	}
 
-	provider, err := runtime.Open(srv.URL, key)
+	provider, err := runtime.Open(srv.URL, key, true, "")
 	if err != nil {
 		t.Fatal(err)
 	}

@@ -15,6 +15,7 @@ import (
 	gatewayapi "github.com/upmo-ai/upmo/internal/gateway"
 	"github.com/upmo-ai/upmo/internal/knowledge/app"
 	"github.com/upmo-ai/upmo/internal/platform/svcsig"
+	"github.com/upmo-ai/upmo/internal/platform/tlscheck"
 )
 
 const pathEmbed = "/upmo.gateway.v1.Gateway/Embed"
@@ -34,8 +35,9 @@ type Call struct {
 
 // Open builds a client. baseURL is the install setting and serviceKey the
 // gateway key (UPMO_GATEWAY_KEY).
-// embedRoute is the gateway embed route name.
-func Open(baseURL, serviceKey, embedRoute string) (Client, error) {
+// embedRoute is the gateway embed route name. development and caFile
+// (UPMO_TLS_CA_FILE) decide the TLS the gateway must offer.
+func Open(baseURL, serviceKey, embedRoute string, development bool, caFile string) (Client, error) {
 	parsed, err := url.Parse(baseURL)
 	if err != nil || parsed.Host == "" || (parsed.Scheme != "http" && parsed.Scheme != "https") {
 		return Client{}, fmt.Errorf("knowledge: gateway url")
@@ -47,13 +49,17 @@ func Open(baseURL, serviceKey, embedRoute string) (Client, error) {
 	if err != nil {
 		return Client{}, err
 	}
-	transport, err := svcsig.Transport(nil, derived, svcsig.AudienceGateway)
+	base, err := tlscheck.ServiceTransport(baseURL, "UPMO_GATEWAY_URL", development, caFile)
+	if err != nil {
+		return Client{}, err
+	}
+	transport, err := svcsig.Transport(base, derived, svcsig.AudienceGateway)
 	if err != nil {
 		return Client{}, err
 	}
 	return Client{
 		base:       strings.TrimRight(baseURL, "/"),
-		http:       &http.Client{Transport: transport},
+		http:       &http.Client{Transport: transport, CheckRedirect: tlscheck.NoRedirect},
 		embedRoute: embedRoute,
 	}, nil
 }

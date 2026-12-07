@@ -13,27 +13,35 @@ import (
 
 	"github.com/upmo-ai/upmo/internal/knowledge/app"
 	"github.com/upmo-ai/upmo/internal/platform/svcsig"
+	"github.com/upmo-ai/upmo/internal/platform/tlscheck"
 )
 
 // Sidecar POSTs raw bytes to the conversion service and returns markdown.
+// Only OpenSidecar sets client, so every call carries the service TLS and
+// signing; a zero Sidecar refuses to convert.
 type Sidecar struct {
 	BaseURL string
-	Client  *http.Client
+	client  *http.Client
 }
 
 // OpenSidecar builds a sidecar whose calls carry the v2 bearer for the
 // markitdown audience. A missing or malformed key is an error, so brain
-// cannot hold a sidecar that will never authenticate.
-func OpenSidecar(baseURL, markitdownKey string) (*Sidecar, error) {
+// cannot hold a sidecar that will never authenticate. development and caFile
+// (UPMO_TLS_CA_FILE) decide the TLS the sidecar must offer.
+func OpenSidecar(baseURL, markitdownKey string, development bool, caFile string) (*Sidecar, error) {
 	key, err := svcsig.ParseAudienceKey(markitdownKey, svcsig.AudienceMarkitdown)
 	if err != nil {
 		return nil, err
 	}
-	transport, err := svcsig.Transport(nil, key, svcsig.AudienceMarkitdown)
+	base, err := tlscheck.ServiceTransport(baseURL, "UPMO_MARKITDOWN_URL", development, caFile)
 	if err != nil {
 		return nil, err
 	}
-	return &Sidecar{BaseURL: baseURL, Client: &http.Client{Timeout: 120 * time.Second, Transport: transport}}, nil
+	transport, err := svcsig.Transport(base, key, svcsig.AudienceMarkitdown)
+	if err != nil {
+		return nil, err
+	}
+	return &Sidecar{BaseURL: baseURL, client: &http.Client{Timeout: 120 * time.Second, Transport: transport, CheckRedirect: tlscheck.NoRedirect}}, nil
 }
 
 // Client converts bodies: text skips the sidecar; other types call it.
@@ -64,9 +72,9 @@ func (s *Sidecar) ToMarkdown(ctx context.Context, contentType string, body []byt
 	if s == nil || strings.TrimSpace(s.BaseURL) == "" {
 		return "", app.ErrConvert
 	}
-	client := s.Client
+	client := s.client
 	if client == nil {
-		client = &http.Client{Timeout: 120 * time.Second}
+		return "", app.ErrConvert
 	}
 	url := strings.TrimRight(s.BaseURL, "/") + "/convert"
 	req, err := http.NewRequestWithContext(ctx, http.MethodPost, url, bytes.NewReader(body))

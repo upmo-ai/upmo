@@ -236,8 +236,9 @@ func Note(d Decision) (Request, error) { return domain.Note(d) }
 
 // Open returns brain's SandboxProvider: a client for sandboxd at baseURL that
 // signs every call with the service key for the sandboxd audience.
-func Open(baseURL, serviceKey string) (SandboxProvider, error) {
-	c, err := sandboxd.Open(baseURL, serviceKey)
+// development and caFile (UPMO_TLS_CA_FILE) decide the TLS sandboxd must offer.
+func Open(baseURL, serviceKey string, development bool, caFile string) (SandboxProvider, error) {
+	c, err := sandboxd.Open(baseURL, serviceKey, development, caFile)
 	if err != nil {
 		return nil, err
 	}

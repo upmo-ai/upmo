@@ -2,6 +2,7 @@ package sandboxd
 
 import (
 	"context"
+	"crypto/tls"
 	"encoding/base64"
 	"encoding/json"
 	"errors"
@@ -16,6 +17,7 @@ import (
 	"github.com/upmo-ai/upmo/internal/platform/svcsig"
 	"github.com/upmo-ai/upmo/internal/runtime/app"
 	"github.com/upmo-ai/upmo/internal/runtime/domain"
+	"github.com/upmo-ai/upmo/internal/testutil/servicetls"
 )
 
 func TestClientCreateAndDestroySigned(t *testing.T) {
@@ -50,7 +52,7 @@ func TestClientCreateAndDestroySigned(t *testing.T) {
 	})))
 	t.Cleanup(srv.Close)
 
-	client, err := Open(srv.URL+"/", secret)
+	client, err := Open(srv.URL+"/", secret, true, "")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -92,7 +94,7 @@ func TestClientWrongKeyIsRefused(t *testing.T) {
 		t.Error("inner handler reached with the wrong key")
 	})))
 	t.Cleanup(srv.Close)
-	client, err := Open(srv.URL, serviceKey(t, 'x'))
+	client, err := Open(srv.URL, serviceKey(t, 'x'), true, "")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -121,7 +123,7 @@ func TestClientMapsStatus(t *testing.T) {
 		_, _ = w.Write([]byte("{}"))
 	})))
 	t.Cleanup(srv.Close)
-	client, err := Open(srv.URL, secret)
+	client, err := Open(srv.URL, secret, true, "")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -155,7 +157,7 @@ func signed(t *testing.T, h http.HandlerFunc) Client {
 	secret := serviceKey(t, 's')
 	srv := httptest.NewServer(mustSandboxd(t, secret, h))
 	t.Cleanup(srv.Close)
-	client, err := Open(srv.URL, secret)
+	client, err := Open(srv.URL, secret, true, "")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -331,7 +333,7 @@ func TestExecBudget(t *testing.T) {
 		t.Errorf("one second = %v", got)
 	}
 	// Exec has no client timeout, so a long command is bounded only by its budget.
-	client, err := Open("http://sandboxd:8083", serviceKey(t, 's'))
+	client, err := Open("http://sandboxd:8083", serviceKey(t, 's'), true, "")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -405,13 +407,13 @@ func TestClientFiles(t *testing.T) {
 }
 
 func TestOpenRefuses(t *testing.T) {
-	if _, err := Open("sandboxd:8083", serviceKey(t, 's')); err == nil {
+	if _, err := Open("sandboxd:8083", serviceKey(t, 's'), true, ""); err == nil {
 		t.Error("relative url")
 	}
-	if _, err := Open("http://sandboxd:8083", ""); err == nil {
+	if _, err := Open("http://sandboxd:8083", "", true, ""); err == nil {
 		t.Error("no key")
 	}
-	if _, err := Open("http://sandboxd:8083", "upmo_pat_abc"); err == nil {
+	if _, err := Open("http://sandboxd:8083", "upmo_pat_abc", true, ""); err == nil {
 		t.Error("personal token as key")
 	}
 }
@@ -436,4 +438,66 @@ func serviceKey(t *testing.T, b byte) string {
 		raw[i] = b
 	}
 	return svcsig.KeyPrefix + "sandboxd_" + base64.RawStdEncoding.EncodeToString(raw)
+}
+
+// TestSandboxdServiceTLS runs the client against real TLS listeners: only a certificate
+// for the URL host from UPMO_TLS_CA_FILE reaches the handler.
+func TestSandboxdServiceTLS(t *testing.T) {
+	secret := serviceKey(t, 's')
+	ca1, ca2 := servicetls.NewCA(t), servicetls.NewCA(t)
+	for _, tc := range []struct {
+		name    string
+		cert    tls.Certificate
+		wantErr string
+	}{
+		{"trusted", ca1.Leaf(t, "localhost"), ""},
+		{"other CA", ca2.Leaf(t, "localhost"), "not trusted by UPMO_TLS_CA_FILE"},
+		{"wrong name", ca1.Leaf(t, "other"), "not trusted by UPMO_TLS_CA_FILE"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			url, handled := servicetls.Serve(t, tc.cert, mustSandboxd(t, secret, http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+				_ = json.NewEncoder(w).Encode(map[string]string{"url": "http://127.0.0.1:8084/box-1"})
+			})))
+			client, err := Open(url, secret, false, ca1.File)
+			if err != nil {
+				t.Fatal(err)
+			}
+			endpoint, err := client.StartEditor(t.Context(), "box-1", "running")
+			got := endpoint.URL
+			if tc.wantErr == "" {
+				if err != nil || got != "http://127.0.0.1:8084/box-1" || handled.Load() != 1 {
+					t.Fatalf("call = %q, %v, handler count %d", got, err, handled.Load())
+				}
+				return
+			}
+			if err == nil || !strings.Contains(err.Error(), tc.wantErr) || handled.Load() != 0 {
+				t.Fatalf("call err = %v, handler count %d, want %q before the handler", err, handled.Load(), tc.wantErr)
+			}
+		})
+	}
+
+	// A redirect is never followed: not to another origin, whose listener
+	// never sees the signed request, and not on the service itself.
+	for _, name := range []string{"redirect to http", "redirect same origin"} {
+		t.Run(name, func(t *testing.T) {
+			plain, reached := servicetls.Plain(t)
+			target := "/moved"
+			if name == "redirect to http" {
+				target = plain + "/elsewhere"
+			}
+			url, handled := servicetls.Serve(t, ca1.Leaf(t, "localhost"), http.RedirectHandler(target, http.StatusTemporaryRedirect))
+			client, err := Open(url, secret, false, ca1.File)
+			if err != nil {
+				t.Fatal(err)
+			}
+			_, err = client.StartEditor(t.Context(), "box-1", "running")
+			if err == nil || handled.Load() != 1 || reached.Load() != 0 {
+				t.Fatalf("call err = %v, handler count %d, redirect target count %d; want an error, 1 and 0", err, handled.Load(), reached.Load())
+			}
+			_, err = client.Exec(t.Context(), "box-1", app.Command{Args: []string{"true"}}, nil)
+			if err == nil || handled.Load() != 2 || reached.Load() != 0 {
+				t.Fatalf("call err = %v, handler count %d, redirect target count %d; want an error, 2 and 0", err, handled.Load(), reached.Load())
+			}
+		})
+	}
 }

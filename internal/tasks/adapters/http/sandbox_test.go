@@ -156,7 +156,7 @@ func (f *fakeSandboxd) seen() ([]string, []map[string]any, []string) {
 func taskBoxes(t *testing.T, f *fakeSandboxd, key string) *runtime.TaskSandboxes {
 	t.Helper()
 	srv := f.serve(t, testKey('s'))
-	provider, err := runtime.Open(srv.URL, key)
+	provider, err := runtime.Open(srv.URL, key, true, "")
 	if err != nil {
 		t.Fatal(err)
 	}

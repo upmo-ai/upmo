@@ -76,6 +76,34 @@ func TestBrainNewCreatesConfiguredVolumeDirs(t *testing.T) {
 	}
 }
 
+// brain.New parses UPMO_ENV once: "Development " (accepted by ParseEnv) is
+// development for every service client, so each http one-label URL opens.
+func TestBrainNewNormalizesEnvForEveryClient(t *testing.T) {
+	ctx := context.Background()
+	owner := pgtest.New(t)
+	if err := brainops.MigrateAll(ctx, owner); err != nil {
+		t.Fatal(err)
+	}
+	key := func(audience string) string {
+		return svcsig.KeyPrefix + audience + "_" + base64.RawStdEncoding.EncodeToString(bytes.Repeat([]byte{'k'}, 32))
+	}
+	cfg := Config{
+		Env: "Development ", PublicURL: "http://localhost:5173", WebAuthnRPID: "localhost",
+		GatewayURL: "http://gateway:8082", GatewayKey: key("gateway"), ChatRoute: "test", EmbedRoute: "embed", TaskWorkers: 1,
+		SandboxdURL: "http://sandboxd:8083", SandboxdKey: key("sandboxd"),
+		MarkitdownURL: "http://markitdown:8000", MarkitdownKey: key("markitdown"),
+	}
+	withWorker(t, owner, &cfg)
+	app, err := New(ctx, cfg, servingPools(t, owner), WithLogger(slog.New(slog.NewTextHandler(io.Discard, nil))))
+	if err != nil {
+		t.Fatalf("New with Env %q: %v", cfg.Env, err)
+	}
+	defer app.Close()
+	if app.deps.Config.Env != "development" {
+		t.Fatalf("deps.Config.Env = %q, want %q", app.deps.Config.Env, "development")
+	}
+}
+
 func TestBrainRegistersTaskRunWorker(t *testing.T) {
 	ctx := context.Background()
 	owner := pgtest.New(t)
