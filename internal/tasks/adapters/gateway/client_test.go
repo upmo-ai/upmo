@@ -24,6 +24,7 @@ import (
 
 	"github.com/upmo-ai/upmo/internal/platform/agentloop"
 	"github.com/upmo-ai/upmo/internal/platform/svcsig"
+	"github.com/upmo-ai/upmo/internal/testutil/servicetls"
 )
 
 func TestClientUsesTaskSourceAndRejectsInvalidIdentity(t *testing.T) {
@@ -124,6 +125,27 @@ func TestTasksGatewayServiceTLS(t *testing.T) {
 			}
 			if err == nil || !strings.Contains(err.Error(), tc.wantErr) || handled.Load() != 0 {
 				t.Fatalf("Complete err=%v handler count=%d, want %q before handler", err, handled.Load(), tc.wantErr)
+			}
+		})
+	}
+
+	// A redirect is never followed: not to another origin, whose listener
+	// never sees the signed request, and not on the service itself.
+	for _, name := range []string{"redirect to http", "redirect same origin"} {
+		t.Run(name, func(t *testing.T) {
+			plain, reached := servicetls.Plain(t)
+			target := "/moved"
+			if name == "redirect to http" {
+				target = plain + "/elsewhere"
+			}
+			url, handled := servicetls.Serve(t, trusted, http.RedirectHandler(target, http.StatusTemporaryRedirect))
+			client, err := Open(url, secret, false, ca1)
+			if err != nil {
+				t.Fatal(err)
+			}
+			_, err = client.Complete(t.Context(), request)
+			if err == nil || handled.Load() != 1 || reached.Load() != 0 {
+				t.Fatalf("call err = %v, handler count %d, redirect target count %d; want an error, 1 and 0", err, handled.Load(), reached.Load())
 			}
 		})
 	}

@@ -59,7 +59,7 @@ func Open(baseURL, serviceKey, embedRoute string, development bool, caFile strin
 	}
 	return Client{
 		base:       strings.TrimRight(baseURL, "/"),
-		http:       &http.Client{Transport: transport},
+		http:       &http.Client{Transport: transport, CheckRedirect: tlscheck.NoRedirect},
 		embedRoute: embedRoute,
 	}, nil
 }

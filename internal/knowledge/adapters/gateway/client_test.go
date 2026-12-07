@@ -145,4 +145,25 @@ func TestKnowledgeGatewayServiceTLS(t *testing.T) {
 			}
 		})
 	}
+
+	// A redirect is never followed: not to another origin, whose listener
+	// never sees the signed request, and not on the service itself.
+	for _, name := range []string{"redirect to http", "redirect same origin"} {
+		t.Run(name, func(t *testing.T) {
+			plain, reached := servicetls.Plain(t)
+			target := "/moved"
+			if name == "redirect to http" {
+				target = plain + "/elsewhere"
+			}
+			url, handled := servicetls.Serve(t, ca1.Leaf(t, "localhost"), http.RedirectHandler(target, http.StatusTemporaryRedirect))
+			client, err := Open(url, secret, "knowledge-embed", false, ca1.File)
+			if err != nil {
+				t.Fatal(err)
+			}
+			_, _, err = client.For("018f3b2c-7a10-7c4a-8e11-111111111111").Embed(t.Context(), []string{"Ada prefers tea"})
+			if err == nil || handled.Load() != 1 || reached.Load() != 0 {
+				t.Fatalf("call err = %v, handler count %d, redirect target count %d; want an error, 1 and 0", err, handled.Load(), reached.Load())
+			}
+		})
+	}
 }

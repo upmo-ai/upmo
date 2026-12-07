@@ -156,7 +156,7 @@ func Open(baseURL, serviceKey string, development bool, caFile string) (Client, 
 	}
 	return Client{
 		base: strings.TrimRight(baseURL, "/"),
-		http: &http.Client{Transport: transport},
+		http: &http.Client{Transport: transport, CheckRedirect: tlscheck.NoRedirect},
 	}, nil
 }
 

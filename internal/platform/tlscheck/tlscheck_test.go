@@ -168,6 +168,54 @@ func TestServiceTransportCAFile(t *testing.T) {
 	if _, err := ServiceTransport("https://gateway", "UPMO_GATEWAY_URL", true, filepath.Join(t.TempDir(), "missing.pem")); err == nil || err.Error() != want {
 		t.Fatalf("development missing CA error = %v, want %q", err, want)
 	}
+	// A named CA file must load even where development allows plaintext.
+	if _, err := ServiceTransport("http://gateway:8082", "UPMO_GATEWAY_URL", true, filepath.Join(t.TempDir(), "missing.pem")); err == nil || err.Error() != want {
+		t.Fatalf("development http missing CA error = %v, want %q", err, want)
+	}
+	if _, err := ServiceTransport("http://gateway:8082", "UPMO_GATEWAY_URL", true, " \t"); err != nil {
+		t.Fatalf("development http with a blank CA path = %v, want it to open", err)
+	}
+}
+
+// A redirect to another scheme or host never leaves the transport, so the
+// signed request and its body never reach the redirect target.
+func TestServiceTransportRefusesOtherOrigin(t *testing.T) {
+	var reached atomic.Int32
+	plain := httptest.NewServer(http.HandlerFunc(func(http.ResponseWriter, *http.Request) { reached.Add(1) }))
+	defer plain.Close()
+	caFile, cert := writeServiceCA(t, "localhost")
+	var handled atomic.Int32
+	var target atomic.Value
+	server := httptest.NewUnstartedServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		handled.Add(1)
+		http.Redirect(w, r, target.Load().(string), http.StatusTemporaryRedirect)
+	}))
+	server.TLS = &tls.Config{Certificates: []tls.Certificate{cert}}
+	server.StartTLS()
+	defer server.Close()
+	port := strings.TrimPrefix(server.URL, "https://127.0.0.1")
+	serviceURL := "https://localhost" + port
+	transport, err := ServiceTransport(serviceURL, "UPMO_GATEWAY_URL", false, caFile)
+	if err != nil {
+		t.Fatal(err)
+	}
+	// The default CheckRedirect follows redirects, so only the transport stops them.
+	client := &http.Client{Transport: transport}
+	for name, origin := range map[string]string{"other host over http": plain.URL, "http on the service host": "http://localhost" + port} {
+		t.Run(name, func(t *testing.T) {
+			handled.Store(0)
+			reached.Store(0)
+			target.Store(origin + "/elsewhere")
+			res, err := client.Post(serviceURL, "application/json", strings.NewReader(`{"prompt":"signed body"}`))
+			if err == nil {
+				_ = res.Body.Close()
+			}
+			want := "service: request to " + origin + " refused, the service is " + serviceURL
+			if err == nil || !strings.Contains(err.Error(), want) || handled.Load() != 1 || reached.Load() != 0 {
+				t.Fatalf("err = %v, handler count %d, redirect target count %d; want %q, 1 and 0", err, handled.Load(), reached.Load(), want)
+			}
+		})
+	}
 }
 
 // A certificate the system roots trust is still refused when it does not

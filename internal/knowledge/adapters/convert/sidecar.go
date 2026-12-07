@@ -39,7 +39,7 @@ func OpenSidecar(baseURL, markitdownKey string, development bool, caFile string)
 	if err != nil {
 		return nil, err
 	}
-	return &Sidecar{BaseURL: baseURL, Client: &http.Client{Timeout: 120 * time.Second, Transport: transport}}, nil
+	return &Sidecar{BaseURL: baseURL, Client: &http.Client{Timeout: 120 * time.Second, Transport: transport, CheckRedirect: tlscheck.NoRedirect}}, nil
 }
 
 // Client converts bodies: text skips the sidecar; other types call it.
@@ -70,9 +70,10 @@ func (s *Sidecar) ToMarkdown(ctx context.Context, contentType string, body []byt
 	if s == nil || strings.TrimSpace(s.BaseURL) == "" {
 		return "", app.ErrConvert
 	}
+	// Only OpenSidecar's client carries the service TLS and signing.
 	client := s.Client
 	if client == nil {
-		client = &http.Client{Timeout: 120 * time.Second}
+		return "", app.ErrConvert
 	}
 	url := strings.TrimRight(s.BaseURL, "/") + "/convert"
 	req, err := http.NewRequestWithContext(ctx, http.MethodPost, url, bytes.NewReader(body))

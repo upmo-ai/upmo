@@ -70,7 +70,9 @@ func RootCAs(path string) (*x509.CertPool, error) {
 
 // ServiceTransport builds the isolated TLS transport used for calls between
 // Upmo services. Production service certificates must chain to the configured
-// CA file; no system roots or proxy are inherited.
+// CA file; a CA file that is named must load in every environment. No system
+// roots or proxy are inherited, and the transport sends only to rawURL's
+// scheme and host.
 func ServiceTransport(rawURL, name string, development bool, caFile string) (http.RoundTripper, error) {
 	u, err := url.Parse(strings.TrimSpace(rawURL))
 	if err != nil || u.Host == "" || (u.Scheme != "https" && u.Scheme != "http") {
@@ -81,7 +83,7 @@ func ServiceTransport(rawURL, name string, development bool, caFile string) (htt
 	}
 	caFile = strings.TrimSpace(caFile)
 	var roots *x509.CertPool
-	if u.Scheme == "https" && (!development || caFile != "") {
+	if caFile != "" || (u.Scheme == "https" && !development) {
 		if roots, err = RootCAs(caFile); err != nil {
 			return nil, err
 		}
@@ -89,12 +91,27 @@ func ServiceTransport(rawURL, name string, development bool, caFile string) (htt
 	base := http.DefaultTransport.(*http.Transport).Clone()
 	base.TLSClientConfig = &tls.Config{RootCAs: roots, MinVersion: tls.VersionTLS12}
 	base.Proxy = nil
-	return serviceRoundTripper{base: base}, nil
+	return serviceRoundTripper{base: base, scheme: u.Scheme, host: u.Host}, nil
 }
 
-type serviceRoundTripper struct{ base *http.Transport }
+// serviceRoundTripper sends only to the scheme and host it was built for, so
+// a redirect elsewhere never carries a signed request or its body.
+// NoRedirect is the CheckRedirect of every service client: a redirect is
+// returned as the response, never followed.
+func NoRedirect(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }
+
+type serviceRoundTripper struct {
+	base         *http.Transport
+	scheme, host string
+}
 
 func (t serviceRoundTripper) RoundTrip(req *http.Request) (*http.Response, error) {
+	if req.URL.Scheme != t.scheme || !strings.EqualFold(req.URL.Host, t.host) {
+		if req.Body != nil {
+			_ = req.Body.Close()
+		}
+		return nil, fmt.Errorf("service: request to %s://%s refused, the service is %s://%s", req.URL.Scheme, req.URL.Host, t.scheme, t.host)
+	}
 	res, err := t.base.RoundTrip(req)
 	var certErr *tls.CertificateVerificationError
 	if errors.As(err, &certErr) {

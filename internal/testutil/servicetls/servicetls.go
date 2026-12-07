@@ -92,6 +92,16 @@ func Serve(t *testing.T, cert tls.Certificate, h http.Handler) (string, *atomic.
 	return "https://localhost" + strings.TrimPrefix(srv.URL, "https://127.0.0.1"), handled
 }
 
+// Plain runs a plaintext listener, the target a redirect test points at. It
+// returns the listener URL and the number of requests it received.
+func Plain(t *testing.T) (string, *atomic.Int32) {
+	t.Helper()
+	reached := new(atomic.Int32)
+	srv := httptest.NewServer(http.HandlerFunc(func(http.ResponseWriter, *http.Request) { reached.Add(1) }))
+	t.Cleanup(srv.Close)
+	return srv.URL, reached
+}
+
 func serial(t *testing.T) *big.Int {
 	t.Helper()
 	n, err := rand.Int(rand.Reader, new(big.Int).Lsh(big.NewInt(1), 62))

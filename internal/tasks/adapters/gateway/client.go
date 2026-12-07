@@ -60,7 +60,7 @@ func Open(baseURL, serviceKey string, development bool, caFile string) (Client, 
 	if err != nil {
 		return Client{}, err
 	}
-	return Client{base: strings.TrimRight(baseURL, "/"), http: &http.Client{Transport: transport}}, nil
+	return Client{base: strings.TrimRight(baseURL, "/"), http: &http.Client{Transport: transport, CheckRedirect: tlscheck.NoRedirect}}, nil
 }
 
 type Request struct {

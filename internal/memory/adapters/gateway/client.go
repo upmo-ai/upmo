@@ -64,7 +64,7 @@ func Open(baseURL, serviceKey, proposeRoute, embedRoute string, development bool
 	}
 	return Client{
 		base:         strings.TrimRight(baseURL, "/"),
-		http:         &http.Client{Transport: transport},
+		http:         &http.Client{Transport: transport, CheckRedirect: tlscheck.NoRedirect},
 		proposeRoute: proposeRoute,
 		embedRoute:   embedRoute,
 	}, nil
