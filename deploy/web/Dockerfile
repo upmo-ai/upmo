@@ -18,10 +18,10 @@ USER 0
 RUN apk upgrade --no-cache
 USER 101
 
-ENV UPMO_WEB_TRUSTED_PROXIES=127.0.0.1/32 \
-    NGINX_ENVSUBST_FILTER=^UPMO_WEB_TRUSTED_PROXIES$
+ENV UPMO_WEB_TRUSTED_PROXIES=127.0.0.1/32
 
 COPY --from=build /src/web/dist /srv/web
-COPY deploy/web/nginx.conf.template /etc/nginx/templates/default.conf.template
+COPY deploy/web/nginx.conf.template /etc/nginx/conf.d/default.conf
+COPY --chmod=0755 deploy/web/upmo-real-ip.sh /docker-entrypoint.d/40-upmo-real-ip.sh
 
 EXPOSE 8080
