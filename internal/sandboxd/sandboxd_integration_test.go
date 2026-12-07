@@ -52,7 +52,7 @@ func TestBrainClientOverDocker(t *testing.T) {
 	}
 	srv := httptest.NewServer(h)
 	t.Cleanup(srv.Close)
-	provider, err := runtime.Open(srv.URL, key)
+	provider, err := runtime.Open(srv.URL, key, true, "")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -174,7 +174,7 @@ func TestBrainSeatsProvisionOverDocker(t *testing.T) {
 	}
 	srv := httptest.NewServer(h)
 	t.Cleanup(srv.Close)
-	provider, err := runtime.Open(srv.URL, key)
+	provider, err := runtime.Open(srv.URL, key, true, "")
 	if err != nil {
 		t.Fatal(err)
 	}

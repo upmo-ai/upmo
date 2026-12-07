@@ -81,7 +81,7 @@ func chatTurnsWorld(t *testing.T) (pinWorld, *toolStreamAdapter, chatgateway.Cli
 	srv := httptest.NewServer(mux)
 	t.Cleanup(srv.Close)
 	secret := "upmo_svc_gateway_" + base64.RawStdEncoding.EncodeToString(bytes.Repeat([]byte{1}, 32))
-	client, err := chatgateway.Open(srv.URL, secret)
+	client, err := chatgateway.Open(srv.URL, secret, true, "")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -217,7 +217,7 @@ func TestFeature_UPM414_CoreToolsSendRetrieveOutputPagingSchemaToProvider(t *tes
 	t.Cleanup(srv.Close)
 
 	secret := "upmo_svc_gateway_" + base64.RawStdEncoding.EncodeToString(bytes.Repeat([]byte{1}, 32))
-	client, err := chatgateway.Open(srv.URL, secret)
+	client, err := chatgateway.Open(srv.URL, secret, true, "")
 	if err != nil {
 		t.Fatal(err)
 	}

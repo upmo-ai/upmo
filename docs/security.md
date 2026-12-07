@@ -52,7 +52,7 @@ Sign-in uses passkeys. Passwords and one-time sign-in links are also supported.
 
 ## In transit
 
-Postgres URLs must use `sslmode=verify-full`, unless the host is loopback or a single DNS label such as `postgres`. For SMTP, Upmo requires STARTTLS unless the host is loopback or a single DNS label. For calls between services, such as gateway and sandboxd, Upmo refuses a plain `http` URL unless the host is loopback or a single DNS label.
+In production, a Postgres URL uses `sslmode=verify-full` and a client certificate, including when the host is one DNS label. SMTP uses STARTTLS, and service, Vault, and SMTP URLs use TLS, including a single DNS label. Service URLs, Vault, and SMTP fail closed when `UPMO_TLS_CA_FILE` is missing or unreadable. Development still allows plaintext for loopback and a single DNS label. `require` and `verify-ca` stay refused.
 
 API responses from brain send `Content-Security-Policy: default-src 'none'` and `Referrer-Policy: no-referrer`. Web app pages send a Content-Security-Policy with `default-src 'self'` and `frame-ancestors 'none'`, plus `Referrer-Policy: strict-origin-when-cross-origin`. HSTS is sent on HTTPS.
 

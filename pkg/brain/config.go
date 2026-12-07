@@ -10,6 +10,7 @@ import (
 // Config holds the settings brain reads at startup.
 type Config struct {
 	Env                   string
+	TLSCAFile             string
 	DatabaseAppURL        string
 	DatabaseRunnerURL     string
 	SessionIdle           time.Duration
@@ -78,6 +79,7 @@ func LoadConfig() (Config, error) {
 func fromInternalConfig(cfg config.Config) Config {
 	return Config{
 		Env:                    string(cfg.Env),
+		TLSCAFile:              cfg.TLSCAFile,
 		DatabaseAppURL:         cfg.DatabaseAppURL,
 		DatabaseRunnerURL:      cfg.DatabaseRunnerURL,
 		SessionIdle:            cfg.SessionIdle,
@@ -132,6 +134,7 @@ func fromInternalConfig(cfg config.Config) Config {
 func toInternalConfig(cfg Config) config.Config {
 	return config.Config{
 		Env:                    config.Env(cfg.Env),
+		TLSCAFile:              cfg.TLSCAFile,
 		DatabaseAppURL:         cfg.DatabaseAppURL,
 		DatabaseRunnerURL:      cfg.DatabaseRunnerURL,
 		SessionIdle:            cfg.SessionIdle,

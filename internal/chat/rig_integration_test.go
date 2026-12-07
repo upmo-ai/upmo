@@ -114,7 +114,7 @@ func newRig(t *testing.T, cfg app.ReplyConfig) *rig {
 	}
 	pool := pgtest.App(t, owner)
 	stub := newStubGateway(t)
-	turns, err := chat.OpenTurns(stub.URL, serviceKey('k'))
+	turns, err := chat.OpenTurns(stub.URL, serviceKey('k'), true, "")
 	if err != nil {
 		t.Fatal(err)
 	}

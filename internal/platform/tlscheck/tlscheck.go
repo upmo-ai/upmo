@@ -9,10 +9,13 @@ import (
 	"crypto/x509"
 	"errors"
 	"fmt"
+	"net"
+	"net/http"
 	"net/url"
 	"os"
 	"regexp"
 	"strings"
+	"time"
 
 	"github.com/jackc/pgx/v5/pgconn"
 )
@@ -65,6 +68,67 @@ func RootCAs(path string) (*x509.CertPool, error) {
 		return nil, errCAFile
 	}
 	return pool, nil
+}
+
+// ServiceTransport builds the isolated TLS transport used for calls between
+// Upmo services. Production service certificates must chain to the configured
+// CA file; a CA file that is named must load in every environment. No system
+// roots or proxy are inherited, and the transport sends only to rawURL's
+// scheme and host.
+func ServiceTransport(rawURL, name string, development bool, caFile string) (http.RoundTripper, error) {
+	u, err := url.Parse(strings.TrimSpace(rawURL))
+	if err != nil || u.Host == "" || (u.Scheme != "https" && u.Scheme != "http") {
+		return nil, fmt.Errorf("config: %s must be https", name)
+	}
+	if u.Scheme == "http" && !PlaintextAllowed(development, u.Hostname()) {
+		return nil, fmt.Errorf("config: %s must be https", name)
+	}
+	caFile = strings.TrimSpace(caFile)
+	var roots *x509.CertPool
+	if caFile != "" || (u.Scheme == "https" && !development) {
+		if roots, err = RootCAs(caFile); err != nil {
+			return nil, err
+		}
+	}
+	// A fresh transport, never a clone of http.DefaultTransport: a host that
+	// embeds brain and swaps the global transport or its TLS dialer cannot
+	// replace the CA pool or the TLS minimum. The limits are net/http's defaults.
+	base := &http.Transport{
+		DialContext:           (&net.Dialer{Timeout: 30 * time.Second, KeepAlive: 30 * time.Second}).DialContext,
+		ForceAttemptHTTP2:     true,
+		MaxIdleConns:          100,
+		IdleConnTimeout:       90 * time.Second,
+		TLSHandshakeTimeout:   10 * time.Second,
+		ExpectContinueTimeout: 1 * time.Second,
+		TLSClientConfig:       &tls.Config{RootCAs: roots, MinVersion: tls.VersionTLS12},
+	}
+	return serviceRoundTripper{base: base, scheme: u.Scheme, host: u.Host}, nil
+}
+
+// serviceRoundTripper sends only to the scheme and host it was built for, so
+// a redirect elsewhere never carries a signed request or its body.
+// NoRedirect is the CheckRedirect of every service client: a redirect is
+// returned as the response, never followed.
+func NoRedirect(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }
+
+type serviceRoundTripper struct {
+	base         *http.Transport
+	scheme, host string
+}
+
+func (t serviceRoundTripper) RoundTrip(req *http.Request) (*http.Response, error) {
+	if req.URL.Scheme != t.scheme || !strings.EqualFold(req.URL.Host, t.host) {
+		if req.Body != nil {
+			_ = req.Body.Close()
+		}
+		return nil, fmt.Errorf("service: request to %s://%s refused, the service is %s://%s", req.URL.Scheme, req.URL.Host, t.scheme, t.host)
+	}
+	res, err := t.base.RoundTrip(req)
+	var certErr *tls.CertificateVerificationError
+	if errors.As(err, &certErr) {
+		return nil, fmt.Errorf("service: certificate is not trusted by UPMO_TLS_CA_FILE: %w", err)
+	}
+	return res, err
 }
 
 // PostgresURL refuses a Postgres connection string unless every target pgx
