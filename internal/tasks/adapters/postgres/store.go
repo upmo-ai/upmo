@@ -286,7 +286,7 @@ func admitExistingRun(ctx context.Context, tx pgx.Tx, enqueuer jobs.Enqueuer, ca
 	if locked.status == domain.Done || locked.status == domain.Failed {
 		return app.Run{}, domain.ErrTerminal
 	}
-	if locked.status == domain.NeedsApproval || locked.status == domain.Verifying {
+	if locked.status == domain.NeedsApproval || (locked.status == domain.Verifying && !locked.runnerOwned) {
 		return app.Run{}, app.ErrNotRunnable
 	}
 	run, prior, err := admitRunLocked(ctx, tx, locked.ownerID.String(), runTaskUUID, runUUID)
@@ -1024,7 +1024,7 @@ func validTaskActor(actor string) bool {
 
 func isManualRunnerRefused(kind domain.Kind) bool {
 	switch kind {
-	case domain.Advance, domain.Plan, domain.Chat, domain.Pass, domain.Approve, domain.Deny:
+	case domain.Advance, domain.Plan, domain.Chat, domain.Pass, domain.Rework, domain.Approve, domain.Deny:
 		return true
 	default:
 		return false

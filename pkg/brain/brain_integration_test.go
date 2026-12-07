@@ -110,7 +110,11 @@ func TestBrainRegistersTaskRunWorker(t *testing.T) {
 			_, _ = fmt.Fprintln(w, `{"done":{"model":"fake","input_tokens":10,"output_tokens":2,"cost_micro_usd":null,"tool_calls":[{"id":"plan","name":"submit_plan","arguments":{"units":[{"unit":1,"title":"Plan","criteria":[{"criterion":1,"text":"Review source data","kind":"rule"}] }]}}]}}`)
 			return
 		}
-		_, _ = fmt.Fprintln(w, `{"done":{"model":"fake","input_tokens":10,"output_tokens":2,"cost_micro_usd":null,"tool_calls":[{"id":"done","name":"task_done","arguments":{"summary":"complete"}}]}}`)
+		if call == 2 {
+			_, _ = fmt.Fprintln(w, `{"done":{"model":"fake","input_tokens":10,"output_tokens":2,"cost_micro_usd":null,"tool_calls":[{"id":"done","name":"task_done","arguments":{"summary":"complete"}}]}}`)
+			return
+		}
+		_, _ = fmt.Fprintln(w, `{"done":{"model":"fake","input_tokens":10,"output_tokens":2,"cost_micro_usd":null,"tool_calls":[{"id":"verdict","name":"submit_verdict","arguments":{"verdicts":[{"unit":1,"criterion":1,"verdict":"pass","reason":"reviewed"}]}}]}}`)
 	}))
 	defer server.Close()
 	secret := "upmo_svc_gateway_" + base64.RawStdEncoding.EncodeToString(bytes.Repeat([]byte{'g'}, 32))
@@ -167,9 +171,9 @@ func TestBrainRegistersTaskRunWorker(t *testing.T) {
 		if err := owner.QueryRow(ctx, `SELECT status FROM tasks.tasks WHERE id=$1::uuid`, task.ID).Scan(&status); err != nil {
 			t.Fatal(err)
 		}
-		if status == string(taskdomain.Verifying) {
-			if calls.Load() != 2 {
-				t.Fatalf("gateway calls=%d, want two task turns", calls.Load())
+		if status == string(taskdomain.Done) {
+			if calls.Load() != 3 {
+				t.Fatalf("gateway calls=%d, want three task turns", calls.Load())
 			}
 			return
 		}

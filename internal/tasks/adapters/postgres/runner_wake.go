@@ -87,7 +87,7 @@ func (s Store) Wake(ctx context.Context, access app.Access, taskID string) (app.
 	if pending {
 		return app.TaskView{}, domain.ErrPending
 	}
-	if !lockedRunnerOwned || (domain.Status(lockedStatus) != domain.Planning && domain.Status(lockedStatus) != domain.Working) || !paused || reserved != 0 {
+	if !lockedRunnerOwned || !isRunnerActiveStatus(domain.Status(lockedStatus)) || !paused || reserved != 0 {
 		return app.TaskView{}, app.ErrNotRunnable
 	}
 	if spent >= budget-held {
@@ -219,7 +219,7 @@ func taskRunnableStateTx(ctx context.Context, tx pgx.Tx, taskID string) (owner s
 	if err != nil {
 		return "", false, false, fmt.Errorf("tasks: read runnable wake: %w", err)
 	}
-	ok := runnerOwned && (domain.Status(status) == domain.Planning || domain.Status(status) == domain.Working) &&
+	ok := runnerOwned && isRunnerActiveStatus(domain.Status(status)) &&
 		!paused && reserved == 0 && !pending && spent < budget-held
 	return owner, ok, true, nil
 }

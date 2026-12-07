@@ -74,7 +74,7 @@ func (s Store) FailLostAccess(ctx context.Context, userID, taskID, runID, token 
 	if domain.RunState(runState) != domain.RunAdmitted && domain.RunState(runState) != domain.RunQueued {
 		return LostObsolete, nil
 	}
-	if !runnerOwned || paused || (domain.Status(status) != domain.Planning && domain.Status(status) != domain.Working) {
+	if !runnerOwned || paused || !isRunnerActiveStatus(domain.Status(status)) {
 		return LostObsolete, nil
 	}
 	if token == "" && claimToken != "" && leaseLive {

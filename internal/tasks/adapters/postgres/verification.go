@@ -69,6 +69,18 @@ func (s Store) Record(ctx context.Context, access app.Access, taskID string, che
 		}
 	}
 
+	passes, err := recordTx(ctx, tx, taskID, plan, checks, inputs)
+	if err != nil {
+		return false, err
+	}
+	if err := tx.Commit(ctx); err != nil {
+		return false, err
+	}
+	return passes, nil
+}
+
+// recordTx appends one check batch and refreshes plan evidence in a caller-owned runner transaction.
+func recordTx(ctx context.Context, tx pgx.Tx, taskID string, plan *domain.TaskPlan, checks []domain.Check, inputs map[int]string) (bool, error) {
 	var batch int
 	if err := tx.QueryRow(ctx, `
 		SELECT COALESCE(MAX(batch), 0) + 1
@@ -120,9 +132,6 @@ func (s Store) Record(ctx context.Context, access app.Access, taskID string, che
 	}
 	if tag.RowsAffected() != 1 {
 		return false, app.ErrGone
-	}
-	if err := tx.Commit(ctx); err != nil {
-		return false, err
 	}
 	return passes, nil
 }

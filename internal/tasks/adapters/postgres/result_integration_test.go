@@ -51,6 +51,17 @@ func TestParentCancelSetsTheCauseOnOpenChildren(t *testing.T) {
 	}
 }
 
+func TestSaveResultRefusesRunnerOwnedTask(t *testing.T) {
+	ctx := context.Background()
+	owner, store, task, _, _ := setupRunnerTask(t, domain.DefaultBudget, domain.Working)
+	if err := app.SaveResult(ctx, store, ownerAccess, task.ID, "Filed", "two pages"); !errors.Is(err, domain.ErrResult) {
+		t.Fatalf("SaveResult on runner task = %v, want ErrResult", err)
+	}
+	if !taskBool(t, owner, `SELECT result IS NULL FROM tasks.tasks WHERE id=$1::uuid`, task.ID) {
+		t.Fatal("SaveResult wrote a runner-owned result")
+	}
+}
+
 func TestSaveResultNeutralisesAndStoresOnce(t *testing.T) {
 	owner := up(t)
 	store := postgres.Store{Pool: pgtest.App(t, owner), Runner: pgtest.Runner(t, owner)}

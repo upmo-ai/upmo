@@ -903,7 +903,7 @@ func TestRunnerGrantMap(t *testing.T) {
 	want["tasks.tasks"] = rolePrivs{
 		Table:  []string{"SELECT"},
 		Select: taskCols,
-		Update: []string{"cause", "claim_token", "failures", "last_gap", "lease_until", "passes", "paused", "plan", "plan_digest", "private_read", "replanned", "reserved", "spent", "stalls", "status", "tainted", "updated_at"},
+		Update: []string{"cause", "claim_token", "failures", "last_gap", "lease_until", "passes", "paused", "plan", "plan_digest", "private_read", "replanned", "reserved", "result", "spent", "stalls", "status", "tainted", "updated_at"},
 	}
 	checkCols := []string{"at", "batch", "code", "criterion", "digest", "excerpt", "kind", "name", "regressed", "seq", "task_id", "unit", "verdict"}
 	want["tasks.checks"] = rolePrivs{Table: []string{"INSERT", "SELECT"}, Select: checkCols, Insert: checkCols}

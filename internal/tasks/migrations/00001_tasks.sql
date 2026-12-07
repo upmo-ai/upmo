@@ -479,7 +479,7 @@ BEGIN
   IF NOT FOUND THEN
     RAISE EXCEPTION 'tasks: slot';
   END IF;
-  IF task_rec.status NOT IN ('Needs approval', 'Verifying', 'Done', 'Failed') THEN
+  IF task_rec.status NOT IN ('Needs approval', 'Done', 'Failed') THEN
     RAISE EXCEPTION 'tasks: slot';
   END IF;
   caller_id := NULLIF(current_setting('upmo.user_id', true), '')::uuid;
@@ -558,7 +558,7 @@ BEGIN
   IF NOT COALESCE(identity.may('edit', task_rec.object_type, task_rec.owner_user_id, task_rec.visibility, task_rec.visibility_team_id, task_rec.id) IS TRUE, false) THEN
     RAISE EXCEPTION 'tasks: end';
   END IF;
-  IF NOT COALESCE(task_rec.status IN ('Planning', 'Working'), false) THEN
+  IF NOT COALESCE(task_rec.status IN ('Planning', 'Working', 'Verifying'), false) THEN
     RAISE EXCEPTION 'tasks: end';
   END IF;
   IF task_rec.pause_reason = 'ended' THEN
@@ -635,19 +635,19 @@ BEGIN
   FROM tasks.runs AS run
   WHERE run.task_id = target_id
     AND run.state IN ('queued', 'admitted');
-  IF task_status IN ('Needs approval', 'Verifying', 'Done', 'Failed') AND live_runs > 0 THEN
+  IF task_status IN ('Needs approval', 'Done', 'Failed') AND live_runs > 0 THEN
     RAISE EXCEPTION 'tasks: slot';
   END IF;
   IF TG_TABLE_NAME = 'tasks' THEN
     IF task_runner_owned
-       AND OLD.status IN ('Needs approval', 'Verifying', 'Done', 'Failed')
-       AND task_status IN ('Planning', 'Working')
+       AND OLD.status IN ('Needs approval', 'Done', 'Failed')
+       AND task_status IN ('Planning', 'Working', 'Verifying')
        AND live_runs <> 1 THEN
       RAISE EXCEPTION 'tasks: slot';
     END IF;
     IF task_runner_owned
        AND OLD.paused AND NOT NEW.paused
-       AND task_status IN ('Planning', 'Working')
+       AND task_status IN ('Planning', 'Working', 'Verifying')
        AND live_runs <> 1 THEN
       RAISE EXCEPTION 'tasks: slot';
     END IF;
@@ -783,10 +783,16 @@ DECLARE
   latest_verdict text;
   latest_code int;
   latest_digest text;
+  result_json text;
+  result_digest text;
   evt_input text;
   has_criteria boolean := false;
+  criterion_space CONSTANT text := U&'\0009\000A\000B\000C\000D\0020\0085\00A0';
 BEGIN
   IF NEW.status IS NOT DISTINCT FROM 'Done' AND NEW.passes IS DISTINCT FROM true THEN
+    RAISE EXCEPTION 'tasks: evidence';
+  END IF;
+  IF NEW.runner_owned AND NEW.status = 'Done' AND NEW.result IS NULL THEN
     RAISE EXCEPTION 'tasks: evidence';
   END IF;
   IF NEW.status = 'Working' AND OLD.status = 'Verifying' AND NEW.passes IS DISTINCT FROM false THEN
@@ -815,6 +821,14 @@ BEGIN
       IF jsonb_typeof(NEW.plan->'units') IS DISTINCT FROM 'array'
          OR jsonb_array_length(NEW.plan->'units') < 1 THEN
         RAISE EXCEPTION 'tasks: evidence';
+      END IF;
+      IF NEW.runner_owned AND NEW.result IS NOT NULL THEN
+        -- Match Go's json.Marshal field order and string escaping for domain.Result.
+        result_json := '{"summary":' || to_json(NEW.result->>'summary')::text ||
+                       ',"detail":' || to_json(NEW.result->>'detail')::text || '}';
+        result_json := replace(replace(replace(result_json, '&', E'\\u0026'), '<', E'\\u003c'), '>', E'\\u003e');
+        result_json := replace(replace(result_json, chr(8232), E'\\u2028'), chr(8233), E'\\u2029');
+        result_digest := encode(sha256(convert_to(result_json, 'UTF8')), 'hex');
       END IF;
       FOR unit_rec IN
         SELECT value AS unit_obj, ordinality::int AS u_idx
@@ -859,7 +873,10 @@ BEGIN
             IF latest_verdict IS DISTINCT FROM 'pass'
                OR latest_code IS DISTINCT FROM 0
                OR latest_digest !~ '^[0-9a-f]{64}$'
-               OR latest_digest IS DISTINCT FROM COALESCE(crit_rec.crit_obj->>'digest', '') THEN
+               OR latest_digest IS DISTINCT FROM COALESCE(crit_rec.crit_obj->>'digest', '')
+               OR (result_digest IS NOT NULL AND latest_digest IS DISTINCT FROM encode(sha256(convert_to(
+                 (crit_rec.crit_obj->>'kind') || chr(10) || btrim(crit_rec.crit_obj->>'text', criterion_space) || chr(10) ||
+                 btrim(COALESCE(crit_rec.crit_obj->>'target', ''), criterion_space) || chr(10) || result_digest, 'UTF8')), 'hex')) THEN
               RAISE EXCEPTION 'tasks: evidence';
             END IF;
           END IF;
@@ -1070,6 +1087,7 @@ BEGIN
   IF TG_OP = 'UPDATE' AND NEW.result IS DISTINCT FROM OLD.result THEN
     IF OLD.status IN ('Done', 'Failed')
        OR NEW.status NOT IN ('Working', 'Verifying')
+       OR (NEW.runner_owned AND current_user <> 'upmo_runner')
        OR NEW.result IS NULL THEN
       RAISE EXCEPTION 'tasks: result';
     END IF;
@@ -2328,7 +2346,7 @@ GRANT USAGE ON SCHEMA tasks TO upmo_runner;
 GRANT EXECUTE ON FUNCTION identity.may(text, text, uuid, text, uuid, uuid) TO upmo_runner;
 GRANT SELECT ON tasks.tasks TO upmo_runner;
 GRANT UPDATE (
-  status, cause, passes, plan, plan_digest, stalls, failures, replanned, last_gap,
+  status, cause, passes, plan, plan_digest, result, stalls, failures, replanned, last_gap,
   spent, reserved, paused, tainted, private_read, claim_token, lease_until, updated_at
 ) ON tasks.tasks TO upmo_runner;
 GRANT SELECT, INSERT ON tasks.checks TO upmo_runner;

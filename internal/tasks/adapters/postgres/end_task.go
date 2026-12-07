@@ -14,7 +14,7 @@ import (
 	"github.com/upmo-ai/upmo/internal/tasks/domain"
 )
 
-// EndTask stops a runner-owned task for its owner in Planning or Working,
+// EndTask stops a runner-owned task for its owner in an active runner stage,
 // ending its live runs, clearing any claim, pausing with reason 'ended', and
 // returning the full task view built inside the transaction.
 func (s Store) EndTask(ctx context.Context, access app.Access, taskID string) (app.TaskView, error) {
@@ -71,7 +71,7 @@ func (s Store) EndTask(ctx context.Context, access app.Access, taskID string) (a
 	if lockedOwner != callerID {
 		return app.TaskView{}, app.ErrAccess
 	}
-	if !lockedRunnerOwned || (domain.Status(lockedStatus) != domain.Planning && domain.Status(lockedStatus) != domain.Working) {
+	if !lockedRunnerOwned || !isRunnerActiveStatus(domain.Status(lockedStatus)) {
 		return app.TaskView{}, app.ErrNotRunnable
 	}
 	if domain.PauseReason(pauseReason) == domain.PauseEnded {

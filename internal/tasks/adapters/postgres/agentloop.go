@@ -339,7 +339,7 @@ func (s TaskTurnStore) CommitRunnerTurn(ctx context.Context, commit agentloop.Tu
 			return fmt.Errorf("tasks: read runner continuation state: %w", err)
 		}
 		result.Continue = result.Continue &&
-			(domain.Status(status) == domain.Planning || domain.Status(status) == domain.Working) &&
+			isRunnerActiveStatus(domain.Status(status)) &&
 			!paused && !hasPendingApproval
 		if result.Continue {
 			return s.EnqueueNext(ctx, tx, commit)

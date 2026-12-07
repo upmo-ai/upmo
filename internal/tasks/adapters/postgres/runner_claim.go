@@ -95,7 +95,7 @@ func (s Store) ClaimRun(ctx context.Context, access app.Access, taskID, runID st
 
 	if !runnerOwned ||
 		domain.RunState(runState) != domain.RunAdmitted ||
-		(domain.Status(status) != domain.Planning && domain.Status(status) != domain.Working) ||
+		!isRunnerActiveStatus(domain.Status(status)) ||
 		paused {
 		return ClaimState{}, app.ErrNotRunnable
 	}

@@ -15,6 +15,7 @@ import (
 
 	"github.com/upmo-ai/upmo/internal/platform/agentloop"
 	"github.com/upmo-ai/upmo/internal/platform/audit"
+	"github.com/upmo-ai/upmo/internal/platform/trustfence"
 	"github.com/upmo-ai/upmo/internal/tasks/app"
 	"github.com/upmo-ai/upmo/internal/tasks/domain"
 )
@@ -41,16 +42,19 @@ func (s TaskTurnStore) CommitSettledRunnerTurn(ctx context.Context, commit agent
 	scope.UserTeams = liveTeams
 	var result RunnerCommitResult
 	err = s.Store.NarrowedRunnerTx(ctx, scope, func(tx pgx.Tx) error {
-		var owner, status, planApproval, flow, claim, planDigest string
-		var runnerOwned, tainted, privateRead bool
+		var owner, status, goal, planApproval, flow, claim, planDigest string
+		var runnerOwned, tainted, privateRead, replanned bool
 		var budget, held, spent int64
-		var planRaw []byte
+		var stalls, failures int
+		var lastGap string
+		var planRaw, resultRaw []byte
 		if err := tx.QueryRow(ctx, `
-			SELECT owner_user_id::text, status, runner_owned, tainted, private_read,
-			       budget, held, spent, plan_approval, flow, plan, plan_digest, COALESCE(claim_token::text, '')
+			SELECT owner_user_id::text, status, goal, runner_owned, tainted, private_read,
+			       budget, held, spent, plan_approval, flow, plan, result, plan_digest,
+			       stalls, failures, replanned, last_gap, COALESCE(claim_token::text, '')
 			FROM tasks.tasks WHERE id = $1::uuid FOR UPDATE`, commit.ObjectID).Scan(
-			&owner, &status, &runnerOwned, &tainted, &privateRead, &budget, &held, &spent,
-			&planApproval, &flow, &planRaw, &planDigest, &claim); err != nil {
+			&owner, &status, &goal, &runnerOwned, &tainted, &privateRead, &budget, &held, &spent,
+			&planApproval, &flow, &planRaw, &resultRaw, &planDigest, &stalls, &failures, &replanned, &lastGap, &claim); err != nil {
 			if errors.Is(err, pgx.ErrNoRows) {
 				return app.ErrGone
 			}
@@ -62,8 +66,18 @@ func (s TaskTurnStore) CommitSettledRunnerTurn(ctx context.Context, commit agent
 		if claim != s.ClaimToken {
 			return fmt.Errorf("tasks: settled turn claim: %w", app.ErrFenced)
 		}
+		verifying := domain.Status(status) == domain.Verifying
+		var verifier verifierTurn
+		if verifying {
+			var err error
+			verifier, err = prepareVerifierTurn(ctx, tx, commit.ObjectID, planRaw, resultRaw, commit, stalls, failures, replanned, lastGap)
+			if err != nil {
+				return err
+			}
+			verifier.goal = goal
+		}
 		noTool := !hasRunnerToolCall(commit.Messages)
-		firstNoTool := noTool && !runnerHistoryHasNudge(commit.History)
+		firstNoTool := !verifying && noTool && !runnerHistoryHasNudge(commit.History)
 		if firstNoTool {
 			nudge := agentloop.Message{Role: agentloop.RoleUser, Text: firstNudge}
 			commit.Messages = append(commit.Messages, nudge)
@@ -77,10 +91,12 @@ func (s TaskTurnStore) CommitSettledRunnerTurn(ctx context.Context, commit agent
 				return err
 			}
 		}
-		if err := applyRunnerStageTools(ctx, tx, commit, userID, domain.Status(status), planRaw, domain.Flow(flow), planApproval, planDigest, spent, held, budget, tainted || commit.Exposure.Tainted); err != nil {
-			return err
+		if !verifying {
+			if err := applyRunnerStageTools(ctx, tx, commit, userID, domain.Status(status), planRaw, domain.Flow(flow), planApproval, planDigest, spent, held, budget, tainted || commit.Exposure.Tainted); err != nil {
+				return err
+			}
 		}
-		if commit.Hold != nil {
+		if !verifying && commit.Hold != nil {
 			if _, err := insertBatchApprovalTx(ctx, tx, commit.ObjectID, owner, "core", "", *commit.Hold, false); err != nil {
 				return err
 			}
@@ -88,13 +104,35 @@ func (s TaskTurnStore) CommitSettledRunnerTurn(ctx context.Context, commit agent
 		if _, err := tx.Exec(ctx, `UPDATE tasks.tasks SET tainted = tainted OR $2, private_read = private_read OR $3, updated_at = now() WHERE id = $1::uuid`, commit.ObjectID, commit.Exposure.Tainted, commit.Exposure.PrivateRead); err != nil {
 			return fmt.Errorf("tasks: merge runner exposure: %w", err)
 		}
-		if err := s.Store.SaveHistoryTx(ctx, tx, commit.ObjectID, commit.RunID, s.ClaimToken, commit.History); err != nil {
+		if verifying {
+			if verifier.historyMessage != "" {
+				history, err := loadRunHistoryTx(ctx, tx, commit.ObjectID, commit.RunID)
+				if err != nil {
+					return err
+				}
+				if len(history) == 0 {
+					history = []agentloop.Message{{Role: agentloop.RoleUser, Text: verifier.goal}}
+				}
+				history = append(history, agentloop.Message{Role: agentloop.RoleUser, Text: verifier.historyMessage})
+				if err := s.Store.SaveHistoryTx(ctx, tx, commit.ObjectID, commit.RunID, s.ClaimToken, history); err != nil {
+					if errors.Is(err, errHistoryTooLarge) {
+						verifier.forceCause = domain.CauseUnknown
+					} else {
+						return fmt.Errorf("tasks: save verifier history: %w", err)
+					}
+				}
+			}
+		} else if err := s.Store.SaveHistoryTx(ctx, tx, commit.ObjectID, commit.RunID, s.ClaimToken, commit.History); err != nil {
 			return fmt.Errorf("tasks: save settled history: %w", err)
 		}
 		if err := s.Store.SettleTx(audit.WithRunner(ctx, audit.CredentialRun), tx, commit.ObjectID, commit.RunID, s.ClaimToken, commit.CostMicroUSD, commit.SeqStart, len(commit.Messages)); err != nil {
 			return fmt.Errorf("tasks: settle runner turn: %w", err)
 		}
-		if noTool && !firstNoTool {
+		if verifying {
+			if err := applyVerifierTurn(ctx, tx, commit.ObjectID, userID, verifier); err != nil {
+				return err
+			}
+		} else if noTool && !firstNoTool {
 			if err := applyRunnerFailure(ctx, tx, commit.ObjectID, domain.Status(status), domain.CauseUnknown); err != nil {
 				return err
 			}
@@ -107,7 +145,7 @@ func (s TaskTurnStore) CommitSettledRunnerTurn(ctx context.Context, commit agent
 			&result.Continue, &status, &paused, &pending); err != nil {
 			return fmt.Errorf("tasks: read settled continuation: %w", err)
 		}
-		result.Continue = result.Continue && (domain.Status(status) == domain.Planning || domain.Status(status) == domain.Working) && !paused && !pending
+		result.Continue = result.Continue && isRunnerActiveStatus(domain.Status(status)) && !paused && !pending
 		if !result.Continue {
 			return nil
 		}
@@ -124,7 +162,6 @@ func (s TaskTurnStore) CommitSettledRunnerTurn(ctx context.Context, commit agent
 		if err != nil {
 			return fmt.Errorf("tasks: build next runner uniqueness: %w", err)
 		}
-		// Match River's partial unique index while keeping the runner's INSERT-only grant.
 		tag, err := tx.Exec(ctx, `INSERT INTO platform.river_job (args, kind, max_attempts, queue, unique_key, unique_states) VALUES ($1::jsonb, $2, $3, $4, $5, $6::integer::bit(8)) ON CONFLICT (unique_key) WHERE unique_key IS NOT NULL AND unique_states IS NOT NULL AND platform.river_job_state_in_bitmask(unique_states, state) DO NOTHING`, encoded, args.Kind(), app.RunMaxAttempts, app.RunQueue, uniqueKey, uniqueStates)
 		if err != nil {
 			return fmt.Errorf("tasks: enqueue next runner turn: %w", err)
@@ -140,6 +177,232 @@ func (s TaskTurnStore) CommitSettledRunnerTurn(ctx context.Context, commit agent
 		return RunnerCommitResult{}, err
 	}
 	return result, nil
+}
+
+type verifierTurn struct {
+	goal, chat, historyMessage, forceCause string
+	plan                                   *domain.TaskPlan
+	checks                                 []domain.Check
+	inputs                                 map[int]string
+	passes, invalid                        bool
+	gap                                    string
+	brake                                  domain.BrakeDecision
+}
+
+func prepareVerifierTurn(ctx context.Context, tx pgx.Tx, taskID string, planRaw, resultRaw []byte, commit agentloop.TurnCommit, stalls, failures int, replanned bool, lastGap string) (verifierTurn, error) {
+	out := verifierTurn{}
+	if len(planRaw) == 0 || len(resultRaw) == 0 {
+		out.invalid = true
+		return out, nil
+	}
+	var plan domain.TaskPlan
+	if err := json.Unmarshal(planRaw, &plan); err != nil || !planHasCriteria(plan) {
+		out.invalid = true
+		return out, nil
+	}
+	var result domain.Result
+	if err := json.Unmarshal(resultRaw, &result); err != nil {
+		out.invalid = true
+		return out, nil
+	}
+	if _, err := domain.AcceptResult(result.Summary, result.Detail); err != nil {
+		out.invalid = true
+		return out, nil
+	}
+	canonical, err := json.Marshal(result)
+	if err != nil {
+		return out, err
+	}
+	sum := sha256.Sum256(canonical)
+	input := fmt.Sprintf("%x", sum)
+	out.plan = &plan
+	out.inputs = make(map[int]string, len(plan.Units))
+	for _, unit := range plan.Units {
+		out.inputs[unit.Unit] = input
+	}
+	checks, ok := acceptedVerdict(commit, plan)
+	if !ok {
+		checks = unknownVerdictChecks(plan)
+	}
+	out.checks = checks
+	var batch int
+	if err := tx.QueryRow(ctx, `SELECT COALESCE(MAX(batch), 0) + 1 FROM tasks.checks WHERE task_id=$1::uuid`, taskID).Scan(&batch); err != nil {
+		return out, fmt.Errorf("tasks: verifier batch: %w", err)
+	}
+	existing, err := loadChecks(ctx, tx, taskID)
+	if err != nil {
+		return out, err
+	}
+	findings, err := loadFindings(ctx, tx, taskID)
+	if err != nil {
+		return out, err
+	}
+	candidate := append([]domain.Check(nil), checks...)
+	var failed []domain.Check
+	for i := range candidate {
+		criterion, ok := criterionAt(&plan, candidate[i].Unit, candidate[i].Criterion)
+		if !ok {
+			return out, domain.ErrPlan
+		}
+		candidate[i].Batch, candidate[i].Seq = batch, i+1
+		candidate[i].Digest = domain.CheckDigest(criterion, input)
+		if candidate[i].Verdict != domain.VerdictPass {
+			failed = append(failed, candidate[i])
+		}
+	}
+	out.passes = domain.PlanPasses(&plan, append(existing, candidate...), findings, out.inputs)
+	if out.passes {
+		out.chat = fmt.Sprintf("Checks passed: %d of %d", len(checks), len(checks))
+		return out, nil
+	}
+	out.gap = verdictGap(failed)
+	out.chat = verifierChat(failed, len(checks))
+	if out.gap == "" {
+		out.forceCause = domain.CauseUnknown
+		return out, nil
+	}
+	out.brake = domain.Brake(domain.BrakeState{Stalls: stalls, Failures: failures, Replanned: replanned, LastGap: lastGap}, out.gap)
+	switch out.brake.Action {
+	case domain.BrakeContinue:
+		out.historyMessage = verifierReworkMessage(failed, false)
+	case domain.BrakeReplan:
+		out.historyMessage = verifierReworkMessage(failed, true)
+	}
+	return out, nil
+}
+
+func acceptedVerdict(commit agentloop.TurnCommit, plan domain.TaskPlan) ([]domain.Check, bool) {
+	results := map[string]bool{}
+	for _, msg := range commit.Messages {
+		if msg.Role == agentloop.RoleTool && !msg.IsError {
+			results[msg.ToolID] = true
+		}
+	}
+	for _, msg := range commit.Messages {
+		if msg.Role != agentloop.RoleAssistant {
+			continue
+		}
+		for _, call := range msg.ToolCalls {
+			if call.Name != "submit_verdict" || !results[call.ID] {
+				continue
+			}
+			var input app.SubmitVerdictInput
+			if err := json.Unmarshal(call.Arguments, &input); err != nil {
+				return nil, false
+			}
+			checks, err := app.AcceptVerdict(input, plan)
+			return checks, err == nil
+		}
+	}
+	return nil, false
+}
+
+func unknownVerdictChecks(plan domain.TaskPlan) []domain.Check {
+	checks := make([]domain.Check, 0)
+	for _, unit := range plan.Units {
+		for _, criterion := range unit.Criteria {
+			checks = append(checks, domain.Check{Name: fmt.Sprintf("u%dc%d", unit.Unit, criterion.Criterion), Unit: unit.Unit, Criterion: criterion.Criterion, Kind: criterion.Kind, Verdict: domain.VerdictUnknown, Code: 1, Excerpt: "no valid verdict"})
+		}
+	}
+	return checks
+}
+
+func verdictGap(checks []domain.Check) string {
+	pairs := make([]string, 0, len(checks))
+	for _, check := range checks {
+		pairs = append(pairs, fmt.Sprintf("u%dc%d", check.Unit, check.Criterion))
+	}
+	return strings.Join(pairs, ",")
+}
+
+func verifierChat(failed []domain.Check, total int) string {
+	parts := make([]string, 0, len(failed))
+	for _, check := range failed {
+		parts = append(parts, fmt.Sprintf("u%dc%d %s: %s", check.Unit, check.Criterion, check.Verdict, check.Excerpt))
+	}
+	return truncateRunes(fmt.Sprintf("Checks failed: %d of %d: %s", len(failed), total, strings.Join(parts, "; ")), domain.ChatRunes)
+}
+
+func verifierReworkMessage(failed []domain.Check, replan bool) string {
+	prefix := "Verification failed. Fix these criteria, then call task_done again:\n"
+	if replan {
+		prefix = "Verification failed twice on the same criteria. Submit a new plan with submit_plan that fixes them:\n"
+	}
+	var body strings.Builder
+	body.WriteString(prefix)
+	for _, check := range failed {
+		_, _ = fmt.Fprintf(&body, "- u%dc%d %s: %s\n", check.Unit, check.Criterion, check.Verdict, trustfence.Wrap(trustfence.TagUntrust, "verdict-reason", check.Excerpt))
+	}
+	return strings.TrimSuffix(body.String(), "\n")
+}
+
+func truncateRunes(value string, limit int) string {
+	runes := []rune(value)
+	if len(runes) <= limit {
+		return value
+	}
+	return string(runes[:limit])
+}
+
+func loadRunHistoryTx(ctx context.Context, tx pgx.Tx, taskID, runID string) ([]agentloop.Message, error) {
+	var raw []byte
+	err := tx.QueryRow(ctx, `SELECT history FROM tasks.run_history WHERE run_id=$1::uuid`, runID).Scan(&raw)
+	if errors.Is(err, pgx.ErrNoRows) {
+		return nil, nil
+	}
+	if err != nil {
+		return nil, fmt.Errorf("tasks: load verifier history: %w", err)
+	}
+	var history []agentloop.Message
+	if err := json.Unmarshal(raw, &history); err != nil {
+		return nil, fmt.Errorf("tasks: decode verifier history: %w", err)
+	}
+	return history, nil
+}
+
+func applyVerifierTurn(ctx context.Context, tx pgx.Tx, taskID, userID string, turn verifierTurn) error {
+	if turn.invalid {
+		return applyRunnerFailure(ctx, tx, taskID, domain.Verifying, domain.CauseUnknown)
+	}
+	passes, err := recordTx(ctx, tx, taskID, turn.plan, turn.checks, turn.inputs)
+	if err != nil {
+		return err
+	}
+	if passes != turn.passes {
+		return applyRunnerFailure(ctx, tx, taskID, domain.Verifying, domain.CauseUnknown)
+	}
+	if _, err := insertChatEvent(ctx, tx, taskID, turn.chat); err != nil {
+		return err
+	}
+	if passes {
+		return applyRunnerTransition(ctx, tx, taskID, userID, "core", domain.Verifying, domain.Pass)
+	}
+	if turn.forceCause != "" {
+		return applyRunnerFailure(ctx, tx, taskID, domain.Verifying, turn.forceCause)
+	}
+	if _, err := tx.Exec(ctx, `UPDATE tasks.tasks SET stalls=$2, failures=$3, replanned=$4, last_gap=$5, updated_at=now() WHERE id=$1::uuid`, taskID, turn.brake.Stalls, turn.brake.Failures, turn.brake.Replanned, turn.brake.LastGap); err != nil {
+		return fmt.Errorf("tasks: save verifier brake: %w", err)
+	}
+	switch turn.brake.Action {
+	case domain.BrakeContinue:
+		return applyRunnerTransition(ctx, tx, taskID, userID, "core", domain.Verifying, domain.Rework)
+	case domain.BrakeReplan:
+		if err := applyRunnerTransition(ctx, tx, taskID, userID, "core", domain.Verifying, domain.Rework); err != nil {
+			return err
+		}
+		return applyRunnerTransition(ctx, tx, taskID, userID, "core", domain.Working, domain.Replan)
+	case domain.BrakeHold:
+		switch turn.brake.Reason {
+		case domain.ReasonFailing:
+			return applyRunnerFailure(ctx, tx, taskID, domain.Verifying, domain.CauseFailing)
+		case domain.ReasonStalled:
+			return applyRunnerFailure(ctx, tx, taskID, domain.Verifying, domain.CauseStalled)
+		default:
+			return applyRunnerFailure(ctx, tx, taskID, domain.Verifying, domain.CauseUnknown)
+		}
+	default:
+		return applyRunnerFailure(ctx, tx, taskID, domain.Verifying, domain.CauseUnknown)
+	}
 }
 
 func hasRunnerToolCall(messages []agentloop.Message) bool {
@@ -277,6 +540,13 @@ func applyRunnerStageTools(ctx context.Context, tx pgx.Tx, commit agentloop.Turn
 				result, err := app.AcceptTaskDone(input)
 				if err != nil {
 					return fmt.Errorf("tasks: accept result: %w", err)
+				}
+				encoded, err := json.Marshal(result)
+				if err != nil {
+					return fmt.Errorf("tasks: encode result: %w", err)
+				}
+				if _, err := tx.Exec(ctx, `UPDATE tasks.tasks SET result=$2::jsonb, updated_at=now() WHERE id=$1::uuid`, commit.ObjectID, encoded); err != nil {
+					return fmt.Errorf("tasks: save result: %w", err)
 				}
 				if _, err := insertChatEvent(ctx, tx, commit.ObjectID, result.Summary); err != nil {
 					return err

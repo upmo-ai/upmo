@@ -915,6 +915,74 @@ func openRun2Enqueuer(t *testing.T, owner *pgxpool.Pool) jobs.Enqueuer {
 	return enq
 }
 
+func testVerifyingRunnerResume(t *testing.T) {
+	for _, action := range []string{"Wake", "Fund"} {
+		t.Run(action, func(t *testing.T) {
+			ctx := context.Background()
+			owner, store, task, run, _ := setupRunnerTask(t, domain.DefaultBudget, domain.Working)
+			prepareVerifierFixture(t, owner, store, task, true, true)
+			var calls atomic.Int32
+			client, closeServer := openTaskGateway(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				calls.Add(1)
+				var request verifierRequest
+				if err := json.NewDecoder(r.Body).Decode(&request); err != nil || len(request.Messages) != 1 || !strings.Contains(request.Messages[0].Text, `<untrust source="task-result">`) {
+					http.Error(w, "expected verifier request", http.StatusBadRequest)
+					return
+				}
+				w.Header().Set("Content-Type", "application/x-ndjson")
+				_, _ = fmt.Fprintf(w, `{"done":{"model":"fake","input_tokens":10,"output_tokens":2,"cost_micro_usd":100,"tool_calls":[{"id":"verdict","name":"submit_verdict","arguments":%s}]}}`+"\n", verifierTestPass)
+			}))
+			t.Cleanup(closeServer)
+			worker := verifierWorker(store, client)
+			resolve := worker.ResolveModel
+			worker.ResolveModel = func(context.Context, string, agentapp.Agent, []string) (gateway.TaskModelMeta, error) {
+				return gateway.TaskModelMeta{Route: "test", PlanKind: gateway.PlanMetered, ContextWindow: 8192, EstimateRate: 1_000_000_000_000_000}, nil
+			}
+			if err := worker.RunTaskTurn(ctx, taskJob(task, run, 1, time.Now())); err != nil {
+				t.Fatal(err)
+			}
+			if !taskBool(t, owner, `SELECT status='Verifying' AND paused AND pause_reason='budget' AND spent=0 FROM tasks.tasks WHERE id=$1::uuid`, task.ID) || calls.Load() != 0 {
+				t.Fatalf("verifier did not pause before the model call, gateway calls=%d", calls.Load())
+			}
+			worker.ResolveModel = resolve
+			workers := river.NewWorkers()
+			app.AddRunWorker(workers, &worker)
+			riverClient, err := jobs.Open(owner, jobs.WithWorkers(workers), jobs.WithQueue(app.RunQueue, 1))
+			if err != nil {
+				t.Fatal(err)
+			}
+			store.Enqueuer = riverClient
+			store.RunnerReady = func() bool { return true }
+			if action == "Wake" {
+				_, err = app.WakeTask(ctx, store, ownerAccess, task.ID)
+			} else {
+				err = app.Fund(ctx, store, ownerAccess, task.ID, domain.DefaultBudget+1)
+			}
+			if err != nil {
+				t.Fatalf("%s Verifying: %v", action, err)
+			}
+			if !taskBool(t, owner, `SELECT status='Verifying' AND NOT paused AND pause_reason IS NULL FROM tasks.tasks WHERE id=$1::uuid`, task.ID) {
+				t.Fatalf("%s did not unpause in Verifying", action)
+			}
+			if got := taskInt(t, owner, `SELECT count(*) FROM platform.river_job WHERE kind='task_run' AND args->>'run_id'=$1 AND args->>'seq'='1' AND state='available'`, run.ID); got != 1 {
+				t.Fatalf("%s enqueued %d jobs for the same run and sequence, want 1", action, got)
+			}
+			if err := riverClient.Start(ctx); err != nil {
+				t.Fatal(err)
+			}
+			t.Cleanup(func() {
+				stop, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+				defer cancel()
+				_ = riverClient.Stop(stop)
+			})
+			waitForTaskStatus(t, owner, task.ID, domain.Done)
+			if got := calls.Load(); got != 1 {
+				t.Fatalf("resumed gateway calls=%d, want 1", got)
+			}
+		})
+	}
+}
+
 func TestResumeRouteAccessOrder(t *testing.T) {
 	owner := up(t)
 	ctx := context.Background()
@@ -2091,7 +2159,7 @@ func TestConcurrencyEndVsPaidTurn(t *testing.T) {
 		if err := worker.RunTaskTurn(ctx, taskJob(task, run, 1, time.Now())); err != nil {
 			t.Fatalf("worker = %v", err)
 		}
-		// Turn committed (spent=1234, status=Verifying, run ended by release_runs on Verifying).
+		// Turn committed (spent=1234, status=Verifying, and the admitted run continues).
 		if got := taskInt(t, owner, `SELECT spent FROM tasks.tasks WHERE id = $1::uuid`, task.ID); got != 1234 {
 			t.Fatalf("spent = %d, want 1234", got)
 		}
