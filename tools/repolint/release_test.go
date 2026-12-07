@@ -227,8 +227,8 @@ func TestReleaseWorkflowBuildAndReleaseSteps(t *testing.T) {
 	if strings.Contains(releaseRun, "${{") {
 		t.Fatal("release step must pass values through env, never ${{ }} in run")
 	}
-	if !strings.Contains(releaseRun, `^v[0-9]+\.[0-9]+\.[0-9]+$`) || !strings.Contains(releaseRun, "sort -V") {
-		t.Fatal("release step must select previous stable semver tag with sort -V")
+	if !strings.Contains(releaseRun, `git tag -l | bash deploy/release/release.sh prev-tag "$VERSION"`) {
+		t.Fatal("release step must select the previous tag with release.sh prev-tag")
 	}
 	changesIdx := strings.Index(releaseRun, "## Changes")
 	changelogIdx := strings.Index(releaseRun, "release.sh changelog")

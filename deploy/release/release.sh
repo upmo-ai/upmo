@@ -128,6 +128,22 @@ cmd_check_commit() {
   check_hex "$1" 40
 }
 
+cmd_prev_tag() {
+  if [ "$#" -ne 1 ]; then
+    echo "usage: release.sh prev-tag <version>" >&2
+    return 1
+  fi
+  version=$1
+  if ! printf '%s\n' "$version" | grep -Eq '^v(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)$'; then
+    echo "bad version: $version" >&2
+    return 1
+  fi
+  {
+    grep -E '^v[0-9]+\.[0-9]+\.[0-9]+$' | grep -Fxv "$version" || true
+    printf '%s\n' "$version"
+  } | sort -V | awk -v ver="$version" '$0 == ver { done = 1 } !done { p = $0 } END { if (p != "") print p }'
+}
+
 print_changelog_section() {
   title=$1
   body=$2
@@ -262,7 +278,7 @@ cmd_changelog() {
 }
 
 if [ "$#" -lt 1 ]; then
-  echo "usage: release.sh <next-version|check-platform|check-digest|check-commit|changelog> ..." >&2
+  echo "usage: release.sh <next-version|check-platform|check-digest|check-commit|prev-tag|changelog> ..." >&2
   exit 1
 fi
 
@@ -273,6 +289,7 @@ case "$sub" in
   check-platform) cmd_check_platform "$@" ;;
   check-digest) cmd_check_digest "$@" ;;
   check-commit) cmd_check_commit "$@" ;;
+  prev-tag) cmd_prev_tag "$@" ;;
   changelog) cmd_changelog "$@" ;;
   *)
     echo "unknown subcommand: $sub" >&2

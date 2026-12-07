@@ -44,6 +44,32 @@ if printf 'v1.2.0000000001\n' | bash "$rel" next-version patch >/dev/null 2>&1; 
   exit 1
 fi
 
+# prev-tag fixtures
+got=$(printf 'v0.1.0\nv0.1.1\nv0.2.0\n' | sh "$rel" prev-tag v0.3.0)
+[ "$got" = "v0.2.0" ] || { echo "prev-tag older only: got $got, want v0.2.0" >&2; exit 1; }
+
+got=$(printf 'v0.2.0\nv0.3.0\n' | sh "$rel" prev-tag v0.3.0)
+[ "$got" = "v0.2.0" ] || { echo "prev-tag current present: got $got, want v0.2.0" >&2; exit 1; }
+
+got=$(printf 'v0.2.0\nv0.3.0\nv0.4.0\n' | sh "$rel" prev-tag v0.3.0)
+[ "$got" = "v0.2.0" ] || { echo "prev-tag newer present: got $got, want v0.2.0" >&2; exit 1; }
+
+got=$(printf 'v0.2.0\nv0.3.0-rc.1\nlatest\nv1\n' | sh "$rel" prev-tag v0.3.0)
+[ "$got" = "v0.2.0" ] || { echo "prev-tag prerelease and junk: got $got, want v0.2.0" >&2; exit 1; }
+
+got=$(printf 'v0.9.0\nv0.10.0\n' | sh "$rel" prev-tag v1.0.0)
+[ "$got" = "v0.10.0" ] || { echo "prev-tag version sort: got $got, want v0.10.0" >&2; exit 1; }
+
+printf '' | sh "$rel" prev-tag v0.1.0 > "$tmp/prev-none.got"
+[ ! -s "$tmp/prev-none.got" ] || { echo "prev-tag no tags: want empty output" >&2; exit 1; }
+
+for bad_version in "" "0.3.0" "v0.3" "v0.3.0-rc.1" "v01.0.0"; do
+  if printf 'v0.1.0\n' | sh "$rel" prev-tag "$bad_version" >/dev/null 2>&1; then
+    echo "prev-tag bad version passed: $bad_version" >&2
+    exit 1
+  fi
+done
+
 # check-platform fixtures
 cat > "$tmp/idx-ok.json" <<'EOF'
 {
