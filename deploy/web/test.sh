@@ -7,17 +7,20 @@ tag="upmo/web:test-$$"
 net="upmo-web-test-net-$$"
 vol="upmo-web-test-vol-$$"
 ca_vol="upmo-web-test-ca-$$"
+sink="upmo-web-test-sink-$$"
 stub="upmo-web-test-stub-$$"
 holder="upmo-web-test-holder-$$"
 web="upmo-web-test-web-$$"
 web_trusted="upmo-web-test-web-trusted-$$"
 web_noca="upmo-web-test-web-noca-$$"
+web_bad_semi="upmo-web-test-web-bad-semi-$$"
+web_bad_ip="upmo-web-test-web-bad-ip-$$"
 
 nginx_img="nginxinc/nginx-unprivileged:1.31.7-alpine@sha256:b5047b9b76845eac124358373c6852377c52e4b05834a47647e955dd91cb8f1e"
 helper_img="mcr.microsoft.com/playwright:v1.65.2-noble@sha256:d25b33f3d4d72b7cdc149823ebe8ced8df5d9cd2ceb543cfc92e1bfac071d2e5"
 
 cleanup() {
-  docker rm -f "$stub" "$holder" "$web" "$web_trusted" "$web_noca" >/dev/null 2>&1 || true
+  docker rm -f "$sink" "$stub" "$holder" "$web" "$web_trusted" "$web_noca" "$web_bad_semi" "$web_bad_ip" >/dev/null 2>&1 || true
   docker network rm "$net" >/dev/null 2>&1 || true
   docker volume rm "$vol" "$ca_vol" >/dev/null 2>&1 || true
   docker rmi -f "$tag" >/dev/null 2>&1 || true
@@ -39,6 +42,39 @@ fi
 
 docker volume create "$vol" >/dev/null
 docker volume create "$ca_vol" >/dev/null
+
+# Start an HTTP upload sink that counts exact bytes received.
+docker run -d --name "$sink" \
+  --network "$net" --network-alias upload-sink \
+  --entrypoint node "$helper_img" \
+  -e '
+    const http = require("http");
+    const srv = http.createServer((req, res) => {
+      let bytes = 0;
+      req.on("data", (chunk) => { bytes += chunk.length; });
+      req.on("end", () => {
+        res.writeHead(200, { "Content-Type": "text/plain" });
+        res.end(String(bytes));
+      });
+      req.on("error", () => res.destroy());
+    });
+    srv.listen(8081, "0.0.0.0", () => console.log("READY"));
+  ' >/dev/null
+
+deadline=$(($(date +%s) + 60))
+sink_ready=0
+while [ "$(date +%s)" -lt "$deadline" ]; do
+  if docker logs "$sink" 2>&1 | grep -q "READY"; then
+    sink_ready=1
+    break
+  fi
+  sleep 1
+done
+if [ "$sink_ready" -ne 1 ]; then
+  echo "timed out waiting for upload-sink" >&2
+  docker logs "$sink" >&2 || true
+  exit 1
+fi
 
 # Generate CA1, CA2, and three leaves (good, wrong-CA, wrong-name) plus stub nginx configs.
 docker run --rm -v "$vol:/work" -v "$ca_vol:/ca" --entrypoint sh "$helper_img" -c '
@@ -93,10 +129,14 @@ server {
         default_type text/plain;
         return 200 '\''\$http_x_forwarded_for'\'';
     }
+    location = /api/echo-headers {
+        default_type text/plain;
+        return 200 '\''xfh=\$http_x_forwarded_host;xfp=\$http_x_forwarded_proto'\'';
+    }
     location = /api/upload-probe {
         client_max_body_size 64m;
-        default_type text/plain;
-        return 200 '\''probe-ok'\'';
+        proxy_request_buffering off;
+        proxy_pass http://upload-sink:8081;
     }
 }
 EOF
@@ -108,15 +148,8 @@ EOF
   chmod 0644 /work/tls/ca.crt /work/stub/*
 '
 
-start_stub() {
+wait_stub_fp() {
   leaf=$1
-  docker rm -f "$stub" >/dev/null 2>&1 || true
-  docker run -d --name "$stub" \
-    --network "$net" --network-alias brain \
-    -v "$vol:/work:ro" \
-    "$nginx_img" \
-    sh -c "cp -r /work/stub /tmp/stub && cp /tmp/stub/nginx.$leaf.conf /etc/nginx/conf.d/default.conf && exec nginx -g 'daemon off;'" >/dev/null
-
   want_fp=$(docker run --rm -v "$vol:/work:ro" --entrypoint cat "$helper_img" "/work/stub/$leaf.fp")
   deadline=$(($(date +%s) + 60))
   got_fp=""
@@ -134,6 +167,29 @@ start_stub() {
   done
   echo "timed out waiting for stub leaf $leaf fingerprint ($want_fp), last got ($got_fp)" >&2
   exit 1
+}
+
+start_stub() {
+  leaf=$1
+  docker rm -f "$stub" >/dev/null 2>&1 || true
+  docker run -d --name "$stub" \
+    --network "$net" --network-alias brain \
+    -v "$vol:/work:ro" \
+    "$nginx_img" \
+    sh -c "cp -r /work/stub /tmp/stub && cp /tmp/stub/nginx.$leaf.conf /etc/nginx/conf.d/default.conf && exec nginx -g 'daemon off;'" >/dev/null
+  wait_stub_fp "$leaf"
+}
+
+reload_stub() {
+  leaf=$1
+  before_ip=$(docker inspect -f "{{(index .NetworkSettings.Networks \"$net\").IPAddress}}" "$stub")
+  docker exec "$stub" sh -c "cp /tmp/stub/nginx.$leaf.conf /etc/nginx/conf.d/default.conf && nginx -s reload"
+  wait_stub_fp "$leaf"
+  after_ip=$(docker inspect -f "{{(index .NetworkSettings.Networks \"$net\").IPAddress}}" "$stub")
+  if [ -z "$before_ip" ] || [ "$before_ip" != "$after_ip" ]; then
+    echo "stub IP changed across reload (before=$before_ip, after=$after_ip)" >&2
+    exit 1
+  fi
 }
 
 wait_web_ready() {
@@ -154,6 +210,67 @@ wait_web_ready() {
   exit 1
 }
 
+wait_container_exit_nonzero() {
+  cname=$1
+  deadline=$(($(date +%s) + 60))
+  while [ "$(date +%s)" -lt "$deadline" ]; do
+    running=$(docker inspect -f '{{.State.Running}}' "$cname")
+    if [ "$running" = "false" ]; then
+      break
+    fi
+    sleep 1
+  done
+  running=$(docker inspect -f '{{.State.Running}}' "$cname")
+  if [ "$running" != "false" ]; then
+    echo "container $cname did not exit within 60s" >&2
+    docker logs "$cname" >&2 || true
+    exit 1
+  fi
+  exit_code=$(docker inspect -f '{{.State.ExitCode}}' "$cname")
+  if [ "$exit_code" -eq 0 ]; then
+    echo "container $cname exited 0, expected nonzero" >&2
+    docker logs "$cname" >&2 || true
+    exit 1
+  fi
+}
+
+check_verify_error() {
+  leaf=$1
+  want_err=$2
+  before_lines=$(docker logs "$web" 2>&1 | wc -l | tr -d ' ')
+  out=$(docker run --rm --network "$net" --entrypoint sh "$helper_img" -c '
+    set -eu
+    code=$(curl -sS --max-time 30 -o /tmp/body -w "%{http_code}" "http://'"$web"':8080/version")
+    body=$(cat /tmp/body)
+    printf "%s\n%s\n" "$code" "$body"
+  ')
+  code=$(printf '%s\n' "$out" | head -n 1)
+  body=$(printf '%s\n' "$out" | tail -n +2)
+  deadline=$(($(date +%s) + 10))
+  matched=0
+  while [ "$(date +%s)" -lt "$deadline" ]; do
+    new_logs=$(docker logs "$web" 2>&1 | tail -n +"$((before_lines + 1))")
+    if printf '%s\n' "$new_logs" | grep -Fq "$want_err"; then
+      matched=1
+      break
+    fi
+    sleep 1
+  done
+  if [ "$matched" -ne 1 ]; then
+    echo "$leaf error log missing [$want_err] (status=$code); got:" >&2
+    docker logs "$web" 2>&1 | tail -n +"$((before_lines + 1))" >&2
+    exit 1
+  fi
+  if [ "$code" != "502" ]; then
+    echo "$leaf /version status: got $code, want 502" >&2
+    exit 1
+  fi
+  if [ "$body" = '{"version":"v9.9.9"}' ]; then
+    echo "$leaf /version returned stub body" >&2
+    exit 1
+  fi
+}
+
 start_stub good
 
 docker run -d --name "$web" \
@@ -163,7 +280,7 @@ docker run -d --name "$web" \
 
 wait_web_ready "$web"
 
-# Good leaf: proxied paths, SPA fallback, document headers, and default untrusted X-Forwarded-For.
+# Good leaf: proxied paths, SPA fallback, document headers, untrusted X-Forwarded-For, stripped forwarded headers, and uploads.
 docker run --rm --network "$net" --entrypoint sh "$helper_img" -c '
   set -eu
   base="http://'"$web"':8080"
@@ -213,26 +330,50 @@ docker run --rm --network "$net" --entrypoint sh "$helper_img" -c '
   check_header "Referrer-Policy" "strict-origin-when-cross-origin"
   check_header "Permissions-Policy" "camera=(), microphone=(), geolocation=(), payment=(), publickey-credentials-get=(self)"
 
-  echo_default=$(curl -fsS --max-time 30 -H "X-Forwarded-For: 203.0.113.7" "$base/api/echo")
-  case "$echo_default" in
-    *203.0.113.7*)
-      echo "untrusted client X-Forwarded-For leaked through: $echo_default" >&2
-      exit 1
-      ;;
-  esac
-
-  dd if=/dev/zero bs=1048576 count=2 of=/tmp/body2m 2>/dev/null
-  probe_code=$(curl -sS --max-time 30 -o /tmp/probe_body -w "%{http_code}" -X POST --data-binary @/tmp/body2m "$base/api/upload-probe")
-  probe_body=$(cat /tmp/probe_body)
-  if [ "$probe_code" = "413" ]; then
-    echo "/api/upload-probe 2 MiB POST returned 413" >&2
+  client_ip=$(hostname -I | awk "{print \$1}")
+  if [ -z "$client_ip" ] || [ "$client_ip" = "203.0.113.7" ]; then
+    echo "unexpected client container IP: [$client_ip]" >&2
     exit 1
   fi
-  if [ "$probe_code" != "200" ] || [ "$probe_body" != "probe-ok" ]; then
-    echo "/api/upload-probe 2 MiB POST: status=$probe_code body=[$probe_body], want 200 probe-ok" >&2
+  echo_default=$(curl -fsS --max-time 30 -H "X-Forwarded-For: 203.0.113.7" "$base/api/echo")
+  if [ "$echo_default" != "$client_ip" ]; then
+    echo "untrusted client X-Forwarded-For: got [$echo_default], want [$client_ip]" >&2
+    exit 1
+  fi
+
+  echo_headers=$(curl -fsS --max-time 30 -H "X-Forwarded-Host: evil.example" -H "X-Forwarded-Proto: https" "$base/api/echo-headers")
+  if [ "$echo_headers" != "xfh=;xfp=" ]; then
+    echo "forwarded headers leaked on untrusted request: [$echo_headers]" >&2
+    exit 1
+  fi
+
+  dd if=/dev/zero bs=1048576 count=2 of=/tmp/body2m 2>/dev/null
+  probe2_code=$(curl -sS --max-time 30 -o /tmp/probe2_body -w "%{http_code}" -X POST --data-binary @/tmp/body2m "$base/api/upload-probe")
+  probe2_body=$(cat /tmp/probe2_body)
+  if [ "$probe2_code" != "200" ] || [ "$probe2_body" != "2097152" ]; then
+    echo "/api/upload-probe 2 MiB POST: status=$probe2_code body=[$probe2_body], want 200 2097152" >&2
+    exit 1
+  fi
+
+  dd if=/dev/zero bs=1048576 count=50 of=/tmp/body50m 2>/dev/null
+  probe50_code=$(curl -sS --max-time 60 -o /tmp/probe50_body -w "%{http_code}" -X POST --data-binary @/tmp/body50m "$base/api/upload-probe")
+  probe50_body=$(cat /tmp/probe50_body)
+  if [ "$probe50_code" = "413" ]; then
+    echo "/api/upload-probe 50 MiB POST returned 413" >&2
+    exit 1
+  fi
+  if [ "$probe50_code" != "200" ] || [ "$probe50_body" != "52428800" ]; then
+    echo "/api/upload-probe 50 MiB POST: status=$probe50_code body=[$probe50_body], want 200 52428800" >&2
     exit 1
   fi
 '
+
+# Wrong-CA and wrong-name leaves: keep stub IP fixed across certificate swaps and assert nginx's TLS verify error.
+reload_stub wrong_ca
+check_verify_error wrong_ca "upstream SSL certificate verify error:"
+
+reload_stub wrong_name
+check_verify_error wrong_name 'upstream SSL certificate does not match "brain"'
 
 # Request-time DNS resolution: restart the stub so it gets a new address, /version still answers.
 old_stub_ip=$(docker inspect -f "{{(index .NetworkSettings.Networks \"$net\").IPAddress}}" "$stub")
@@ -267,78 +408,61 @@ if [ "$dns_ok" -ne 1 ]; then
   docker logs "$web" >&2 || true
   exit 1
 fi
-
-# Wrong-CA leaf: /version returns 502 and not the stub body.
-start_stub wrong_ca
-docker run --rm --network "$net" --entrypoint sh "$helper_img" -c '
-  set -eu
-  code=$(curl -sS --max-time 30 -o /tmp/body -w "%{http_code}" "http://'"$web"':8080/version")
-  body=$(cat /tmp/body)
-  if [ "$code" != "502" ]; then
-    echo "wrong-CA /version status: got $code, want 502" >&2
-    exit 1
-  fi
-  if [ "$body" = "{\"version\":\"v9.9.9\"}" ]; then
-    echo "wrong-CA /version returned stub body" >&2
-    exit 1
-  fi
-'
-
-# Wrong-name leaf: /version returns 502 and not the stub body.
-start_stub wrong_name
-docker run --rm --network "$net" --entrypoint sh "$helper_img" -c '
-  set -eu
-  code=$(curl -sS --max-time 30 -o /tmp/body -w "%{http_code}" "http://'"$web"':8080/version")
-  body=$(cat /tmp/body)
-  if [ "$code" != "502" ]; then
-    echo "wrong-name /version status: got $code, want 502" >&2
-    exit 1
-  fi
-  if [ "$body" = "{\"version\":\"v9.9.9\"}" ]; then
-    echo "wrong-name /version returned stub body" >&2
-    exit 1
-  fi
-'
 docker rm -f "$holder" >/dev/null
 
 # Missing CA file: web image exits nonzero within 60 s.
 docker run -d --name "$web_noca" "$tag" >/dev/null
-deadline=$(($(date +%s) + 60))
-while [ "$(date +%s)" -lt "$deadline" ]; do
-  running=$(docker inspect -f '{{.State.Running}}' "$web_noca")
-  if [ "$running" = "false" ]; then
-    break
+wait_container_exit_nonzero "$web_noca"
+
+# Invalid UPMO_WEB_TRUSTED_PROXIES values: container exits nonzero before nginx starts.
+check_invalid_proxy_container() {
+  cname=$1
+  val=$2
+  bad_item=$3
+  docker run -d --name "$cname" -e "UPMO_WEB_TRUSTED_PROXIES=$val" -v "$ca_vol:/etc/upmo/tls:ro" "$tag" >/dev/null
+  wait_container_exit_nonzero "$cname"
+  logs=$(docker logs "$cname" 2>&1)
+  if ! printf '%s\n' "$logs" | grep -Fq "$bad_item"; then
+    echo "$cname logs missing bad item [$bad_item]: $logs" >&2
+    exit 1
   fi
-  sleep 1
-done
-running=$(docker inspect -f '{{.State.Running}}' "$web_noca")
-if [ "$running" != "false" ]; then
-  echo "web container without CA did not exit within 60s" >&2
+  if printf '%s\n' "$logs" | grep -Fq "nginx: [emerg]"; then
+    echo "$cname reached nginx instead of failing in real-ip script: $logs" >&2
+    exit 1
+  fi
+}
+
+check_invalid_proxy_container "$web_bad_semi" "127.0.0.1/32; return 200" "127.0.0.1/32;"
+check_invalid_proxy_container "$web_bad_ip" "300.1.1.1" "300.1.1.1"
+
+if docker run --rm -e "UPMO_WEB_TRUSTED_PROXIES=127.0.0.1/32;" --entrypoint /docker-entrypoint.d/40-upmo-real-ip.sh "$tag" >/dev/null 2>&1; then
+  echo "real-ip script accepted semicolon in 127.0.0.1/32;" >&2
   exit 1
 fi
-exit_code=$(docker inspect -f '{{.State.ExitCode}}' "$web_noca")
-if [ "$exit_code" -eq 0 ]; then
-  echo "web container without CA exited 0, expected nonzero" >&2
+if docker run --rm -e "UPMO_WEB_TRUSTED_PROXIES=" --entrypoint /docker-entrypoint.d/40-upmo-real-ip.sh "$tag" >/dev/null 2>&1; then
+  echo "real-ip script accepted empty UPMO_WEB_TRUSTED_PROXIES" >&2
   exit 1
 fi
 
-# Trusted proxy forwarding: with UPMO_WEB_TRUSTED_PROXIES set to network subnet, X-Forwarded-For reaches upstream.
-start_stub good
+# Trusted proxy forwarding: two items (subnet and 10.0.0.0/8), comma and space separated.
 docker run -d --name "$web_trusted" \
   --network "$net" \
-  -e "UPMO_WEB_TRUSTED_PROXIES=$subnet" \
+  -e "UPMO_WEB_TRUSTED_PROXIES=$subnet, 10.0.0.0/8" \
   -v "$ca_vol:/etc/upmo/tls:ro" \
   "$tag" >/dev/null
 
 wait_web_ready "$web_trusted"
 docker run --rm --network "$net" --entrypoint sh "$helper_img" -c '
   set -eu
-  echo_trusted=$(curl -fsS --max-time 30 -H "X-Forwarded-For: 203.0.113.7" "http://'"$web_trusted"':8080/api/echo")
-  case "$echo_trusted" in
-    *203.0.113.7*) ;;
-    *)
-      echo "trusted client X-Forwarded-For did not reach upstream: $echo_trusted" >&2
-      exit 1
-      ;;
-  esac
+  base="http://'"$web_trusted"':8080"
+  echo_trusted=$(curl -fsS --max-time 30 -H "X-Forwarded-For: 203.0.113.7" "$base/api/echo")
+  if [ "$echo_trusted" != "203.0.113.7" ]; then
+    echo "trusted client X-Forwarded-For: got [$echo_trusted], want [203.0.113.7]" >&2
+    exit 1
+  fi
+  echo_headers=$(curl -fsS --max-time 30 -H "X-Forwarded-Host: evil.example" -H "X-Forwarded-Proto: https" "$base/api/echo-headers")
+  if [ "$echo_headers" != "xfh=;xfp=" ]; then
+    echo "forwarded headers leaked on trusted request: [$echo_headers]" >&2
+    exit 1
+  fi
 '
