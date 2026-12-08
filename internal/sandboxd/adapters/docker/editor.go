@@ -14,6 +14,7 @@ import (
 	"slices"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 
 	cerrdefs "github.com/containerd/errdefs"
@@ -238,10 +239,29 @@ func (d *Driver) removeEditor(ctx context.Context, sandboxID string) error {
 
 func editorContainerName(id string) string { return editorNamePrefix + id }
 
+// lockEditorTouch serializes recreate/relabel operations for the same sandbox
+// so concurrent requests cannot race on the editor container name.
+func (d *Driver) lockEditorTouch(sandboxID string) func() {
+	d.mu.Lock()
+	if d.editorTouchMu == nil {
+		d.editorTouchMu = map[string]*sync.Mutex{}
+	}
+	m, ok := d.editorTouchMu[sandboxID]
+	if !ok {
+		m = &sync.Mutex{}
+		d.editorTouchMu[sandboxID] = m
+	}
+	d.mu.Unlock()
+	m.Lock()
+	return m.Unlock
+}
+
 // touchEditor relabels the editor, which recreates its container, and then
 // records the address the new container got, so Authenticate keeps matching
 // the editor's proxy requests.
 func (d *Driver) touchEditor(ctx context.Context, sandboxID string) error {
+	unlock := d.lockEditorTouch(sandboxID)
+	defer unlock()
 	name := editorContainerName(sandboxID)
 	if err := d.api.ContainerSetLabels(ctx, name, map[string]string{
 		runtime.EditorTouchedLabel: runtime.FormatEditorTouched(d.now()),

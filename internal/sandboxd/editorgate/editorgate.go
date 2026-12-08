@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
+	"net"
 	"net/http"
 	"net/http/httputil"
 	"net/url"
@@ -92,24 +93,54 @@ func (h Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	connToken := route.ConnToken
-	proxy := &httputil.ReverseProxy{Rewrite: func(pr *httputil.ProxyRequest) {
-		pr.SetURL(route.Upstream)
-		pr.Out.Host = pr.In.Host
-		pr.SetXForwarded()
-		pr.Out.URL.Path = singleJoin(route.Upstream.Path, tail)
-		q := pr.Out.URL.Query()
-		q.Del("access_token")
-		q.Del("token")
-		if connToken != "" {
-			q.Set("tkn", connToken)
-		}
-		pr.Out.URL.RawQuery = q.Encode()
-		pr.Out.Header.Del("Authorization")
-	}}
-	proxy.ErrorHandler = func(_ http.ResponseWriter, _ *http.Request, err error) {
-		if h.Log != nil {
-			h.Log.Warn("editor gate proxy", "sandbox", sandboxID, "err", err)
-		}
+	dialer := net.Dialer{Timeout: 2 * time.Second}
+	tr := &http.Transport{
+		DialContext: func(ctx context.Context, network, addr string) (net.Conn, error) {
+			const attempts = 6
+			var lastErr error
+			for i := range attempts {
+				conn, err := dialer.DialContext(ctx, network, addr)
+				if err == nil {
+					return conn, nil
+				}
+				lastErr = err
+				if i == attempts-1 {
+					break
+				}
+				timer := time.NewTimer(100 * time.Millisecond)
+				select {
+				case <-ctx.Done():
+					timer.Stop()
+					return nil, ctx.Err()
+				case <-timer.C:
+				}
+			}
+			return nil, lastErr
+		},
+	}
+	defer tr.CloseIdleConnections()
+	proxy := &httputil.ReverseProxy{
+		Transport: tr,
+		Rewrite: func(pr *httputil.ProxyRequest) {
+			pr.SetURL(route.Upstream)
+			pr.Out.Host = pr.In.Host
+			pr.SetXForwarded()
+			pr.Out.URL.Path = singleJoin(route.Upstream.Path, tail)
+			q := pr.Out.URL.Query()
+			q.Del("access_token")
+			q.Del("token")
+			if connToken != "" {
+				q.Set("tkn", connToken)
+			}
+			pr.Out.URL.RawQuery = q.Encode()
+			pr.Out.Header.Del("Authorization")
+		},
+		ErrorHandler: func(rw http.ResponseWriter, _ *http.Request, err error) {
+			if h.Log != nil {
+				h.Log.Warn("editor gate proxy", "sandbox", sandboxID, "err", err)
+			}
+			http.Error(rw, "unavailable", http.StatusBadGateway)
+		},
 	}
 	proxy.ServeHTTP(w, r)
 }

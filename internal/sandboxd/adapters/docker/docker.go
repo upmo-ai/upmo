@@ -174,9 +174,10 @@ type Driver struct {
 	editorImage   string
 	editorBaseURL string
 
-	mu    sync.Mutex
-	boxes map[string]box
-	cond  *sync.Cond
+	mu            sync.Mutex
+	boxes         map[string]box
+	editorTouchMu map[string]*sync.Mutex
+	cond          *sync.Cond
 }
 
 type box struct {

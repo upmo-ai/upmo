@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/base64"
 	"errors"
+	"net"
 	"net/http"
 	"net/http/httptest"
 	"net/url"
@@ -17,6 +18,27 @@ import (
 	"github.com/upmo-ai/upmo/internal/platform/svcsig"
 	"github.com/upmo-ai/upmo/internal/runtime"
 )
+
+// TestGateUpstreamDialFailureReturns502 ensures a proxy dial failure to a
+// recreated or unlistening editor returns 502 Bad Gateway, never an empty 200.
+func TestGateUpstreamDialFailureReturns502(t *testing.T) {
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	addr := ln.Addr().String()
+	_ = ln.Close()
+	closed, err := url.Parse("http://" + addr)
+	if err != nil {
+		t.Fatal(err)
+	}
+	task := uuid.NewString()
+	book := &fakeBook{route: Route{Upstream: closed, ConnToken: "x", TaskID: task}}
+	rec := serveGate(t, book, task)
+	if rec.Code != http.StatusBadGateway {
+		t.Fatalf("status = %d body = %q; want 502", rec.Code, rec.Body.String())
+	}
+}
 
 type fakeBook struct {
 	route     Route

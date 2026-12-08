@@ -93,18 +93,33 @@ func PublicCABytes(path string) ([]byte, error) {
 		return nil, errPublicCA
 	}
 	for len(rest) > 0 {
-		// pem.Decode skips text before a block, so text there is refused first.
-		if !bytes.HasPrefix(rest, []byte("-----BEGIN ")) {
+		// Parse each certificate block up to its own END marker so pem.Decode
+		// never skips an unclosed or malformed block between valid certs.
+		const beginCert = "-----BEGIN CERTIFICATE-----"
+		const endCert = "-----END CERTIFICATE-----"
+		if !bytes.HasPrefix(rest, []byte(beginCert)) {
 			return nil, errPublicCA
 		}
-		block, next := pem.Decode(rest)
-		if block == nil || block.Type != "CERTIFICATE" || len(block.Headers) != 0 {
+		endIdx := bytes.Index(rest, []byte(endCert))
+		if endIdx < 0 {
+			return nil, errPublicCA
+		}
+		afterEnd := endIdx + len(endCert)
+		if afterEnd < len(rest) && rest[afterEnd] != '\n' && rest[afterEnd] != '\r' {
+			return nil, errPublicCA
+		}
+		chunk := rest[:afterEnd]
+		if bytes.Count(chunk, []byte("-----BEGIN ")) != 1 {
+			return nil, errPublicCA
+		}
+		block, rem := pem.Decode(chunk)
+		if block == nil || len(bytes.TrimSpace(rem)) != 0 || block.Type != "CERTIFICATE" || len(block.Headers) != 0 {
 			return nil, errPublicCA
 		}
 		if _, err := x509.ParseCertificate(block.Bytes); err != nil {
 			return nil, errPublicCA
 		}
-		rest = bytes.TrimSpace(next)
+		rest = bytes.TrimSpace(rest[afterEnd:])
 	}
 	return raw, nil
 }

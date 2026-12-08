@@ -28,6 +28,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -97,6 +98,7 @@ type fake struct {
 	// relabelIP, when set, is the address a relabelled container comes back
 	// on, the way the real engine recreates it.
 	relabelIP string
+	onRelabel func()
 }
 
 type fakeCont struct {
@@ -324,6 +326,12 @@ func (f *fake) ContainerList(_ context.Context, opts client.ContainerListOptions
 }
 
 func (f *fake) ContainerSetLabels(_ context.Context, name string, labels map[string]string) error {
+	f.mu.Lock()
+	hook := f.onRelabel
+	f.mu.Unlock()
+	if hook != nil {
+		hook()
+	}
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	c, ok := f.containers[name]
@@ -1766,6 +1774,45 @@ func TestTouchEditorRefreshesEditorIP(t *testing.T) {
 	route, err := d.EditorRoute(ctx, box.ID)
 	if err != nil || route.Upstream.Hostname() != newIP.String() {
 		t.Fatalf("route after touch = %+v %v; want upstream on %v", route, err, newIP)
+	}
+}
+
+// TestTouchEditorSerializesConcurrentCalls ensures concurrent TouchEditor
+// calls for the same sandbox do not overlap ContainerSetLabels.
+func TestTouchEditorSerializesConcurrentCalls(t *testing.T) {
+	d, f, _ := setupEditor(t)
+	box := create(t, d)
+	ctx := context.Background()
+	if _, err := d.StartEditor(ctx, box.ID, "Working"); err != nil {
+		t.Fatal(err)
+	}
+	var inFlight, overlap atomic.Int32
+	f.mu.Lock()
+	f.onRelabel = func() {
+		if n := inFlight.Add(1); n > 1 {
+			overlap.Add(1)
+		}
+		time.Sleep(15 * time.Millisecond)
+		inFlight.Add(-1)
+	}
+	f.mu.Unlock()
+
+	var wg sync.WaitGroup
+	errs := make(chan error, 4)
+	for range 4 {
+		wg.Go(func() {
+			errs <- d.TouchEditor(ctx, box.ID)
+		})
+	}
+	wg.Wait()
+	close(errs)
+	for err := range errs {
+		if err != nil {
+			t.Fatalf("TouchEditor err = %v", err)
+		}
+	}
+	if got := overlap.Load(); got != 0 {
+		t.Fatalf("concurrent ContainerSetLabels overlaps = %d; want 0", got)
 	}
 }
 

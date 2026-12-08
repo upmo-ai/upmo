@@ -204,6 +204,10 @@ func TestPublicCABytes(t *testing.T) {
 		"certificate as a key": write(relabeled),
 		"unparsable DER":       write(notACert),
 		"truncated block":      write(cert[:len(cert)-10]),
+		"unclosed key prefix":  write(join([]byte("-----BEGIN PRIVATE KEY-----\nsecret\n"), cert)),
+		"unclosed note prefix": write(join([]byte("-----BEGIN note\nsecret\n"), cert)),
+		"unclosed cert prefix": write(join([]byte("-----BEGIN CERTIFICATE-----\nbad\n"), cert)),
+		"trailing text on end": write(bytes.Replace(cert, []byte("-----END CERTIFICATE-----"), []byte("-----END CERTIFICATE-----extra"), 1)),
 	} {
 		got, err := PublicCABytes(path)
 		if err == nil || err.Error() != want || got != nil {

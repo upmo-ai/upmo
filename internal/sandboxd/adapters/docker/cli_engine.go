@@ -26,6 +26,10 @@ func (c cliEngine) ContainerSetLabels(ctx context.Context, name string, labels m
 	if err != nil {
 		return fmt.Errorf("docker: inspect editor labels: %w", err)
 	}
+	oldID := in.Container.ID
+	if oldID == "" {
+		return fmt.Errorf("docker: inspect editor: missing container id")
+	}
 	cfg := in.Container.Config
 	host := in.Container.HostConfig
 	if cfg == nil || host == nil {
@@ -39,15 +43,21 @@ func (c cliEngine) ContainerSetLabels(ctx context.Context, name string, labels m
 		merged[k] = v
 	}
 	// The recreated container starts from the image, so the files copied in
-	// before the first start are read out now, before anything is removed,
-	// and copied back before the new container starts.
-	restore, err := c.keepEditorFiles(ctx, name, cfg.Env)
+	// before the first start are read out now, before anything is moved,
+	// and copied back into the replacement before the old container is removed.
+	restore, err := c.keepEditorFiles(ctx, oldID, cfg.Env)
 	if err != nil {
 		return err
 	}
-	_, _ = c.ContainerStop(ctx, name, client.ContainerStopOptions{Timeout: intPtr(stopSeconds)})
-	if _, err := c.ContainerRemove(ctx, name, client.ContainerRemoveOptions{Force: true}); err != nil {
-		return fmt.Errorf("docker: remove editor for label: %w", err)
+	_, _ = c.ContainerStop(ctx, oldID, client.ContainerStopOptions{Timeout: intPtr(stopSeconds)})
+	prevName := fmt.Sprintf("%s-prev-%d", name, time.Now().UnixNano())
+	if _, err := c.ContainerRename(ctx, oldID, client.ContainerRenameOptions{NewName: prevName}); err != nil {
+		_, _ = c.ContainerStart(ctx, oldID, client.ContainerStartOptions{})
+		return fmt.Errorf("docker: rename editor for label: %w", err)
+	}
+	rollback := func() {
+		_, _ = c.ContainerRename(ctx, oldID, client.ContainerRenameOptions{NewName: name})
+		_, _ = c.ContainerStart(ctx, oldID, client.ContainerStartOptions{})
 	}
 	cfgOut := containerConfigFromInspect(cfg, merged)
 	opts := client.ContainerCreateOptions{
@@ -55,16 +65,25 @@ func (c cliEngine) ContainerSetLabels(ctx context.Context, name string, labels m
 		Config:     cfgOut,
 		HostConfig: host,
 	}
-	if _, err := c.ContainerCreate(ctx, opts); err != nil {
+	created, err := c.ContainerCreate(ctx, opts)
+	if err != nil {
+		rollback()
 		return fmt.Errorf("docker: recreate editor: %w", err)
 	}
 	for _, r := range restore {
-		if _, err := c.CopyToContainer(ctx, name, r.opts); err != nil {
+		if _, err := c.CopyToContainer(ctx, created.ID, r.opts); err != nil {
+			_, _ = c.ContainerRemove(ctx, created.ID, client.ContainerRemoveOptions{Force: true})
+			rollback()
 			return fmt.Errorf("docker: restore editor %s: %w", r.path, err)
 		}
 	}
-	if _, err := c.ContainerStart(ctx, name, client.ContainerStartOptions{}); err != nil {
+	if _, err := c.ContainerStart(ctx, created.ID, client.ContainerStartOptions{}); err != nil {
+		_, _ = c.ContainerRemove(ctx, created.ID, client.ContainerRemoveOptions{Force: true})
+		rollback()
 		return fmt.Errorf("docker: start editor after label: %w", err)
+	}
+	if _, err := c.ContainerRemove(ctx, oldID, client.ContainerRemoveOptions{Force: true}); err != nil && !cerrdefs.IsNotFound(err) {
+		return fmt.Errorf("docker: remove previous editor: %w", err)
 	}
 	return nil
 }
