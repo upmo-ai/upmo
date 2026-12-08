@@ -398,9 +398,12 @@ func Run(ctx context.Context, opts ...Option) error {
 	return app.Serve(ctx)
 }
 
+// DefaultListenAddr is the address brain listens on when ListenAddr is unset.
+const DefaultListenAddr = ":8080"
+
 func applyConfigDefaults(cfg Config) Config {
 	if cfg.ListenAddr == "" {
-		cfg.ListenAddr = ":8080"
+		cfg.ListenAddr = DefaultListenAddr
 	}
 	if cfg.ShutdownTimeout <= 0 {
 		cfg.ShutdownTimeout = 10 * time.Second
@@ -476,7 +479,7 @@ func New(ctx context.Context, cfg Config, opts ...Option) (*App, error) {
 	if err != nil {
 		return nil, err
 	}
-	if o.app == nil && (env != config.EnvDevelopment || cfg.DatabaseAppURL != "") {
+	if (o.app == nil && env != config.EnvDevelopment) || cfg.DatabaseAppURL != "" {
 		if err := tlscheck.PostgresURL("UPMO_DATABASE_APP_URL", cfg.DatabaseAppURL, env == config.EnvDevelopment); err != nil {
 			return nil, err
 		}
@@ -485,6 +488,12 @@ func New(ctx context.Context, cfg Config, opts ...Option) (*App, error) {
 		if err := tlscheck.PostgresURL("UPMO_DATABASE_RUNNER_URL", cfg.DatabaseRunnerURL, env == config.EnvDevelopment); err != nil {
 			return nil, err
 		}
+	}
+	if err := brainops.CheckPoolTLS("UPMO_DATABASE_APP_URL", o.app, env == config.EnvDevelopment); err != nil {
+		return nil, err
+	}
+	if err := brainops.CheckPoolTLS("UPMO_DATABASE_RUNNER_URL", o.runner, env == config.EnvDevelopment); err != nil {
+		return nil, err
 	}
 	if cfg.ArtifactsDir != "" {
 		if err := os.MkdirAll(cfg.ArtifactsDir, 0o700); err != nil {

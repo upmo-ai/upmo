@@ -19,6 +19,7 @@ import (
 	"path/filepath"
 	"slices"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -294,123 +295,197 @@ func TestPostgresTLSHandshakeEnforcesTLS13PQC(t *testing.T) {
 	writeKey(cliKeyFile, cliKey)
 
 	const marker = "stop after tls handshake"
-	runProbe := func(refuseSSL bool, srvTLS *tls.Config) (state tls.ConnectionState, srvErr, cliErr error) {
+	constructors := []struct {
+		name string
+		dial func(ctx context.Context, dsn string) error
+	}{
+		{
+			name: "ParseListenConfig",
+			dial: func(ctx context.Context, dsn string) error {
+				cfg, err := ParseListenConfig("UPMO_DATABASE_APP_URL", dsn)
+				if err != nil {
+					return err
+				}
+				conn, err := pgx.ConnectConfig(ctx, cfg)
+				if conn != nil {
+					_ = conn.Close(ctx)
+				}
+				return err
+			},
+		},
+		{
+			name: "OpenOwnerPool",
+			dial: func(ctx context.Context, dsn string) error {
+				p, err := OpenOwnerPool(ctx, dsn)
+				if p != nil {
+					p.Close()
+				}
+				return err
+			},
+		},
+		{
+			name: "OpenCommandPool",
+			dial: func(ctx context.Context, dsn string) error {
+				p, err := OpenCommandPool(ctx, dsn)
+				if p != nil {
+					p.Close()
+				}
+				return err
+			},
+		},
+		{
+			name: "OpenServingPool",
+			dial: func(ctx context.Context, dsn string) error {
+				p, err := OpenServingPool(ctx, "UPMO_DATABASE_APP_URL", dsn, "upmo_app", "upmo_app")
+				if p != nil {
+					p.Close()
+				}
+				return err
+			},
+		},
+		{
+			name: "RequestPool",
+			dial: func(ctx context.Context, dsn string) error {
+				p, err := RequestPool(ctx, dsn)
+				if err != nil {
+					return err
+				}
+				defer p.Close()
+				return p.Ping(ctx)
+			},
+		},
+	}
+
+	runProbe := func(dial func(context.Context, string) error, refuseSSL bool, srvTLS *tls.Config) (state tls.ConnectionState, srvErr, cliErr error) {
 		ln, err := net.Listen("tcp", "127.0.0.1:0")
 		if err != nil {
 			t.Fatal(err)
 		}
-		defer func() { _ = ln.Close() }()
 
-		done := make(chan struct{})
+		var (
+			once sync.Once
+			wg   sync.WaitGroup
+		)
+		record := func(st tls.ConnectionState, e error) {
+			once.Do(func() {
+				state = st
+				srvErr = e
+			})
+		}
+
+		wg.Add(1)
 		go func() {
-			defer close(done)
-			c, err := ln.Accept()
-			if err != nil {
-				srvErr = err
-				return
-			}
-			defer func() { _ = c.Close() }()
-			sslReq := make([]byte, 8)
-			if _, err := io.ReadFull(c, sslReq); err != nil {
-				srvErr = err
-				return
-			}
-			if wantReq := []byte{0, 0, 0, 8, 4, 0xd2, 0x16, 0x2f}; !bytes.Equal(sslReq, wantReq) {
-				srvErr = fmt.Errorf("unexpected startup %x", sslReq)
-				return
-			}
-			if refuseSSL {
-				_, srvErr = c.Write([]byte{'N'})
-				return
-			}
-			if _, err := c.Write([]byte{'S'}); err != nil {
-				srvErr = err
-				return
-			}
-			tc := tls.Server(c, srvTLS)
-			if err := tc.Handshake(); err != nil {
-				srvErr = err
-				return
-			}
-			state = tc.ConnectionState()
-			var hdr [4]byte
-			if _, err := io.ReadFull(tc, hdr[:]); err == nil {
-				n := int(binary.BigEndian.Uint32(hdr[:])) - 4
-				if n > 0 && n < 64*1024 {
-					_, _ = io.ReadFull(tc, make([]byte, n))
+			defer wg.Done()
+			for {
+				c, err := ln.Accept()
+				if err != nil {
+					return
 				}
+				func() {
+					defer func() { _ = c.Close() }()
+					_ = c.SetDeadline(time.Now().Add(3 * time.Second))
+					sslReq := make([]byte, 8)
+					if _, err := io.ReadFull(c, sslReq); err != nil {
+						record(tls.ConnectionState{}, err)
+						return
+					}
+					if wantReq := []byte{0, 0, 0, 8, 4, 0xd2, 0x16, 0x2f}; !bytes.Equal(sslReq, wantReq) {
+						record(tls.ConnectionState{}, fmt.Errorf("unexpected startup %x", sslReq))
+						return
+					}
+					if refuseSSL {
+						_, err := c.Write([]byte{'N'})
+						record(tls.ConnectionState{}, err)
+						return
+					}
+					if _, err := c.Write([]byte{'S'}); err != nil {
+						record(tls.ConnectionState{}, err)
+						return
+					}
+					tc := tls.Server(c, srvTLS)
+					if err := tc.Handshake(); err != nil {
+						record(tls.ConnectionState{}, err)
+						return
+					}
+					record(tc.ConnectionState(), nil)
+					var hdr [4]byte
+					if _, err := io.ReadFull(tc, hdr[:]); err == nil {
+						n := int(binary.BigEndian.Uint32(hdr[:])) - 4
+						if n > 0 && n < 64*1024 {
+							_, _ = io.ReadFull(tc, make([]byte, n))
+						}
+					}
+					payload := append([]byte{'S'}, "FATAL\x00"...)
+					payload = append(payload, 'C')
+					payload = append(payload, "28000\x00"...)
+					payload = append(payload, 'M')
+					payload = append(payload, marker+"\x00"...)
+					payload = append(payload, 0)
+					msg := make([]byte, 5+len(payload))
+					msg[0] = 'E'
+					msg[4] = byte(4 + len(payload)) // #nosec G115 -- fixed short error payload (< 64 bytes)
+					copy(msg[5:], payload)
+					_, _ = tc.Write(msg)
+				}()
 			}
-			payload := append([]byte{'S'}, "FATAL\x00"...)
-			payload = append(payload, 'C')
-			payload = append(payload, "28000\x00"...)
-			payload = append(payload, 'M')
-			payload = append(payload, marker+"\x00"...)
-			payload = append(payload, 0)
-			msg := make([]byte, 5+len(payload))
-			msg[0] = 'E'
-			msg[4] = byte(4 + len(payload)) // #nosec G115 -- fixed short error payload (< 64 bytes)
-			copy(msg[5:], payload)
-			_, _ = tc.Write(msg)
 		}()
 
 		port := ln.Addr().(*net.TCPAddr).Port
 		dsn := fmt.Sprintf("postgres://upmo_app:s3cret@localhost:%d/upmo?sslmode=verify-full&sslrootcert=%s&sslcert=%s&sslkey=%s",
 			port, caFile, cliCertFile, cliKeyFile)
-		cfg, err := ParseListenConfig("UPMO_DATABASE_APP_URL", dsn)
-		if err != nil {
-			t.Fatal(err)
-		}
 		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 		defer cancel()
-		conn, err := pgx.ConnectConfig(ctx, cfg)
-		if conn != nil {
-			_ = conn.Close(ctx)
-		}
-		<-done
+		err = dial(ctx, dsn)
+		_ = ln.Close()
+		wg.Wait()
 		return state, srvErr, err
 	}
 
-	state, srvErr, cliErr := runProbe(false, &tls.Config{
-		Certificates:     []tls.Certificate{srvPair},
-		ClientCAs:        caPool,
-		ClientAuth:       tls.RequireAndVerifyClientCert,
-		MinVersion:       tls.VersionTLS13,
-		CurvePreferences: []tls.CurveID{tls.X25519MLKEM768},
-	})
-	if srvErr != nil {
-		t.Fatalf("tls13_pqc server err = %v", srvErr)
-	}
-	if state.Version != tls.VersionTLS13 || state.CurveID != tls.X25519MLKEM768 {
-		t.Fatalf("tls13_pqc negotiated (%#x, %v), want (TLS 1.3, X25519MLKEM768)", state.Version, state.CurveID)
-	}
-	if cliErr == nil || !strings.Contains(cliErr.Error(), marker) {
-		t.Fatalf("tls13_pqc pgx err = %v, want %q", cliErr, marker)
-	}
+	for _, ctor := range constructors {
+		t.Run(ctor.name, func(t *testing.T) {
+			state, srvErr, cliErr := runProbe(ctor.dial, false, &tls.Config{
+				Certificates:     []tls.Certificate{srvPair},
+				ClientCAs:        caPool,
+				ClientAuth:       tls.RequireAndVerifyClientCert,
+				MinVersion:       tls.VersionTLS13,
+				CurvePreferences: []tls.CurveID{tls.X25519MLKEM768},
+			})
+			if srvErr != nil {
+				t.Fatalf("tls13_pqc server err = %v", srvErr)
+			}
+			if state.Version != tls.VersionTLS13 || state.CurveID != tls.X25519MLKEM768 {
+				t.Fatalf("tls13_pqc negotiated (%#x, %v), want (TLS 1.3, X25519MLKEM768)", state.Version, state.CurveID)
+			}
+			if cliErr == nil {
+				t.Fatal("tls13_pqc unexpectedly succeeded past mock FATAL")
+			}
 
-	_, srvErr, cliErr = runProbe(false, &tls.Config{
-		Certificates:     []tls.Certificate{srvPair},
-		ClientCAs:        caPool,
-		ClientAuth:       tls.RequireAndVerifyClientCert,
-		MinVersion:       tls.VersionTLS13,
-		CurvePreferences: []tls.CurveID{tls.X25519},
-	})
-	if srvErr == nil || cliErr == nil || strings.Contains(cliErr.Error(), marker) {
-		t.Fatalf("classical_only unexpected result: srvErr=%v cliErr=%v", srvErr, cliErr)
-	}
+			state, srvErr, cliErr = runProbe(ctor.dial, false, &tls.Config{
+				Certificates:     []tls.Certificate{srvPair},
+				ClientCAs:        caPool,
+				ClientAuth:       tls.RequireAndVerifyClientCert,
+				MinVersion:       tls.VersionTLS13,
+				CurvePreferences: []tls.CurveID{tls.X25519},
+			})
+			if srvErr == nil || state.Version != 0 || cliErr == nil {
+				t.Fatalf("classical_only unexpected result: version=%#x srvErr=%v cliErr=%v", state.Version, srvErr, cliErr)
+			}
 
-	_, srvErr, cliErr = runProbe(false, &tls.Config{ // #nosec G402 -- verify TLS 1.2 server is refused
-		Certificates: []tls.Certificate{srvPair},
-		ClientCAs:    caPool,
-		ClientAuth:   tls.RequireAndVerifyClientCert,
-		MinVersion:   tls.VersionTLS12,
-		MaxVersion:   tls.VersionTLS12,
-	})
-	if srvErr == nil || cliErr == nil || strings.Contains(cliErr.Error(), marker) {
-		t.Fatalf("tls12_only unexpected result: srvErr=%v cliErr=%v", srvErr, cliErr)
-	}
+			state, srvErr, cliErr = runProbe(ctor.dial, false, &tls.Config{ // #nosec G402 -- verify TLS 1.2 server is refused
+				Certificates: []tls.Certificate{srvPair},
+				ClientCAs:    caPool,
+				ClientAuth:   tls.RequireAndVerifyClientCert,
+				MinVersion:   tls.VersionTLS12,
+				MaxVersion:   tls.VersionTLS12,
+			})
+			if srvErr == nil || state.Version != 0 || cliErr == nil {
+				t.Fatalf("tls12_only unexpected result: version=%#x srvErr=%v cliErr=%v", state.Version, srvErr, cliErr)
+			}
 
-	_, srvErr, cliErr = runProbe(true, nil)
-	if srvErr != nil || cliErr == nil || strings.Contains(cliErr.Error(), marker) {
-		t.Fatalf("plaintext_refused unexpected result: srvErr=%v cliErr=%v", srvErr, cliErr)
+			state, srvErr, cliErr = runProbe(ctor.dial, true, nil)
+			if srvErr != nil || state.Version != 0 || cliErr == nil {
+				t.Fatalf("plaintext_refused unexpected result: version=%#x srvErr=%v cliErr=%v", state.Version, srvErr, cliErr)
+			}
+		})
 	}
 }
