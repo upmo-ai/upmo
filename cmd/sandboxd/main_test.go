@@ -1,13 +1,24 @@
 package main
 
 import (
+	"bufio"
 	"bytes"
+	"crypto/tls"
+	"crypto/x509"
 	"encoding/base64"
+	"encoding/pem"
+	"net"
+	"net/http"
 	"os"
+	"path/filepath"
 	"strings"
+	"syscall"
 	"testing"
+	"time"
 
+	"github.com/upmo-ai/upmo/internal/platform/tlscheck"
 	"github.com/upmo-ai/upmo/internal/testutil/pgtls"
+	"github.com/upmo-ai/upmo/internal/testutil/servicetls"
 )
 
 func repeated(prefix string, b byte) string {
@@ -176,5 +187,231 @@ func TestRunRefusesAMissingTLSPairInProduction(t *testing.T) {
 	const want = "httpserver: UPMO_TLS_CERT_FILE and UPMO_TLS_KEY_FILE are required in production"
 	if err := run(); err == nil || err.Error() != want {
 		t.Fatalf("run err = %v, want %q", err, want)
+	}
+}
+
+// serverPair writes a certificate for the names, signed by ca, and its key,
+// the values a test passes as UPMO_TLS_CERT_FILE and UPMO_TLS_KEY_FILE.
+func serverPair(t *testing.T, ca servicetls.CA, name string) (string, string) {
+	t.Helper()
+	leaf := ca.Leaf(t, name)
+	keyDER, err := x509.MarshalPKCS8PrivateKey(leaf.PrivateKey)
+	if err != nil {
+		t.Fatal(err)
+	}
+	dir := t.TempDir()
+	certFile, keyFile := filepath.Join(dir, "tls.crt"), filepath.Join(dir, "tls.key")
+	if err := os.WriteFile(certFile, pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: leaf.Certificate[0]}), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(keyFile, pem.EncodeToMemory(&pem.Block{Type: "PRIVATE KEY", Bytes: keyDER}), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	return certFile, keyFile
+}
+
+// TestRunProxyTLSRequirements: in production the egress proxy URL must be
+// https and UPMO_TLS_CA_FILE must hold public certificates only. Each
+// refusal stops run before the worker, a pool, the driver or a listener
+// opens (the stub driver and a closed worker port would otherwise start).
+func TestRunProxyTLSRequirements(t *testing.T) {
+	ca := servicetls.NewCA(t)
+	certFile, keyFile := serverPair(t, ca, "sandboxd")
+	good, err := os.ReadFile(ca.File)
+	if err != nil {
+		t.Fatal(err)
+	}
+	key, err := os.ReadFile(keyFile) // #nosec G304 -- the test's own temp file
+	if err != nil {
+		t.Fatal(err)
+	}
+	write := func(content []byte) string {
+		p := filepath.Join(t.TempDir(), "ca.pem")
+		if err := os.WriteFile(p, content, 0o600); err != nil { // #nosec G703 -- a path under t.TempDir
+			t.Fatal(err)
+		}
+		return p
+	}
+	const caRefusal = "tlscheck: UPMO_TLS_CA_FILE must name a readable PEM file of public certificates only"
+	for _, tc := range []struct {
+		name, proxy, caFile, want string
+	}{
+		{"http proxy", "http://sandboxd:3128", ca.File, "config: UPMO_EGRESS_PROXY_URL must be https://host[:port] in production"},
+		{"CA unset", "", "", caRefusal},
+		{"CA missing", "", filepath.Join(t.TempDir(), "none.pem"), caRefusal},
+		{"CA leading junk", "https://sandboxd:3128", write(append([]byte("junk\n"), good...)), caRefusal},
+		{"CA not a certificate", "", write(pem.EncodeToMemory(&pem.Block{Type: "PUBLIC KEY", Bytes: []byte("k")})), caRefusal},
+		{"CA with the private key", "", write(append(append([]byte{}, good...), key...)), caRefusal},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			keys(t)
+			t.Setenv("UPMO_SANDBOX_DRIVER", "stub")
+			t.Setenv("UPMO_TLS_CERT_FILE", certFile)
+			t.Setenv("UPMO_TLS_KEY_FILE", keyFile)
+			t.Setenv("UPMO_EGRESS_PROXY_URL", tc.proxy)
+			t.Setenv("UPMO_TLS_CA_FILE", tc.caFile)
+			t.Setenv("UPMO_WORKER_URL", "https://127.0.0.1:1")
+			t.Setenv("UPMO_WORKER_SANDBOXD_KEY", "upmo_svc_worker-sandboxd_"+base64.RawStdEncoding.EncodeToString([]byte("worker-sandboxd-key-for-the-test")))
+			if err := run(); err == nil || err.Error() != tc.want {
+				t.Fatalf("run err = %v, want %q", err, tc.want)
+			}
+		})
+	}
+}
+
+// freeAddr returns a loopback address nothing listens on.
+func freeAddr(t *testing.T) string {
+	t.Helper()
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	addr := ln.Addr().String()
+	_ = ln.Close()
+	return addr
+}
+
+// startRun runs run() with the stub driver on free ports and returns the
+// proxy and API addresses and the channel run returns on. The test stops it
+// with SIGINT, which run's own signal context catches.
+func startRun(t *testing.T) (proxy, api string, done chan error) {
+	t.Helper()
+	proxy, api = freeAddr(t), freeAddr(t)
+	t.Setenv("UPMO_SANDBOX_DRIVER", "stub")
+	t.Setenv("UPMO_PROXY_ADDR", proxy)
+	t.Setenv("UPMO_LISTEN_ADDR", api)
+	t.Setenv("UPMO_EDITOR_ADDR", freeAddr(t))
+	done = make(chan error, 1)
+	go func() { done <- run() }()
+	for deadline := time.Now().Add(10 * time.Second); ; time.Sleep(20 * time.Millisecond) {
+		p, perr := net.Dial("tcp", proxy)
+		a, aerr := net.Dial("tcp", api)
+		if perr == nil && aerr == nil {
+			_ = p.Close()
+			_ = a.Close()
+			break
+		}
+		if p != nil {
+			_ = p.Close()
+		}
+		if a != nil {
+			_ = a.Close()
+		}
+		select {
+		case err := <-done:
+			t.Fatalf("run returned before listening: %v", err)
+		default:
+		}
+		if time.Now().After(deadline) {
+			t.Fatal("run did not listen")
+		}
+	}
+	return proxy, api, done
+}
+
+func stopRun(t *testing.T, done chan error) {
+	t.Helper()
+	if err := syscall.Kill(os.Getpid(), syscall.SIGINT); err != nil {
+		t.Fatal(err)
+	}
+	select {
+	case err := <-done:
+		if err != nil {
+			t.Fatalf("run returned %v, want nil", err)
+		}
+	case <-time.After(15 * time.Second):
+		t.Fatal("run did not stop")
+	}
+}
+
+// proxyStatus sends a CONNECT with no proxy credentials over conn and
+// returns the status line, or "" when the connection closes first.
+func proxyStatus(t *testing.T, conn net.Conn) string {
+	t.Helper()
+	if _, err := conn.Write([]byte("CONNECT github.com:443 HTTP/1.1\r\nHost: github.com:443\r\n\r\n")); err != nil {
+		t.Fatal(err)
+	}
+	line, _ := bufio.NewReader(conn).ReadString('\n')
+	return strings.TrimSpace(line)
+}
+
+// TestRunServesTheHTTPSProxy: with an https proxy URL (the production
+// default) the proxy on its own port serves TLS 1.3 over HTTP/1.1 with the
+// proxy certificate, refuses plain HTTP and asks a caller with no
+// credentials for them.
+func TestRunServesTheHTTPSProxy(t *testing.T) {
+	ca := servicetls.NewCA(t)
+	certFile, keyFile := serverPair(t, ca, "sandboxd")
+	keys(t)
+	t.Setenv("UPMO_TLS_CERT_FILE", certFile)
+	t.Setenv("UPMO_TLS_KEY_FILE", keyFile)
+	t.Setenv("UPMO_TLS_CA_FILE", ca.File)
+	t.Setenv("UPMO_EGRESS_PROXY_URL", "")
+	proxy, _, done := startRun(t)
+	defer stopRun(t, done)
+
+	roots, err := tlscheck.RootCAs(ca.File)
+	if err != nil {
+		t.Fatal(err)
+	}
+	conn, err := tls.Dial("tcp", proxy, &tls.Config{RootCAs: roots, ServerName: "sandboxd", MinVersion: tls.VersionTLS13, NextProtos: []string{"h2", "http/1.1"}})
+	if err != nil {
+		t.Fatalf("TLS to the proxy: %v", err)
+	}
+	state := conn.ConnectionState()
+	if state.Version != tls.VersionTLS13 || state.NegotiatedProtocol != "http/1.1" || state.CurveID != tls.X25519MLKEM768 {
+		t.Errorf("proxy TLS = version %#x ALPN %q curve %v", state.Version, state.NegotiatedProtocol, state.CurveID)
+	}
+	if got := proxyStatus(t, conn); got != "HTTP/1.1 407 Proxy Authentication Required" {
+		t.Errorf("CONNECT over TLS = %q", got)
+	}
+	_ = conn.Close()
+	plain, err := net.Dial("tcp", proxy)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := proxyStatus(t, plain); got != "" {
+		t.Errorf("plain CONNECT to the TLS proxy = %q, want the connection closed", got)
+	}
+	_ = plain.Close()
+}
+
+// TestRunDevHTTPProxyWithAPITLS: a development http proxy stays plain HTTP
+// even when the API listener has a certificate, so a sandbox told http://
+// is not met by a TLS handshake.
+func TestRunDevHTTPProxyWithAPITLS(t *testing.T) {
+	ca := servicetls.NewCA(t)
+	certFile, keyFile := serverPair(t, ca, "localhost")
+	keys(t)
+	t.Setenv("UPMO_ENV", "development")
+	t.Setenv("UPMO_TLS_CERT_FILE", certFile)
+	t.Setenv("UPMO_TLS_KEY_FILE", keyFile)
+	t.Setenv("UPMO_TLS_CA_FILE", "")
+	t.Setenv("UPMO_EGRESS_PROXY_URL", "http://sandboxd:3128")
+	proxy, api, done := startRun(t)
+	defer stopRun(t, done)
+
+	plain, err := net.Dial("tcp", proxy)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := proxyStatus(t, plain); got != "HTTP/1.1 407 Proxy Authentication Required" {
+		t.Errorf("plain CONNECT to the development proxy = %q", got)
+	}
+	_ = plain.Close()
+
+	roots, err := tlscheck.RootCAs(ca.File)
+	if err != nil {
+		t.Fatal(err)
+	}
+	client := &http.Client{Transport: &http.Transport{TLSClientConfig: &tls.Config{RootCAs: roots, MinVersion: tls.VersionTLS13}}}
+	res, err := client.Get("https://localhost:" + strings.TrimPrefix(api, "127.0.0.1:") + "/healthz")
+	if err != nil {
+		t.Fatalf("API over TLS: %v", err)
+	}
+	_ = res.Body.Close()
+	client.CloseIdleConnections()
+	if res.StatusCode != http.StatusOK || res.TLS == nil {
+		t.Errorf("API = %d TLS %v; want 200 over TLS", res.StatusCode, res.TLS != nil)
 	}
 }

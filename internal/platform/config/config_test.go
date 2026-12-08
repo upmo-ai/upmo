@@ -1013,14 +1013,15 @@ func TestLoadSandboxd(t *testing.T) {
 	if cfg.Driver != "auto" {
 		t.Fatalf("Driver = %q, want auto", cfg.Driver)
 	}
-	if cfg.EgressProxyURL != "http://host.docker.internal:3128" || cfg.SandboxNetwork != "upmo-sandbox-egress" {
-		t.Fatalf("egress defaults = %q %q", cfg.EgressProxyURL, cfg.SandboxNetwork)
+	if cfg.EgressProxyURL != "https://sandboxd:3128" || cfg.SandboxNetwork != "upmo-sandbox-egress" || cfg.TLSCAFile != "" {
+		t.Fatalf("egress defaults = %q %q %q", cfg.EgressProxyURL, cfg.SandboxNetwork, cfg.TLSCAFile)
 	}
 
 	if cfg.EditorAddr != ":8084" || cfg.EditorBaseURL != "http://127.0.0.1:8084" {
 		t.Fatalf("editor defaults = %q %q", cfg.EditorAddr, cfg.EditorBaseURL)
 	}
 	cfg, err = loadSandboxd(lookupFrom(map[string]string{
+		"UPMO_ENV":                   "development",
 		"UPMO_SANDBOXD_KEY":          sbxKey,
 		"UPMO_SANDBOXD_KEY_PREVIOUS": sbxPrev,
 		"UPMO_EDITOR_KEY":            edKey,
@@ -1056,7 +1057,8 @@ func TestLoadSandboxd(t *testing.T) {
 		"editor base https":  {"UPMO_SANDBOXD_KEY": sbxKey, "UPMO_EDITOR_KEY": edKey, "UPMO_EDITOR_BASE_URL": "https://127.0.0.1:8084"},
 		"bad timeout":        {"UPMO_SANDBOXD_KEY": sbxKey, "UPMO_EDITOR_KEY": edKey, "UPMO_SHUTDOWN_TIMEOUT": "soon"},
 		"bad driver":         {"UPMO_SANDBOXD_KEY": sbxKey, "UPMO_EDITOR_KEY": edKey, "UPMO_SANDBOX_DRIVER": "nomad"},
-		"https proxy":        {"UPMO_SANDBOXD_KEY": sbxKey, "UPMO_EDITOR_KEY": edKey, "UPMO_EGRESS_PROXY_URL": "https://sandboxd:3128"},
+		"http proxy":         {"UPMO_SANDBOXD_KEY": sbxKey, "UPMO_EDITOR_KEY": edKey, "UPMO_EGRESS_PROXY_URL": "http://sandboxd:3128"},
+		"socks proxy":        {"UPMO_SANDBOXD_KEY": sbxKey, "UPMO_EDITOR_KEY": edKey, "UPMO_EGRESS_PROXY_URL": "socks5://sandboxd:3128"},
 		"proxy user":         {"UPMO_SANDBOXD_KEY": sbxKey, "UPMO_EDITOR_KEY": edKey, "UPMO_EGRESS_PROXY_URL": "http://box@sandboxd:3128"},
 		"proxy path":         {"UPMO_SANDBOXD_KEY": sbxKey, "UPMO_EDITOR_KEY": edKey, "UPMO_EGRESS_PROXY_URL": "http://sandboxd:3128/x"},
 		"proxy host":         {"UPMO_SANDBOXD_KEY": sbxKey, "UPMO_EDITOR_KEY": edKey, "UPMO_EGRESS_PROXY_URL": "sandboxd:3128"},
@@ -1064,6 +1066,69 @@ func TestLoadSandboxd(t *testing.T) {
 		if _, err := loadSandboxd(lookupFrom(env)); err == nil {
 			t.Errorf("%s: want an error", name)
 		}
+	}
+}
+
+// TestLoadSandboxdProductionRequiresHTTPSProxy pins the egress proxy URL per
+// environment: production (unset, empty or named) defaults to
+// https://sandboxd:3128 and refuses http, development defaults to
+// http://host.docker.internal:3128 and takes http or https, and both refuse
+// a URL that is not scheme://host[:port]. UPMO_TLS_CA_FILE is read trimmed.
+func TestLoadSandboxdProductionRequiresHTTPSProxy(t *testing.T) {
+	keys := func(env map[string]string) map[string]string {
+		env["UPMO_SANDBOXD_KEY"], env["UPMO_EDITOR_KEY"] = sbxKey, edKey
+		return env
+	}
+	const malformed = "config: UPMO_EGRESS_PROXY_URL must be http(s)://host[:port]"
+	const plain = "config: UPMO_EGRESS_PROXY_URL must be https://host[:port] in production"
+	for _, production := range []map[string]string{{}, {"UPMO_ENV": ""}, {"UPMO_ENV": "production"}} {
+		for value, want := range map[string]string{
+			"":                         "https://sandboxd:3128",
+			"  ":                       "https://sandboxd:3128",
+			" https://sandboxd:3128/ ": "https://sandboxd:3128",
+			"https://proxy.internal":   "https://proxy.internal",
+		} {
+			env := keys(map[string]string{"UPMO_EGRESS_PROXY_URL": value, "UPMO_TLS_CA_FILE": " /etc/upmo/tls/ca.crt\t"})
+			for k, v := range production {
+				env[k] = v
+			}
+			cfg, err := loadSandboxd(lookupFrom(env))
+			if err != nil || cfg.EgressProxyURL != want || cfg.TLSCAFile != "/etc/upmo/tls/ca.crt" {
+				t.Errorf("production %v URL %q: %q %q %v; want %q", production, value, cfg.EgressProxyURL, cfg.TLSCAFile, err, want)
+			}
+		}
+		for value, want := range map[string]string{
+			"http://sandboxd:3128":             plain,
+			"http://host.docker.internal:3128": plain,
+			"HTTP://sandboxd:3128":             plain,
+			"ftp://sandboxd:3128":              malformed,
+			"https://user@sandboxd:3128":       malformed,
+			"https://sandboxd:3128/path":       malformed,
+			"https://sandboxd:3128?q=1":        malformed,
+			"https://:3128":                    malformed,
+			"sandboxd:3128":                    malformed,
+		} {
+			env := keys(map[string]string{"UPMO_EGRESS_PROXY_URL": value})
+			for k, v := range production {
+				env[k] = v
+			}
+			if _, err := loadSandboxd(lookupFrom(env)); err == nil || err.Error() != want {
+				t.Errorf("production %v URL %q: err %v; want %q", production, value, err, want)
+			}
+		}
+	}
+	for value, want := range map[string]string{
+		"":                      "http://host.docker.internal:3128",
+		"http://sandboxd:3128/": "http://sandboxd:3128",
+		"https://sandboxd:3128": "https://sandboxd:3128",
+	} {
+		cfg, err := loadSandboxd(lookupFrom(keys(map[string]string{"UPMO_ENV": "development", "UPMO_EGRESS_PROXY_URL": value})))
+		if err != nil || cfg.EgressProxyURL != want || cfg.TLSCAFile != "" {
+			t.Errorf("development URL %q: %q %q %v; want %q", value, cfg.EgressProxyURL, cfg.TLSCAFile, err, want)
+		}
+	}
+	if _, err := loadSandboxd(lookupFrom(keys(map[string]string{"UPMO_ENV": "development", "UPMO_EGRESS_PROXY_URL": "https://user@sandboxd"}))); err == nil || err.Error() != malformed {
+		t.Errorf("development user URL: err %v; want %q", err, malformed)
 	}
 }
 

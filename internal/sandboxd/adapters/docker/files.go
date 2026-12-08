@@ -131,6 +131,14 @@ func copyOptions(dir string, content io.Reader) client.CopyToContainerOptions {
 	return client.CopyToContainerOptions{dir, content, false, true} //nolint:govet // unkeyed on purpose, see above
 }
 
+// rootCopyOptions is copyOptions with the archive's own root ownership kept,
+// for system files the image's user must not own.
+func rootCopyOptions(dir string, content io.Reader) client.CopyToContainerOptions {
+	opts := copyOptions(dir, content)
+	opts.CopyUIDGID = false
+	return opts
+}
+
 // sandboxPath cleans name into an absolute path inside the sandbox. The
 // engine resolves it inside the container's own filesystem, so a path
 // cannot reach the host.

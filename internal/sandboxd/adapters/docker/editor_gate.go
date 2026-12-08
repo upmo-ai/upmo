@@ -25,6 +25,9 @@ func (d *Driver) EditorRoute(ctx context.Context, sandboxID string) (editorgate.
 	if _, _, ok := d.live(sandboxID); !ok {
 		return editorgate.Route{}, runtime.ErrNotFound
 	}
+	lk := d.editorLockFor(sandboxID)
+	lk.rw.RLock()
+	defer lk.rw.RUnlock()
 	open, err := d.editorOpen(ctx, sandboxID)
 	if err != nil {
 		return editorgate.Route{}, err
@@ -58,7 +61,10 @@ func (d *Driver) EditorRoute(ctx context.Context, sandboxID string) (editorgate.
 	if err != nil {
 		return editorgate.Route{}, err
 	}
-	taskID := d.sandboxTaskLabel(ctx, sandboxID)
+	taskID, err := d.sandboxTaskLabel(ctx, sandboxID)
+	if err != nil {
+		return editorgate.Route{}, err
+	}
 	return editorgate.Route{Upstream: upstream, ConnToken: token, TaskID: taskID}, nil
 }
 
@@ -76,12 +82,22 @@ func isLowerHex64(s string) bool {
 	return true
 }
 
-func (d *Driver) sandboxTaskLabel(ctx context.Context, sandboxID string) string {
+// sandboxTaskLabel returns the task the sandbox runs for. A failed inspect or
+// a sandbox with no task label is an error, so the gate never authorizes an
+// editor it cannot tie to a task.
+func (d *Driver) sandboxTaskLabel(ctx context.Context, sandboxID string) (string, error) {
 	res, err := d.api.ContainerInspect(ctx, containerName(sandboxID), client.ContainerInspectOptions{})
-	if err != nil || res.Container.Config == nil {
-		return ""
+	if err != nil {
+		return "", fmt.Errorf("docker: inspect sandbox: %w", err)
 	}
-	return strings.TrimSpace(res.Container.Config.Labels[labelTask])
+	task := ""
+	if res.Container.Config != nil {
+		task = strings.TrimSpace(res.Container.Config.Labels[labelTask])
+	}
+	if task == "" {
+		return "", fmt.Errorf("docker: sandbox has no %s label", labelTask)
+	}
+	return task, nil
 }
 
 func editorNetworkIP(res client.ContainerInspectResult, network string) (string, error) {

@@ -3,8 +3,10 @@ package editorgate
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"log/slog"
+	"net"
 	"net/http"
 	"net/http/httputil"
 	"net/url"
@@ -12,6 +14,7 @@ import (
 	"time"
 
 	"github.com/upmo-ai/upmo/internal/platform/editorjwt"
+	"github.com/upmo-ai/upmo/internal/runtime"
 )
 
 // DefaultBaseURL is the public editor gate origin when nothing is configured.
@@ -73,42 +76,96 @@ func (h Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "unauthorized", http.StatusUnauthorized)
 		return
 	}
+	// Authorize before the touch, which recreates the editor, and again
+	// after it, on the route the touch left.
+	route, ok := h.authorizedRoute(w, r, sandboxID, claims.Task)
+	if !ok {
+		return
+	}
+	if err := h.Book.TouchEditor(r.Context(), sandboxID); err != nil {
+		if h.Log != nil {
+			h.Log.Warn("editor gate touch", "sandbox", sandboxID, "err", err)
+		}
+		http.Error(w, "unavailable", http.StatusBadGateway)
+		return
+	}
+	if route, ok = h.authorizedRoute(w, r, sandboxID, claims.Task); !ok {
+		return
+	}
+	connToken := route.ConnToken
+	dialer := net.Dialer{Timeout: 2 * time.Second}
+	tr := &http.Transport{
+		DialContext: func(ctx context.Context, network, addr string) (net.Conn, error) {
+			const attempts = 6
+			var lastErr error
+			for i := range attempts {
+				conn, err := dialer.DialContext(ctx, network, addr)
+				if err == nil {
+					return conn, nil
+				}
+				lastErr = err
+				if i == attempts-1 {
+					break
+				}
+				timer := time.NewTimer(100 * time.Millisecond)
+				select {
+				case <-ctx.Done():
+					timer.Stop()
+					return nil, ctx.Err()
+				case <-timer.C:
+				}
+			}
+			return nil, lastErr
+		},
+	}
+	defer tr.CloseIdleConnections()
+	proxy := &httputil.ReverseProxy{
+		Transport: tr,
+		Rewrite: func(pr *httputil.ProxyRequest) {
+			pr.SetURL(route.Upstream)
+			pr.Out.Host = pr.In.Host
+			pr.SetXForwarded()
+			pr.Out.URL.Path = singleJoin(route.Upstream.Path, tail)
+			q := pr.Out.URL.Query()
+			q.Del("access_token")
+			q.Del("token")
+			if connToken != "" {
+				q.Set("tkn", connToken)
+			}
+			pr.Out.URL.RawQuery = q.Encode()
+			pr.Out.Header.Del("Authorization")
+		},
+		ErrorHandler: func(rw http.ResponseWriter, _ *http.Request, err error) {
+			if h.Log != nil {
+				h.Log.Warn("editor gate proxy", "sandbox", sandboxID, "err", err)
+			}
+			http.Error(rw, "unavailable", http.StatusBadGateway)
+		},
+	}
+	proxy.ServeHTTP(w, r)
+}
+
+// authorizedRoute resolves the editor route and requires its task to be the
+// token's. It answers 404 for no editor, 502 for a failed lookup and 401 for
+// an empty or other task, and reports whether the caller may go on.
+func (h Handler) authorizedRoute(w http.ResponseWriter, r *http.Request, sandboxID, task string) (Route, bool) {
 	route, err := h.Book.EditorRoute(r.Context(), sandboxID)
 	if err != nil {
 		if h.Log != nil {
 			h.Log.Debug("editor gate route", "sandbox", sandboxID, "err", err)
 		}
-		http.NotFound(w, r)
-		return
+		if errors.Is(err, runtime.ErrNotFound) {
+			http.NotFound(w, r)
+		} else {
+			http.Error(w, "unavailable", http.StatusBadGateway)
+		}
+		return Route{}, false
 	}
-	if route.TaskID != "" && claims.Task != route.TaskID {
+	if route.TaskID == "" || task != route.TaskID {
 		http.Error(w, "unauthorized", http.StatusUnauthorized)
-		return
+		return Route{}, false
 	}
-	if err := h.Book.TouchEditor(r.Context(), sandboxID); err != nil && h.Log != nil {
-		h.Log.Warn("editor gate touch", "sandbox", sandboxID, "err", err)
-	}
-	connToken := route.ConnToken
-	proxy := &httputil.ReverseProxy{Rewrite: func(pr *httputil.ProxyRequest) {
-		pr.SetURL(route.Upstream)
-		pr.Out.Host = pr.In.Host
-		pr.SetXForwarded()
-		pr.Out.URL.Path = singleJoin(route.Upstream.Path, tail)
-		q := pr.Out.URL.Query()
-		q.Del("access_token")
-		q.Del("token")
-		if connToken != "" {
-			q.Set("tkn", connToken)
-		}
-		pr.Out.URL.RawQuery = q.Encode()
-		pr.Out.Header.Del("Authorization")
-	}}
-	proxy.ErrorHandler = func(_ http.ResponseWriter, _ *http.Request, err error) {
-		if h.Log != nil {
-			h.Log.Warn("editor gate proxy", "sandbox", sandboxID, "err", err)
-		}
-	}
-	proxy.ServeHTTP(w, r)
+	return route, true
 }
 
 func parsePath(path string) (sandboxID, tail string, ok bool) {

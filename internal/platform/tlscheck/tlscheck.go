@@ -5,8 +5,10 @@
 package tlscheck
 
 import (
+	"bytes"
 	"crypto/tls"
 	"crypto/x509"
+	"encoding/pem"
 	"errors"
 	"fmt"
 	"net"
@@ -68,6 +70,116 @@ func RootCAs(path string) (*x509.CertPool, error) {
 		return nil, errCAFile
 	}
 	return pool, nil
+}
+
+// errPublicCA is the one refusal a CA file that must hold only public
+// certificates gets, whatever is wrong with it.
+var errPublicCA = errors.New("tlscheck: UPMO_TLS_CA_FILE must name a readable PEM file of public certificates only")
+
+// PublicCABytes returns the bytes of the CA file at path when the file holds
+// one or more PEM CERTIFICATE blocks and nothing else but whitespace. Those
+// bytes are copied into sandboxes, so a private key or any other text beside
+// the certificates fails closed rather than leave the host.
+func PublicCABytes(path string) ([]byte, error) {
+	if path == "" {
+		return nil, errPublicCA
+	}
+	raw, err := os.ReadFile(path) // #nosec G304 -- path is UPMO_TLS_CA_FILE, the operator's own CA bundle
+	if err != nil {
+		return nil, errPublicCA
+	}
+	rest := trimBlankLines(raw)
+	if len(rest) == 0 {
+		return nil, errPublicCA
+	}
+	certs := 0
+	for len(rest) > 0 {
+		// Parse each certificate block up to its own END marker so pem.Decode
+		// never skips an unclosed or malformed block between valid certs.
+		const beginCert = "-----BEGIN CERTIFICATE-----"
+		const endCert = "-----END CERTIFICATE-----"
+		if !bytes.HasPrefix(rest, []byte(beginCert)) {
+			return nil, errPublicCA
+		}
+		endIdx := bytes.Index(rest, []byte(endCert))
+		if endIdx < 0 {
+			return nil, errPublicCA
+		}
+		afterEnd := endIdx + len(endCert)
+		if afterEnd < len(rest) && rest[afterEnd] != '\n' && (rest[afterEnd] != '\r' || afterEnd+1 >= len(rest) || rest[afterEnd+1] != '\n') {
+			return nil, errPublicCA
+		}
+		chunk := rest[:afterEnd]
+		if bytes.Count(chunk, []byte("-----BEGIN ")) != 1 {
+			return nil, errPublicCA
+		}
+		block, rem := pem.Decode(chunk)
+		if block == nil || len(bytes.TrimSpace(rem)) != 0 || block.Type != "CERTIFICATE" || len(block.Headers) != 0 {
+			return nil, errPublicCA
+		}
+		if _, err := x509.ParseCertificate(block.Bytes); err != nil {
+			return nil, errPublicCA
+		}
+		certs++
+		rest = trimBlankLines(rest[afterEnd:])
+	}
+	dec := raw
+	decoded := 0
+	for {
+		b, next := pem.Decode(dec)
+		if b == nil {
+			break
+		}
+		if b.Type != "CERTIFICATE" || len(b.Headers) != 0 {
+			return nil, errPublicCA
+		}
+		decoded++
+		dec = next
+	}
+	if decoded != certs || len(bytes.TrimSpace(dec)) != 0 {
+		return nil, errPublicCA
+	}
+	return raw, nil
+}
+
+// trimBlankLines drops leading and trailing whitespace-only lines without
+// stripping indentation from any line that contains non-whitespace bytes.
+func trimBlankLines(b []byte) []byte {
+	for len(b) > 0 {
+		nl := bytes.IndexByte(b, '\n')
+		var line []byte
+		if nl < 0 {
+			line = b
+		} else {
+			line = b[:nl]
+		}
+		if len(bytes.TrimSpace(line)) != 0 {
+			break
+		}
+		if nl < 0 {
+			return nil
+		}
+		b = b[nl+1:]
+	}
+	for len(b) > 0 {
+		nl := bytes.LastIndexByte(b, '\n')
+		if nl < 0 {
+			if len(bytes.TrimSpace(b)) == 0 {
+				return nil
+			}
+			break
+		}
+		if len(bytes.TrimSpace(b[nl+1:])) != 0 {
+			break
+		}
+		prevNL := bytes.LastIndexByte(b[:nl], '\n')
+		if len(bytes.TrimSpace(b[prevNL+1:nl])) != 0 {
+			b = b[:nl+1]
+			break
+		}
+		b = b[:prevNL+1]
+	}
+	return b
 }
 
 // ServiceTransport builds the isolated TLS transport used for calls between

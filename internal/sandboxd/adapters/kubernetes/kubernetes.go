@@ -67,7 +67,7 @@ type Options struct {
 	EditorImage string
 	// EditorBaseURL is the public editor gate origin; empty means editorgate.DefaultBaseURL.
 	EditorBaseURL string
-	// ProxyURL is the egress proxy as an editor Pod reaches it, an http URL
+	// ProxyURL is the egress proxy as an editor Pod reaches it, an http(s) URL
 	// with no user, path or query; empty means DefaultProxyURL.
 	ProxyURL string
 	// Now is the clock; nil means time.Now.
@@ -412,13 +412,14 @@ func (d *Driver) Acquire(string, uint64) (func(), context.Context, bool) {
 	return nil, context.Background(), false
 }
 
-// ParseProxyURL checks raw is an http URL with a host and no user, path,
-// query or fragment, so the driver can add the editor egress id as the user.
+// ParseProxyURL checks raw is an http or https URL with a host and no user,
+// path, query or fragment, so the driver can add the editor egress id as the
+// user.
 func ParseProxyURL(raw string) (*url.URL, error) {
 	u, err := url.Parse(raw)
-	if err != nil || u.Scheme != "http" || u.Hostname() == "" || u.User != nil ||
+	if err != nil || (u.Scheme != "http" && u.Scheme != "https") || u.Hostname() == "" || u.User != nil ||
 		(u.Path != "" && u.Path != "/") || u.RawQuery != "" || u.Fragment != "" || u.Opaque != "" {
-		return nil, fmt.Errorf("kubernetes: proxy URL %q must be http://host[:port]", raw)
+		return nil, fmt.Errorf("kubernetes: proxy URL %q must be http(s)://host[:port]", raw)
 	}
 	return &url.URL{Scheme: u.Scheme, Host: u.Host}, nil
 }

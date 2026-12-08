@@ -14,14 +14,19 @@
 // has no route off the bridge and no outside DNS. The only thing a sandbox
 // can reach there is the sandboxd egress proxy, which is attached to the
 // same network; HTTP_PROXY, HTTPS_PROXY and ALL_PROXY point at it with the
-// sandbox id as the proxy user name. The driver creates the network when it
-// is missing and refuses one that is not internal.
+// sandbox id as the proxy user name. With an https proxy URL, sandboxd joins
+// each sandbox network under the proxy host name, so the sandbox verifies
+// the proxy certificate against that name, and the CA bundle is copied in
+// before the sandbox starts. The driver creates the network when it is
+// missing and refuses one that is not internal.
 //
 // Commands run under the image's timeout program, so an image must ship
 // coreutils or busybox timeout and a sleep that accepts infinity.
 package docker
 
 import (
+	"archive/tar"
+	"bytes"
 	"context"
 	"crypto/rand"
 	"crypto/sha256"
@@ -48,6 +53,7 @@ import (
 	"github.com/moby/moby/api/types/network"
 	"github.com/moby/moby/client"
 
+	"github.com/upmo-ai/upmo/internal/platform/tlscheck"
 	"github.com/upmo-ai/upmo/internal/runtime"
 	"github.com/upmo-ai/upmo/internal/sandboxd/editorgate"
 	"github.com/upmo-ai/upmo/internal/sandboxd/egress"
@@ -138,9 +144,13 @@ type Options struct {
 	// Network is the internal bridge network sandboxes join; empty means
 	// DefaultNetwork.
 	Network string
-	// ProxyURL is the egress proxy as a sandbox reaches it, an http URL with
-	// no user, path or query; empty means DefaultProxyURL.
+	// ProxyURL is the egress proxy as a sandbox reaches it, an http or https
+	// URL with no user, path or query; empty means DefaultProxyURL.
 	ProxyURL string
+	// ProxyCAFile is the public CA bundle an https ProxyURL's certificate
+	// chains to. It is required with https and copied into every sandbox
+	// with the system roots.
+	ProxyCAFile string
 	// EditorImage is the code editor container image; empty means DefaultEditorImage.
 	EditorImage string
 	// EditorBaseURL is the public editor gate origin; empty means editorgate.DefaultBaseURL.
@@ -160,12 +170,25 @@ type Driver struct {
 	engine        Engine
 	network       string
 	proxy         *url.URL
+	proxyCABundle []byte
 	editorImage   string
 	editorBaseURL string
 
-	mu    sync.Mutex
-	boxes map[string]box
-	cond  *sync.Cond
+	mu          sync.Mutex
+	boxes       map[string]box
+	editorLocks map[string]*editorLock
+	cond        *sync.Cond
+}
+
+type editorLock struct {
+	rw      sync.RWMutex
+	touchMu sync.Mutex
+	active  *touchCall
+}
+
+type touchCall struct {
+	done chan struct{}
+	err  error
 }
 
 type box struct {
@@ -187,6 +210,7 @@ type box struct {
 	editorCtx       context.Context
 	editorCancel    context.CancelFunc
 	editorFlight    int
+	editorTouched   time.Time
 }
 
 var _ runtime.SandboxProvider = (*Driver)(nil)
@@ -253,6 +277,12 @@ func newDriver(api engine, opts Options) (*Driver, error) {
 	if err != nil {
 		return nil, err
 	}
+	var bundle []byte
+	if proxy.Scheme == "https" {
+		if bundle, err = buildProxyCABundle(strings.TrimSpace(opts.ProxyCAFile)); err != nil {
+			return nil, err
+		}
+	}
 	base := strings.TrimSpace(opts.EditorBaseURL)
 	if base == "" {
 		base = editorgate.DefaultBaseURL
@@ -265,6 +295,7 @@ func newDriver(api engine, opts Options) (*Driver, error) {
 		now:           opts.Now,
 		network:       netName,
 		proxy:         proxy,
+		proxyCABundle: bundle,
 		editorImage:   strings.TrimSpace(opts.EditorImage),
 		editorBaseURL: base,
 		boxes:         map[string]box{},
@@ -280,15 +311,69 @@ func (d *Driver) editorImageRef() string {
 	return DefaultEditorImage
 }
 
-// ParseProxyURL checks raw is an http URL with a host and no user, path,
-// query or fragment, so the driver can add the sandbox id as the user.
+// ParseProxyURL checks raw is an http or https URL with a host and no user,
+// path, query or fragment, so the driver can add the sandbox id as the user.
 func ParseProxyURL(raw string) (*url.URL, error) {
 	u, err := url.Parse(raw)
-	if err != nil || u.Scheme != "http" || u.Hostname() == "" || u.User != nil ||
+	if err != nil || (u.Scheme != "http" && u.Scheme != "https") || u.Hostname() == "" || u.User != nil ||
 		(u.Path != "" && u.Path != "/") || u.RawQuery != "" || u.Fragment != "" || u.Opaque != "" {
-		return nil, fmt.Errorf("docker: proxy URL %q must be http://host[:port]", raw)
+		return nil, fmt.Errorf("docker: proxy URL %q must be http(s)://host[:port]", raw)
 	}
 	return &url.URL{Scheme: u.Scheme, Host: u.Host}, nil
+}
+
+// Where sandboxd finds its own system roots (Debian first, then the other
+// common path), and where a sandbox finds the bundle the driver copies in.
+var systemRootFiles = []string{"/etc/ssl/certs/ca-certificates.crt", "/etc/ssl/cert.pem"}
+
+const (
+	proxyCABundlePath = "/etc/upmo/ca-bundle.crt"
+	systemBundleDir   = "/etc/ssl/certs"
+)
+
+// buildProxyCABundle returns sandboxd's system roots followed by the private
+// CA in caFile, the bundle a sandbox verifies the proxy and the public hosts
+// it tunnels to with. A CA file that is not public certificates only, or no
+// system roots, fails closed.
+func buildProxyCABundle(caFile string) ([]byte, error) {
+	private, err := tlscheck.PublicCABytes(caFile)
+	if err != nil {
+		return nil, fmt.Errorf("docker: https proxy: %w", err)
+	}
+	for _, path := range systemRootFiles {
+		roots, err := os.ReadFile(path) // #nosec G304 -- fixed system paths
+		if err == nil {
+			return slices.Concat(roots, []byte("\n"), private), nil
+		}
+	}
+	return nil, errors.New("docker: https proxy: no system CA roots in " + strings.Join(systemRootFiles, " or "))
+}
+
+// copyProxyCABundle copies the CA bundle into a created, not yet started
+// container: /etc/upmo/ca-bundle.crt always, and /etc/ssl/certs/ca-certificates.crt
+// when the image has that directory, so tools that read only the system
+// bundle (git and libcurl for the proxy itself) trust the proxy too. The
+// files stay root-owned, mode 0644.
+func (d *Driver) copyProxyCABundle(ctx context.Context, name string) error {
+	if d.proxy.Scheme != "https" {
+		return nil
+	}
+	now := d.now().UTC()
+	upmo, err := caTar(now, d.proxyCABundle, "etc/", "etc/upmo/", strings.TrimPrefix(proxyCABundlePath, "/"))
+	if err != nil {
+		return err
+	}
+	if _, err := d.api.CopyToContainer(ctx, name, rootCopyOptions("/", upmo)); err != nil {
+		return fmt.Errorf("docker: copy proxy CA bundle: %w", err)
+	}
+	system, err := caTar(now, d.proxyCABundle, "ca-certificates.crt")
+	if err != nil {
+		return err
+	}
+	if _, err := d.api.CopyToContainer(ctx, name, rootCopyOptions(systemBundleDir, system)); err != nil && !cerrdefs.IsNotFound(err) {
+		return fmt.Errorf("docker: copy system CA bundle: %w", err)
+	}
+	return nil
 }
 
 // Engine returns what Open learnt about the daemon.
@@ -416,6 +501,10 @@ func (d *Driver) Create(ctx context.Context, spec runtime.Spec) (runtime.Sandbox
 		d.cleanup(ctx, id)
 		return runtime.Sandbox{}, fmt.Errorf("docker: create: %w", err)
 	}
+	if err := d.copyProxyCABundle(ctx, containerName(id)); err != nil {
+		d.cleanup(ctx, id)
+		return runtime.Sandbox{}, err
+	}
 	if _, err := d.api.ContainerStart(ctx, containerName(id), client.ContainerStartOptions{}); err != nil {
 		d.cleanup(ctx, id)
 		return runtime.Sandbox{}, fmt.Errorf("docker: start: %w", err)
@@ -447,17 +536,54 @@ func (d *Driver) Create(ctx context.Context, spec runtime.Spec) (runtime.Sandbox
 // proxyEnv points every common proxy variable at the egress proxy, with the
 // sandbox id as the Basic user name the proxy reads. Both cases are set,
 // because curl reads only the lower-case http_proxy. NO_PROXY stays unset,
-// so every HTTP and HTTPS request goes to the proxy.
+// so every HTTP and HTTPS request goes to the proxy. An http proxy is named
+// by host, sandboxd's address on the sandbox network. An https proxy is named
+// by its host name, the name its certificate carries, and the common CA
+// variables point at the bundle copyProxyCABundle writes.
 func (d *Driver) proxyEnv(id string, secret []byte, host string) []string {
 	u := *d.proxy
+	if u.Scheme == "https" {
+		host = d.proxy.Hostname()
+	}
 	u.Host = net.JoinHostPort(host, proxyPort(d.proxy))
 	u.User = url.UserPassword("sandbox", base64.RawURLEncoding.EncodeToString(secret))
 	v := u.String()
-	env := make([]string, 0, 6)
+	env := make([]string, 0, 11)
 	for _, k := range []string{"HTTP_PROXY", "HTTPS_PROXY", "ALL_PROXY"} {
 		env = append(env, k+"="+v, strings.ToLower(k)+"="+v)
 	}
+	if u.Scheme == "https" {
+		for _, k := range []string{"SSL_CERT_FILE", "CURL_CA_BUNDLE", "REQUESTS_CA_BUNDLE", "GIT_SSL_CAINFO", "NODE_EXTRA_CA_CERTS"} {
+			env = append(env, k+"="+proxyCABundlePath)
+		}
+	}
 	return env
+}
+
+// caTar archives data under each name that is a file and makes each name
+// ending in / a directory, root-owned, 0755 for directories and 0644 for
+// files.
+func caTar(now time.Time, data []byte, names ...string) (*bytes.Buffer, error) {
+	var buf bytes.Buffer
+	tw := tar.NewWriter(&buf)
+	for _, name := range names {
+		hdr := &tar.Header{Typeflag: tar.TypeReg, Name: name, Mode: 0o644, Size: int64(len(data)), ModTime: now}
+		if strings.HasSuffix(name, "/") {
+			hdr = &tar.Header{Typeflag: tar.TypeDir, Name: name, Mode: 0o755, ModTime: now}
+		}
+		if err := tw.WriteHeader(hdr); err != nil {
+			return nil, err
+		}
+		if hdr.Typeflag == tar.TypeReg {
+			if _, err := tw.Write(data); err != nil {
+				return nil, err
+			}
+		}
+	}
+	if err := tw.Close(); err != nil {
+		return nil, err
+	}
+	return &buf, nil
 }
 
 func proxyPort(u *url.URL) string {
@@ -489,7 +615,12 @@ func (d *Driver) ensureSandboxNetwork(ctx context.Context, name string) (netip.A
 	if self == "" {
 		return netip.Addr{}, fmt.Errorf("docker: sandboxd container identity unavailable")
 	}
-	if _, err := d.api.NetworkConnect(ctx, name, client.NetworkConnectOptions{Container: self}); err != nil && !cerrdefs.IsConflict(err) {
+	connect := client.NetworkConnectOptions{Container: self}
+	if d.proxy.Scheme == "https" {
+		// Sandboxes reach the proxy by the name its certificate carries.
+		connect.EndpointConfig = &network.EndpointSettings{Aliases: []string{d.proxy.Hostname()}}
+	}
+	if _, err := d.api.NetworkConnect(ctx, name, connect); err != nil && !cerrdefs.IsConflict(err) {
 		return netip.Addr{}, fmt.Errorf("docker: connect sandboxd network: %w", err)
 	}
 	inspect, err := d.api.ContainerInspect(ctx, self, client.ContainerInspectOptions{})
@@ -820,6 +951,7 @@ func (d *Driver) live(id string) (string, box, bool) {
 	}
 	if !d.now().UTC().Before(b.expires) {
 		delete(d.boxes, id)
+		delete(d.editorLocks, id)
 		return id, box{}, false
 	}
 	return id, b, true
@@ -828,6 +960,7 @@ func (d *Driver) live(id string) (string, box, bool) {
 func (d *Driver) forget(id string) {
 	d.mu.Lock()
 	delete(d.boxes, id)
+	delete(d.editorLocks, id)
 	d.mu.Unlock()
 }
 
@@ -840,6 +973,7 @@ func (d *Driver) ActiveSeats() int {
 	for id, b := range d.boxes {
 		if !now.Before(b.expires) {
 			delete(d.boxes, id)
+			delete(d.editorLocks, id)
 			continue
 		}
 		count++
@@ -850,9 +984,20 @@ func (d *Driver) ActiveSeats() int {
 // remove force-removes the container with its anonymous volumes, then the
 // named scratch volume. Either already gone is not an error.
 func (d *Driver) remove(ctx context.Context, id string) error {
+	lk := d.editorLockFor(id)
+	lk.rw.Lock()
+	defer func() {
+		lk.rw.Unlock()
+		d.mu.Lock()
+		if _, ok := d.boxes[id]; !ok {
+			delete(d.editorLocks, id)
+		}
+		d.mu.Unlock()
+	}()
 	d.mu.Lock()
 	if b, ok := d.boxes[id]; ok {
 		b.editorConnToken = ""
+		b.editorTouched = time.Time{}
 		d.boxes[id] = b
 	}
 	d.mu.Unlock()

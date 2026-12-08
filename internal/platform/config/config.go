@@ -567,10 +567,17 @@ type Sandboxd struct {
 	// kubernetes or stub, auto by default. auto uses Docker when the engine answers.
 	Driver string
 	// EgressProxyURL is the egress proxy as a Docker sandbox reaches it
-	// (UPMO_EGRESS_PROXY_URL), http://host.docker.internal:3128 by default.
-	// It is http://host[:port] with no user, path or query; the driver adds
-	// the sandbox id as the proxy user name.
+	// (UPMO_EGRESS_PROXY_URL): https://sandboxd:3128 by default in
+	// production, where it must be https, and
+	// http://host.docker.internal:3128 in development, where http or https
+	// is allowed. It is scheme://host[:port] with no user, path or query;
+	// the driver adds the sandbox id as the proxy user name. https serves
+	// the proxy over TLS.
 	EgressProxyURL string
+	// TLSCAFile is the private CA bundle (UPMO_TLS_CA_FILE). With an https
+	// egress proxy it must hold public certificates only, because it is
+	// copied into every sandbox.
+	TLSCAFile string
 	// SandboxNetwork is the internal Docker network sandboxes join
 	// (UPMO_SANDBOX_NETWORK), upmo-sandbox-egress by default.
 	SandboxNetwork string
@@ -618,19 +625,36 @@ func loadSandboxd(lookup func(string) (string, bool)) (Sandboxd, error) {
 		ShutdownTimeout: 10 * time.Second,
 		LogLevel:        "info",
 		Driver:          "auto",
-		EgressProxyURL:  "http://host.docker.internal:3128",
+		EgressProxyURL:  "https://sandboxd:3128",
 		SandboxNetwork:  "upmo-sandbox-egress",
 	}
 	if v, ok := lookup("UPMO_LISTEN_ADDR"); ok && v != "" {
 		cfg.ListenAddr = v
 	}
+	// The environment decides the egress proxy default and whether plain
+	// http is allowed, so it is read first.
+	envValue, _ := lookup("UPMO_ENV")
+	env, err := ParseEnv(envValue)
+	if err != nil {
+		return Sandboxd{}, err
+	}
+	cfg.Env = env
+	if env == EnvDevelopment {
+		cfg.EgressProxyURL = "http://host.docker.internal:3128"
+	}
 	if v, ok := lookup("UPMO_EGRESS_PROXY_URL"); ok && strings.TrimSpace(v) != "" {
 		u, err := url.Parse(strings.TrimSpace(v))
-		if err != nil || u.Scheme != "http" || u.Hostname() == "" || u.User != nil ||
+		if err != nil || (u.Scheme != "http" && u.Scheme != "https") || u.Hostname() == "" || u.User != nil ||
 			(u.Path != "" && u.Path != "/") || u.RawQuery != "" || u.Fragment != "" || u.Opaque != "" {
-			return Sandboxd{}, fmt.Errorf("config: UPMO_EGRESS_PROXY_URL must be http://host[:port]")
+			return Sandboxd{}, fmt.Errorf("config: UPMO_EGRESS_PROXY_URL must be http(s)://host[:port]")
+		}
+		if env != EnvDevelopment && u.Scheme != "https" {
+			return Sandboxd{}, fmt.Errorf("config: UPMO_EGRESS_PROXY_URL must be https://host[:port] in production")
 		}
 		cfg.EgressProxyURL = u.Scheme + "://" + u.Host
+	}
+	if v, ok := lookup("UPMO_TLS_CA_FILE"); ok {
+		cfg.TLSCAFile = strings.TrimSpace(v)
 	}
 	if v, ok := lookup("UPMO_SANDBOX_NETWORK"); ok && strings.TrimSpace(v) != "" {
 		cfg.SandboxNetwork = strings.TrimSpace(v)
@@ -652,12 +676,6 @@ func loadSandboxd(lookup func(string) (string, bool)) (Sandboxd, error) {
 	if v, ok := lookup("UPMO_EDITOR_ADDR"); ok && v != "" {
 		cfg.EditorAddr = v
 	}
-	envValue, _ := lookup("UPMO_ENV")
-	env, err := ParseEnv(envValue)
-	if err != nil {
-		return Sandboxd{}, err
-	}
-	cfg.Env = env
 	if cfg.TLSCertFile, cfg.TLSKeyFile, err = readServerTLS(lookup); err != nil {
 		return Sandboxd{}, err
 	}

@@ -21,12 +21,14 @@ import (
 	"net/url"
 	"os"
 	"path"
+	"path/filepath"
 	"reflect"
 	"regexp"
 	"slices"
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -44,6 +46,7 @@ import (
 	"github.com/upmo-ai/upmo/internal/runtime"
 	"github.com/upmo-ai/upmo/internal/sandboxd/editorgate"
 	"github.com/upmo-ai/upmo/internal/sandboxd/egress"
+	"github.com/upmo-ai/upmo/internal/testutil/servicetls"
 )
 
 // fake is an in-memory engine. It records what the driver asked for and
@@ -51,27 +54,31 @@ import (
 type fake struct {
 	mu sync.Mutex
 
-	images    map[string]bool
-	pulled    []string
-	created   []client.ContainerCreateOptions
-	started   []string
-	stopped   []string
-	removed   []string
-	volumes   []string
-	execs     []client.ExecCreateOptions
-	copied    []client.CopyToContainerOptions
-	copyTo    []string
-	ops       []string
-	copyErr   error
-	removeErr map[string]error
-	files     map[string][]byte
-	listed    []container.Summary
+	images  map[string]bool
+	pulled  []string
+	created []client.ContainerCreateOptions
+	started []string
+	stopped []string
+	removed []string
+	volumes []string
+	execs   []client.ExecCreateOptions
+	copied  []client.CopyToContainerOptions
+	copyTo  []string
+	ops     []string
+	copyErr error
+	// copyDirErr fails a copy into one directory, the way the engine answers
+	// a directory the image does not have.
+	copyDirErr map[string]error
+	removeErr  map[string]error
+	files      map[string][]byte
+	listed     []container.Summary
 
 	// networks maps a network name to whether it is internal.
 	networks          map[string]bool
 	netCreated        []client.NetworkCreateOptions
 	netErr            error
 	networkConnectErr error
+	netConnects       []client.NetworkConnectOptions
 	netDisconnects    []struct {
 		name string
 		opts client.NetworkDisconnectOptions
@@ -88,6 +95,11 @@ type fake struct {
 	containers   map[string]fakeCont
 	nextHostPort int
 	nextEditorIP int
+	// relabelIP, when set, is the address a relabelled container comes back
+	// on, the way the real engine recreates it.
+	relabelIP  string
+	relabelErr error
+	onRelabel  func()
 }
 
 type fakeCont struct {
@@ -148,6 +160,7 @@ func (f *fake) NetworkCreate(_ context.Context, name string, opts client.Network
 func (f *fake) NetworkConnect(_ context.Context, name string, opts client.NetworkConnectOptions) (client.NetworkConnectResult, error) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
+	f.netConnects = append(f.netConnects, opts)
 	if f.networkConnectErr != nil {
 		return client.NetworkConnectResult{}, f.networkConnectErr
 	}
@@ -315,6 +328,12 @@ func (f *fake) ContainerList(_ context.Context, opts client.ContainerListOptions
 
 func (f *fake) ContainerSetLabels(_ context.Context, name string, labels map[string]string) error {
 	f.mu.Lock()
+	hook := f.onRelabel
+	f.mu.Unlock()
+	if hook != nil {
+		hook()
+	}
+	f.mu.Lock()
 	defer f.mu.Unlock()
 	c, ok := f.containers[name]
 	if !ok || c.removed {
@@ -322,6 +341,9 @@ func (f *fake) ContainerSetLabels(_ context.Context, name string, labels map[str
 	}
 	for k, v := range labels {
 		c.labels[k] = v
+	}
+	if f.relabelIP != "" {
+		c.networkIP = f.relabelIP
 	}
 	if c.opts.Config != nil {
 		if c.opts.Config.Labels == nil {
@@ -332,7 +354,7 @@ func (f *fake) ContainerSetLabels(_ context.Context, name string, labels map[str
 		}
 	}
 	f.containers[name] = c
-	return nil
+	return f.relabelErr
 }
 
 func (f *fake) ContainerInspect(_ context.Context, id string, _ client.ContainerInspectOptions) (client.ContainerInspectResult, error) {
@@ -451,6 +473,9 @@ func (f *fake) CopyToContainer(_ context.Context, container string, opts client.
 	dir := copyDir(opts)
 	if dir == "/missing/" {
 		return client.CopyToContainerResult{}, cerrdefs.ErrNotFound
+	}
+	if err := f.copyDirErr[dir]; err != nil {
+		return client.CopyToContainerResult{}, err
 	}
 	opts.Content = bytes.NewReader(raw)
 	f.copied = append(f.copied, opts)
@@ -923,23 +948,186 @@ func TestDockerRevokeTimeoutLogsMinimalFields(t *testing.T) {
 	}
 }
 
-func TestProxyURLMustBePlainHTTP(t *testing.T) {
+// TestParseProxyURL takes http and https proxies as scheme://host[:port] and
+// refuses any other scheme, a user, a path, a query or a missing host.
+func TestParseProxyURL(t *testing.T) {
+	for raw, want := range map[string]string{
+		"http://sandboxd:3128/": "http://sandboxd:3128",
+		"https://sandboxd:3128": "https://sandboxd:3128",
+	} {
+		u, err := ParseProxyURL(raw)
+		if err != nil || u.String() != want {
+			t.Errorf("ParseProxyURL(%q) = %v, %v; want %q", raw, u, err, want)
+		}
+	}
 	for _, raw := range []string{
-		"https://sandboxd:3128",
+		"socks5://sandboxd:3128",
 		"http://user:pw@sandboxd:3128",
-		"http://sandboxd:3128/path",
+		"https://sandboxd:3128/path",
 		"http://sandboxd:3128?x=1",
 		"http://:3128",
 		"sandboxd:3128",
 		"://",
 	} {
-		if _, err := newDriver(newFake(), Options{ProxyURL: raw}); err == nil {
-			t.Errorf("%q accepted", raw)
+		want := `docker: proxy URL "` + raw + `" must be http(s)://host[:port]`
+		if _, err := newDriver(newFake(), Options{ProxyURL: raw}); err == nil || err.Error() != want {
+			t.Errorf("%q: err = %v; want %q", raw, err, want)
 		}
 	}
-	u, err := ParseProxyURL("http://sandboxd:3128/")
-	if err != nil || u.String() != "http://sandboxd:3128" {
-		t.Fatalf("parse = %v %v", u, err)
+}
+
+// httpsProxyCA points the driver's system roots at a test file and returns
+// the roots, a public CA file and its bytes.
+func httpsProxyCA(t *testing.T) (roots []byte, caFile string, ca []byte) {
+	t.Helper()
+	dir := t.TempDir()
+	roots = []byte("-----BEGIN CERTIFICATE-----\nsystem roots\n-----END CERTIFICATE-----\n")
+	rootsFile := filepath.Join(dir, "system.pem")
+	if err := os.WriteFile(rootsFile, roots, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	saved := systemRootFiles
+	systemRootFiles = []string{filepath.Join(dir, "missing.pem"), rootsFile}
+	t.Cleanup(func() { systemRootFiles = saved })
+	caFile = servicetls.NewCA(t).File
+	ca, err := os.ReadFile(caFile) // #nosec G304 -- the test's own temp file
+	if err != nil {
+		t.Fatal(err)
+	}
+	return roots, caFile, ca
+}
+
+// TestCreateWithHTTPSProxy joins sandboxd to the sandbox network under the
+// proxy host name, names the proxy by that host in every proxy variable,
+// points the CA variables at the bundle, and copies the bundle (system roots,
+// then the private CA, root-owned, 0644) into the container before it starts.
+func TestCreateWithHTTPSProxy(t *testing.T) {
+	roots, caFile, ca := httpsProxyCA(t)
+	d, f, _ := setupOpts(t, Options{ProxyURL: "https://sandboxd:3128", ProxyCAFile: " " + caFile + " "})
+	box := create(t, d)
+	name := containerName(box.ID)
+
+	if len(f.netConnects) != 1 || f.netConnects[0].EndpointConfig == nil || !slices.Equal(f.netConnects[0].EndpointConfig.Aliases, []string{"sandboxd"}) {
+		t.Fatalf("network connects = %+v; want sandboxd aliased as sandboxd", f.netConnects)
+	}
+	env := f.created[0].Config.Env
+	if len(env) != 11 {
+		t.Fatalf("env = %v; want 6 proxy and 5 CA variables", env)
+	}
+	checkProxyEnvScheme(t, env[:6], "https", "sandboxd")
+	if want := []string{
+		"SSL_CERT_FILE=/etc/upmo/ca-bundle.crt",
+		"CURL_CA_BUNDLE=/etc/upmo/ca-bundle.crt",
+		"REQUESTS_CA_BUNDLE=/etc/upmo/ca-bundle.crt",
+		"GIT_SSL_CAINFO=/etc/upmo/ca-bundle.crt",
+		"NODE_EXTRA_CA_CERTS=/etc/upmo/ca-bundle.crt",
+	}; !slices.Equal(env[6:], want) {
+		t.Fatalf("CA env = %v; want %v", env[6:], want)
+	}
+	if want := []string{"create:" + name, "copy:" + name, "copy:" + name, "start:" + name}; !slices.Equal(f.ops, want) {
+		t.Fatalf("ops = %v; want %v", f.ops, want)
+	}
+	bundle := slices.Concat(roots, []byte("\n"), ca)
+	for _, p := range []string{"/etc/upmo/ca-bundle.crt", "/etc/ssl/certs/ca-certificates.crt"} {
+		if !bytes.Equal(f.files[p], bundle) {
+			t.Fatalf("%s = %q; want %q", p, f.files[p], bundle)
+		}
+	}
+	if len(f.copied) != 2 || copyDir(f.copied[0]) != "/" || copyDir(f.copied[1]) != "/etc/ssl/certs" {
+		t.Fatalf("copies = %+v", f.copied)
+	}
+	type entry struct {
+		name string
+		mode int64
+		uid  int
+	}
+	var got []entry
+	for _, c := range f.copied {
+		if c.CopyUIDGID {
+			t.Fatalf("copy into %s gives the files to the image user", copyDir(c))
+		}
+		tr := tar.NewReader(c.Content)
+		for {
+			hdr, err := tr.Next()
+			if err == io.EOF {
+				break
+			}
+			if err != nil {
+				t.Fatal(err)
+			}
+			got = append(got, entry{hdr.Name, hdr.Mode, hdr.Uid})
+		}
+	}
+	if want := []entry{{"etc/", 0o755, 0}, {"etc/upmo/", 0o755, 0}, {"etc/upmo/ca-bundle.crt", 0o644, 0}, {"ca-certificates.crt", 0o644, 0}}; !slices.Equal(got, want) {
+		t.Fatalf("tar entries = %v; want %v", got, want)
+	}
+}
+
+// TestCreateWithHTTPProxyKeepsPlainEnv keeps an http proxy on sandboxd's
+// address with no alias, no CA variables and nothing copied.
+func TestCreateWithHTTPProxyKeepsPlainEnv(t *testing.T) {
+	httpsProxyCA(t)
+	d, f, _ := setupOpts(t, Options{ProxyURL: "http://sandboxd:3128"})
+	box := create(t, d)
+	checkProxyEnvScheme(t, f.created[0].Config.Env, "http", "172.20.0.2")
+	if len(f.netConnects) != 1 || f.netConnects[0].EndpointConfig != nil || len(f.copied) != 0 {
+		t.Fatalf("connects %+v copies %d; want no alias and no copy", f.netConnects, len(f.copied))
+	}
+	if want := []string{"create:" + containerName(box.ID), "start:" + containerName(box.ID)}; !slices.Equal(f.ops, want) {
+		t.Fatalf("ops = %v; want %v", f.ops, want)
+	}
+}
+
+// TestHTTPSProxyFailsClosed refuses an https proxy whose CA file is missing,
+// empty, holds text beside the certificates or a private key, or when
+// sandboxd has no system roots. A failed bundle copy removes the sandbox
+// before it starts; an image without /etc/ssl/certs still starts.
+func TestHTTPSProxyFailsClosed(t *testing.T) {
+	_, caFile, ca := httpsProxyCA(t)
+	write := func(content []byte) string {
+		p := filepath.Join(t.TempDir(), "ca.pem")
+		if err := os.WriteFile(p, content, 0o600); err != nil {
+			t.Fatal(err)
+		}
+		return p
+	}
+	key := []byte("-----BEGIN PRIVATE KEY-----\nAAAA\n-----END PRIVATE KEY-----\n")
+	const want = "docker: https proxy: tlscheck: UPMO_TLS_CA_FILE must name a readable PEM file of public certificates only"
+	for name, file := range map[string]string{
+		"unset":            "",
+		"missing":          filepath.Join(t.TempDir(), "none.pem"),
+		"empty":            write(nil),
+		"leading junk":     write(slices.Concat([]byte("junk\n"), ca)),
+		"certificate+key":  write(slices.Concat(ca, key)),
+		"private key only": write(key),
+	} {
+		if _, err := newDriver(newFake(), Options{ProxyURL: "https://sandboxd:3128", ProxyCAFile: file}); err == nil || err.Error() != want {
+			t.Errorf("%s: err = %v; want %q", name, err, want)
+		}
+	}
+	saved := systemRootFiles
+	systemRootFiles = []string{filepath.Join(t.TempDir(), "none.pem")}
+	if _, err := newDriver(newFake(), Options{ProxyURL: "https://sandboxd:3128", ProxyCAFile: caFile}); err == nil || !strings.HasPrefix(err.Error(), "docker: https proxy: no system CA roots in ") {
+		t.Errorf("no system roots: err = %v", err)
+	}
+	systemRootFiles = saved
+
+	d, f, _ := setupOpts(t, Options{ProxyURL: "https://sandboxd:3128", ProxyCAFile: caFile})
+	f.copyDirErr = map[string]error{"/": errors.New("disk full")}
+	if _, err := d.Create(context.Background(), spec()); err == nil || err.Error() != "docker: copy proxy CA bundle: disk full" {
+		t.Fatalf("bundle copy failure: err = %v", err)
+	}
+	f.copyDirErr = map[string]error{"/etc/ssl/certs": errors.New("disk full")}
+	if _, err := d.Create(context.Background(), spec()); err == nil || err.Error() != "docker: copy system CA bundle: disk full" {
+		t.Fatalf("system bundle copy failure: err = %v", err)
+	}
+	if len(f.started) != 0 || len(f.removed) != 2 {
+		t.Fatalf("started %v removed %v; want nothing started and both removed", f.started, f.removed)
+	}
+	f.copyDirErr = map[string]error{"/etc/ssl/certs": cerrdefs.ErrNotFound}
+	box := create(t, d)
+	if len(f.started) != 1 || f.started[0] != containerName(box.ID) || !bytes.Contains(f.files["/etc/upmo/ca-bundle.crt"], ca) {
+		t.Fatalf("image without /etc/ssl/certs: started %v", f.started)
 	}
 }
 
@@ -1469,6 +1657,207 @@ func TestStopEditorAndDestroyRemoveEditor(t *testing.T) {
 	}
 }
 
+// TestStartEditorWithHTTPSProxy names the proxy by its host name in the
+// editor too and copies the CA bundle in after the token, before the editor
+// starts.
+func TestStartEditorWithHTTPSProxy(t *testing.T) {
+	roots, caFile, ca := httpsProxyCA(t)
+	d, f, _ := setupOpts(t, Options{ProxyURL: "https://sandboxd:3128", ProxyCAFile: caFile, EditorImage: "upmo/editor:dev"})
+	box := create(t, d)
+	f.ops = nil
+	f.files = map[string][]byte{}
+	if _, err := d.StartEditor(context.Background(), box.ID, "Working"); err != nil {
+		t.Fatal(err)
+	}
+	name := editorContainerName(box.ID)
+	if want := []string{"create:" + name, "copy:" + name, "copy:" + name, "copy:" + name, "start:" + name}; !slices.Equal(f.ops, want) {
+		t.Fatalf("ops = %v; want %v", f.ops, want)
+	}
+	env := f.created[len(f.created)-1].Config.Env
+	checkProxyEnvScheme(t, env[:6], "https", "sandboxd")
+	if !slices.Contains(env, "SSL_CERT_FILE=/etc/upmo/ca-bundle.crt") || len(env) != 11 {
+		t.Fatalf("editor env = %v; want the https proxy and CA variables", env)
+	}
+	bundle := slices.Concat(roots, []byte("\n"), ca)
+	for _, p := range []string{"/etc/upmo/ca-bundle.crt", "/etc/ssl/certs/ca-certificates.crt"} {
+		if !bytes.Equal(f.files[p], bundle) {
+			t.Fatalf("%s = %q; want %q", p, f.files[p], bundle)
+		}
+	}
+	if len(f.files["/tmp/upmo-editor-token"]) != 64 {
+		t.Fatalf("token file = %q", f.files["/tmp/upmo-editor-token"])
+	}
+
+	d2, f2, _ := setupOpts(t, Options{ProxyURL: "https://sandboxd:3128", ProxyCAFile: caFile, EditorImage: "upmo/editor:dev"})
+	box2 := create(t, d2)
+	f2.copyDirErr = map[string]error{"/": errors.New("disk full")}
+	if _, err := d2.StartEditor(context.Background(), box2.ID, "Working"); err == nil || err.Error() != "docker: copy proxy CA bundle: disk full" {
+		t.Fatalf("bundle copy failure: err = %v", err)
+	}
+	if c, ok := f2.containers[editorContainerName(box2.ID)]; !ok || c.started || !c.removed {
+		t.Fatalf("editor after a failed bundle copy = %+v; want removed, never started", c)
+	}
+}
+
+// TestEditorRouteNeedsTheSandboxTask refuses a route when the sandbox
+// cannot be inspected or carries no task, instead of a route with no task.
+func TestEditorRouteNeedsTheSandboxTask(t *testing.T) {
+	ctx := context.Background()
+	for name, c := range map[string]struct {
+		mutate func(*fake, string)
+		want   string
+	}{
+		"inspect fails": {func(f *fake, n string) {
+			sb := f.containers[n]
+			sb.removed = true
+			f.containers[n] = sb
+		}, "docker: inspect sandbox: not found"},
+		"no task label": {func(f *fake, n string) { delete(f.containers[n].labels, labelTask) }, "docker: sandbox has no ai.upmo.task label"},
+		"blank label":   {func(f *fake, n string) { f.containers[n].labels[labelTask] = "  " }, "docker: sandbox has no ai.upmo.task label"},
+	} {
+		t.Run(name, func(t *testing.T) {
+			d, f, _ := setupEditor(t)
+			box := create(t, d)
+			if _, err := d.StartEditor(ctx, box.ID, "Working"); err != nil {
+				t.Fatal(err)
+			}
+			f.mu.Lock()
+			c.mutate(f, containerName(box.ID))
+			f.mu.Unlock()
+			route, err := d.EditorRoute(ctx, box.ID)
+			if err == nil || err.Error() != c.want || errors.Is(err, runtime.ErrNotFound) || route != (editorgate.Route{}) {
+				t.Fatalf("EditorRoute = %+v, %v; want %q", route, err, c.want)
+			}
+		})
+	}
+}
+
+// TestTouchEditorRefreshesEditorIP records the address the recreated editor
+// got, so the proxy authenticates the editor there and no longer at the old
+// address.
+func TestTouchEditorRefreshesEditorIP(t *testing.T) {
+	d, f, _ := setupEditor(t)
+	box := create(t, d)
+	ctx := context.Background()
+	if _, err := d.StartEditor(ctx, box.ID, "Working"); err != nil {
+		t.Fatal(err)
+	}
+	secret := []byte(strings.Repeat("e", 32))
+	d.mu.Lock()
+	b := d.boxes[box.ID]
+	oldIP := b.editorIP
+	b.editorSecret = sha256.Sum256(secret)
+	d.boxes[box.ID] = b
+	d.mu.Unlock()
+	newIP := netip.MustParseAddr("172.20.0.77")
+	if oldIP == newIP || !oldIP.IsValid() {
+		t.Fatalf("old editor IP = %v", oldIP)
+	}
+	if p, ok := d.Authenticate(oldIP, secret); !ok || p.ID != runtime.EditorEgressID(box.ID) {
+		t.Fatalf("Authenticate(old) before touch = %+v %t", p, ok)
+	}
+	f.relabelIP = newIP.String()
+	if err := d.TouchEditor(ctx, box.ID); err != nil {
+		t.Fatal(err)
+	}
+	d.mu.Lock()
+	got := d.boxes[box.ID].editorIP
+	d.mu.Unlock()
+	if got != newIP {
+		t.Fatalf("editorIP after touch = %v; want %v", got, newIP)
+	}
+	if _, ok := d.Authenticate(oldIP, secret); ok {
+		t.Fatal("authenticated the editor at its old address after the touch")
+	}
+	if p, ok := d.Authenticate(newIP, secret); !ok || p.ID != runtime.EditorEgressID(box.ID) {
+		t.Fatalf("Authenticate(new) after touch = %+v %t", p, ok)
+	}
+	route, err := d.EditorRoute(ctx, box.ID)
+	if err != nil || route.Upstream.Hostname() != newIP.String() {
+		t.Fatalf("route after touch = %+v %v; want upstream on %v", route, err, newIP)
+	}
+}
+
+// TestTouchEditorSerializesConcurrentCalls ensures concurrent TouchEditor
+// calls for the same sandbox do not overlap ContainerSetLabels.
+func TestTouchEditorSerializesConcurrentCalls(t *testing.T) {
+	d, f, _ := setupEditor(t)
+	box := create(t, d)
+	ctx := context.Background()
+	if _, err := d.StartEditor(ctx, box.ID, "Working"); err != nil {
+		t.Fatal(err)
+	}
+	var inFlight, overlap, calls atomic.Int32
+	f.mu.Lock()
+	f.onRelabel = func() {
+		calls.Add(1)
+		if n := inFlight.Add(1); n > 1 {
+			overlap.Add(1)
+		}
+		time.Sleep(15 * time.Millisecond)
+		inFlight.Add(-1)
+	}
+	f.mu.Unlock()
+
+	var wg sync.WaitGroup
+	errs := make(chan error, 4)
+	for range 4 {
+		wg.Go(func() {
+			errs <- d.TouchEditor(ctx, box.ID)
+		})
+	}
+	wg.Wait()
+	close(errs)
+	for err := range errs {
+		if err != nil {
+			t.Fatalf("TouchEditor err = %v", err)
+		}
+	}
+	if got := overlap.Load(); got != 0 {
+		t.Fatalf("concurrent ContainerSetLabels overlaps = %d; want 0", got)
+	}
+	if got := calls.Load(); got != 1 {
+		t.Fatalf("coalesced ContainerSetLabels calls = %d; want 1", got)
+	}
+}
+
+// TestTouchEditorRefreshesIPOnErrorAndForgetEvictsLock verifies TouchEditor
+// still refreshes editorIP if ContainerSetLabels errors after changing the
+// container address, and that forget removes the per-sandbox editorLock.
+func TestTouchEditorRefreshesIPOnErrorAndForgetEvictsLock(t *testing.T) {
+	d, f, _ := setupEditor(t)
+	box := create(t, d)
+	ctx := context.Background()
+	if _, err := d.StartEditor(ctx, box.ID, "Working"); err != nil {
+		t.Fatal(err)
+	}
+	newIP := netip.MustParseAddr("172.20.0.88")
+	f.mu.Lock()
+	f.relabelIP = newIP.String()
+	f.relabelErr = errors.New("remove previous failed")
+	f.mu.Unlock()
+	if err := d.TouchEditor(ctx, box.ID); err == nil {
+		t.Fatal("TouchEditor = nil; want error")
+	}
+	d.mu.Lock()
+	gotIP := d.boxes[box.ID].editorIP
+	_, hasLock := d.editorLocks[box.ID]
+	d.mu.Unlock()
+	if gotIP != newIP {
+		t.Fatalf("editorIP after error = %v; want %v", gotIP, newIP)
+	}
+	if !hasLock {
+		t.Fatal("editorLocks missing entry before forget")
+	}
+	d.forget(box.ID)
+	d.mu.Lock()
+	_, stillLocked := d.editorLocks[box.ID]
+	d.mu.Unlock()
+	if stillLocked {
+		t.Fatal("editorLocks still holds entry after forget")
+	}
+}
+
 func TestStartEditorProxyUser(t *testing.T) {
 	d, f, _ := setupEditor(t)
 	box := create(t, d)
@@ -1477,6 +1866,18 @@ func TestStartEditorProxyUser(t *testing.T) {
 	}
 	ed := f.created[len(f.created)-1]
 	checkProxyEnv(t, ed.Config.Env, "172.20.0.2")
+}
+
+// checkProxyEnvScheme is checkProxyEnv for a proxy with the given scheme.
+func checkProxyEnvScheme(t *testing.T, env []string, scheme, host string) {
+	t.Helper()
+	checkProxyEnv(t, env, host)
+	for _, e := range env {
+		_, raw, _ := strings.Cut(e, "=")
+		if !strings.HasPrefix(raw, scheme+"://") {
+			t.Fatalf("proxy env %q; want scheme %s", e, scheme)
+		}
+	}
 }
 
 func checkProxyEnv(t *testing.T, env []string, host string) {
