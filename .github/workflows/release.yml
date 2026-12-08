@@ -193,13 +193,13 @@ jobs:
             echo
             echo "## Container images"
             echo
-            echo "- ghcr.io/upmo-ai/upmo:$VERSION"
+            echo "- [ghcr.io/upmo-ai/upmo:$VERSION](https://github.com/$GITHUB_REPOSITORY/pkgs/container/upmo)"
             echo "  - ghcr.io/upmo-ai/upmo@$UPMO_DIGEST"
-            echo "- ghcr.io/upmo-ai/upmo-web:$VERSION"
+            echo "- [ghcr.io/upmo-ai/upmo-web:$VERSION](https://github.com/$GITHUB_REPOSITORY/pkgs/container/upmo-web)"
             echo "  - ghcr.io/upmo-ai/upmo-web@$WEB_DIGEST"
-            echo "- ghcr.io/upmo-ai/upmo-markitdown:$VERSION"
+            echo "- [ghcr.io/upmo-ai/upmo-markitdown:$VERSION](https://github.com/$GITHUB_REPOSITORY/pkgs/container/upmo-markitdown)"
             echo "  - ghcr.io/upmo-ai/upmo-markitdown@$MARKITDOWN_DIGEST"
-            echo "- ghcr.io/upmo-ai/upmo-sandbox:$VERSION"
+            echo "- [ghcr.io/upmo-ai/upmo-sandbox:$VERSION](https://github.com/$GITHUB_REPOSITORY/pkgs/container/upmo-sandbox)"
             echo "  - ghcr.io/upmo-ai/upmo-sandbox@$SANDBOX_DIGEST"
           } > "$RUNNER_TEMP/release-notes.md"
           gh api --method POST "repos/$GITHUB_REPOSITORY/git/refs" \
