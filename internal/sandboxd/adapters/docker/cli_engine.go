@@ -60,22 +60,30 @@ func (c cliEngine) ContainerSetLabels(ctx context.Context, name string, labels m
 	_, _ = c.ContainerStop(opCtx, oldID, client.ContainerStopOptions{Timeout: intPtr(stopSeconds)})
 	prevName := fmt.Sprintf("%s-prev-%d", name, time.Now().UnixNano())
 	if _, err := c.ContainerRename(opCtx, oldID, client.ContainerRenameOptions{NewName: prevName}); err != nil {
-		if _, startErr := c.ContainerStart(opCtx, oldID, client.ContainerStartOptions{}); startErr != nil {
+		rbCtx, rbCancel := context.WithTimeout(context.Background(), cleanupLimit)
+		_, startErr := c.ContainerStart(rbCtx, oldID, client.ContainerStartOptions{})
+		rbCancel()
+		if startErr != nil {
 			return fmt.Errorf("docker: rename editor for label: %w (rollback start: %v)", err, startErr)
 		}
 		return fmt.Errorf("docker: rename editor for label: %w", err)
 	}
-	rollback := func() error {
-		if _, err := c.ContainerRename(opCtx, oldID, client.ContainerRenameOptions{NewName: name}); err != nil {
+	cleanupFailed := func(createdID string) error {
+		rbCtx, rbCancel := context.WithTimeout(context.Background(), cleanupLimit)
+		defer rbCancel()
+		if createdID != "" {
+			_, _ = c.ContainerRemove(rbCtx, createdID, client.ContainerRemoveOptions{Force: true})
+		}
+		if _, err := c.ContainerRename(rbCtx, oldID, client.ContainerRenameOptions{NewName: name}); err != nil {
 			return fmt.Errorf("rename back: %w", err)
 		}
-		if _, err := c.ContainerStart(opCtx, oldID, client.ContainerStartOptions{}); err != nil {
+		if _, err := c.ContainerStart(rbCtx, oldID, client.ContainerStartOptions{}); err != nil {
 			return fmt.Errorf("restart original: %w", err)
 		}
 		return nil
 	}
-	failWithRollback := func(action string, cause error) error {
-		if rbErr := rollback(); rbErr != nil {
+	failWithRollback := func(action, createdID string, cause error) error {
+		if rbErr := cleanupFailed(createdID); rbErr != nil {
 			return fmt.Errorf("docker: %s: %w (rollback: %v)", action, cause, rbErr)
 		}
 		return fmt.Errorf("docker: %s: %w", action, cause)
@@ -88,17 +96,15 @@ func (c cliEngine) ContainerSetLabels(ctx context.Context, name string, labels m
 	}
 	created, err := c.ContainerCreate(opCtx, opts)
 	if err != nil {
-		return failWithRollback("recreate editor", err)
+		return failWithRollback("recreate editor", "", err)
 	}
 	for _, r := range restore {
 		if _, err := c.CopyToContainer(opCtx, created.ID, r.opts); err != nil {
-			_, _ = c.ContainerRemove(opCtx, created.ID, client.ContainerRemoveOptions{Force: true})
-			return failWithRollback("restore editor "+r.path, err)
+			return failWithRollback("restore editor "+r.path, created.ID, err)
 		}
 	}
 	if _, err := c.ContainerStart(opCtx, created.ID, client.ContainerStartOptions{}); err != nil {
-		_, _ = c.ContainerRemove(opCtx, created.ID, client.ContainerRemoveOptions{Force: true})
-		return failWithRollback("start editor after label", err)
+		return failWithRollback("start editor after label", created.ID, err)
 	}
 	if _, err := c.ContainerRemove(opCtx, oldID, client.ContainerRemoveOptions{Force: true}); err != nil && !cerrdefs.IsNotFound(err) {
 		return fmt.Errorf("docker: remove previous editor: %w", err)

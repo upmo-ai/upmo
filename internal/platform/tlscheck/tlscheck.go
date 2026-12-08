@@ -92,6 +92,7 @@ func PublicCABytes(path string) ([]byte, error) {
 	if len(rest) == 0 {
 		return nil, errPublicCA
 	}
+	certs := 0
 	for len(rest) > 0 {
 		// Parse each certificate block up to its own END marker so pem.Decode
 		// never skips an unclosed or malformed block between valid certs.
@@ -105,7 +106,7 @@ func PublicCABytes(path string) ([]byte, error) {
 			return nil, errPublicCA
 		}
 		afterEnd := endIdx + len(endCert)
-		if afterEnd < len(rest) && rest[afterEnd] != '\n' && rest[afterEnd] != '\r' {
+		if afterEnd < len(rest) && rest[afterEnd] != '\n' && (rest[afterEnd] != '\r' || afterEnd+1 >= len(rest) || rest[afterEnd+1] != '\n') {
 			return nil, errPublicCA
 		}
 		chunk := rest[:afterEnd]
@@ -119,7 +120,24 @@ func PublicCABytes(path string) ([]byte, error) {
 		if _, err := x509.ParseCertificate(block.Bytes); err != nil {
 			return nil, errPublicCA
 		}
+		certs++
 		rest = trimBlankLines(rest[afterEnd:])
+	}
+	dec := raw
+	decoded := 0
+	for {
+		b, next := pem.Decode(dec)
+		if b == nil {
+			break
+		}
+		if b.Type != "CERTIFICATE" || len(b.Headers) != 0 {
+			return nil, errPublicCA
+		}
+		decoded++
+		dec = next
+	}
+	if decoded != certs || len(bytes.TrimSpace(dec)) != 0 {
+		return nil, errPublicCA
 	}
 	return raw, nil
 }

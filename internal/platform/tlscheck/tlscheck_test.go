@@ -210,6 +210,7 @@ func TestPublicCABytes(t *testing.T) {
 		"trailing text on end": write(bytes.Replace(cert, []byte("-----END CERTIFICATE-----"), []byte("-----END CERTIFICATE-----extra"), 1)),
 		"indented begin":       write(join([]byte(" "), cert)),
 		"indented second cert": write(join(cert, []byte("  "), second)),
+		"bare cr at eof":       write(append(bytes.TrimSuffix(cert, []byte("\n")), '\r')),
 	} {
 		got, err := PublicCABytes(path)
 		if err == nil || err.Error() != want || got != nil {

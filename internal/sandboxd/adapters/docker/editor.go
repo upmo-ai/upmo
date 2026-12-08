@@ -47,13 +47,16 @@ func (d *Driver) StartEditor(ctx context.Context, id, status string) (runtime.En
 	if err != nil {
 		return runtime.Endpoint{}, err
 	}
+	lk := d.editorLockFor(id)
+	lk.rw.Lock()
+	defer lk.rw.Unlock()
 	open, err := d.editorOpen(ctx, id)
 	if err != nil {
 		return runtime.Endpoint{}, err
 	}
 	if err := runtime.AdmitEditor(open); err != nil {
 		if open > 0 {
-			if err := d.touchEditor(ctx, id); err != nil {
+			if err := d.runEditorTouchLocked(ctx, id); err != nil {
 				return runtime.Endpoint{}, err
 			}
 			return runtime.Endpoint{URL: editorgate.PublicURL(d.editorBaseURL, id)}, nil
@@ -182,6 +185,9 @@ func (d *Driver) StopEditor(ctx context.Context, id string) error {
 		return err
 	}
 	id = strings.TrimSpace(id)
+	lk := d.editorLockFor(id)
+	lk.rw.Lock()
+	defer lk.rw.Unlock()
 	revokeErr := d.revoke(runtime.EditorEgressID(id), "stop_editor")
 	if err := d.removeEditor(ctx, id); err != nil {
 		return err
@@ -189,6 +195,7 @@ func (d *Driver) StopEditor(ctx context.Context, id string) error {
 	d.mu.Lock()
 	if b, ok := d.boxes[id]; ok {
 		b.editorConnToken = ""
+		b.editorTouched = time.Time{}
 		d.boxes[id] = b
 	}
 	d.mu.Unlock()
@@ -286,7 +293,10 @@ func (d *Driver) touchEditor(ctx context.Context, sandboxID string) error {
 func (d *Driver) runEditorTouch(ctx context.Context, lk *editorLock, sandboxID string) error {
 	lk.rw.Lock()
 	defer lk.rw.Unlock()
+	return d.runEditorTouchLocked(ctx, sandboxID)
+}
 
+func (d *Driver) runEditorTouchLocked(ctx context.Context, sandboxID string) error {
 	d.mu.Lock()
 	if b, ok := d.boxes[sandboxID]; ok && !b.editorTouched.IsZero() && d.now().Sub(b.editorTouched) < time.Minute {
 		d.mu.Unlock()
@@ -371,19 +381,48 @@ func (d *Driver) sweepIdleEditors(ctx context.Context) (int, error) {
 				}
 			}
 		}
+		if sandboxID == "" {
+			continue
+		}
+		lk := d.editorLockFor(sandboxID)
+		lk.rw.Lock()
+		res, err := d.api.ContainerInspect(ctx, editorContainerName(sandboxID), client.ContainerInspectOptions{})
+		if err != nil {
+			lk.rw.Unlock()
+			if cerrdefs.IsNotFound(err) {
+				continue
+			}
+			errs = append(errs, fmt.Errorf("docker: inspect editor: %w", err))
+			continue
+		}
+		if res.Container.Config != nil {
+			stillIdle, err := runtime.StopIdleEditor(res.Container.Config.Labels[runtime.EditorTouchedLabel], now)
+			if err != nil {
+				lk.rw.Unlock()
+				errs = append(errs, err)
+				continue
+			}
+			if !stillIdle {
+				lk.rw.Unlock()
+				continue
+			}
+		}
 		if revokeErr := d.revoke(runtime.EditorEgressID(sandboxID), "sweep_editor"); revokeErr != nil {
 			errs = append(errs, revokeErr)
 		}
 		if err := d.removeEditor(ctx, sandboxID); err != nil {
+			lk.rw.Unlock()
 			errs = append(errs, err)
 			continue
 		}
 		d.mu.Lock()
 		if b, ok := d.boxes[sandboxID]; ok {
 			b.editorConnToken = ""
+			b.editorTouched = time.Time{}
 			d.boxes[sandboxID] = b
 		}
 		d.mu.Unlock()
+		lk.rw.Unlock()
 		removed++
 	}
 	return removed, errors.Join(errs...)
