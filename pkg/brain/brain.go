@@ -483,7 +483,8 @@ func New(ctx context.Context, cfg Config, opts ...Option) (*App, error) {
 	if err != nil {
 		return nil, err
 	}
-	if o.app == nil && (env != config.EnvDevelopment || cfg.DatabaseAppURL != "") {
+	// Checked even with an injected app pool: brain's LISTEN connections dial this URL.
+	if env != config.EnvDevelopment || cfg.DatabaseAppURL != "" {
 		if err := tlscheck.PostgresURL("UPMO_DATABASE_APP_URL", cfg.DatabaseAppURL, env == config.EnvDevelopment); err != nil {
 			return nil, err
 		}

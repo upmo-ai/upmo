@@ -178,6 +178,31 @@ func TestNewRefusesInjectedPoolsInProduction(t *testing.T) {
 	}
 }
 
+// An injected app pool does not skip the app URL check in development, since
+// brain's LISTEN connections dial that URL.
+func TestNewChecksAppURLWithInjectedPoolInDevelopment(t *testing.T) {
+	// pgxpool.New does not dial, so nothing listens on port 1.
+	pool, err := pgxpool.New(context.Background(), "postgres://upmo_app@127.0.0.1:1/upmo?sslmode=disable")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer pool.Close()
+	artifacts := filepath.Join(t.TempDir(), "artifacts")
+	cfg := Config{
+		Env:            "development",
+		PublicURL:      "http://localhost:5173",
+		DatabaseAppURL: "postgres://upmo_app@db.example.com:5432/upmo?sslmode=disable",
+		ArtifactsDir:   artifacts,
+	}
+	const want = "config: UPMO_DATABASE_APP_URL must use sslmode=verify-full unless the host is loopback or one DNS label"
+	if _, err := New(context.Background(), cfg, WithPools(pool, pool)); err == nil || err.Error() != want {
+		t.Fatalf("New err = %v, want %q", err, want)
+	}
+	if _, err := os.Stat(artifacts); !os.IsNotExist(err) {
+		t.Fatalf("artifacts directory stat = %v, want it never created", err)
+	}
+}
+
 // deploy/web/nginx.conf.template proxies to https://brain:8080.
 func TestDefaultListenAddrMatchesWebUpstream(t *testing.T) {
 	if DefaultListenAddr != ":8080" {
