@@ -172,8 +172,9 @@ func Fail(w http.ResponseWriter, log *slog.Logger, msg string, status int, err .
 	http.Error(w, msg, status)
 }
 
-// LoadTLSConfig loads the certificate and key for TLS 1.2 or later. Both
-// empty returns nil, nil unless required.
+// LoadTLSConfig loads the certificate and key for TLS 1.3 with hybrid
+// post-quantum key exchange (X25519MLKEM768). Both empty returns nil, nil
+// unless required.
 func LoadTLSConfig(certFile, keyFile string, required bool) (*tls.Config, error) {
 	certFile, keyFile = strings.TrimSpace(certFile), strings.TrimSpace(keyFile)
 	if (certFile == "") != (keyFile == "") {
@@ -189,11 +190,16 @@ func LoadTLSConfig(certFile, keyFile string, required bool) (*tls.Config, error)
 	if err != nil {
 		return nil, fmt.Errorf("httpserver: UPMO_TLS_CERT_FILE and UPMO_TLS_KEY_FILE: %w", err)
 	}
-	return &tls.Config{MinVersion: tls.VersionTLS12, Certificates: []tls.Certificate{pair}}, nil
+	return &tls.Config{
+		MinVersion:       tls.VersionTLS13,
+		CurvePreferences: []tls.CurveID{tls.X25519MLKEM768},
+		Certificates:     []tls.Certificate{pair},
+	}, nil
 }
 
-// ConfigureTLS loads the certificate and key srv serves with TLS 1.2 or
-// later. Both empty leaves srv on plain HTTP, unless required.
+// ConfigureTLS loads the certificate and key srv serves with TLS 1.3 and
+// hybrid post-quantum key exchange (X25519MLKEM768). Both empty leaves srv on
+// plain HTTP, unless required.
 func ConfigureTLS(srv *http.Server, certFile, keyFile string, required bool) error {
 	cfg, err := LoadTLSConfig(certFile, keyFile, required)
 	if err != nil {

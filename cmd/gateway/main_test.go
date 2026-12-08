@@ -124,6 +124,8 @@ func TestRunRefusesDevelopmentValuesInProduction(t *testing.T) {
 		{"worker url missing", map[string]string{"UPMO_WORKER_URL": ""}, "config: UPMO_WORKER_URL is required"},
 		{"worker url without key", map[string]string{"UPMO_WORKER_GATEWAY_KEY": ""}, "config: UPMO_WORKER_GATEWAY_KEY is required when UPMO_WORKER_URL is set"},
 		{"plaintext worker in production", map[string]string{"UPMO_WORKER_URL": "http://worker:8090", "UPMO_WORKER_GATEWAY_KEY": "upmo_svc_worker-gateway_" + freshKey(t)}, "config: UPMO_WORKER_URL must be https"},
+		// After LoadGateway and before the pool opens or the listener binds.
+		{"tls pair missing in production", map[string]string{"UPMO_TLS_CERT_FILE": "", "UPMO_TLS_KEY_FILE": ""}, "httpserver: UPMO_TLS_CERT_FILE and UPMO_TLS_KEY_FILE are required in production"},
 		{"metrics with a service key as token", map[string]string{"UPMO_METRICS_ADDR": "127.0.0.1:9090", "UPMO_METRICS_TOKEN": "upmo_svc_gateway_" + freshKey(t)}, "config: UPMO_METRICS_TOKEN: metrics: token is not upmo_mtr_ followed by base64 of at least 32 bytes"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {

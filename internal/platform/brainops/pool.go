@@ -2,6 +2,7 @@ package brainops
 
 import (
 	"context"
+	"crypto/tls"
 	"errors"
 	"fmt"
 	"net/url"
@@ -14,6 +15,22 @@ import (
 	"github.com/upmo-ai/upmo/internal/platform/migrate"
 )
 
+func enforcePostgresTLS(cfg *pgx.ConnConfig) {
+	if cfg == nil {
+		return
+	}
+	if cfg.TLSConfig != nil {
+		cfg.TLSConfig.MinVersion = tls.VersionTLS13
+		cfg.TLSConfig.CurvePreferences = []tls.CurveID{tls.X25519MLKEM768}
+	}
+	for _, fb := range cfg.Fallbacks {
+		if fb.TLSConfig != nil {
+			fb.TLSConfig.MinVersion = tls.VersionTLS13
+			fb.TLSConfig.CurvePreferences = []tls.CurveID{tls.X25519MLKEM768}
+		}
+	}
+}
+
 // OpenOwnerPool opens the owner pool with MaxConns=10, dials it once, and
 // scrubs the URL from parse or connect errors.
 func OpenOwnerPool(ctx context.Context, databaseURL string) (*pgxpool.Pool, error) {
@@ -21,6 +38,7 @@ func OpenOwnerPool(ctx context.Context, databaseURL string) (*pgxpool.Pool, erro
 	if err != nil {
 		return nil, PoolURLError("UPMO_DATABASE_URL", databaseURL)
 	}
+	enforcePostgresTLS(ownerConfig.ConnConfig)
 	ownerConfig.MaxConns = 10
 	owner, err := pgxpool.NewWithConfig(ctx, ownerConfig)
 	if err != nil {
@@ -33,7 +51,12 @@ func OpenOwnerPool(ctx context.Context, databaseURL string) (*pgxpool.Pool, erro
 // UPMO_DATABASE_URL in parse or connect errors. It dials once, so an
 // unreachable database fails here.
 func OpenCommandPool(ctx context.Context, databaseURL string) (*pgxpool.Pool, error) {
-	pool, err := pgxpool.New(ctx, databaseURL)
+	cfg, err := pgxpool.ParseConfig(databaseURL)
+	if err != nil {
+		return nil, PoolURLError("UPMO_DATABASE_URL", databaseURL)
+	}
+	enforcePostgresTLS(cfg.ConnConfig)
+	pool, err := pgxpool.NewWithConfig(ctx, cfg)
 	if err != nil {
 		return nil, PoolURLError("UPMO_DATABASE_URL", databaseURL)
 	}
@@ -58,6 +81,7 @@ func ParseListenConfig(envName, databaseURL string) (*pgx.ConnConfig, error) {
 	if err != nil {
 		return nil, PoolURLError(envName, databaseURL)
 	}
+	enforcePostgresTLS(listenConn)
 	return listenConn, nil
 }
 
@@ -74,6 +98,7 @@ func rolePool(ctx context.Context, envName, rawURL, role string) (*pgxpool.Pool,
 	if err != nil {
 		return nil, PoolURLError(envName, rawURL)
 	}
+	enforcePostgresTLS(cfg.ConnConfig)
 	if role != "" {
 		setRole := func(ctx context.Context, conn *pgx.Conn) error {
 			_, err := conn.Exec(ctx, "SET ROLE "+pgx.Identifier{role}.Sanitize())

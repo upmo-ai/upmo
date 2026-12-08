@@ -17,6 +17,7 @@ import (
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"sync/atomic"
 	"testing"
@@ -262,8 +263,11 @@ func TestServiceTransportNoProxy(t *testing.T) {
 	if base.Proxy != nil {
 		t.Fatal("Proxy is set, want nil")
 	}
-	if base.TLSClientConfig.MinVersion != tls.VersionTLS12 {
-		t.Fatalf("MinVersion = %d, want TLS 1.2", base.TLSClientConfig.MinVersion)
+	if base.TLSClientConfig.MinVersion != tls.VersionTLS13 {
+		t.Fatalf("MinVersion = %d, want TLS 1.3", base.TLSClientConfig.MinVersion)
+	}
+	if !slices.Equal(base.TLSClientConfig.CurvePreferences, []tls.CurveID{tls.X25519MLKEM768}) {
+		t.Fatalf("CurvePreferences = %v, want [X25519MLKEM768]", base.TLSClientConfig.CurvePreferences)
 	}
 }
 

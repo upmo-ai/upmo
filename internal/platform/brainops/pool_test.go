@@ -2,8 +2,12 @@ package brainops
 
 import (
 	"context"
+	"crypto/tls"
+	"slices"
 	"strings"
 	"testing"
+
+	"github.com/upmo-ai/upmo/internal/testutil/pgtls"
 )
 
 func TestDatabaseURLErrorScrubsPassword(t *testing.T) {
@@ -175,5 +179,29 @@ func TestOpenServingPoolScrubsUserAndHostOnConnectFailure(t *testing.T) {
 	const want = "brain: UPMO_DATABASE_GATEWAY_URL could not be opened"
 	if err == nil || err.Error() != want {
 		t.Fatalf("err = %v, want %q", err, want)
+	}
+}
+
+func TestPostgresTLSEnforcesTLS13PQC(t *testing.T) {
+	cfg, err := ParseListenConfig("UPMO_DATABASE_APP_URL", pgtls.URL(t, "upmo_app:s3cret"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if cfg.TLSConfig == nil {
+		t.Fatal("TLSConfig = nil, want TLS 1.3 + X25519MLKEM768 config")
+	}
+	if cfg.TLSConfig.MinVersion != tls.VersionTLS13 {
+		t.Fatalf("MinVersion = %#x, want TLS 1.3 (%#x)", cfg.TLSConfig.MinVersion, tls.VersionTLS13)
+	}
+	if !slices.Equal(cfg.TLSConfig.CurvePreferences, []tls.CurveID{tls.X25519MLKEM768}) {
+		t.Fatalf("CurvePreferences = %v, want [X25519MLKEM768]", cfg.TLSConfig.CurvePreferences)
+	}
+
+	plainCfg, err := ParseListenConfig("UPMO_DATABASE_APP_URL", "postgres://upmo_app:s3cret@127.0.0.1:5432/upmo?sslmode=disable")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if plainCfg.TLSConfig != nil {
+		t.Fatalf("TLSConfig = %+v for sslmode=disable, want nil", plainCfg.TLSConfig)
 	}
 }

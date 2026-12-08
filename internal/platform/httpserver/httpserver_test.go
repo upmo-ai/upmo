@@ -385,28 +385,55 @@ func TestRunServesTLS(t *testing.T) {
 	addr, done := runOnFreePort(ctx, t, srv)
 	port := strings.TrimPrefix(addr, "127.0.0.1:")
 
-	rt, err := tlscheck.ServiceTransport("https://localhost:"+port, "UPMO_TEST_URL", false, ca.File)
-	if err != nil {
-		t.Fatal(err)
-	}
-	res, err := (&http.Client{Transport: rt}).Get("https://localhost:" + port + "/healthz")
-	if err != nil {
-		t.Fatal(err)
-	}
-	body, _ := io.ReadAll(res.Body)
-	_ = res.Body.Close()
-	if res.StatusCode != http.StatusOK || string(body) != "ok" || res.TLS == nil || res.TLS.Version < tls.VersionTLS12 {
-		t.Fatalf("https = %d %q %+v", res.StatusCode, body, res.TLS)
-	}
-
 	roots, err := tlscheck.RootCAs(ca.File)
 	if err != nil {
 		t.Fatal(err)
 	}
-	old := &tls.Config{RootCAs: roots, ServerName: "localhost", MinVersion: tls.VersionTLS10, MaxVersion: tls.VersionTLS11} // #nosec G402 -- the client a TLS 1.2 minimum must refuse
+	for _, c := range []struct {
+		name      string
+		transport *http.Transport
+		proto     int
+	}{
+		// ALPN offers h2 and http/1.1; each client gets the one it asks for over TLS 1.3.
+		{"h2", &http.Transport{TLSClientConfig: &tls.Config{RootCAs: roots, MinVersion: tls.VersionTLS13}, ForceAttemptHTTP2: true}, 2},
+		{"http/1.1", &http.Transport{TLSClientConfig: &tls.Config{RootCAs: roots, MinVersion: tls.VersionTLS13}, TLSNextProto: map[string]func(string, *tls.Conn) http.RoundTripper{}}, 1},
+	} {
+		name := c.name
+		res, err := (&http.Client{Transport: c.transport}).Get("https://localhost:" + port + "/healthz")
+		if err != nil {
+			t.Fatalf("%s: %v", name, err)
+		}
+		body, _ := io.ReadAll(res.Body)
+		_ = res.Body.Close()
+		c.transport.CloseIdleConnections()
+		if res.StatusCode != http.StatusOK || string(body) != "ok" || res.TLS == nil {
+			t.Fatalf("%s: https = %d %q %+v", name, res.StatusCode, body, res.TLS)
+		}
+		if res.ProtoMajor != c.proto {
+			t.Errorf("%s: proto = %s, want HTTP/%d", name, res.Proto, c.proto)
+		}
+		if res.TLS.Version != tls.VersionTLS13 {
+			t.Errorf("%s: TLS version = %#x, want TLS 1.3 (%#x)", name, res.TLS.Version, tls.VersionTLS13)
+		}
+		if res.TLS.CurveID != tls.X25519MLKEM768 {
+			t.Errorf("%s: CurveID = %v, want X25519MLKEM768 (%v)", name, res.TLS.CurveID, tls.X25519MLKEM768)
+		}
+	}
+
+	old := &tls.Config{RootCAs: roots, ServerName: "localhost", MinVersion: tls.VersionTLS12, MaxVersion: tls.VersionTLS12} // #nosec G402 -- the client a TLS 1.3 minimum must refuse
 	if conn, err := tls.Dial("tcp", addr, old); err == nil {
 		_ = conn.Close()
-		t.Fatal("TLS 1.1 handshake succeeded")
+		t.Fatal("TLS 1.2 handshake succeeded")
+	}
+	classical := &tls.Config{
+		RootCAs:          roots,
+		ServerName:       "localhost",
+		MinVersion:       tls.VersionTLS13,
+		CurvePreferences: []tls.CurveID{tls.X25519},
+	}
+	if conn, err := tls.Dial("tcp", addr, classical); err == nil {
+		_ = conn.Close()
+		t.Fatal("classical-only X25519 TLS 1.3 handshake succeeded")
 	}
 	plain, err := http.Get("http://" + addr + "/healthz")
 	if err != nil {

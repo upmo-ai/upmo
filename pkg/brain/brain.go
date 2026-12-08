@@ -3,6 +3,7 @@ package brain
 
 import (
 	"context"
+	"crypto/tls"
 	"errors"
 	"fmt"
 	"log/slog"
@@ -265,6 +266,7 @@ type App struct {
 	runner      *pgxpool.Pool
 	ownsRunner  bool
 	ownsApp     bool
+	tlsConfig   *tls.Config
 	closeOnce   sync.Once
 	stopOnce    sync.Once
 }
@@ -287,8 +289,11 @@ func (a *App) Serve(ctx context.Context) error {
 	log.Info("brain started", "version", a.buildRaw.Version, "commit", a.buildRaw.Commit, "build_time", a.buildRaw.BuildTime)
 
 	srv := httpserver.NewGuarded(cfg.ListenAddr, a.handler)
-	if err := httpserver.ConfigureTLS(srv, cfg.TLSCertFile, cfg.TLSKeyFile, cfg.Env != string(config.EnvDevelopment)); err != nil {
-		return err
+	srv.TLSConfig = a.tlsConfig
+	if srv.TLSConfig == nil {
+		if err := httpserver.ConfigureTLS(srv, cfg.TLSCertFile, cfg.TLSKeyFile, cfg.Env != string(config.EnvDevelopment)); err != nil {
+			return err
+		}
 	}
 	srv.RegisterOnShutdown(a.closeStreams)
 
@@ -363,11 +368,21 @@ func Run(ctx context.Context, opts ...Option) error {
 	if err != nil {
 		return err
 	}
+	env, err := config.ParseEnv(cfg.Env)
+	if err != nil {
+		return err
+	}
+	// Loaded before New, so a bad pair stops brain before it creates storage or starts workers.
+	tlsCfg, err := httpserver.LoadTLSConfig(cfg.TLSCertFile, cfg.TLSKeyFile, env != config.EnvDevelopment)
+	if err != nil {
+		return err
+	}
 	app, err := New(ctx, cfg, opts...)
 	if err != nil {
 		return err
 	}
 	defer app.Close()
+	app.tlsConfig = tlsCfg
 	return app.Serve(ctx)
 }
 

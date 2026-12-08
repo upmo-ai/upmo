@@ -164,3 +164,17 @@ func TestRunNeedsAReadyWorkerWhenConfigured(t *testing.T) {
 		t.Fatalf("run err = %v, want config: worker is not ready", err)
 	}
 }
+
+// In production sandboxd refuses a missing TLS pair before it checks the
+// worker, opens a pool or the driver, or binds a listener.
+func TestRunRefusesAMissingTLSPairInProduction(t *testing.T) {
+	keys(t)
+	t.Setenv("UPMO_TLS_CERT_FILE", "")
+	t.Setenv("UPMO_TLS_KEY_FILE", "")
+	t.Setenv("UPMO_WORKER_URL", "https://127.0.0.1:1")
+	t.Setenv("UPMO_WORKER_SANDBOXD_KEY", "upmo_svc_worker-sandboxd_"+base64.RawStdEncoding.EncodeToString([]byte("worker-sandboxd-key-for-the-test")))
+	const want = "httpserver: UPMO_TLS_CERT_FILE and UPMO_TLS_KEY_FILE are required in production"
+	if err := run(); err == nil || err.Error() != want {
+		t.Fatalf("run err = %v, want %q", err, want)
+	}
+}
