@@ -208,6 +208,8 @@ func TestPublicCABytes(t *testing.T) {
 		"unclosed note prefix": write(join([]byte("-----BEGIN note\nsecret\n"), cert)),
 		"unclosed cert prefix": write(join([]byte("-----BEGIN CERTIFICATE-----\nbad\n"), cert)),
 		"trailing text on end": write(bytes.Replace(cert, []byte("-----END CERTIFICATE-----"), []byte("-----END CERTIFICATE-----extra"), 1)),
+		"indented begin":       write(join([]byte(" "), cert)),
+		"indented second cert": write(join(cert, []byte("  "), second)),
 	} {
 		got, err := PublicCABytes(path)
 		if err == nil || err.Error() != want || got != nil {

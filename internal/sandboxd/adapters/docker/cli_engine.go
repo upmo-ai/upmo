@@ -22,6 +22,9 @@ type cliEngine struct {
 }
 
 func (c cliEngine) ContainerSetLabels(ctx context.Context, name string, labels map[string]string) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
 	in, err := c.ContainerInspect(ctx, name, client.ContainerInspectOptions{})
 	if err != nil {
 		return fmt.Errorf("docker: inspect editor labels: %w", err)
@@ -49,15 +52,33 @@ func (c cliEngine) ContainerSetLabels(ctx context.Context, name string, labels m
 	if err != nil {
 		return err
 	}
-	_, _ = c.ContainerStop(ctx, oldID, client.ContainerStopOptions{Timeout: intPtr(stopSeconds)})
+	// Once container state starts changing, complete swap, rollback and cleanup
+	// under a bounded detached context so caller cancellation cannot strand
+	// a stopped temporary container with active editor labels.
+	opCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), cleanupLimit)
+	defer cancel()
+	_, _ = c.ContainerStop(opCtx, oldID, client.ContainerStopOptions{Timeout: intPtr(stopSeconds)})
 	prevName := fmt.Sprintf("%s-prev-%d", name, time.Now().UnixNano())
-	if _, err := c.ContainerRename(ctx, oldID, client.ContainerRenameOptions{NewName: prevName}); err != nil {
-		_, _ = c.ContainerStart(ctx, oldID, client.ContainerStartOptions{})
+	if _, err := c.ContainerRename(opCtx, oldID, client.ContainerRenameOptions{NewName: prevName}); err != nil {
+		if _, startErr := c.ContainerStart(opCtx, oldID, client.ContainerStartOptions{}); startErr != nil {
+			return fmt.Errorf("docker: rename editor for label: %w (rollback start: %v)", err, startErr)
+		}
 		return fmt.Errorf("docker: rename editor for label: %w", err)
 	}
-	rollback := func() {
-		_, _ = c.ContainerRename(ctx, oldID, client.ContainerRenameOptions{NewName: name})
-		_, _ = c.ContainerStart(ctx, oldID, client.ContainerStartOptions{})
+	rollback := func() error {
+		if _, err := c.ContainerRename(opCtx, oldID, client.ContainerRenameOptions{NewName: name}); err != nil {
+			return fmt.Errorf("rename back: %w", err)
+		}
+		if _, err := c.ContainerStart(opCtx, oldID, client.ContainerStartOptions{}); err != nil {
+			return fmt.Errorf("restart original: %w", err)
+		}
+		return nil
+	}
+	failWithRollback := func(action string, cause error) error {
+		if rbErr := rollback(); rbErr != nil {
+			return fmt.Errorf("docker: %s: %w (rollback: %v)", action, cause, rbErr)
+		}
+		return fmt.Errorf("docker: %s: %w", action, cause)
 	}
 	cfgOut := containerConfigFromInspect(cfg, merged)
 	opts := client.ContainerCreateOptions{
@@ -65,24 +86,21 @@ func (c cliEngine) ContainerSetLabels(ctx context.Context, name string, labels m
 		Config:     cfgOut,
 		HostConfig: host,
 	}
-	created, err := c.ContainerCreate(ctx, opts)
+	created, err := c.ContainerCreate(opCtx, opts)
 	if err != nil {
-		rollback()
-		return fmt.Errorf("docker: recreate editor: %w", err)
+		return failWithRollback("recreate editor", err)
 	}
 	for _, r := range restore {
-		if _, err := c.CopyToContainer(ctx, created.ID, r.opts); err != nil {
-			_, _ = c.ContainerRemove(ctx, created.ID, client.ContainerRemoveOptions{Force: true})
-			rollback()
-			return fmt.Errorf("docker: restore editor %s: %w", r.path, err)
+		if _, err := c.CopyToContainer(opCtx, created.ID, r.opts); err != nil {
+			_, _ = c.ContainerRemove(opCtx, created.ID, client.ContainerRemoveOptions{Force: true})
+			return failWithRollback("restore editor "+r.path, err)
 		}
 	}
-	if _, err := c.ContainerStart(ctx, created.ID, client.ContainerStartOptions{}); err != nil {
-		_, _ = c.ContainerRemove(ctx, created.ID, client.ContainerRemoveOptions{Force: true})
-		rollback()
-		return fmt.Errorf("docker: start editor after label: %w", err)
+	if _, err := c.ContainerStart(opCtx, created.ID, client.ContainerStartOptions{}); err != nil {
+		_, _ = c.ContainerRemove(opCtx, created.ID, client.ContainerRemoveOptions{Force: true})
+		return failWithRollback("start editor after label", err)
 	}
-	if _, err := c.ContainerRemove(ctx, oldID, client.ContainerRemoveOptions{Force: true}); err != nil && !cerrdefs.IsNotFound(err) {
+	if _, err := c.ContainerRemove(opCtx, oldID, client.ContainerRemoveOptions{Force: true}); err != nil && !cerrdefs.IsNotFound(err) {
 		return fmt.Errorf("docker: remove previous editor: %w", err)
 	}
 	return nil

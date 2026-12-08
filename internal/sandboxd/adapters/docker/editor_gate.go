@@ -25,6 +25,9 @@ func (d *Driver) EditorRoute(ctx context.Context, sandboxID string) (editorgate.
 	if _, _, ok := d.live(sandboxID); !ok {
 		return editorgate.Route{}, runtime.ErrNotFound
 	}
+	lk := d.editorLockFor(sandboxID)
+	lk.rw.RLock()
+	defer lk.rw.RUnlock()
 	open, err := d.editorOpen(ctx, sandboxID)
 	if err != nil {
 		return editorgate.Route{}, err

@@ -14,7 +14,6 @@ import (
 	"slices"
 	"strconv"
 	"strings"
-	"sync"
 	"time"
 
 	cerrdefs "github.com/containerd/errdefs"
@@ -239,46 +238,95 @@ func (d *Driver) removeEditor(ctx context.Context, sandboxID string) error {
 
 func editorContainerName(id string) string { return editorNamePrefix + id }
 
-// lockEditorTouch serializes recreate/relabel operations for the same sandbox
-// so concurrent requests cannot race on the editor container name.
-func (d *Driver) lockEditorTouch(sandboxID string) func() {
+// editorLockFor returns the per-sandbox lock coordinating editor touch and
+// route lookup.
+func (d *Driver) editorLockFor(sandboxID string) *editorLock {
 	d.mu.Lock()
-	if d.editorTouchMu == nil {
-		d.editorTouchMu = map[string]*sync.Mutex{}
+	defer d.mu.Unlock()
+	if d.editorLocks == nil {
+		d.editorLocks = map[string]*editorLock{}
 	}
-	m, ok := d.editorTouchMu[sandboxID]
+	lk, ok := d.editorLocks[sandboxID]
 	if !ok {
-		m = &sync.Mutex{}
-		d.editorTouchMu[sandboxID] = m
+		lk = &editorLock{}
+		d.editorLocks[sandboxID] = lk
 	}
-	d.mu.Unlock()
-	m.Lock()
-	return m.Unlock
+	return lk
 }
 
-// touchEditor relabels the editor, which recreates its container, and then
-// records the address the new container got, so Authenticate keeps matching
-// the editor's proxy requests.
+// touchEditor coalesces concurrent idle touches for the same sandbox,
+// recreates the editor container under lk.rw, and records the new address so
+// Authenticate and EditorRoute stay synchronized.
 func (d *Driver) touchEditor(ctx context.Context, sandboxID string) error {
-	unlock := d.lockEditorTouch(sandboxID)
-	defer unlock()
+	lk := d.editorLockFor(sandboxID)
+	lk.touchMu.Lock()
+	if call := lk.active; call != nil {
+		lk.touchMu.Unlock()
+		select {
+		case <-call.done:
+			return call.err
+		case <-ctx.Done():
+			return ctx.Err()
+		}
+	}
+	call := &touchCall{done: make(chan struct{})}
+	lk.active = call
+	lk.touchMu.Unlock()
+
+	err := d.runEditorTouch(ctx, lk, sandboxID)
+
+	lk.touchMu.Lock()
+	call.err = err
+	lk.active = nil
+	lk.touchMu.Unlock()
+	close(call.done)
+	return err
+}
+
+func (d *Driver) runEditorTouch(ctx context.Context, lk *editorLock, sandboxID string) error {
+	lk.rw.Lock()
+	defer lk.rw.Unlock()
+
+	d.mu.Lock()
+	if b, ok := d.boxes[sandboxID]; ok && !b.editorTouched.IsZero() && d.now().Sub(b.editorTouched) < time.Minute {
+		d.mu.Unlock()
+		return nil
+	}
+	d.mu.Unlock()
+
 	name := editorContainerName(sandboxID)
+	refreshIP := func() error {
+		inspectCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), cleanupLimit)
+		defer cancel()
+		res, err := d.api.ContainerInspect(inspectCtx, name, client.ContainerInspectOptions{})
+		if err != nil {
+			return fmt.Errorf("docker: inspect editor: %w", err)
+		}
+		ip, err := editorNetworkIP(res, sandboxNetworkName(sandboxID))
+		if err != nil {
+			return err
+		}
+		d.mu.Lock()
+		if b, ok := d.boxes[sandboxID]; ok {
+			b.editorIP = netip.MustParseAddr(ip)
+			d.boxes[sandboxID] = b
+		}
+		d.mu.Unlock()
+		return nil
+	}
+
 	if err := d.api.ContainerSetLabels(ctx, name, map[string]string{
 		runtime.EditorTouchedLabel: runtime.FormatEditorTouched(d.now()),
 	}); err != nil {
+		_ = refreshIP()
 		return err
 	}
-	res, err := d.api.ContainerInspect(ctx, name, client.ContainerInspectOptions{})
-	if err != nil {
-		return fmt.Errorf("docker: inspect editor: %w", err)
-	}
-	ip, err := editorNetworkIP(res, sandboxNetworkName(sandboxID))
-	if err != nil {
+	if err := refreshIP(); err != nil {
 		return err
 	}
 	d.mu.Lock()
 	if b, ok := d.boxes[sandboxID]; ok {
-		b.editorIP = netip.MustParseAddr(ip)
+		b.editorTouched = d.now()
 		d.boxes[sandboxID] = b
 	}
 	d.mu.Unlock()

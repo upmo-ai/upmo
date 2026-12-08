@@ -97,8 +97,9 @@ type fake struct {
 	nextEditorIP int
 	// relabelIP, when set, is the address a relabelled container comes back
 	// on, the way the real engine recreates it.
-	relabelIP string
-	onRelabel func()
+	relabelIP  string
+	relabelErr error
+	onRelabel  func()
 }
 
 type fakeCont struct {
@@ -353,7 +354,7 @@ func (f *fake) ContainerSetLabels(_ context.Context, name string, labels map[str
 		}
 	}
 	f.containers[name] = c
-	return nil
+	return f.relabelErr
 }
 
 func (f *fake) ContainerInspect(_ context.Context, id string, _ client.ContainerInspectOptions) (client.ContainerInspectResult, error) {
@@ -1786,9 +1787,10 @@ func TestTouchEditorSerializesConcurrentCalls(t *testing.T) {
 	if _, err := d.StartEditor(ctx, box.ID, "Working"); err != nil {
 		t.Fatal(err)
 	}
-	var inFlight, overlap atomic.Int32
+	var inFlight, overlap, calls atomic.Int32
 	f.mu.Lock()
 	f.onRelabel = func() {
+		calls.Add(1)
 		if n := inFlight.Add(1); n > 1 {
 			overlap.Add(1)
 		}
@@ -1813,6 +1815,46 @@ func TestTouchEditorSerializesConcurrentCalls(t *testing.T) {
 	}
 	if got := overlap.Load(); got != 0 {
 		t.Fatalf("concurrent ContainerSetLabels overlaps = %d; want 0", got)
+	}
+	if got := calls.Load(); got != 1 {
+		t.Fatalf("coalesced ContainerSetLabels calls = %d; want 1", got)
+	}
+}
+
+// TestTouchEditorRefreshesIPOnErrorAndForgetEvictsLock verifies TouchEditor
+// still refreshes editorIP if ContainerSetLabels errors after changing the
+// container address, and that forget removes the per-sandbox editorLock.
+func TestTouchEditorRefreshesIPOnErrorAndForgetEvictsLock(t *testing.T) {
+	d, f, _ := setupEditor(t)
+	box := create(t, d)
+	ctx := context.Background()
+	if _, err := d.StartEditor(ctx, box.ID, "Working"); err != nil {
+		t.Fatal(err)
+	}
+	newIP := netip.MustParseAddr("172.20.0.88")
+	f.mu.Lock()
+	f.relabelIP = newIP.String()
+	f.relabelErr = errors.New("remove previous failed")
+	f.mu.Unlock()
+	if err := d.TouchEditor(ctx, box.ID); err == nil {
+		t.Fatal("TouchEditor = nil; want error")
+	}
+	d.mu.Lock()
+	gotIP := d.boxes[box.ID].editorIP
+	_, hasLock := d.editorLocks[box.ID]
+	d.mu.Unlock()
+	if gotIP != newIP {
+		t.Fatalf("editorIP after error = %v; want %v", gotIP, newIP)
+	}
+	if !hasLock {
+		t.Fatal("editorLocks missing entry before forget")
+	}
+	d.forget(box.ID)
+	d.mu.Lock()
+	_, stillLocked := d.editorLocks[box.ID]
+	d.mu.Unlock()
+	if stillLocked {
+		t.Fatal("editorLocks still holds entry after forget")
 	}
 }
 

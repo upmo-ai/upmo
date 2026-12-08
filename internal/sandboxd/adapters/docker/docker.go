@@ -174,10 +174,21 @@ type Driver struct {
 	editorImage   string
 	editorBaseURL string
 
-	mu            sync.Mutex
-	boxes         map[string]box
-	editorTouchMu map[string]*sync.Mutex
-	cond          *sync.Cond
+	mu          sync.Mutex
+	boxes       map[string]box
+	editorLocks map[string]*editorLock
+	cond        *sync.Cond
+}
+
+type editorLock struct {
+	rw      sync.RWMutex
+	touchMu sync.Mutex
+	active  *touchCall
+}
+
+type touchCall struct {
+	done chan struct{}
+	err  error
 }
 
 type box struct {
@@ -199,6 +210,7 @@ type box struct {
 	editorCtx       context.Context
 	editorCancel    context.CancelFunc
 	editorFlight    int
+	editorTouched   time.Time
 }
 
 var _ runtime.SandboxProvider = (*Driver)(nil)
@@ -939,6 +951,7 @@ func (d *Driver) live(id string) (string, box, bool) {
 	}
 	if !d.now().UTC().Before(b.expires) {
 		delete(d.boxes, id)
+		delete(d.editorLocks, id)
 		return id, box{}, false
 	}
 	return id, b, true
@@ -947,6 +960,7 @@ func (d *Driver) live(id string) (string, box, bool) {
 func (d *Driver) forget(id string) {
 	d.mu.Lock()
 	delete(d.boxes, id)
+	delete(d.editorLocks, id)
 	d.mu.Unlock()
 }
 
@@ -959,6 +973,7 @@ func (d *Driver) ActiveSeats() int {
 	for id, b := range d.boxes {
 		if !now.Before(b.expires) {
 			delete(d.boxes, id)
+			delete(d.editorLocks, id)
 			continue
 		}
 		count++

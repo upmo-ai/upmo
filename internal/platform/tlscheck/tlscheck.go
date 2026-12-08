@@ -88,7 +88,7 @@ func PublicCABytes(path string) ([]byte, error) {
 	if err != nil {
 		return nil, errPublicCA
 	}
-	rest := bytes.TrimSpace(raw)
+	rest := trimBlankLines(raw)
 	if len(rest) == 0 {
 		return nil, errPublicCA
 	}
@@ -119,9 +119,47 @@ func PublicCABytes(path string) ([]byte, error) {
 		if _, err := x509.ParseCertificate(block.Bytes); err != nil {
 			return nil, errPublicCA
 		}
-		rest = bytes.TrimSpace(rest[afterEnd:])
+		rest = trimBlankLines(rest[afterEnd:])
 	}
 	return raw, nil
+}
+
+// trimBlankLines drops leading and trailing whitespace-only lines without
+// stripping indentation from any line that contains non-whitespace bytes.
+func trimBlankLines(b []byte) []byte {
+	for len(b) > 0 {
+		nl := bytes.IndexByte(b, '\n')
+		var line []byte
+		if nl < 0 {
+			line = b
+		} else {
+			line = b[:nl]
+		}
+		if len(bytes.TrimSpace(line)) != 0 {
+			break
+		}
+		if nl < 0 {
+			return nil
+		}
+		b = b[nl+1:]
+	}
+	for len(b) > 0 {
+		nl := bytes.LastIndexByte(b, '\n')
+		var line []byte
+		if nl < 0 {
+			line = b
+		} else {
+			line = b[nl+1:]
+		}
+		if len(bytes.TrimSpace(line)) != 0 {
+			break
+		}
+		if nl < 0 {
+			return nil
+		}
+		b = b[:nl]
+	}
+	return b
 }
 
 // ServiceTransport builds the isolated TLS transport used for calls between
