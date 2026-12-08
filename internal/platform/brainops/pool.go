@@ -7,7 +7,6 @@ import (
 	"fmt"
 	"net/url"
 	"slices"
-	"strings"
 
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgxpool"
@@ -30,50 +29,6 @@ func enforcePostgresTLS(cfg *pgx.ConnConfig) {
 			fb.TLSConfig.CurvePreferences = []tls.CurveID{tls.X25519MLKEM768}
 		}
 	}
-}
-
-// CheckPoolTLS verifies that an externally constructed pool enforces the
-// production Postgres TLS policy: verify-full, private CA, client certificate,
-// TLS 1.3 minimum, and X25519MLKEM768 hybrid PQC.
-func CheckPoolTLS(envName string, pool *pgxpool.Pool, development bool) error {
-	if development || pool == nil {
-		return nil
-	}
-	poolCfg := pool.Config()
-	if poolCfg == nil || poolCfg.ConnConfig == nil {
-		return fmt.Errorf("config: %s must use sslmode=verify-full in production", envName)
-	}
-	if err := checkConnTLS(envName, poolCfg.ConnConfig.Host, poolCfg.ConnConfig.TLSConfig); err != nil {
-		return err
-	}
-	for _, fb := range poolCfg.ConnConfig.Fallbacks {
-		if err := checkConnTLS(envName, fb.Host, fb.TLSConfig); err != nil {
-			return err
-		}
-	}
-	return nil
-}
-
-func checkConnTLS(envName, host string, tlsCfg *tls.Config) error {
-	if strings.HasPrefix(host, "/") {
-		return fmt.Errorf("config: %s must not use a Unix socket in production", envName)
-	}
-	if tlsCfg == nil || tlsCfg.InsecureSkipVerify || tlsCfg.ServerName != host {
-		return fmt.Errorf("config: %s must use sslmode=verify-full in production", envName)
-	}
-	if tlsCfg.RootCAs == nil {
-		return fmt.Errorf("config: %s must name the database CA in sslrootcert in production", envName)
-	}
-	if len(tlsCfg.Certificates) == 0 && tlsCfg.GetClientCertificate == nil {
-		return fmt.Errorf("config: %s must name a client certificate in sslcert and sslkey in production", envName)
-	}
-	if tlsCfg.MinVersion < tls.VersionTLS13 {
-		return fmt.Errorf("config: %s must require TLS 1.3 in production", envName)
-	}
-	if !slices.Equal(tlsCfg.CurvePreferences, []tls.CurveID{tls.X25519MLKEM768}) {
-		return fmt.Errorf("config: %s must require X25519MLKEM768 in production", envName)
-	}
-	return nil
 }
 
 // OpenOwnerPool opens the owner pool with MaxConns=10, dials it once, and

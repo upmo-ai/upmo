@@ -5,7 +5,6 @@ import (
 	"crypto/ecdsa"
 	"crypto/elliptic"
 	"crypto/rand"
-	"crypto/tls"
 	"crypto/x509"
 	"encoding/base64"
 	"encoding/hex"
@@ -148,88 +147,40 @@ func TestNewRefusesPlaintextDatabaseURLInProduction(t *testing.T) {
 	}
 }
 
-func TestNewRefusesPlaintextInjectedPoolsAndListenURLInProduction(t *testing.T) {
-	fresh := func(n int) []byte {
-		raw := make([]byte, n)
-		if _, err := rand.Read(raw); err != nil {
-			t.Fatal(err)
-		}
-		return raw
+// Production brain dials Postgres only through pools it built from checked
+// URLs, so it refuses injected pools before it creates a storage directory.
+func TestNewRefusesInjectedPoolsInProduction(t *testing.T) {
+	key := make([]byte, 32)
+	if _, err := rand.Read(key); err != nil {
+		t.Fatal(err)
 	}
-	key, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+	// pgxpool.New does not dial, so nothing listens on port 1.
+	pool, err := pgxpool.New(context.Background(), "postgres://upmo_app@127.0.0.1:1/upmo?sslmode=disable")
 	if err != nil {
 		t.Fatal(err)
 	}
-	keyDER, err := x509.MarshalECPrivateKey(key)
-	if err != nil {
-		t.Fatal(err)
-	}
-	tmpl := &x509.Certificate{
-		SerialNumber: big.NewInt(1),
-		NotBefore:    time.Now().Add(-time.Hour),
-		NotAfter:     time.Now().Add(time.Hour),
-	}
-	certDER, err := x509.CreateCertificate(rand.Reader, tmpl, tmpl, &key.PublicKey, key)
-	if err != nil {
-		t.Fatal(err)
-	}
-	dir := t.TempDir()
-	certFile := filepath.Join(dir, "brain.crt")
-	keyFile := filepath.Join(dir, "brain.key")
-	if err := os.WriteFile(certFile, pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: certDER}), 0o600); err != nil {
-		t.Fatal(err)
-	}
-	if err := os.WriteFile(keyFile, pem.EncodeToMemory(&pem.Block{Type: "EC PRIVATE KEY", Bytes: keyDER}), 0o600); err != nil {
-		t.Fatal(err)
-	}
-
-	ctx := context.Background()
-	plainPool, err := pgxpool.New(ctx, "postgres://upmo_app:"+hex.EncodeToString(fresh(16))+"@127.0.0.1:1/upmo?sslmode=disable")
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer plainPool.Close()
-
-	compliantPool := func(dsn string) *pgxpool.Pool {
-		pcfg, err := pgxpool.ParseConfig(dsn)
-		if err != nil {
-			t.Fatal(err)
-		}
-		pcfg.ConnConfig.TLSConfig.MinVersion = tls.VersionTLS13
-		pcfg.ConnConfig.TLSConfig.CurvePreferences = []tls.CurveID{tls.X25519MLKEM768}
-		p, err := pgxpool.NewWithConfig(ctx, pcfg)
-		if err != nil {
-			t.Fatal(err)
-		}
-		t.Cleanup(p.Close)
-		return p
-	}
-	goodAppPool := compliantPool(pgtls.URL(t, "upmo_app:"+hex.EncodeToString(fresh(16))))
-	goodRunnerPool := compliantPool(pgtls.URL(t, "upmo_runner:"+hex.EncodeToString(fresh(16))))
-
-	artifacts := filepath.Join(dir, "artifacts")
+	defer pool.Close()
+	artifacts := filepath.Join(t.TempDir(), "artifacts")
 	cfg := Config{
 		PublicURL:      "https://app.example.com",
 		WorkerURL:      "https://worker.example.com",
-		WorkerBrainKey: "upmo_svc_worker-brain_" + base64.StdEncoding.EncodeToString(fresh(32)),
-		TLSCertFile:    certFile,
-		TLSKeyFile:     keyFile,
+		WorkerBrainKey: "upmo_svc_worker-brain_" + base64.StdEncoding.EncodeToString(key),
 		ArtifactsDir:   artifacts,
 	}
-
-	const wantVerifyFull = "config: UPMO_DATABASE_APP_URL must use sslmode=verify-full in production"
-	if _, err := New(ctx, cfg, WithPools(plainPool, goodRunnerPool)); err == nil || err.Error() != wantVerifyFull {
-		t.Fatalf("New with plaintext injected pool err = %v, want %q", err, wantVerifyFull)
+	const want = "brain: WithPools is not allowed in production"
+	for name, opt := range map[string]Option{"app": WithPools(pool, nil), "runner": WithPools(nil, pool)} {
+		if _, err := New(context.Background(), cfg, opt); err == nil || err.Error() != want {
+			t.Fatalf("New with injected %s pool err = %v, want %q", name, err, want)
+		}
 	}
 	if _, err := os.Stat(artifacts); !os.IsNotExist(err) {
 		t.Fatalf("artifacts directory stat = %v, want it never created", err)
 	}
+}
 
-	cfg.DatabaseAppURL = "postgres://upmo_app:" + hex.EncodeToString(fresh(16)) + "@127.0.0.1:1/upmo?sslmode=disable"
-	if _, err := New(ctx, cfg, WithPools(goodAppPool, goodRunnerPool)); err == nil || err.Error() != wantVerifyFull {
-		t.Fatalf("New with plaintext LISTEN URL err = %v, want %q", err, wantVerifyFull)
-	}
-	if _, err := os.Stat(artifacts); !os.IsNotExist(err) {
-		t.Fatalf("artifacts directory stat = %v, want it never created", err)
+// deploy/web/nginx.conf.template proxies to https://brain:8080.
+func TestDefaultListenAddrMatchesWebUpstream(t *testing.T) {
+	if DefaultListenAddr != ":8080" {
+		t.Fatalf("DefaultListenAddr = %q, want \":8080\"", DefaultListenAddr)
 	}
 }

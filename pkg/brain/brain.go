@@ -245,8 +245,9 @@ func WithExtraPeriodic(fn func(deps Deps) []*river.PeriodicJob) Option {
 	}
 }
 
-// WithPools injects pre-opened app and runner pools (primarily for tests).
-// They pass the same role check as the pools brain opens itself.
+// WithPools injects pre-opened app and runner pools for tests. They pass the
+// same role check as the pools brain opens itself. New refuses them outside
+// development, so production brain only dials pools it built from checked URLs.
 func WithPools(app, runner *pgxpool.Pool) Option {
 	return func(o *options) {
 		o.app = app
@@ -475,11 +476,14 @@ func New(ctx context.Context, cfg Config, opts ...Option) (*App, error) {
 			opt(&o)
 		}
 	}
+	if env != config.EnvDevelopment && (o.app != nil || o.runner != nil) {
+		return nil, errors.New("brain: WithPools is not allowed in production")
+	}
 	tlsCfg, err := httpserver.LoadTLSConfig(cfg.TLSCertFile, cfg.TLSKeyFile, !o.handlerOnly && env != config.EnvDevelopment)
 	if err != nil {
 		return nil, err
 	}
-	if (o.app == nil && env != config.EnvDevelopment) || cfg.DatabaseAppURL != "" {
+	if o.app == nil && (env != config.EnvDevelopment || cfg.DatabaseAppURL != "") {
 		if err := tlscheck.PostgresURL("UPMO_DATABASE_APP_URL", cfg.DatabaseAppURL, env == config.EnvDevelopment); err != nil {
 			return nil, err
 		}
@@ -488,12 +492,6 @@ func New(ctx context.Context, cfg Config, opts ...Option) (*App, error) {
 		if err := tlscheck.PostgresURL("UPMO_DATABASE_RUNNER_URL", cfg.DatabaseRunnerURL, env == config.EnvDevelopment); err != nil {
 			return nil, err
 		}
-	}
-	if err := brainops.CheckPoolTLS("UPMO_DATABASE_APP_URL", o.app, env == config.EnvDevelopment); err != nil {
-		return nil, err
-	}
-	if err := brainops.CheckPoolTLS("UPMO_DATABASE_RUNNER_URL", o.runner, env == config.EnvDevelopment); err != nil {
-		return nil, err
 	}
 	if cfg.ArtifactsDir != "" {
 		if err := os.MkdirAll(cfg.ArtifactsDir, 0o700); err != nil {

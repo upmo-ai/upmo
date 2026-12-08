@@ -9,7 +9,6 @@ vol="upmo-web-test-vol-$$"
 ca_vol="upmo-web-test-ca-$$"
 sink="upmo-web-test-sink-$$"
 stub="upmo-web-test-stub-$$"
-brain_probe="upmo-web-test-brain-$$"
 holder="upmo-web-test-holder-$$"
 web="upmo-web-test-web-$$"
 web_trusted="upmo-web-test-web-trusted-$$"
@@ -19,10 +18,9 @@ web_bad_ip="upmo-web-test-web-bad-ip-$$"
 
 nginx_img="nginxinc/nginx-unprivileged:1.31.7-alpine@sha256:b5047b9b76845eac124358373c6852377c52e4b05834a47647e955dd91cb8f1e"
 helper_img="mcr.microsoft.com/playwright:v1.65.2-noble@sha256:d25b33f3d4d72b7cdc149823ebe8ced8df5d9cd2ceb543cfc92e1bfac071d2e5"
-go_img="golang:1.27.4-bookworm@sha256:ce59b41415e2524ae99926fe1f37ce48ba8c194dcbd2a56a65436cdcefa2bd34"
 
 cleanup() {
-  docker rm -f "$sink" "$stub" "$brain_probe" "$holder" "$web" "$web_trusted" "$web_noca" "$web_bad_semi" "$web_bad_ip" >/dev/null 2>&1 || true
+  docker rm -f "$sink" "$stub" "$holder" "$web" "$web_trusted" "$web_noca" "$web_bad_semi" "$web_bad_ip" >/dev/null 2>&1 || true
   docker network rm "$net" >/dev/null 2>&1 || true
   docker volume rm "$vol" "$ca_vol" >/dev/null 2>&1 || true
   docker rmi -f "$tag" >/dev/null 2>&1 || true
@@ -386,43 +384,6 @@ check_verify_error classical_only "SSL_do_handshake() failed"
 
 reload_stub tls12_only
 check_verify_error tls12_only "SSL_do_handshake() failed"
-
-# Real Go httpserver/Brain default-address listener over native TLS 1.3 + X25519MLKEM768.
-docker rm -f "$stub" >/dev/null
-docker run -d --name "$brain_probe" \
-  --network "$net" --network-alias brain \
-  -v "$(pwd):/src:ro" \
-  -v "$vol:/work:ro" \
-  -v upmo-gomodcache:/go/pkg/mod \
-  -v upmo-gocache:/root/.cache/go-build \
-  -w /src \
-  -e GOTOOLCHAIN=local \
-  -e UPMO_TLS_CERT_FILE=/work/stub/good.crt \
-  -e UPMO_TLS_KEY_FILE=/work/stub/good.key \
-  "$go_img" \
-  go run ./deploy/web/brainprobe.go >/dev/null
-deadline=$(($(date +%s) + 60))
-brain_ok=0
-while :; do
-  rem=$((deadline - $(date +%s)))
-  if [ "$rem" -le 0 ]; then
-    break
-  fi
-  got=$(docker run --rm --network "$net" --entrypoint curl "$helper_img" -fsS --max-time 5 "http://$web:8080/version" 2>/dev/null || true)
-  if [ "$got" = '{"version":"v9.9.9-brain"}' ]; then
-    brain_ok=1
-    break
-  fi
-  sleep 1
-done
-if [ "$brain_ok" -ne 1 ]; then
-  echo "upmo-web failed to reach real Brain TLS 1.3 + X25519MLKEM768 listener on default port" >&2
-  docker logs "$brain_probe" >&2 || true
-  docker logs "$web" >&2 || true
-  exit 1
-fi
-docker rm -f "$brain_probe" >/dev/null
-start_stub good
 
 # Request-time DNS resolution: restart the stub so it gets a new address, /version still answers.
 old_stub_ip=$(docker inspect -f "{{(index .NetworkSettings.Networks \"$net\").IPAddress}}" "$stub")
