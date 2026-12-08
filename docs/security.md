@@ -26,7 +26,7 @@ Stored provider credentials, password hashes and email addresses are sealed in t
 
 Each task gets a short list of tools, stand-in keys and a budget.
 
-The egress proxy is the only way out of a sandbox. It checks the host name against the task's allow list. It does not open the TLS traffic. It logs every decision, allowed or blocked (`internal/sandboxd/egress`).
+The egress proxy is the only way out of a sandbox. It checks the host name against the task's allow list. It does not open the TLS traffic. It logs every decision, allowed or blocked (`internal/sandboxd/egress`). In production, sandboxes and editors reach the proxy over TLS 1.3, so the proxy secret and the requests that get a credential swapped in never cross the sandbox network in plaintext. They verify the proxy against the Upmo CA, and a wrong CA or host name fails the request before it reaches any host.
 
 Calls to provider hosts, to URLs that people give, to audit push and to MCP servers refuse private, loopback and link-local addresses. They connect to the checked IP, so a later DNS answer cannot change the target (`internal/platform/netguard`).
 
@@ -52,7 +52,7 @@ Sign-in uses passkeys. Passwords and one-time sign-in links are also supported.
 
 ## In transit
 
-In production, a Postgres URL uses `sslmode=verify-full` and a client certificate, including when the host is one DNS label. SMTP uses STARTTLS, and service, Vault, and SMTP URLs use TLS, including a single DNS label. Service URLs, Vault, and SMTP fail closed when `UPMO_TLS_CA_FILE` is missing or unreadable. Development still allows plaintext for loopback and a single DNS label. `require` and `verify-ca` stay refused.
+In production, a Postgres URL uses `sslmode=verify-full` and a client certificate, including when the host is one DNS label. SMTP uses STARTTLS, and service, Vault, and SMTP URLs use TLS, including a single DNS label. Service URLs, Vault, and SMTP fail closed when `UPMO_TLS_CA_FILE` is missing or unreadable. Development still allows plaintext for loopback and a single DNS label. `require` and `verify-ca` stay refused. The `web` container serves TLS 1.3 in production, so the reverse proxy in front of it reaches it over TLS too. It refuses to start in production without its certificate.
 
 API responses from brain send `Content-Security-Policy: default-src 'none'` and `Referrer-Policy: no-referrer`. Web app pages send a Content-Security-Policy with `default-src 'self'` and `frame-ancestors 'none'`, plus `Referrer-Policy: strict-origin-when-cross-origin`. HSTS is sent on HTTPS.
 

@@ -15,6 +15,8 @@ import (
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"slices"
+	"strconv"
 	"strings"
 	"sync"
 	"testing"
@@ -476,6 +478,110 @@ func TestConfigureTLSOptionalKeepsPlainHTTP(t *testing.T) {
 	_ = res.Body.Close()
 	if res.StatusCode != http.StatusOK || string(body) != "ok" {
 		t.Fatalf("plain HTTP = %d %q", res.StatusCode, body)
+	}
+	cancel()
+	if err := <-done; err != nil {
+		t.Fatalf("Run returned %v, want nil", err)
+	}
+}
+
+// TestConfigureProxyTLS pins the proxy TLS config (TLS 1.3, X25519MLKEM768
+// then X25519 then P-256, HTTP/1.1 only), refuses the pairs ConfigureTLS
+// refuses, and serves through Run: a client asking for h2 gets HTTP/1.1, each
+// group is accepted, TLS 1.2 is refused and a CONNECT handler can hijack.
+func TestConfigureProxyTLS(t *testing.T) {
+	ca := servicetls.NewCA(t)
+	certFile, keyFile := writeLeaf(t, ca)
+
+	off := New("", http.NewServeMux())
+	if err := ConfigureProxyTLS(off, "", "", false); err != nil || off.TLSConfig != nil || off.TLSNextProto != nil {
+		t.Fatalf("unset optional pair: err %v, TLSConfig %v, TLSNextProto %v; want plain HTTP", err, off.TLSConfig, off.TLSNextProto)
+	}
+	for name, c := range map[string]struct {
+		cert, key string
+		required  bool
+	}{
+		"unset in production": {"", "", true},
+		"cert only":           {certFile, "", false},
+		"missing cert":        {filepath.Join(t.TempDir(), "none.crt"), keyFile, true},
+	} {
+		srv := New("", http.NewServeMux())
+		if err := ConfigureProxyTLS(srv, c.cert, c.key, c.required); err == nil || srv.TLSConfig != nil || srv.TLSNextProto != nil {
+			t.Errorf("%s: err %v, TLSConfig %v, TLSNextProto %v; want a refusal and no TLS", name, err, srv.TLSConfig, srv.TLSNextProto)
+		}
+	}
+
+	hijacked := make(chan bool, 1)
+	srv := New("", http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Method != http.MethodConnect {
+			_, _ = w.Write([]byte(strconv.Itoa(r.ProtoMajor)))
+			return
+		}
+		conn, buf, err := w.(http.Hijacker).Hijack()
+		hijacked <- err == nil
+		if err != nil {
+			return
+		}
+		_, _ = buf.WriteString("HTTP/1.1 200 OK\r\n\r\ntunnel")
+		_ = buf.Flush()
+		_ = conn.Close()
+	}))
+	if err := ConfigureProxyTLS(srv, certFile, keyFile, true); err != nil {
+		t.Fatal(err)
+	}
+	cfg := srv.TLSConfig
+	if cfg.MinVersion != tls.VersionTLS13 || !slices.Equal(cfg.CurvePreferences, []tls.CurveID{tls.X25519MLKEM768, tls.X25519, tls.CurveP256}) ||
+		!slices.Equal(cfg.NextProtos, []string{"http/1.1"}) || len(cfg.Certificates) != 1 || srv.TLSNextProto == nil || len(srv.TLSNextProto) != 0 {
+		t.Fatalf("proxy TLS config = min %#x curves %v protos %v certs %d next %v", cfg.MinVersion, cfg.CurvePreferences, cfg.NextProtos, len(cfg.Certificates), srv.TLSNextProto)
+	}
+	ctx, cancel := context.WithCancel(context.Background())
+	addr, done := runOnFreePort(ctx, t, srv)
+	roots, err := tlscheck.RootCAs(ca.File)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	for _, c := range []struct {
+		name   string
+		curves []tls.CurveID
+		want   tls.CurveID
+	}{
+		{"default", nil, tls.X25519MLKEM768},
+		{"X25519 only", []tls.CurveID{tls.X25519}, tls.X25519},
+		{"P-256 only", []tls.CurveID{tls.CurveP256}, tls.CurveP256},
+	} {
+		conn, err := tls.Dial("tcp", addr, &tls.Config{RootCAs: roots, ServerName: "localhost", MinVersion: tls.VersionTLS13, CurvePreferences: c.curves, NextProtos: []string{"h2", "http/1.1"}})
+		if err != nil {
+			t.Fatalf("%s: %v", c.name, err)
+		}
+		state := conn.ConnectionState()
+		if state.Version != tls.VersionTLS13 || state.CurveID != c.want || state.NegotiatedProtocol != "http/1.1" {
+			t.Errorf("%s: version %#x curve %v ALPN %q; want TLS 1.3, %v, http/1.1", c.name, state.Version, state.CurveID, state.NegotiatedProtocol, c.want)
+		}
+		_, _ = conn.Write([]byte("CONNECT example.com:443 HTTP/1.1\r\nHost: example.com:443\r\n\r\n"))
+		got, _ := io.ReadAll(conn)
+		_ = conn.Close()
+		if string(got) != "HTTP/1.1 200 OK\r\n\r\ntunnel" || !<-hijacked {
+			t.Errorf("%s: CONNECT over TLS = %q; want the hijacked tunnel reply", c.name, got)
+		}
+	}
+
+	h2 := &http.Transport{TLSClientConfig: &tls.Config{RootCAs: roots, MinVersion: tls.VersionTLS13}, ForceAttemptHTTP2: true}
+	res, err := (&http.Client{Transport: h2}).Get("https://localhost:" + strings.TrimPrefix(addr, "127.0.0.1:") + "/")
+	if err != nil {
+		t.Fatal(err)
+	}
+	body, _ := io.ReadAll(res.Body)
+	_ = res.Body.Close()
+	h2.CloseIdleConnections()
+	if res.ProtoMajor != 1 || string(body) != "1" {
+		t.Errorf("h2 client got %s, handler saw major %q; want HTTP/1.1", res.Proto, body)
+	}
+
+	old := &tls.Config{RootCAs: roots, ServerName: "localhost", MinVersion: tls.VersionTLS12, MaxVersion: tls.VersionTLS12} // #nosec G402 -- the client a TLS 1.3 minimum must refuse
+	if conn, err := tls.Dial("tcp", addr, old); err == nil {
+		_ = conn.Close()
+		t.Fatal("TLS 1.2 handshake succeeded")
 	}
 	cancel()
 	if err := <-done; err != nil {

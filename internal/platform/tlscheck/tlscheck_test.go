@@ -1,6 +1,7 @@
 package tlscheck
 
 import (
+	"bytes"
 	"context"
 	"crypto/ecdsa"
 	"crypto/elliptic"
@@ -142,6 +143,71 @@ func TestRootCAs(t *testing.T) {
 		pool, err := RootCAs(path)
 		if err == nil || err.Error() != want || pool != nil {
 			t.Errorf("%s: RootCAs = pool %v, err %v; want no pool and err %q", name, pool, err, want)
+		}
+	}
+}
+
+// TestPublicCABytes returns a file of PEM certificates byte for byte and
+// refuses everything else with the one error: an empty or missing file, text
+// before, between or after the certificates, a non-certificate block, a
+// private key beside a certificate, a block with headers and a block that is
+// not a certificate, including certificate bytes under another label.
+func TestPublicCABytes(t *testing.T) {
+	caFile, _ := writeCAWithLeaf(t)
+	cert, err := os.ReadFile(caFile) // #nosec G304 -- the test's own temp file
+	if err != nil {
+		t.Fatal(err)
+	}
+	second, err := os.ReadFile(writeTestCA(t))
+	if err != nil {
+		t.Fatal(err)
+	}
+	key := pem.EncodeToMemory(&pem.Block{Type: "PRIVATE KEY", Bytes: []byte("secret key bytes")})
+	join := func(parts ...[]byte) []byte { return bytes.Join(parts, nil) }
+	write := func(content []byte) string {
+		path := filepath.Join(t.TempDir(), "ca.pem")
+		if err := os.WriteFile(path, content, 0o600); err != nil { // #nosec G703 -- a path under t.TempDir
+			t.Fatal(err)
+		}
+		return path
+	}
+
+	for name, content := range map[string][]byte{
+		"one certificate":               cert,
+		"two certificates":              join(cert, second),
+		"whitespace around and between": join([]byte("\n \t\n"), cert, []byte("\n\n"), second, []byte("\n  \n")),
+	} {
+		got, err := PublicCABytes(write(content))
+		if err != nil || string(got) != string(content) {
+			t.Errorf("%s: PublicCABytes = %q, %v; want the file bytes and no error", name, got, err)
+		}
+	}
+
+	want := "tlscheck: UPMO_TLS_CA_FILE must name a readable PEM file of public certificates only"
+	withHeader := pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Headers: map[string]string{"Proc-Type": "4,ENCRYPTED"}, Bytes: []byte("x")})
+	notACert := pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: []byte("not der")})
+	block, _ := pem.Decode(cert)
+	relabeled := pem.EncodeToMemory(&pem.Block{Type: "PRIVATE KEY", Bytes: block.Bytes})
+	for name, path := range map[string]string{
+		"empty path":           "",
+		"missing file":         filepath.Join(t.TempDir(), "missing.pem"),
+		"empty file":           write(nil),
+		"whitespace only":      write([]byte(" \n\t\n")),
+		"leading junk":         write(join([]byte("junk\n"), cert)),
+		"interleaved junk":     write(join(cert, []byte("junk\n"), second)),
+		"trailing junk":        write(join(cert, []byte("junk\n"))),
+		"non-certificate PEM":  write(pem.EncodeToMemory(&pem.Block{Type: "PUBLIC KEY", Bytes: []byte("k")})),
+		"private key only":     write(key),
+		"certificate then key": write(join(cert, key)),
+		"key then certificate": write(join(key, cert)),
+		"block with headers":   write(withHeader),
+		"certificate as a key": write(relabeled),
+		"unparsable DER":       write(notACert),
+		"truncated block":      write(cert[:len(cert)-10]),
+	} {
+		got, err := PublicCABytes(path)
+		if err == nil || err.Error() != want || got != nil {
+			t.Errorf("%s: PublicCABytes = %q, %v; want nil and %q", name, got, err, want)
 		}
 	}
 }

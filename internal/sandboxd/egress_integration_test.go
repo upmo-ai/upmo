@@ -3,6 +3,7 @@
 package sandboxd
 
 import (
+	"archive/tar"
 	"bufio"
 	"bytes"
 	"compress/gzip"
@@ -10,7 +11,10 @@ import (
 	"crypto/rand"
 	"crypto/sha256"
 	"crypto/subtle"
+	"crypto/tls"
+	"crypto/x509"
 	"encoding/base64"
+	"encoding/pem"
 	"errors"
 	"fmt"
 	"io"
@@ -21,19 +25,26 @@ import (
 	"net/netip"
 	"net/url"
 	"os"
+	"os/exec"
+	"path/filepath"
 	goruntime "runtime"
+	"slices"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
 	"github.com/jackc/pgx/v5/pgconn"
+	"github.com/jackc/pgx/v5/pgxpool"
+	"github.com/moby/moby/api/types/container"
 	"github.com/moby/moby/client"
 
 	"github.com/upmo-ai/upmo/internal/gateway"
 	"github.com/upmo-ai/upmo/internal/gateway/adapters/keyservice"
 	gatewaydomain "github.com/upmo-ai/upmo/internal/gateway/domain"
 	"github.com/upmo-ai/upmo/internal/platform/brainops"
+	"github.com/upmo-ai/upmo/internal/platform/httpserver"
 	workerkeys "github.com/upmo-ai/upmo/internal/platform/keys"
 	"github.com/upmo-ai/upmo/internal/platform/svcsig"
 	"github.com/upmo-ai/upmo/internal/runtime"
@@ -42,6 +53,7 @@ import (
 	"github.com/upmo-ai/upmo/internal/sandboxd/egress"
 	"github.com/upmo-ai/upmo/internal/sandboxd/inject"
 	"github.com/upmo-ai/upmo/internal/testutil/pgtest"
+	"github.com/upmo-ai/upmo/internal/testutil/servicetls"
 )
 
 // TestEgressTunnelOverDocker starts a Docker sandbox on the internal sandbox
@@ -830,4 +842,587 @@ func (c countingSandboxInjector) For(ctx context.Context, sandboxID string, secr
 func pgCodeIs(err error, code string) bool {
 	var pgErr *pgconn.PgError
 	return errors.As(err, &pgErr) && pgErr.Code == code
+}
+
+// httpsProbe is the sandbox side of TestEgressHTTPSProxyOverDocker: a static
+// Go client that finds the proxy only through the environment
+// (http.ProxyFromEnvironment) and its roots only through SSL_CERT_FILE, with
+// HTTP/2 on the way a stock client would ask for it. It loads no CA itself.
+// "dial host:port" reports whether a direct TCP connection opens.
+const httpsProbe = `package main
+
+import (
+	"crypto/tls"
+	"errors"
+	"fmt"
+	"io"
+	"net"
+	"net/http"
+	"os"
+	"time"
+)
+
+func main() {
+	if os.Args[1] == "serve" {
+		for {
+			time.Sleep(time.Hour)
+		}
+	}
+	if os.Args[1] == "dial" {
+		c, err := net.DialTimeout("tcp", os.Args[2], 5*time.Second)
+		if err != nil {
+			fmt.Println("closed")
+			return
+		}
+		_ = c.Close()
+		fmt.Println("open")
+		return
+	}
+	tr := &http.Transport{Proxy: http.ProxyFromEnvironment, ForceAttemptHTTP2: true}
+	req, err := http.NewRequest(http.MethodGet, os.Args[1], nil)
+	if err != nil {
+		fmt.Println("error:", err)
+		return
+	}
+	if len(os.Args) > 2 {
+		req.Header.Set("Authorization", os.Args[2])
+	}
+	res, err := (&http.Client{Transport: tr, Timeout: 20 * time.Second}).Do(req)
+	if err != nil {
+		var verify *tls.CertificateVerificationError
+		if errors.As(err, &verify) {
+			fmt.Println("verify:", err)
+			return
+		}
+		fmt.Println("error:", err)
+		return
+	}
+	body, _ := io.ReadAll(res.Body)
+	fmt.Printf("%d %s", res.StatusCode, body)
+}
+`
+
+// buildHTTPSProbe compiles httpsProbe as a static linux binary for the
+// engine's architecture and returns it.
+func buildHTTPSProbe(t *testing.T) []byte {
+	t.Helper()
+	dir := t.TempDir()
+	if err := os.WriteFile(filepath.Join(dir, "main.go"), []byte(httpsProbe), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	cmd := exec.Command("go", "build", "-trimpath", "-ldflags=-s -w", "-o", "probe", "main.go")
+	cmd.Dir = dir
+	cmd.Env = append(os.Environ(), "CGO_ENABLED=0", "GOOS=linux", "GOARCH="+goruntime.GOARCH, "GOFLAGS=", "GOWORK=off")
+	if out, err := cmd.CombinedOutput(); err != nil {
+		t.Fatalf("build the probe: %v\n%s", err, out)
+	}
+	bin, err := os.ReadFile(filepath.Join(dir, "probe"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	return bin
+}
+
+// importEditorStandIn imports an image that holds only the probe, as
+// /upmo-probe, and stays up the way OpenVSCode does, so an editor runs and
+// is recreated without pulling OpenVSCode. It returns the image ref.
+func importEditorStandIn(t *testing.T, cli *client.Client, probe []byte) string {
+	t.Helper()
+	var buf bytes.Buffer
+	tw := tar.NewWriter(&buf)
+	for _, h := range []*tar.Header{
+		{Typeflag: tar.TypeDir, Name: "etc/", Mode: 0o755},
+		{Typeflag: tar.TypeDir, Name: "tmp/", Mode: 0o1777},
+		{Typeflag: tar.TypeReg, Name: "upmo-probe", Mode: 0o755, Size: int64(len(probe))},
+	} {
+		if err := tw.WriteHeader(h); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if _, err := tw.Write(probe); err != nil {
+		t.Fatal(err)
+	}
+	if err := tw.Close(); err != nil {
+		t.Fatal(err)
+	}
+	ref := fmt.Sprintf("upmo-test/editor-stand-in:%d", time.Now().UnixNano())
+	res, err := cli.ImageImport(context.Background(), client.ImageImportSource{Source: &buf, SourceName: "-"}, ref, client.ImageImportOptions{
+		Changes: []string{`ENTRYPOINT ["/upmo-probe", "serve"]`},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, err = io.Copy(io.Discard, res)
+	_ = res.Close()
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _, _ = cli.ImageRemove(context.Background(), ref, client.ImageRemoveOptions{Force: true}) })
+	return ref
+}
+
+// execIn runs args in container name and returns its trimmed output.
+func execIn(t *testing.T, cli *client.Client, name string, args ...string) string {
+	t.Helper()
+	ctx := context.Background()
+	created, err := cli.ExecCreate(ctx, name, client.ExecCreateOptions{Cmd: args, AttachStdout: true, AttachStderr: true, TTY: true})
+	if err != nil {
+		t.Fatal(err)
+	}
+	att, err := cli.ExecAttach(ctx, created.ID, client.ExecAttachOptions{TTY: true})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer att.Close()
+	out, err := io.ReadAll(att.Reader)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return strings.TrimSpace(string(out))
+}
+
+// readFrom copies one file out of container name and returns its mode and
+// content.
+func readFrom(t *testing.T, cli *client.Client, name, p string) (os.FileMode, []byte) {
+	t.Helper()
+	res, err := cli.CopyFromContainer(context.Background(), name, client.CopyFromContainerOptions{SourcePath: p})
+	if err != nil {
+		t.Fatalf("%s in %s: %v", p, name, err)
+	}
+	defer func() { _ = res.Content.Close() }()
+	tr := tar.NewReader(res.Content)
+	if _, err := tr.Next(); err != nil {
+		t.Fatal(err)
+	}
+	data, err := io.ReadAll(tr)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return res.Stat.Mode.Perm(), data
+}
+
+// writeServerPair writes a certificate for name signed by ca, and its key.
+func writeServerPair(t *testing.T, ca servicetls.CA, name string) (string, string) {
+	t.Helper()
+	leaf := ca.Leaf(t, name)
+	keyDER, err := x509.MarshalPKCS8PrivateKey(leaf.PrivateKey)
+	if err != nil {
+		t.Fatal(err)
+	}
+	dir := t.TempDir()
+	certFile, keyFile := filepath.Join(dir, "tls.crt"), filepath.Join(dir, "tls.key")
+	if err := os.WriteFile(certFile, pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: leaf.Certificate[0]}), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(keyFile, pem.EncodeToMemory(&pem.Block{Type: "PRIVATE KEY", Bytes: keyDER}), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	return certFile, keyFile
+}
+
+// sandboxCredentialWorker claims taskID with proxySecret, stores ref sealed
+// as liveSecret and starts a real worker key service, so a Docker sandbox the
+// returned upmo_sandbox pool binds can have ref swapped in by the proxy.
+func sandboxCredentialWorker(t *testing.T, owner *pgxpool.Pool, taskID string, proxySecret []byte, ref, liveSecret string) (*pgxpool.Pool, *workerkeys.Client) {
+	t.Helper()
+	ctx := context.Background()
+	tx, err := owner.Begin(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := tx.Exec(ctx, `SET LOCAL session_replication_role = replica`); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := tx.Exec(ctx, `INSERT INTO tasks.tasks (id, owner_user_id, goal, status) VALUES ($1, $2, 'https egress proxy', 'Working')`, taskID, "018f3b2c-7a10-7c4a-8e11-111111111117"); err != nil {
+		t.Fatal(err)
+	}
+	if err := tx.Commit(ctx); err != nil {
+		t.Fatal(err)
+	}
+	secretHash := sha256.Sum256(proxySecret)
+	if err := (runtimepg.TaskSandboxes{Pool: pgtest.App(t, owner)}).Claim(ctx, taskID, time.Hour, secretHash[:]); err != nil {
+		t.Fatal(err)
+	}
+	master := base64.StdEncoding.EncodeToString(bytes.Repeat([]byte{'m'}, 32))
+	ring, err := gateway.KeyringFromEnv(func(name string) (string, bool) {
+		if name == gateway.EnvMasterKey {
+			return master, true
+		}
+		return "", false
+	}, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	wrapped, err := ring.WrapNew(gatewaydomain.KindCredential, ref)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer clear(wrapped.DataKey)
+	sealed, err := gateway.SealWithDataKey(wrapped, ref, liveSecret)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := owner.Exec(ctx, `INSERT INTO gateway.credentials (ref, ciphertext, nonce, key_id, wrapped_key, wrap_nonce) VALUES ($1,$2,$3,$4,$5,$6)`, ref, sealed.Ciphertext, sealed.Nonce, sealed.KeyID, sealed.WrappedKey, sealed.WrapNonce); err != nil {
+		t.Fatal(err)
+	}
+	verify := keyservice.Verify{}
+	tokens := map[string]string{}
+	for _, audience := range []string{svcsig.AudienceWorkerBrain, svcsig.AudienceWorkerGateway, svcsig.AudienceWorkerSandboxd} {
+		raw := make([]byte, 32)
+		if _, err := rand.Read(raw); err != nil {
+			t.Fatal(err)
+		}
+		verify[audience] = [][]byte{raw}
+		tokens[audience] = "upmo_svc_" + audience + "_" + base64.RawStdEncoding.EncodeToString(raw)
+	}
+	workerHandler, err := keyservice.New(owner, ring, verify, func(context.Context, string, []byte, func() error) (workerkeys.ProviderTestResponse, error) {
+		return workerkeys.ProviderTestResponse{}, nil
+	}, tracerPasswords{}, tracerEmails{}, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	workerServer := httptest.NewServer(workerHandler)
+	t.Cleanup(workerServer.Close)
+	keysClient, err := workerkeys.Open(workerkeys.Options{URL: workerServer.URL, Key: tokens[svcsig.AudienceWorkerSandboxd], Audience: svcsig.AudienceWorkerSandboxd, Development: true})
+	if err != nil {
+		t.Fatal(err)
+	}
+	return pgtest.Login(t, owner, "upmo_sandbox"), &keysClient
+}
+
+// TestEgressHTTPSProxyOverDocker runs the egress proxy the way production
+// does (httpserver.ConfigureProxyTLS and httpserver.Run) on an https proxy
+// URL, and drives it from Docker sandboxes with a stock Go client: sandboxd
+// answers on the sandbox network as sandboxd, an allowed CONNECT tunnels
+// over TLS, an unlisted host is refused, there is no direct route, and an
+// absolute-form request has its credential swapped with the live secret
+// only on the TLS hop. A sandbox given another CA, or a proxy certificate
+// for another name, fails certificate verification and reaches no upstream.
+// An editor (a stand-in image holding the probe) reaches the gallery through
+// the proxy before and after TouchEditor recreates it, with its token, CA
+// bundle and proxy identity carried over. With UPMO_TEST_SANDBOX_IMAGE set (the shipped image, with git), git
+// ls-remote runs through the proxy with verification on.
+func TestEgressHTTPSProxyOverDocker(t *testing.T) {
+	host := os.Getenv("UPMO_TEST_DOCKER_HOST")
+	if host == "" {
+		t.Skip("UPMO_TEST_DOCKER_HOST is not set; make test-integration sets it")
+	}
+	t.Setenv("DOCKER_HOST", host)
+	ctx := context.Background()
+	cli, err := client.New(client.FromEnv)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = cli.Close() })
+	self, _ := os.Hostname()
+	if _, err := cli.ContainerInspect(ctx, self, client.ContainerInspectOptions{}); err != nil {
+		t.Skipf("the test is not in a container on this engine (%v), so a sandbox cannot reach its proxy", err)
+	}
+	image := os.Getenv("UPMO_TEST_SANDBOX_IMAGE")
+	shipped := image != ""
+	if !shipped {
+		image = "debian:bookworm-slim"
+	}
+	probe := buildHTTPSProbe(t)
+	editorImage := importEditorStandIn(t, cli, probe)
+
+	ca, otherCA := servicetls.NewCA(t), servicetls.NewCA(t)
+	sentinel := "upmo_sentinel_" + strings.Repeat("a", 64)
+	const ref, liveSecret = "github_token", "sk_live_https_466"
+	const gitSHA = "0123456789abcdef0123456789abcdef01234567"
+
+	// The CONNECT upstream stands in for github.com with a certificate the
+	// private CA signed, so the sandbox verifies it with the same bundle.
+	var connectHits atomic.Int32
+	pkt := func(s string) string { return fmt.Sprintf("%04x%s", len(s)+4, s) }
+	connectUp := httptest.NewUnstartedServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		connectHits.Add(1)
+		if r.URL.Path == "/upmo/probe.git/info/refs" && r.URL.Query().Get("service") == "git-upload-pack" {
+			w.Header().Set("Content-Type", "application/x-git-upload-pack-advertisement")
+			_, _ = io.WriteString(w, pkt("# service=git-upload-pack\n")+"0000"+pkt(gitSHA+" HEAD\x00symref=HEAD:refs/heads/main agent=upmo-test\n")+pkt(gitSHA+" refs/heads/main\n")+"0000")
+			return
+		}
+		_, _ = io.WriteString(w, "pong")
+	}))
+	connectUp.TLS = &tls.Config{Certificates: []tls.Certificate{ca.Leaf(t, "github.com"), ca.Leaf(t, runtime.GalleryHost)}, MinVersion: tls.VersionTLS12}
+	connectUp.StartTLS()
+	t.Cleanup(connectUp.Close)
+	// The forward upstream stands in for example.com and checks the swap.
+	var forwardHits atomic.Int32
+	forwardUp := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		forwardHits.Add(1)
+		if got := r.Header.Get("Authorization"); got != "Bearer "+liveSecret {
+			t.Errorf("upstream Authorization = %q", got)
+		}
+		_, _ = io.WriteString(w, liveSecret)
+	}))
+	t.Cleanup(forwardUp.Close)
+
+	owner := pgtest.New(t)
+	if err := brainops.MigrateAll(ctx, owner); err != nil {
+		t.Fatal(err)
+	}
+	const taskID = "018f3b2c-7a10-7c4a-8e11-111111111116"
+	proxySecret := bytes.Repeat([]byte{'h'}, 32)
+	defer clear(proxySecret)
+	sandboxPool, keysClient := sandboxCredentialWorker(t, owner, taskID, proxySecret, ref, liveSecret)
+	logger := slog.New(slog.NewTextHandler(io.Discard, nil))
+
+	// serve runs one egress proxy over TLS with the given pair through the
+	// production server path, and a Docker driver whose sandboxes verify it
+	// with caFile. It returns the driver.
+	serve := func(t *testing.T, certFile, keyFile, caFile string, db *pgxpool.Pool) *docker.Driver {
+		t.Helper()
+		ln, err := net.Listen("tcp", "0.0.0.0:0")
+		if err != nil {
+			t.Fatal(err)
+		}
+		addr := ln.Addr().String()
+		_ = ln.Close()
+		_, port, _ := net.SplitHostPort(addr)
+		p := &egress.Proxy{
+			Inject:     inject.Injector{Sandbox: inject.WorkerResolver{DB: sandboxPool, Keys: keysClient}},
+			TLSRootCAs: forwardUp.Client().Transport.(*http.Transport).TLSClientConfig.RootCAs,
+			Log:        logger,
+			Dial: func(ctx context.Context, network, address string) (net.Conn, error) {
+				upstream := map[string]string{"github.com:443": connectUp.Listener.Addr().String(), runtime.GalleryHost + ":443": connectUp.Listener.Addr().String(), "example.com:443": forwardUp.Listener.Addr().String()}[address]
+				if upstream == "" {
+					return nil, fmt.Errorf("no test upstream for %s", address)
+				}
+				var d net.Dialer
+				return d.DialContext(ctx, network, upstream)
+			},
+		}
+		driver, err := docker.Open(ctx, docker.Options{DB: db, Log: logger, Network: testNetwork(), ProxyURL: "https://sandboxd:" + port, ProxyCAFile: caFile, EditorImage: editorImage})
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { _ = driver.Close() })
+		p.Book = driver
+		srv := httpserver.New(addr, p)
+		if err := httpserver.ConfigureProxyTLS(srv, certFile, keyFile, true); err != nil {
+			t.Fatal(err)
+		}
+		runCtx, stop := context.WithCancel(ctx)
+		done := make(chan error, 1)
+		go func() { done <- httpserver.Run(runCtx, srv, time.Second, logger) }()
+		t.Cleanup(func() { stop(); <-done })
+		for deadline := time.Now().Add(5 * time.Second); ; time.Sleep(20 * time.Millisecond) {
+			if c, err := net.Dial("tcp", addr); err == nil {
+				_ = c.Close()
+				break
+			}
+			if time.Now().After(deadline) {
+				t.Fatal("the proxy did not listen")
+			}
+		}
+		return driver
+	}
+	// start creates a sandbox on driver, writes the probe to /tmp and returns
+	// a shell runner for it.
+	start := func(t *testing.T, driver *docker.Driver, s runtime.Spec) (string, func(*testing.T, string) string) {
+		t.Helper()
+		box, err := driver.Create(ctx, s)
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { _ = driver.Destroy(context.Background(), box.ID) })
+		if err := driver.WriteFile(ctx, box.ID, "/tmp/upmo-probe", probe); err != nil {
+			t.Fatal(err)
+		}
+		sh := func(t *testing.T, line string) string {
+			t.Helper()
+			var out strings.Builder
+			if _, err := driver.Exec(ctx, box.ID, runtime.Command{Args: []string{"sh", "-c", line}, Timeout: 60 * time.Second}, func(o runtime.Output) error {
+				out.Write(o.Data)
+				return nil
+			}); err != nil {
+				t.Fatalf("%s: %v", line, err)
+			}
+			return strings.TrimSpace(out.String())
+		}
+		sh(t, "chmod 0755 /tmp/upmo-probe")
+		return box.ID, sh
+	}
+	allow := []string{"github.com", "example.com"}
+	creds := []runtime.Credential{{Sentinel: sentinel, Ref: ref, Host: "example.com", Methods: []string{"GET"}, Paths: []string{"/user"}}}
+
+	certFile, keyFile := writeServerPair(t, ca, "sandboxd")
+	good := serve(t, certFile, keyFile, ca.File, sandboxPool)
+	id, sh := start(t, good, runtime.Spec{Task: taskID, Image: image, Tier: runtime.TierContainer, TTL: 10 * time.Minute, Allow: allow, Credentials: creds, ProxySecret: proxySecret})
+
+	t.Run("sandboxd alias and https proxy env", func(t *testing.T) {
+		inspect, err := cli.ContainerInspect(ctx, self, client.ContainerInspectOptions{})
+		if err != nil {
+			t.Fatal(err)
+		}
+		ep := inspect.Container.NetworkSettings.Networks["upmo-sbx-"+id]
+		if ep == nil || !slices.Contains(ep.Aliases, "sandboxd") {
+			t.Fatalf("sandboxd endpoint on upmo-sbx-%s = %+v; want the alias sandboxd", id, ep)
+		}
+		if got := sh(t, `getent hosts sandboxd | cut -d' ' -f1`); got != ep.IPAddress.String() {
+			t.Fatalf("sandboxd resolves to %q in the sandbox; want %s", got, ep.IPAddress)
+		}
+		proxyURL, err := url.Parse(sh(t, `echo "$HTTPS_PROXY"`))
+		if err != nil || proxyURL.Scheme != "https" || proxyURL.Hostname() != "sandboxd" || proxyURL.User.Username() != "sandbox" {
+			t.Fatal("HTTPS_PROXY is not https://sandbox:<secret>@sandboxd:<port>")
+		}
+		if got := sh(t, `echo "$SSL_CERT_FILE $GIT_SSL_CAINFO"; head -c 27 /etc/upmo/ca-bundle.crt; echo; stat -c '%a %u' /etc/upmo/ca-bundle.crt`); !strings.HasPrefix(got, "/etc/upmo/ca-bundle.crt /etc/upmo/ca-bundle.crt\n-----BEGIN CERTIFICATE-----\n644 0") {
+			t.Fatalf("CA bundle in the sandbox = %q", got)
+		}
+	})
+	t.Run("allowed CONNECT over TLS", func(t *testing.T) {
+		before := connectHits.Load()
+		if got := sh(t, `/tmp/upmo-probe https://github.com/ping`); got != "200 pong" {
+			t.Fatalf("allowed CONNECT = %q, want 200 pong", got)
+		}
+		if n := connectHits.Load() - before; n != 1 {
+			t.Fatalf("upstream hits = %d, want 1", n)
+		}
+	})
+	t.Run("unlisted host refused", func(t *testing.T) {
+		before := connectHits.Load() + forwardHits.Load()
+		if got := sh(t, `/tmp/upmo-probe https://gitlab.com/`); !strings.HasPrefix(got, "error: ") || !strings.HasSuffix(got, "Forbidden") {
+			t.Fatalf("unlisted CONNECT = %q, want a 403 refusal", got)
+		}
+		if n := connectHits.Load() + forwardHits.Load() - before; n != 0 {
+			t.Fatalf("upstream hits = %d, want 0", n)
+		}
+	})
+	t.Run("no direct route", func(t *testing.T) {
+		if got := sh(t, `/tmp/upmo-probe dial 1.1.1.1:443`); got != "closed" {
+			t.Fatalf("direct connection = %q, want closed", got)
+		}
+	})
+	t.Run("credential swap over TLS", func(t *testing.T) {
+		before := forwardHits.Load()
+		got := sh(t, `/tmp/upmo-probe http://example.com/user "Bearer `+sentinel+`"`)
+		if got != "200 "+sentinel || strings.Contains(got, liveSecret) {
+			t.Fatalf("absolute-form forward = %q, want 200 and the sentinel only", got)
+		}
+		if n := forwardHits.Load() - before; n != 1 {
+			t.Fatalf("upstream hits = %d, want 1", n)
+		}
+	})
+	t.Run("shipped git verifies the proxy", func(t *testing.T) {
+		if !shipped {
+			t.Skip("UPMO_TEST_SANDBOX_IMAGE is not set; set it to the shipped sandbox image to run git")
+		}
+		before := connectHits.Load()
+		got := sh(t, `command -v git >/dev/null || { echo "no git in the image"; exit 0; }; git -c http.sslVerify=true ls-remote https://github.com/upmo/probe.git 2>&1`)
+		if !strings.Contains(got, gitSHA+"\trefs/heads/main") {
+			t.Fatalf("git ls-remote through the proxy = %q", got)
+		}
+		if connectHits.Load() == before {
+			t.Fatal("git reached no upstream")
+		}
+	})
+
+	t.Run("editor egress after touch", func(t *testing.T) {
+		// A placeholder holds the next free address while the editor starts
+		// and gives it back before the touch, so the recreated editor comes
+		// back on another address.
+		holder := "upmo-test-holder-" + id
+		if _, err := cli.ContainerCreate(ctx, client.ContainerCreateOptions{
+			Name:       holder,
+			Config:     &container.Config{Image: editorImage},
+			HostConfig: &container.HostConfig{NetworkMode: container.NetworkMode("upmo-sbx-" + id)},
+		}); err != nil {
+			t.Fatal(err)
+		}
+		removeHolder := func() {
+			_, _ = cli.ContainerRemove(context.Background(), holder, client.ContainerRemoveOptions{Force: true})
+		}
+		t.Cleanup(removeHolder)
+		if _, err := cli.ContainerStart(ctx, holder, client.ContainerStartOptions{}); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := good.StartEditor(ctx, id, "Working"); err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { _ = good.StopEditor(context.Background(), id) })
+		name := "upmo-editor-" + id
+		inspect := func() (string, string) {
+			t.Helper()
+			res, err := cli.ContainerInspect(ctx, name, client.ContainerInspectOptions{})
+			if err != nil {
+				t.Fatal(err)
+			}
+			ep := res.Container.NetworkSettings.Networks["upmo-sbx-"+id]
+			if ep == nil {
+				t.Fatalf("editor is not on upmo-sbx-%s", id)
+			}
+			return res.Container.ID, ep.IPAddress.String()
+		}
+		gallery := "https://" + runtime.GalleryHost + "/ping"
+		if got := execIn(t, cli, name, "/upmo-probe", gallery); got != "200 pong" {
+			t.Fatalf("editor gallery request before the touch = %q, want 200 pong", got)
+		}
+		oldID, oldIP := inspect()
+		removeHolder()
+		if err := good.TouchEditor(ctx, id); err != nil {
+			t.Fatal(err)
+		}
+		newID, newIP := inspect()
+		if newID == oldID || newIP == oldIP {
+			t.Fatalf("editor after TouchEditor: id changed %t, address %s -> %s; want a recreated editor on a new address", newID != oldID, oldIP, newIP)
+		}
+		route, err := good.EditorRoute(ctx, id)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if route.Upstream.Hostname() != newIP || route.TaskID != taskID {
+			t.Fatalf("route after the touch = %s task %q; want %s task %s", route.Upstream, route.TaskID, newIP, taskID)
+		}
+		if _, token := readFrom(t, cli, name, "/tmp/upmo-editor-token"); string(token) != route.ConnToken {
+			t.Fatal("the recreated editor lost its connection token")
+		}
+		caPEM, err := os.ReadFile(ca.File)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if mode, bundle := readFrom(t, cli, name, "/etc/upmo/ca-bundle.crt"); mode != 0o644 || !bytes.HasSuffix(bundle, caPEM) {
+			t.Fatalf("CA bundle in the recreated editor: mode %v, ends with the private CA %t", mode, bytes.HasSuffix(bundle, caPEM))
+		}
+		before := connectHits.Load()
+		if got := execIn(t, cli, name, "/upmo-probe", gallery); got != "200 pong" {
+			t.Fatalf("editor gallery request after the touch = %q, want 200 pong", got)
+		}
+		if n := connectHits.Load() - before; n != 1 {
+			t.Fatalf("upstream hits = %d, want 1", n)
+		}
+		if got := execIn(t, cli, name, "/upmo-probe", "https://github.com/ping"); !strings.HasPrefix(got, "error: ") || !strings.HasSuffix(got, "Forbidden") {
+			t.Fatalf("editor request to a sandbox host = %q, want a 403 refusal", got)
+		}
+	})
+
+	for _, tc := range []struct {
+		name, certName, caFile string
+	}{
+		{"wrong CA", "sandboxd", otherCA.File},
+		{"wrong SAN", "not-sandboxd", ca.File},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			certFile, keyFile := writeServerPair(t, ca, tc.certName)
+			driver := serve(t, certFile, keyFile, tc.caFile, nil)
+			_, sh := start(t, driver, runtime.Spec{Task: taskID, Image: image, Tier: runtime.TierContainer, TTL: 10 * time.Minute, Allow: allow, Credentials: creds})
+			before := connectHits.Load() + forwardHits.Load()
+			for _, line := range []string{
+				`/tmp/upmo-probe https://github.com/ping`,
+				`/tmp/upmo-probe http://example.com/user "Bearer ` + sentinel + `"`,
+			} {
+				if got := sh(t, line); !strings.HasPrefix(got, "verify: ") {
+					t.Errorf("%s = %q, want a certificate verification failure", line, got)
+				}
+			}
+			if shipped {
+				if got := sh(t, `git -c http.sslVerify=true ls-remote https://github.com/upmo/probe.git >/dev/null 2>&1 && echo reached || echo refused`); got != "refused" {
+					t.Errorf("git through the proxy = %q, want refused", got)
+				}
+			}
+			if n := connectHits.Load() + forwardHits.Load() - before; n != 0 {
+				t.Fatalf("upstream hits = %d, want 0", n)
+			}
+		})
+	}
 }

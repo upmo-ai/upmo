@@ -209,6 +209,35 @@ func ConfigureTLS(srv *http.Server, certFile, keyFile string, required bool) err
 	return nil
 }
 
+// LoadProxyTLSConfig is LoadTLSConfig for the sandbox egress proxy: TLS 1.3
+// over HTTP/1.1 only, preferring X25519MLKEM768 with X25519 and P-256 as
+// fallbacks for the tools in a sandbox that have no post-quantum group.
+func LoadProxyTLSConfig(certFile, keyFile string, required bool) (*tls.Config, error) {
+	cfg, err := LoadTLSConfig(certFile, keyFile, required)
+	if cfg == nil || err != nil {
+		return nil, err
+	}
+	cfg.CurvePreferences = []tls.CurveID{tls.X25519MLKEM768, tls.X25519, tls.CurveP256}
+	cfg.NextProtos = []string{"http/1.1"}
+	return cfg, nil
+}
+
+// ConfigureProxyTLS loads the proxy certificate and key into srv. With TLS on,
+// HTTP/2 is turned off so every connection stays HTTP/1.1 and CONNECT can
+// hijack it.
+func ConfigureProxyTLS(srv *http.Server, certFile, keyFile string, required bool) error {
+	cfg, err := LoadProxyTLSConfig(certFile, keyFile, required)
+	if err != nil {
+		return err
+	}
+	srv.TLSConfig = cfg
+	if cfg != nil {
+		// A non-nil empty map stops ServeTLS from adding h2.
+		srv.TLSNextProto = map[string]func(*http.Server, *tls.Conn, http.Handler){}
+	}
+	return nil
+}
+
 // Run serves srv until ctx is canceled, then shuts down within timeout.
 func Run(ctx context.Context, srv *http.Server, timeout time.Duration, log *slog.Logger) error {
 	ln, err := net.Listen("tcp", srv.Addr)

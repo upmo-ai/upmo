@@ -26,6 +26,7 @@ import (
 	"github.com/upmo-ai/upmo/internal/platform/logging"
 	"github.com/upmo-ai/upmo/internal/platform/metrics"
 	"github.com/upmo-ai/upmo/internal/platform/svcsig"
+	"github.com/upmo-ai/upmo/internal/platform/tlscheck"
 	"github.com/upmo-ai/upmo/internal/sandboxd"
 )
 
@@ -48,6 +49,22 @@ func run() error {
 	if err != nil {
 		return err
 	}
+	// The proxy serves TLS exactly when sandboxes are told https, which
+	// production always is. A development http proxy stays plain even when
+	// the API listener has a certificate.
+	proxy := httpserver.New(cfg.ProxyAddr, nil)
+	network := sandboxd.Network{Name: cfg.SandboxNetwork, ProxyURL: cfg.EgressProxyURL}
+	if strings.HasPrefix(cfg.EgressProxyURL, "https://") {
+		// The CA is copied into every sandbox, so it is checked before any
+		// driver opens, whichever driver is chosen.
+		if _, err := tlscheck.PublicCABytes(cfg.TLSCAFile); err != nil {
+			return err
+		}
+		if err := httpserver.ConfigureProxyTLS(proxy, cfg.TLSCertFile, cfg.TLSKeyFile, true); err != nil {
+			return err
+		}
+		network.CAFile = cfg.TLSCAFile
+	}
 	log := logging.New(os.Stdout, cfg.LogLevel)
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
@@ -65,7 +82,6 @@ func run() error {
 		defer db.Close()
 	}
 
-	network := sandboxd.Network{Name: cfg.SandboxNetwork, ProxyURL: cfg.EgressProxyURL}
 	driver, err := sandboxd.Open(ctx, cfg.Driver, network, cfg.EditorImage, cfg.EditorBaseURL, db, log)
 	if err != nil {
 		return err
@@ -87,7 +103,7 @@ func run() error {
 	// Either server stopping stops the other.
 	ctx, cancel := context.WithCancel(ctx)
 	defer cancel()
-	proxy := httpserver.New(cfg.ProxyAddr, sandboxd.Proxy(driver, db, workerClient, log))
+	proxy.Handler = httpserver.Protect(sandboxd.Proxy(driver, db, workerClient, log))
 	gateHandler, err := sandboxd.EditorGate(cfg.EditorKey, cfg.EditorKeyPrevious, driver, log)
 	if err != nil {
 		return err

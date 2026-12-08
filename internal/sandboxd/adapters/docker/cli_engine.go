@@ -1,9 +1,16 @@
 package docker
 
 import (
+	"archive/tar"
 	"context"
 	"fmt"
+	"io"
+	"path"
+	"slices"
+	"strings"
+	"time"
 
+	cerrdefs "github.com/containerd/errdefs"
 	"github.com/moby/moby/api/types/container"
 	"github.com/moby/moby/client"
 )
@@ -31,6 +38,13 @@ func (c cliEngine) ContainerSetLabels(ctx context.Context, name string, labels m
 	for k, v := range labels {
 		merged[k] = v
 	}
+	// The recreated container starts from the image, so the files copied in
+	// before the first start are read out now, before anything is removed,
+	// and copied back before the new container starts.
+	restore, err := c.keepEditorFiles(ctx, name, cfg.Env)
+	if err != nil {
+		return err
+	}
 	_, _ = c.ContainerStop(ctx, name, client.ContainerStopOptions{Timeout: intPtr(stopSeconds)})
 	if _, err := c.ContainerRemove(ctx, name, client.ContainerRemoveOptions{Force: true}); err != nil {
 		return fmt.Errorf("docker: remove editor for label: %w", err)
@@ -44,10 +58,86 @@ func (c cliEngine) ContainerSetLabels(ctx context.Context, name string, labels m
 	if _, err := c.ContainerCreate(ctx, opts); err != nil {
 		return fmt.Errorf("docker: recreate editor: %w", err)
 	}
+	for _, r := range restore {
+		if _, err := c.CopyToContainer(ctx, name, r.opts); err != nil {
+			return fmt.Errorf("docker: restore editor %s: %w", r.path, err)
+		}
+	}
 	if _, err := c.ContainerStart(ctx, name, client.ContainerStartOptions{}); err != nil {
 		return fmt.Errorf("docker: start editor after label: %w", err)
 	}
 	return nil
+}
+
+// keptFile is a file read out of an editor, ready to copy back.
+type keptFile struct {
+	path string
+	opts client.CopyToContainerOptions
+}
+
+// keepEditorFiles reads the connection token, and the proxy CA bundles when
+// the editor's environment points at the upmo bundle, out of the editor. A
+// missing token or upmo bundle is an error; a missing system bundle is not.
+func (c cliEngine) keepEditorFiles(ctx context.Context, name string, env []string) ([]keptFile, error) {
+	now := time.Now().UTC()
+	token, err := c.readEditorFile(ctx, name, editorTokenPath)
+	if err != nil {
+		return nil, err
+	}
+	tokenTar, err := editorConnTokenTar(string(token), now)
+	if err != nil {
+		return nil, err
+	}
+	kept := []keptFile{{editorTokenPath, copyOptions(path.Dir(editorTokenPath), &tokenTar)}}
+	if slices.Contains(env, "SSL_CERT_FILE="+proxyCABundlePath) {
+		bundle, err := c.readEditorFile(ctx, name, proxyCABundlePath)
+		if err != nil {
+			return nil, err
+		}
+		upmo, err := caTar(now, bundle, "etc/", "etc/upmo/", strings.TrimPrefix(proxyCABundlePath, "/"))
+		if err != nil {
+			return nil, err
+		}
+		kept = append(kept, keptFile{proxyCABundlePath, rootCopyOptions("/", upmo)})
+		// copyProxyCABundle also wrote the system bundle when the image has
+		// /etc/ssl/certs; an image without it has nothing to keep.
+		const systemBundle = systemBundleDir + "/ca-certificates.crt"
+		system, err := c.readEditorFile(ctx, name, systemBundle)
+		switch {
+		case err == nil:
+			sys, err := caTar(now, system, path.Base(systemBundle))
+			if err != nil {
+				return nil, err
+			}
+			kept = append(kept, keptFile{systemBundle, rootCopyOptions(systemBundleDir, sys)})
+		case !cerrdefs.IsNotFound(err):
+			return nil, err
+		}
+	}
+	return kept, nil
+}
+
+// readEditorFile copies one regular file of at most MaxFile bytes out of the
+// editor. A missing file keeps the engine's not-found error.
+func (c cliEngine) readEditorFile(ctx context.Context, name, p string) ([]byte, error) {
+	res, err := c.CopyFromContainer(ctx, name, client.CopyFromContainerOptions{SourcePath: p})
+	if err != nil {
+		return nil, fmt.Errorf("docker: keep editor %s: %w", p, err)
+	}
+	defer func() { _ = res.Content.Close() }()
+	tr := tar.NewReader(res.Content)
+	hdr, err := tr.Next()
+	if err != nil {
+		return nil, fmt.Errorf("docker: keep editor %s: %w", p, err)
+	}
+	if hdr.Typeflag != tar.TypeReg || hdr.Size > MaxFile {
+		return nil, fmt.Errorf("docker: keep editor %s: not a regular file of at most %d bytes", p, MaxFile)
+	}
+	data, err := io.ReadAll(tr)
+	if err != nil {
+		return nil, fmt.Errorf("docker: keep editor %s: %w", p, err)
+	}
+	return data, nil
 }
 
 func containerConfigFromInspect(cfg *container.Config, labels map[string]string) *container.Config {

@@ -72,6 +72,9 @@ type Network struct {
 	// ProxyURL is the egress proxy as a sandbox reaches it; empty is the
 	// driver default.
 	ProxyURL string
+	// CAFile is the public CA bundle (UPMO_TLS_CA_FILE) Docker sandboxes
+	// verify an https ProxyURL with.
+	CAFile string
 }
 
 // Open returns the driver named by choice. auto, the default, uses the
@@ -83,7 +86,7 @@ type Network struct {
 func Open(ctx context.Context, choice string, network Network, editorImage, editorBaseURL string, db *pgxpool.Pool, log *slog.Logger) (Driver, error) {
 	return open(ctx, choice, network, editorImage, editorBaseURL, log, func(ctx context.Context) (Driver, error) {
 		d, err := docker.Open(ctx, docker.Options{
-			Network: network.Name, ProxyURL: network.ProxyURL,
+			Network: network.Name, ProxyURL: network.ProxyURL, ProxyCAFile: network.CAFile,
 			EditorImage: editorImage, EditorBaseURL: editorBaseURL,
 			DB: db, Log: log,
 		})

@@ -5,8 +5,10 @@
 package tlscheck
 
 import (
+	"bytes"
 	"crypto/tls"
 	"crypto/x509"
+	"encoding/pem"
 	"errors"
 	"fmt"
 	"net"
@@ -68,6 +70,43 @@ func RootCAs(path string) (*x509.CertPool, error) {
 		return nil, errCAFile
 	}
 	return pool, nil
+}
+
+// errPublicCA is the one refusal a CA file that must hold only public
+// certificates gets, whatever is wrong with it.
+var errPublicCA = errors.New("tlscheck: UPMO_TLS_CA_FILE must name a readable PEM file of public certificates only")
+
+// PublicCABytes returns the bytes of the CA file at path when the file holds
+// one or more PEM CERTIFICATE blocks and nothing else but whitespace. Those
+// bytes are copied into sandboxes, so a private key or any other text beside
+// the certificates fails closed rather than leave the host.
+func PublicCABytes(path string) ([]byte, error) {
+	if path == "" {
+		return nil, errPublicCA
+	}
+	raw, err := os.ReadFile(path) // #nosec G304 -- path is UPMO_TLS_CA_FILE, the operator's own CA bundle
+	if err != nil {
+		return nil, errPublicCA
+	}
+	rest := bytes.TrimSpace(raw)
+	if len(rest) == 0 {
+		return nil, errPublicCA
+	}
+	for len(rest) > 0 {
+		// pem.Decode skips text before a block, so text there is refused first.
+		if !bytes.HasPrefix(rest, []byte("-----BEGIN ")) {
+			return nil, errPublicCA
+		}
+		block, next := pem.Decode(rest)
+		if block == nil || block.Type != "CERTIFICATE" || len(block.Headers) != 0 {
+			return nil, errPublicCA
+		}
+		if _, err := x509.ParseCertificate(block.Bytes); err != nil {
+			return nil, errPublicCA
+		}
+		rest = bytes.TrimSpace(next)
+	}
+	return raw, nil
 }
 
 // ServiceTransport builds the isolated TLS transport used for calls between

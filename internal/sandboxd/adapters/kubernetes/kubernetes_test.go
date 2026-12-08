@@ -705,3 +705,24 @@ func TestEditorGalleryEgress(t *testing.T) {
 		t.Fatal("editor egress after stop")
 	}
 }
+
+// TestParseProxyURL takes http and https proxies as scheme://host[:port] and
+// refuses any other scheme, a user, a path, a query or a missing host.
+func TestParseProxyURL(t *testing.T) {
+	for raw, want := range map[string]string{
+		"http://sandboxd:3128/": "http://sandboxd:3128",
+		"https://sandboxd:3128": "https://sandboxd:3128",
+		"https://sandboxd":      "https://sandboxd",
+	} {
+		u, err := ParseProxyURL(raw)
+		if err != nil || u.String() != want {
+			t.Errorf("ParseProxyURL(%q) = %v, %v; want %q", raw, u, err, want)
+		}
+	}
+	for _, raw := range []string{"socks5://sandboxd:3128", "https://u@sandboxd:3128", "https://sandboxd:3128/x", "https://sandboxd:3128?q", "https://:3128", "sandboxd:3128"} {
+		want := `kubernetes: proxy URL "` + raw + `" must be http(s)://host[:port]`
+		if _, err := ParseProxyURL(raw); err == nil || err.Error() != want {
+			t.Errorf("ParseProxyURL(%q) err = %v; want %q", raw, err, want)
+		}
+	}
+}

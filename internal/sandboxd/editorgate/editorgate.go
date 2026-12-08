@@ -3,6 +3,7 @@ package editorgate
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"log/slog"
 	"net/http"
@@ -12,6 +13,7 @@ import (
 	"time"
 
 	"github.com/upmo-ai/upmo/internal/platform/editorjwt"
+	"github.com/upmo-ai/upmo/internal/runtime"
 )
 
 // DefaultBaseURL is the public editor gate origin when nothing is configured.
@@ -73,20 +75,21 @@ func (h Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "unauthorized", http.StatusUnauthorized)
 		return
 	}
-	route, err := h.Book.EditorRoute(r.Context(), sandboxID)
-	if err != nil {
+	// Authorize before the touch, which recreates the editor, and again
+	// after it, on the route the touch left.
+	route, ok := h.authorizedRoute(w, r, sandboxID, claims.Task)
+	if !ok {
+		return
+	}
+	if err := h.Book.TouchEditor(r.Context(), sandboxID); err != nil {
 		if h.Log != nil {
-			h.Log.Debug("editor gate route", "sandbox", sandboxID, "err", err)
+			h.Log.Warn("editor gate touch", "sandbox", sandboxID, "err", err)
 		}
-		http.NotFound(w, r)
+		http.Error(w, "unavailable", http.StatusBadGateway)
 		return
 	}
-	if route.TaskID != "" && claims.Task != route.TaskID {
-		http.Error(w, "unauthorized", http.StatusUnauthorized)
+	if route, ok = h.authorizedRoute(w, r, sandboxID, claims.Task); !ok {
 		return
-	}
-	if err := h.Book.TouchEditor(r.Context(), sandboxID); err != nil && h.Log != nil {
-		h.Log.Warn("editor gate touch", "sandbox", sandboxID, "err", err)
 	}
 	connToken := route.ConnToken
 	proxy := &httputil.ReverseProxy{Rewrite: func(pr *httputil.ProxyRequest) {
@@ -109,6 +112,29 @@ func (h Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 	proxy.ServeHTTP(w, r)
+}
+
+// authorizedRoute resolves the editor route and requires its task to be the
+// token's. It answers 404 for no editor, 502 for a failed lookup and 401 for
+// an empty or other task, and reports whether the caller may go on.
+func (h Handler) authorizedRoute(w http.ResponseWriter, r *http.Request, sandboxID, task string) (Route, bool) {
+	route, err := h.Book.EditorRoute(r.Context(), sandboxID)
+	if err != nil {
+		if h.Log != nil {
+			h.Log.Debug("editor gate route", "sandbox", sandboxID, "err", err)
+		}
+		if errors.Is(err, runtime.ErrNotFound) {
+			http.NotFound(w, r)
+		} else {
+			http.Error(w, "unavailable", http.StatusBadGateway)
+		}
+		return Route{}, false
+	}
+	if route.TaskID == "" || task != route.TaskID {
+		http.Error(w, "unauthorized", http.StatusUnauthorized)
+		return Route{}, false
+	}
+	return route, true
 }
 
 func parsePath(path string) (sandboxID, tail string, ok bool) {

@@ -15,14 +15,17 @@ web_trusted="upmo-web-test-web-trusted-$$"
 web_noca="upmo-web-test-web-noca-$$"
 web_bad_semi="upmo-web-test-web-bad-semi-$$"
 web_bad_ip="upmo-web-test-web-bad-ip-$$"
+web_tls="upmo-web-test-web-tls-$$"
+web_bad_tls="upmo-web-test-web-bad-tls-$$"
+tls_vol="upmo-web-test-tls-$$"
 
 nginx_img="nginxinc/nginx-unprivileged:1.31.7-alpine@sha256:b5047b9b76845eac124358373c6852377c52e4b05834a47647e955dd91cb8f1e"
 helper_img="mcr.microsoft.com/playwright:v1.65.2-noble@sha256:d25b33f3d4d72b7cdc149823ebe8ced8df5d9cd2ceb543cfc92e1bfac071d2e5"
 
 cleanup() {
-  docker rm -f "$sink" "$stub" "$holder" "$web" "$web_trusted" "$web_noca" "$web_bad_semi" "$web_bad_ip" >/dev/null 2>&1 || true
+  docker rm -f "$sink" "$stub" "$holder" "$web" "$web_trusted" "$web_noca" "$web_bad_semi" "$web_bad_ip" "$web_tls" "$web_bad_tls" >/dev/null 2>&1 || true
   docker network rm "$net" >/dev/null 2>&1 || true
-  docker volume rm "$vol" "$ca_vol" >/dev/null 2>&1 || true
+  docker volume rm "$vol" "$ca_vol" "$tls_vol" >/dev/null 2>&1 || true
   docker rmi -f "$tag" >/dev/null 2>&1 || true
 }
 trap cleanup EXIT INT TERM
@@ -476,3 +479,158 @@ docker run --rm --network "$net" --entrypoint sh "$helper_img" -c '
     exit 1
   fi
 '
+
+# Native TLS 1.3 on web. tls_vol holds what deploy mounts at /etc/upmo/tls:
+# the CA, and web's own leaf for DNS:web signed by it. ca2.crt is another CA,
+# for the client side of the wrong-CA check.
+docker volume create "$tls_vol" >/dev/null
+docker run --rm -v "$vol:/work:ro" -v "$tls_vol:/tls" --entrypoint sh "$helper_img" -c '
+  set -eu
+  umask 022
+  cp /work/tls/ca.crt /tls/ca.crt
+  cp /work/tls/ca2.crt /tls/ca2.crt
+  openssl genrsa -out /tls/server.key 2048 2>/dev/null
+  openssl req -new -key /tls/server.key -subj "/CN=web" -out /tmp/web.csr
+  printf "subjectAltName=DNS:web\nextendedKeyUsage=serverAuth\n" > /tmp/web.ext
+  openssl x509 -req -in /tmp/web.csr -CA /work/tls/ca.crt -CAkey /work/tls/ca1.key \
+    -CAserial /tmp/ca.srl -CAcreateserial -out /tls/server.crt -days 2 -sha256 -extfile /tmp/web.ext 2>/dev/null
+  chmod 0644 /tls/*
+'
+
+docker run -d --name "$web_tls" \
+  --network "$net" --network-alias web \
+  -e UPMO_ENV=production \
+  -e UPMO_TLS_CERT_FILE=/etc/upmo/tls/server.crt \
+  -e UPMO_TLS_KEY_FILE=/etc/upmo/tls/server.key \
+  -v "$tls_vol:/etc/upmo/tls:ro" \
+  "$tag" >/dev/null
+
+# The Compose healthcheck, run the way Compose runs it.
+healthcheck() {
+  docker exec "$web_tls" curl -fsS --noproxy '*' --cacert /etc/upmo/tls/ca.crt --resolve web:8080:127.0.0.1 https://web:8080/healthz
+}
+deadline=$(($(date +%s) + 60))
+until [ "$(healthcheck 2>/dev/null || true)" = "ok" ]; do
+  if [ "$(date +%s)" -ge "$deadline" ]; then
+    echo "timed out waiting for the TLS healthcheck" >&2
+    docker logs "$web_tls" >&2 || true
+    exit 1
+  fi
+  sleep 1
+done
+if [ "$(healthcheck)" != "ok" ]; then
+  echo "TLS healthcheck did not answer ok" >&2
+  exit 1
+fi
+
+# tls_probe IMAGE CURL_ARGS...: runs curl from IMAGE on the test network with
+# tls_vol at /tls, and prints its verbose log and the final status line.
+tls_probe() {
+  img=$1
+  shift
+  docker run --rm --network "$net" -v "$tls_vol:/tls:ro" --entrypoint curl "$img" \
+    -sS -v --noproxy '*' --max-time 30 -o /dev/null -w 'status=%{http_code}\n' "$@" 2>&1
+}
+
+# check_tls_ok NAME GROUP IMAGE CURL_ARGS...: the request answers 200 over
+# TLS 1.3 with key exchange GROUP.
+check_tls_ok() {
+  name=$1
+  group=$2
+  shift 2
+  out=$(tls_probe "$@") || { echo "$name: curl failed: $out" >&2; exit 1; }
+  if ! printf '%s\n' "$out" | grep -Fxq "status=200" ||
+    ! printf '%s\n' "$out" | grep -Fq "SSL connection using TLSv1.3 / " ||
+    ! printf '%s\n' "$out" | grep -Fq " / $group / "; then
+    echo "$name: want 200 over TLSv1.3 with $group, got:" >&2
+    printf '%s\n' "$out" >&2
+    exit 1
+  fi
+}
+
+# check_tls_refused NAME WANT IMAGE CURL_ARGS...: curl fails and logs WANT,
+# so web never answered.
+check_tls_refused() {
+  name=$1
+  want=$2
+  shift 2
+  if out=$(tls_probe "$@"); then
+    echo "$name: curl succeeded, want a refusal: $out" >&2
+    exit 1
+  fi
+  if ! printf '%s\n' "$out" | grep -Fq "$want" || printf '%s\n' "$out" | grep -Fxq "status=200"; then
+    echo "$name: want [$want], got:" >&2
+    printf '%s\n' "$out" >&2
+    exit 1
+  fi
+}
+
+# The hybrid post-quantum group with a client that has it (curl on OpenSSL
+# 3.5), and the X25519 fallback with one that does not (OpenSSL 3.0).
+check_tls_ok "good leaf, X25519MLKEM768" X25519MLKEM768 "$nginx_img" --cacert /tls/ca.crt --curves X25519MLKEM768 https://web:8080/healthz
+check_tls_ok "good leaf, X25519 fallback" X25519 "$helper_img" --cacert /tls/ca.crt https://web:8080/healthz
+check_tls_refused "wrong CA" "SSL certificate problem" "$helper_img" --cacert /tls/ca2.crt https://web:8080/healthz
+check_tls_refused "wrong SAN" "no alternative certificate subject name matches" "$helper_img" --cacert /tls/ca.crt "https://$web_tls:8080/healthz"
+check_tls_refused "TLS 1.2" "alert protocol version" "$helper_img" --cacert /tls/ca.crt --tlsv1.2 --tls-max 1.2 https://web:8080/healthz
+plain=$(docker run --rm --network "$net" --entrypoint curl "$helper_img" -sS --noproxy '*' --max-time 30 -o /dev/null -w '%{http_code}' http://web:8080/healthz)
+if [ "$plain" != "400" ]; then
+  echo "plain HTTP to the TLS listener: got $plain, want 400" >&2
+  exit 1
+fi
+
+# check_tls_env_refused WANT DOCKER_RUN_ARGS...: web exits nonzero with WANT
+# from 41-upmo-tls.sh before nginx starts.
+check_tls_env_refused() {
+  want=$1
+  shift
+  docker rm -f "$web_bad_tls" >/dev/null 2>&1 || true
+  docker run -d --name "$web_bad_tls" -v "$tls_vol:/etc/upmo/tls:ro" "$@" "$tag" >/dev/null
+  wait_container_exit_nonzero "$web_bad_tls"
+  logs=$(docker logs "$web_bad_tls" 2>&1)
+  if ! printf '%s\n' "$logs" | grep -Fq "41-upmo-tls.sh: $want"; then
+    echo "$web_bad_tls logs missing [41-upmo-tls.sh: $want]: $logs" >&2
+    exit 1
+  fi
+  if printf '%s\n' "$logs" | grep -Fq "nginx: [emerg]"; then
+    echo "$web_bad_tls reached nginx instead of failing in the TLS script: $logs" >&2
+    exit 1
+  fi
+  docker rm -f "$web_bad_tls" >/dev/null
+}
+
+check_tls_env_refused "set both UPMO_TLS_CERT_FILE and UPMO_TLS_KEY_FILE, or neither" \
+  -e UPMO_TLS_CERT_FILE=/etc/upmo/tls/server.crt
+check_tls_env_refused "set both UPMO_TLS_CERT_FILE and UPMO_TLS_KEY_FILE, or neither" \
+  -e UPMO_ENV=production -e UPMO_TLS_KEY_FILE=/etc/upmo/tls/server.key
+check_tls_env_refused "UPMO_ENV=production needs UPMO_TLS_CERT_FILE and UPMO_TLS_KEY_FILE" \
+  -e UPMO_ENV=production
+check_tls_env_refused "UPMO_TLS_CERT_FILE must be an absolute path" \
+  -e UPMO_ENV=production -e "UPMO_TLS_CERT_FILE=/etc/upmo/tls/server.crt;ssl_verify_client off" -e UPMO_TLS_KEY_FILE=/etc/upmo/tls/server.key
+check_tls_env_refused "UPMO_TLS_KEY_FILE must be an absolute path" \
+  -e UPMO_ENV=production -e UPMO_TLS_CERT_FILE=/etc/upmo/tls/server.crt -e "UPMO_TLS_KEY_FILE=/etc/upmo/tls/server.key ssl"
+
+# The same refusals straight from the script, for values a container
+# environment is awkward to carry.
+nl='
+'
+# shellcheck disable=SC2016 # a literal $ is one of the refused characters
+for bad in "/etc/upmo/tls/server.crt${nl}listen 9090" '/etc/upmo/tls/$cert' "/etc/upmo/tls/server.crt'" '/etc/upmo/tls/server.crt"' '/etc/upmo/tls\server.crt' 'etc/upmo/tls/server.crt' /etc/upmo/tls /etc/upmo/tls/missing.crt; do
+  if docker run --rm -v "$tls_vol:/etc/upmo/tls:ro" -e UPMO_ENV=production -e "UPMO_TLS_CERT_FILE=$bad" -e UPMO_TLS_KEY_FILE=/etc/upmo/tls/server.key \
+    --entrypoint /docker-entrypoint.d/41-upmo-tls.sh "$tag" >/dev/null 2>&1; then
+    echo "TLS script accepted UPMO_TLS_CERT_FILE [$bad]" >&2
+    exit 1
+  fi
+done
+if docker run --rm -e UPMO_ENV=staging --entrypoint /docker-entrypoint.d/41-upmo-tls.sh "$tag" >/dev/null 2>&1; then
+  echo "TLS script accepted UPMO_ENV=staging" >&2
+  exit 1
+fi
+
+# Development, and no UPMO_ENV at all, with no certificate: plain HTTP.
+for env in UPMO_ENV=development UPMO_ENV=; do
+  got=$(docker run --rm -e "$env" --entrypoint sh "$tag" -c '/docker-entrypoint.d/41-upmo-tls.sh && cat /etc/nginx/conf.d/listen.inc')
+  if [ "$got" != "listen 8080;" ]; then
+    echo "$env without certificates: listen.inc = [$got], want [listen 8080;]" >&2
+    exit 1
+  fi
+done

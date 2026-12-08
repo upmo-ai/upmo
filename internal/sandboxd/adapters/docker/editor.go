@@ -137,6 +137,10 @@ func (d *Driver) StartEditor(ctx context.Context, id, status string) (runtime.En
 		_ = d.removeEditor(ctx, id)
 		return runtime.Endpoint{}, fmt.Errorf("docker: copy editor token: %w", err)
 	}
+	if err := d.copyProxyCABundle(ctx, editorContainerName(id)); err != nil {
+		_ = d.removeEditor(ctx, id)
+		return runtime.Endpoint{}, err
+	}
 	if _, err := d.api.ContainerStart(ctx, editorContainerName(id), client.ContainerStartOptions{}); err != nil {
 		_ = d.removeEditor(ctx, id)
 		return runtime.Endpoint{}, fmt.Errorf("docker: start editor: %w", err)
@@ -234,10 +238,31 @@ func (d *Driver) removeEditor(ctx context.Context, sandboxID string) error {
 
 func editorContainerName(id string) string { return editorNamePrefix + id }
 
+// touchEditor relabels the editor, which recreates its container, and then
+// records the address the new container got, so Authenticate keeps matching
+// the editor's proxy requests.
 func (d *Driver) touchEditor(ctx context.Context, sandboxID string) error {
-	return d.api.ContainerSetLabels(ctx, editorContainerName(sandboxID), map[string]string{
+	name := editorContainerName(sandboxID)
+	if err := d.api.ContainerSetLabels(ctx, name, map[string]string{
 		runtime.EditorTouchedLabel: runtime.FormatEditorTouched(d.now()),
-	})
+	}); err != nil {
+		return err
+	}
+	res, err := d.api.ContainerInspect(ctx, name, client.ContainerInspectOptions{})
+	if err != nil {
+		return fmt.Errorf("docker: inspect editor: %w", err)
+	}
+	ip, err := editorNetworkIP(res, sandboxNetworkName(sandboxID))
+	if err != nil {
+		return err
+	}
+	d.mu.Lock()
+	if b, ok := d.boxes[sandboxID]; ok {
+		b.editorIP = netip.MustParseAddr(ip)
+		d.boxes[sandboxID] = b
+	}
+	d.mu.Unlock()
+	return nil
 }
 
 // TouchEditor updates the editor idle-touch label.
