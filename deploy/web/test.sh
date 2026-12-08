@@ -97,6 +97,7 @@ docker run --rm -v "$vol:/work" -v "$ca_vol:/ca" --entrypoint sh "$helper_img" -
     cn=$2
     ca_crt=$3
     ca_key=$4
+    extra_ssl=${5:-"ssl_protocols TLSv1.3;"}
     openssl genrsa -out "/work/stub/$name.key" 2048 2>/dev/null
     openssl req -new -key "/work/stub/$name.key" -subj "/CN=$cn" -out "/work/stub/$name.csr"
     printf "subjectAltName=DNS:%s\nextendedKeyUsage=serverAuth\n" "$cn" > "/work/stub/$name.ext"
@@ -105,9 +106,10 @@ docker run --rm -v "$vol:/work" -v "$ca_vol:/ca" --entrypoint sh "$helper_img" -
     openssl x509 -in "/work/stub/$name.crt" -noout -fingerprint -sha256 > "/work/stub/$name.fp"
     cat > "/work/stub/nginx.$name.conf" <<EOF
 server {
-    listen 8444 ssl;
+    listen 8080 ssl;
     ssl_certificate /tmp/stub/$name.crt;
     ssl_certificate_key /tmp/stub/$name.key;
+    $extra_ssl
 
     location = /version {
         default_type application/json;
@@ -145,6 +147,8 @@ EOF
   make_leaf good brain /work/tls/ca.crt /work/tls/ca1.key
   make_leaf wrong_ca brain /work/tls/ca2.crt /work/tls/ca2.key
   make_leaf wrong_name other /work/tls/ca.crt /work/tls/ca1.key
+  make_leaf classical_only brain /work/tls/ca.crt /work/tls/ca1.key "ssl_protocols TLSv1.3; ssl_conf_command Groups X25519;"
+  make_leaf tls12_only brain /work/tls/ca.crt /work/tls/ca1.key "ssl_protocols TLSv1.2;"
   chmod 0644 /work/tls/ca.crt /work/stub/*
 '
 
@@ -159,7 +163,7 @@ wait_stub_fp() {
       break
     fi
     got_fp=$(docker run --rm --network "$net" --entrypoint sh "$helper_img" -c \
-      "timeout \"$rem\" openssl s_client -connect brain:8444 -servername brain </dev/null 2>/dev/null | openssl x509 -noout -fingerprint -sha256 2>/dev/null || true")
+      "timeout \"$rem\" openssl s_client -connect brain:8080 -servername brain </dev/null 2>/dev/null | openssl x509 -noout -fingerprint -sha256 2>/dev/null || true")
     if [ "$got_fp" = "$want_fp" ]; then
       return 0
     fi
@@ -374,6 +378,12 @@ check_verify_error wrong_ca "upstream SSL certificate verify error:"
 
 reload_stub wrong_name
 check_verify_error wrong_name 'upstream SSL certificate does not match "brain"'
+
+reload_stub classical_only
+check_verify_error classical_only "SSL_do_handshake() failed"
+
+reload_stub tls12_only
+check_verify_error tls12_only "SSL_do_handshake() failed"
 
 # Request-time DNS resolution: restart the stub so it gets a new address, /version still answers.
 old_stub_ip=$(docker inspect -f "{{(index .NetworkSettings.Networks \"$net\").IPAddress}}" "$stub")

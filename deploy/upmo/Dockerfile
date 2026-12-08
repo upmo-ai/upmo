@@ -18,7 +18,7 @@ RUN ldflags="-s -w -X github.com/upmo-ai/upmo/internal/platform/buildinfo.Versio
   && go build -trimpath -ldflags "${ldflags}" -o /out/gateway ./cmd/gateway \
   && go build -trimpath -ldflags "${ldflags}" -o /out/sandboxd ./cmd/sandboxd
 
-FROM debian:bookworm-slim@sha256:e67eeead736ff7bbe258ef088bff683635c561b1fcfefad0806c1df4ab49ce0e
+FROM debian:trixie-slim@sha256:8aa5a7bf5a1955bddbe7d74fcdd0b91ab30e74362a8b73af672b0481b35b44a0
 
 # Pull in Debian security fixes the base image has not picked up yet.
 RUN apt-get update \

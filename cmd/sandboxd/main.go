@@ -44,6 +44,10 @@ func run() error {
 	if err != nil {
 		return err
 	}
+	tlsCfg, err := httpserver.LoadTLSConfig(cfg.TLSCertFile, cfg.TLSKeyFile, cfg.Env != config.EnvDevelopment)
+	if err != nil {
+		return err
+	}
 	log := logging.New(os.Stdout, cfg.LogLevel)
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
@@ -93,8 +97,10 @@ func run() error {
 	// off ctx and closes when sandboxd stops.
 	proxy.BaseContext = func(net.Listener) context.Context { return ctx }
 	gate.BaseContext = func(net.Listener) context.Context { return ctx }
+	apiSrv := httpserver.New(cfg.ListenAddr, api)
+	apiSrv.TLSConfig = tlsCfg
 	go sandboxd.Sweep(ctx, driver, sweepEvery, log)
-	servers := []*http.Server{httpserver.New(cfg.ListenAddr, api), proxy, gate}
+	servers := []*http.Server{apiSrv, proxy, gate}
 	if reg != nil {
 		servers = append(servers, metrics.Server(cfg.MetricsAddr, reg, cfg.MetricsToken))
 	}

@@ -86,7 +86,11 @@ func Serve(t *testing.T, cert tls.Certificate, h http.Handler) (string, *atomic.
 		handled.Add(1)
 		h.ServeHTTP(w, r)
 	}))
-	srv.TLS = &tls.Config{Certificates: []tls.Certificate{cert}, MinVersion: tls.VersionTLS12}
+	srv.TLS = &tls.Config{
+		Certificates:     []tls.Certificate{cert},
+		MinVersion:       tls.VersionTLS13,
+		CurvePreferences: []tls.CurveID{tls.X25519MLKEM768},
+	}
 	srv.StartTLS()
 	t.Cleanup(srv.Close)
 	return "https://localhost" + strings.TrimPrefix(srv.URL, "https://127.0.0.1"), handled

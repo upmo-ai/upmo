@@ -100,7 +100,7 @@ func ServiceTransport(rawURL, name string, development bool, caFile string) (htt
 		IdleConnTimeout:       90 * time.Second,
 		TLSHandshakeTimeout:   10 * time.Second,
 		ExpectContinueTimeout: 1 * time.Second,
-		TLSClientConfig:       &tls.Config{RootCAs: roots, MinVersion: tls.VersionTLS12},
+		TLSClientConfig:       &tls.Config{RootCAs: roots, MinVersion: tls.VersionTLS13, CurvePreferences: []tls.CurveID{tls.X25519MLKEM768}},
 	}
 	return serviceRoundTripper{base: base, scheme: u.Scheme, host: u.Host}, nil
 }

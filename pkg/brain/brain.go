@@ -3,6 +3,7 @@ package brain
 
 import (
 	"context"
+	"crypto/tls"
 	"errors"
 	"fmt"
 	"log/slog"
@@ -41,6 +42,7 @@ import (
 	"github.com/upmo-ai/upmo/internal/platform/metrics"
 	"github.com/upmo-ai/upmo/internal/platform/notices"
 	"github.com/upmo-ai/upmo/internal/platform/svcsig"
+	"github.com/upmo-ai/upmo/internal/platform/tlscheck"
 	"github.com/upmo-ai/upmo/internal/platform/trustfence"
 	"github.com/upmo-ai/upmo/internal/runtime"
 	"github.com/upmo-ai/upmo/internal/tasks"
@@ -201,6 +203,7 @@ type options struct {
 	app           *pgxpool.Pool
 	runner        *pgxpool.Pool
 	logger        *slog.Logger
+	handlerOnly   bool
 	extraRoutes   []func(mux *http.ServeMux, deps Deps)
 	extraWorkers  []func(workers *river.Workers, deps Deps)
 	extraPeriodic []func(deps Deps) []*river.PeriodicJob
@@ -208,6 +211,12 @@ type options struct {
 
 // Option customizes brain composition in New or Run.
 type Option func(*options)
+
+// WithHandlerOnly composes brain for Handler() embedding without serving a
+// TCP listener. Serve refuses an app created with WithHandlerOnly.
+func WithHandlerOnly() Option {
+	return func(o *options) { o.handlerOnly = true }
+}
 
 // WithExtraRoutes registers additional HTTP routes on the brain mux.
 func WithExtraRoutes(fn func(mux *http.ServeMux, deps Deps)) Option {
@@ -236,8 +245,9 @@ func WithExtraPeriodic(fn func(deps Deps) []*river.PeriodicJob) Option {
 	}
 }
 
-// WithPools injects pre-opened app and runner pools (primarily for tests).
-// They pass the same role check as the pools brain opens itself.
+// WithPools injects pre-opened app and runner pools for tests. They pass the
+// same role check as the pools brain opens itself. New refuses them outside
+// development, so production brain only dials pools it built from checked URLs.
 func WithPools(app, runner *pgxpool.Pool) Option {
 	return func(o *options) {
 		o.app = app
@@ -265,6 +275,8 @@ type App struct {
 	runner      *pgxpool.Pool
 	ownsRunner  bool
 	ownsApp     bool
+	tlsConfig   *tls.Config
+	handlerOnly bool
 	closeOnce   sync.Once
 	stopOnce    sync.Once
 }
@@ -282,11 +294,20 @@ func (a *App) Deps() Deps {
 // Serve runs the HTTP server (and optional metrics server) until ctx is
 // canceled, then gracefully drains background jobs and sandbox provisioning.
 func (a *App) Serve(ctx context.Context) error {
+	if a.handlerOnly {
+		return errors.New("brain: Serve cannot run an app created with WithHandlerOnly")
+	}
 	cfg := a.deps.Config
 	log := a.deps.Logger
 	log.Info("brain started", "version", a.buildRaw.Version, "commit", a.buildRaw.Commit, "build_time", a.buildRaw.BuildTime)
 
 	srv := httpserver.NewGuarded(cfg.ListenAddr, a.handler)
+	srv.TLSConfig = a.tlsConfig
+	if srv.TLSConfig == nil {
+		if err := httpserver.ConfigureTLS(srv, cfg.TLSCertFile, cfg.TLSKeyFile, cfg.Env != string(config.EnvDevelopment)); err != nil {
+			return err
+		}
+	}
 	srv.RegisterOnShutdown(a.closeStreams)
 
 	var err error
@@ -360,17 +381,30 @@ func Run(ctx context.Context, opts ...Option) error {
 	if err != nil {
 		return err
 	}
+	env, err := config.ParseEnv(cfg.Env)
+	if err != nil {
+		return err
+	}
+	// Loaded before New, so a bad pair stops brain before it creates storage or starts workers.
+	tlsCfg, err := httpserver.LoadTLSConfig(cfg.TLSCertFile, cfg.TLSKeyFile, env != config.EnvDevelopment)
+	if err != nil {
+		return err
+	}
 	app, err := New(ctx, cfg, opts...)
 	if err != nil {
 		return err
 	}
 	defer app.Close()
+	app.tlsConfig = tlsCfg
 	return app.Serve(ctx)
 }
 
+// DefaultListenAddr is the address brain listens on when ListenAddr is unset.
+const DefaultListenAddr = ":8080"
+
 func applyConfigDefaults(cfg Config) Config {
 	if cfg.ListenAddr == "" {
-		cfg.ListenAddr = ":8080"
+		cfg.ListenAddr = DefaultListenAddr
 	}
 	if cfg.ShutdownTimeout <= 0 {
 		cfg.ShutdownTimeout = 10 * time.Second
@@ -436,6 +470,30 @@ func New(ctx context.Context, cfg Config, opts ...Option) (*App, error) {
 	if err := config.CheckConfig(internal, false, os.LookupEnv, os.Environ()); err != nil {
 		return nil, err
 	}
+	var o options
+	for _, opt := range opts {
+		if opt != nil {
+			opt(&o)
+		}
+	}
+	if env != config.EnvDevelopment && (o.app != nil || o.runner != nil) {
+		return nil, errors.New("brain: WithPools is not allowed in production")
+	}
+	tlsCfg, err := httpserver.LoadTLSConfig(cfg.TLSCertFile, cfg.TLSKeyFile, !o.handlerOnly && env != config.EnvDevelopment)
+	if err != nil {
+		return nil, err
+	}
+	// Checked even with an injected app pool: brain's LISTEN connections dial this URL.
+	if env != config.EnvDevelopment || cfg.DatabaseAppURL != "" {
+		if err := tlscheck.PostgresURL("UPMO_DATABASE_APP_URL", cfg.DatabaseAppURL, env == config.EnvDevelopment); err != nil {
+			return nil, err
+		}
+	}
+	if o.runner == nil && (env != config.EnvDevelopment || cfg.DatabaseRunnerURL != "") {
+		if err := tlscheck.PostgresURL("UPMO_DATABASE_RUNNER_URL", cfg.DatabaseRunnerURL, env == config.EnvDevelopment); err != nil {
+			return nil, err
+		}
+	}
 	if cfg.ArtifactsDir != "" {
 		if err := os.MkdirAll(cfg.ArtifactsDir, 0o700); err != nil {
 			return nil, fmt.Errorf("brain: create artifacts directory: %w", err)
@@ -452,12 +510,6 @@ func New(ctx context.Context, cfg Config, opts ...Option) (*App, error) {
 		}
 	}
 
-	var o options
-	for _, opt := range opts {
-		if opt != nil {
-			opt(&o)
-		}
-	}
 	log := o.logger
 	if log == nil {
 		log = logging.New(os.Stdout, cfg.LogLevel)
@@ -824,6 +876,8 @@ func New(ctx context.Context, cfg Config, opts ...Option) (*App, error) {
 		runner:      runner,
 		ownsRunner:  ownsRunner,
 		ownsApp:     ownsApp,
+		tlsConfig:   tlsCfg,
+		handlerOnly: o.handlerOnly,
 	}, nil
 }
 

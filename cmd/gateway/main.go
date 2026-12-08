@@ -42,6 +42,10 @@ func run() error {
 	if err != nil {
 		return err
 	}
+	tlsCfg, err := httpserver.LoadTLSConfig(cfg.TLSCertFile, cfg.TLSKeyFile, cfg.Env != config.EnvDevelopment)
+	if err != nil {
+		return err
+	}
 	log := logging.New(os.Stdout, cfg.LogLevel)
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
@@ -77,6 +81,7 @@ func run() error {
 		return err
 	}
 	srv := httpserver.New(cfg.ListenAddr, handler)
+	srv.TLSConfig = tlsCfg
 	if reg == nil {
 		return httpserver.Run(ctx, srv, cfg.ShutdownTimeout, log)
 	}

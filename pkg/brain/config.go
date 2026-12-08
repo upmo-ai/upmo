@@ -11,6 +11,8 @@ import (
 type Config struct {
 	Env                   string
 	TLSCAFile             string
+	TLSCertFile           string
+	TLSKeyFile            string
 	DatabaseAppURL        string
 	DatabaseRunnerURL     string
 	SessionIdle           time.Duration
@@ -80,6 +82,8 @@ func fromInternalConfig(cfg config.Config) Config {
 	return Config{
 		Env:                    string(cfg.Env),
 		TLSCAFile:              cfg.TLSCAFile,
+		TLSCertFile:            cfg.TLSCertFile,
+		TLSKeyFile:             cfg.TLSKeyFile,
 		DatabaseAppURL:         cfg.DatabaseAppURL,
 		DatabaseRunnerURL:      cfg.DatabaseRunnerURL,
 		SessionIdle:            cfg.SessionIdle,
@@ -135,6 +139,8 @@ func toInternalConfig(cfg Config) config.Config {
 	return config.Config{
 		Env:                    config.Env(cfg.Env),
 		TLSCAFile:              cfg.TLSCAFile,
+		TLSCertFile:            cfg.TLSCertFile,
+		TLSKeyFile:             cfg.TLSKeyFile,
 		DatabaseAppURL:         cfg.DatabaseAppURL,
 		DatabaseRunnerURL:      cfg.DatabaseRunnerURL,
 		SessionIdle:            cfg.SessionIdle,

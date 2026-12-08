@@ -542,6 +542,10 @@ func workerCommand() error {
 	if err != nil {
 		return err
 	}
+	tlsCfg, err := httpserver.LoadTLSConfig(cfg.TLSCertFile, cfg.TLSKeyFile, cfg.Env != config.EnvDevelopment)
+	if err != nil {
+		return err
+	}
 
 	owner, err := brainops.OpenOwnerPool(ctx, cfg.DatabaseURL)
 	if err != nil {
@@ -591,7 +595,9 @@ func workerCommand() error {
 		return err
 	}
 	log.Info("worker started", "listen", cfg.WorkerListenAddr)
-	servers := []*http.Server{httpserver.New(cfg.WorkerListenAddr, handler)}
+	api := httpserver.New(cfg.WorkerListenAddr, handler)
+	api.TLSConfig = tlsCfg
+	servers := []*http.Server{api}
 	if reg != nil {
 		servers = append(servers, metrics.Server(cfg.MetricsAddr, reg, cfg.MetricsToken))
 	}
