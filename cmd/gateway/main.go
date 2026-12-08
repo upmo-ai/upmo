@@ -77,6 +77,9 @@ func run() error {
 		return err
 	}
 	srv := httpserver.New(cfg.ListenAddr, handler)
+	if err := httpserver.ConfigureTLS(srv, cfg.TLSCertFile, cfg.TLSKeyFile, cfg.Env != config.EnvDevelopment); err != nil {
+		return err
+	}
 	if reg == nil {
 		return httpserver.Run(ctx, srv, cfg.ShutdownTimeout, log)
 	}

@@ -287,6 +287,9 @@ func (a *App) Serve(ctx context.Context) error {
 	log.Info("brain started", "version", a.buildRaw.Version, "commit", a.buildRaw.Commit, "build_time", a.buildRaw.BuildTime)
 
 	srv := httpserver.NewGuarded(cfg.ListenAddr, a.handler)
+	if err := httpserver.ConfigureTLS(srv, cfg.TLSCertFile, cfg.TLSKeyFile, cfg.Env != string(config.EnvDevelopment)); err != nil {
+		return err
+	}
 	srv.RegisterOnShutdown(a.closeStreams)
 
 	var err error

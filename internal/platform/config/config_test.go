@@ -1216,3 +1216,56 @@ func TestLoadProvisionKeys(t *testing.T) {
 		t.Fatalf("ProvisionKeys = %v", cfg.ProvisionKeys)
 	}
 }
+
+// The server certificate paths are read trimmed and refused half set. Unset
+// still loads in production: the upmo commands never serve, and the API
+// listeners require the pair when they start.
+func TestLoadServerTLS(t *testing.T) {
+	caFile, certFile, keyFile := writeTestPKI(t)
+	const half = "config: UPMO_TLS_CERT_FILE and UPMO_TLS_KEY_FILE must be set together"
+	worker := map[string]string{
+		"UPMO_PUBLIC_URL":   "http://localhost:5173",
+		"UPMO_DATABASE_URL": "postgres://upmo@postgres:5432/upmo?sslmode=verify-full&sslrootcert=" + caFile + "&sslcert=" + certFile + "&sslkey=" + keyFile,
+	}
+	sandboxd := map[string]string{"UPMO_SANDBOXD_KEY": sbxKey, "UPMO_EDITOR_KEY": edKey}
+	read := map[string]func(map[string]string) (string, string, error){
+		"Load": func(env map[string]string) (string, string, error) {
+			cfg, err := load(lookupFrom(env))
+			return cfg.TLSCertFile, cfg.TLSKeyFile, err
+		},
+		"LoadSandboxd": func(env map[string]string) (string, string, error) {
+			cfg, err := loadSandboxd(lookupFrom(env))
+			return cfg.TLSCertFile, cfg.TLSKeyFile, err
+		},
+	}
+	base := map[string]map[string]string{"Load": worker, "LoadSandboxd": sandboxd}
+	for name, fn := range read {
+		with := func(extra map[string]string) map[string]string {
+			env := map[string]string{}
+			for k, v := range base[name] {
+				env[k] = v
+			}
+			for k, v := range extra {
+				env[k] = v
+			}
+			return env
+		}
+		cert, key, err := fn(with(nil))
+		if err != nil || cert != "" || key != "" {
+			t.Fatalf("%s unset in production: %q %q %v", name, cert, key, err)
+		}
+		cert, key, err = fn(with(map[string]string{"UPMO_TLS_CERT_FILE": " /run/upmo/tls.crt\t", "UPMO_TLS_KEY_FILE": "\t/run/upmo/tls.key "}))
+		if err != nil || cert != "/run/upmo/tls.crt" || key != "/run/upmo/tls.key" {
+			t.Fatalf("%s both set: %q %q %v", name, cert, key, err)
+		}
+		for _, extra := range []map[string]string{
+			{"UPMO_TLS_CERT_FILE": "/run/upmo/tls.crt"},
+			{"UPMO_TLS_KEY_FILE": "/run/upmo/tls.key"},
+			{"UPMO_TLS_CERT_FILE": "/run/upmo/tls.crt", "UPMO_TLS_KEY_FILE": "  "},
+		} {
+			if _, _, err := fn(with(extra)); err == nil || err.Error() != half {
+				t.Fatalf("%s half set %v: %v", name, extra, err)
+			}
+		}
+	}
+}

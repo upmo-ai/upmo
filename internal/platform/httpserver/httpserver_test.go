@@ -3,19 +3,26 @@ package httpserver
 import (
 	"bytes"
 	"context"
+	"crypto/tls"
+	"crypto/x509"
 	"encoding/json"
+	"encoding/pem"
 	"errors"
 	"io"
 	"log/slog"
 	"net"
 	"net/http"
 	"net/http/httptest"
+	"os"
+	"path/filepath"
 	"strings"
 	"sync"
 	"testing"
 	"time"
 
 	"github.com/upmo-ai/upmo/internal/platform/buildinfo"
+	"github.com/upmo-ai/upmo/internal/platform/tlscheck"
+	"github.com/upmo-ai/upmo/internal/testutil/servicetls"
 )
 
 func TestClientIP(t *testing.T) {
@@ -293,5 +300,154 @@ func TestRunLogsBuildInfo(t *testing.T) {
 	logged := buf.String()
 	if !strings.Contains(logged, "version=") || !strings.Contains(logged, "commit=") {
 		t.Fatalf("listening log missing version/commit: %s", logged)
+	}
+}
+
+// writeLeaf writes a localhost certificate signed by ca and its key to PEM
+// files, the values a test passes as UPMO_TLS_CERT_FILE and UPMO_TLS_KEY_FILE.
+func writeLeaf(t *testing.T, ca servicetls.CA) (string, string) {
+	t.Helper()
+	leaf := ca.Leaf(t, "localhost")
+	keyDER, err := x509.MarshalPKCS8PrivateKey(leaf.PrivateKey)
+	if err != nil {
+		t.Fatal(err)
+	}
+	dir := t.TempDir()
+	certFile, keyFile := filepath.Join(dir, "tls.crt"), filepath.Join(dir, "tls.key")
+	if err := os.WriteFile(certFile, pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: leaf.Certificate[0]}), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(keyFile, pem.EncodeToMemory(&pem.Block{Type: "PRIVATE KEY", Bytes: keyDER}), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	return certFile, keyFile
+}
+
+func TestConfigureTLSRefusesBadPairs(t *testing.T) {
+	ca := servicetls.NewCA(t)
+	certFile, keyFile := writeLeaf(t, ca)
+	_, otherKey := writeLeaf(t, ca)
+	const half = "httpserver: UPMO_TLS_CERT_FILE and UPMO_TLS_KEY_FILE must be set together"
+	for name, c := range map[string]struct {
+		cert, key string
+		required  bool
+		want      string
+	}{
+		"unset in production": {"", " ", true, "httpserver: UPMO_TLS_CERT_FILE and UPMO_TLS_KEY_FILE are required in production"},
+		"cert only":           {certFile, "", false, half},
+		"key only":            {"", keyFile, true, half},
+		"missing cert":        {filepath.Join(t.TempDir(), "none.crt"), keyFile, false, "httpserver: UPMO_TLS_CERT_FILE and UPMO_TLS_KEY_FILE: open "},
+		"mismatched key":      {certFile, otherKey, true, "httpserver: UPMO_TLS_CERT_FILE and UPMO_TLS_KEY_FILE: tls: private key does not match public key"},
+	} {
+		srv := New("127.0.0.1:0", http.NewServeMux())
+		err := ConfigureTLS(srv, c.cert, c.key, c.required)
+		if err == nil || !strings.HasPrefix(err.Error(), c.want) {
+			t.Errorf("%s: err = %v, want %q", name, err, c.want)
+		}
+		if srv.TLSConfig != nil {
+			t.Errorf("%s: TLSConfig set on a refused pair", name)
+		}
+	}
+}
+
+// runOnFreePort starts Run for srv on a free loopback port and returns the
+// address and the channel Run returns on.
+func runOnFreePort(ctx context.Context, t *testing.T, srv *http.Server) (string, chan error) {
+	t.Helper()
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	srv.Addr = ln.Addr().String()
+	_ = ln.Close()
+	done := make(chan error, 1)
+	go func() { done <- Run(ctx, srv, time.Second, slog.New(slog.NewTextHandler(io.Discard, nil))) }()
+	for deadline := time.Now().Add(2 * time.Second); time.Now().Before(deadline); time.Sleep(10 * time.Millisecond) {
+		if conn, err := net.Dial("tcp", srv.Addr); err == nil {
+			_ = conn.Close()
+			return srv.Addr, done
+		}
+	}
+	t.Fatal("Run did not listen")
+	return "", nil
+}
+
+func TestRunServesTLS(t *testing.T) {
+	ca := servicetls.NewCA(t)
+	certFile, keyFile := writeLeaf(t, ca)
+	mux := http.NewServeMux()
+	Health(mux, nil)
+	srv := New("", mux)
+	if err := ConfigureTLS(srv, " "+certFile, keyFile+"\t", true); err != nil {
+		t.Fatal(err)
+	}
+	ctx, cancel := context.WithCancel(context.Background())
+	addr, done := runOnFreePort(ctx, t, srv)
+	port := strings.TrimPrefix(addr, "127.0.0.1:")
+
+	rt, err := tlscheck.ServiceTransport("https://localhost:"+port, "UPMO_TEST_URL", false, ca.File)
+	if err != nil {
+		t.Fatal(err)
+	}
+	res, err := (&http.Client{Transport: rt}).Get("https://localhost:" + port + "/healthz")
+	if err != nil {
+		t.Fatal(err)
+	}
+	body, _ := io.ReadAll(res.Body)
+	_ = res.Body.Close()
+	if res.StatusCode != http.StatusOK || string(body) != "ok" || res.TLS == nil || res.TLS.Version < tls.VersionTLS12 {
+		t.Fatalf("https = %d %q %+v", res.StatusCode, body, res.TLS)
+	}
+
+	roots, err := tlscheck.RootCAs(ca.File)
+	if err != nil {
+		t.Fatal(err)
+	}
+	old := &tls.Config{RootCAs: roots, ServerName: "localhost", MinVersion: tls.VersionTLS10, MaxVersion: tls.VersionTLS11} // #nosec G402 -- the client a TLS 1.2 minimum must refuse
+	if conn, err := tls.Dial("tcp", addr, old); err == nil {
+		_ = conn.Close()
+		t.Fatal("TLS 1.1 handshake succeeded")
+	}
+	plain, err := http.Get("http://" + addr + "/healthz")
+	if err != nil {
+		t.Fatal(err)
+	}
+	_ = plain.Body.Close()
+	if plain.StatusCode != http.StatusBadRequest {
+		t.Fatalf("plain HTTP = %d, want 400", plain.StatusCode)
+	}
+
+	cancel()
+	select {
+	case err := <-done:
+		if err != nil {
+			t.Fatalf("Run returned %v, want nil", err)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("Run did not return after cancel")
+	}
+}
+
+func TestConfigureTLSOptionalKeepsPlainHTTP(t *testing.T) {
+	mux := http.NewServeMux()
+	Health(mux, nil)
+	srv := New("", mux)
+	if err := ConfigureTLS(srv, "", "", false); err != nil || srv.TLSConfig != nil {
+		t.Fatalf("ConfigureTLS = %v, TLSConfig = %v", err, srv.TLSConfig)
+	}
+	ctx, cancel := context.WithCancel(context.Background())
+	addr, done := runOnFreePort(ctx, t, srv)
+	res, err := http.Get("http://" + addr + "/healthz")
+	if err != nil {
+		t.Fatal(err)
+	}
+	body, _ := io.ReadAll(res.Body)
+	_ = res.Body.Close()
+	if res.StatusCode != http.StatusOK || string(body) != "ok" {
+		t.Fatalf("plain HTTP = %d %q", res.StatusCode, body)
+	}
+	cancel()
+	if err := <-done; err != nil {
+		t.Fatalf("Run returned %v, want nil", err)
 	}
 }

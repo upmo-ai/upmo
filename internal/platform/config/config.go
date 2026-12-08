@@ -49,6 +49,10 @@ type Config struct {
 	Env Env
 	// TLSCAFile is the private CA bundle used by service clients.
 	TLSCAFile string
+	// TLSCertFile and TLSKeyFile are the server certificate and key the API
+	// listener serves (UPMO_TLS_CERT_FILE, UPMO_TLS_KEY_FILE). Set together.
+	TLSCertFile string
+	TLSKeyFile  string
 	// DatabaseURL is the privileged Postgres URL (UPMO_DATABASE_URL): a
 	// superuser or BYPASSRLS role that owns the tables. Only the worker and
 	// the upmo commands read it; brain, gateway and sandboxd never do.
@@ -315,6 +319,9 @@ func loadWith(lookup func(string) (string, bool), refusal string, brain bool, db
 	if caFile, ok := lookup("UPMO_TLS_CA_FILE"); ok {
 		cfg.TLSCAFile = strings.TrimSpace(caFile)
 	}
+	if cfg.TLSCertFile, cfg.TLSKeyFile, err = readServerTLS(lookup); err != nil {
+		return Config{}, err
+	}
 	if err := readDatabaseURLs(lookup, &cfg, db); err != nil {
 		return Config{}, err
 	}
@@ -509,12 +516,29 @@ func loadWith(lookup func(string) (string, bool), refusal string, brain bool, db
 	return cfg, nil
 }
 
+// readServerTLS reads the API listener's certificate and key paths. Whether
+// they are required is decided when the listener starts, so the upmo
+// commands that never serve load without them.
+func readServerTLS(lookup func(string) (string, bool)) (certFile, keyFile string, err error) {
+	cert, _ := lookup("UPMO_TLS_CERT_FILE")
+	key, _ := lookup("UPMO_TLS_KEY_FILE")
+	cert, key = strings.TrimSpace(cert), strings.TrimSpace(key)
+	if (cert == "") != (key == "") {
+		return "", "", errors.New("config: UPMO_TLS_CERT_FILE and UPMO_TLS_KEY_FILE must be set together")
+	}
+	return cert, key, nil
+}
+
 // Sandboxd holds the settings sandboxd reads at start.
 type Sandboxd struct {
 	// Env is the deployment environment (UPMO_ENV): production by default,
 	// development for the local stack. Production refuses the development
 	// service key compose.yml embeds.
 	Env Env
+	// TLSCertFile and TLSKeyFile are the server certificate and key the API
+	// listener serves (UPMO_TLS_CERT_FILE, UPMO_TLS_KEY_FILE). Set together.
+	TLSCertFile string
+	TLSKeyFile  string
 	// DatabaseSandboxURL is the Postgres URL sandboxd logs in with, as the
 	// upmo_sandbox role (UPMO_DATABASE_SANDBOX_URL). Empty opens no database,
 	// and every credential read fails closed. Sandboxd never reads
@@ -634,6 +658,9 @@ func loadSandboxd(lookup func(string) (string, bool)) (Sandboxd, error) {
 		return Sandboxd{}, err
 	}
 	cfg.Env = env
+	if cfg.TLSCertFile, cfg.TLSKeyFile, err = readServerTLS(lookup); err != nil {
+		return Sandboxd{}, err
+	}
 	if v, ok := lookup("UPMO_EDITOR_BASE_URL"); ok && strings.TrimSpace(v) != "" {
 		u, err := url.Parse(strings.TrimSpace(v))
 		// Production refuses a plain editor origin; the https editor is a later card.

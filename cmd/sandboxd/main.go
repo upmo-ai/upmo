@@ -93,8 +93,12 @@ func run() error {
 	// off ctx and closes when sandboxd stops.
 	proxy.BaseContext = func(net.Listener) context.Context { return ctx }
 	gate.BaseContext = func(net.Listener) context.Context { return ctx }
+	apiSrv := httpserver.New(cfg.ListenAddr, api)
+	if err := httpserver.ConfigureTLS(apiSrv, cfg.TLSCertFile, cfg.TLSKeyFile, cfg.Env != config.EnvDevelopment); err != nil {
+		return err
+	}
 	go sandboxd.Sweep(ctx, driver, sweepEvery, log)
-	servers := []*http.Server{httpserver.New(cfg.ListenAddr, api), proxy, gate}
+	servers := []*http.Server{apiSrv, proxy, gate}
 	if reg != nil {
 		servers = append(servers, metrics.Server(cfg.MetricsAddr, reg, cfg.MetricsToken))
 	}
