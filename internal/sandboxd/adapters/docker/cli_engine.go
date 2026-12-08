@@ -106,7 +106,9 @@ func (c cliEngine) ContainerSetLabels(ctx context.Context, name string, labels m
 	if _, err := c.ContainerStart(opCtx, created.ID, client.ContainerStartOptions{}); err != nil {
 		return failWithRollback("start editor after label", created.ID, err)
 	}
-	if _, err := c.ContainerRemove(opCtx, oldID, client.ContainerRemoveOptions{Force: true}); err != nil && !cerrdefs.IsNotFound(err) {
+	rmCtx, rmCancel := context.WithTimeout(context.Background(), cleanupLimit)
+	defer rmCancel()
+	if _, err := c.ContainerRemove(rmCtx, oldID, client.ContainerRemoveOptions{Force: true}); err != nil && !cerrdefs.IsNotFound(err) {
 		return fmt.Errorf("docker: remove previous editor: %w", err)
 	}
 	return nil

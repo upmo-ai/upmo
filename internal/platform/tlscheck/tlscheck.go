@@ -163,19 +163,21 @@ func trimBlankLines(b []byte) []byte {
 	}
 	for len(b) > 0 {
 		nl := bytes.LastIndexByte(b, '\n')
-		var line []byte
 		if nl < 0 {
-			line = b
-		} else {
-			line = b[nl+1:]
-		}
-		if len(bytes.TrimSpace(line)) != 0 {
+			if len(bytes.TrimSpace(b)) == 0 {
+				return nil
+			}
 			break
 		}
-		if nl < 0 {
-			return nil
+		if len(bytes.TrimSpace(b[nl+1:])) != 0 {
+			break
 		}
-		b = b[:nl]
+		prevNL := bytes.LastIndexByte(b[:nl], '\n')
+		if len(bytes.TrimSpace(b[prevNL+1:nl])) != 0 {
+			b = b[:nl+1]
+			break
+		}
+		b = b[:prevNL+1]
 	}
 	return b
 }

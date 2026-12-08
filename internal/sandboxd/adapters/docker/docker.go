@@ -984,9 +984,20 @@ func (d *Driver) ActiveSeats() int {
 // remove force-removes the container with its anonymous volumes, then the
 // named scratch volume. Either already gone is not an error.
 func (d *Driver) remove(ctx context.Context, id string) error {
+	lk := d.editorLockFor(id)
+	lk.rw.Lock()
+	defer func() {
+		lk.rw.Unlock()
+		d.mu.Lock()
+		if _, ok := d.boxes[id]; !ok {
+			delete(d.editorLocks, id)
+		}
+		d.mu.Unlock()
+	}()
 	d.mu.Lock()
 	if b, ok := d.boxes[id]; ok {
 		b.editorConnToken = ""
+		b.editorTouched = time.Time{}
 		d.boxes[id] = b
 	}
 	d.mu.Unlock()

@@ -298,7 +298,12 @@ func (d *Driver) runEditorTouch(ctx context.Context, lk *editorLock, sandboxID s
 
 func (d *Driver) runEditorTouchLocked(ctx context.Context, sandboxID string) error {
 	d.mu.Lock()
-	if b, ok := d.boxes[sandboxID]; ok && !b.editorTouched.IsZero() && d.now().Sub(b.editorTouched) < time.Minute {
+	b, ok := d.boxes[sandboxID]
+	if !ok {
+		d.mu.Unlock()
+		return runtime.ErrNotFound
+	}
+	if !b.editorTouched.IsZero() && d.now().Sub(b.editorTouched) < time.Minute {
 		d.mu.Unlock()
 		return nil
 	}

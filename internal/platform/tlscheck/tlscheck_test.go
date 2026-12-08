@@ -176,6 +176,7 @@ func TestPublicCABytes(t *testing.T) {
 		"one certificate":               cert,
 		"two certificates":              join(cert, second),
 		"whitespace around and between": join([]byte("\n \t\n"), cert, []byte("\n\n"), second, []byte("\n  \n")),
+		"crlf":                          bytes.ReplaceAll(cert, []byte("\n"), []byte("\r\n")),
 	} {
 		got, err := PublicCABytes(write(content))
 		if err != nil || string(got) != string(content) {
