@@ -393,10 +393,11 @@ func TestRunServesTLS(t *testing.T) {
 		name      string
 		transport *http.Transport
 		proto     int
+		alpn      string
 	}{
 		// ALPN offers h2 and http/1.1; each client gets the one it asks for over TLS 1.3.
-		{"h2", &http.Transport{TLSClientConfig: &tls.Config{RootCAs: roots, MinVersion: tls.VersionTLS13}, ForceAttemptHTTP2: true}, 2},
-		{"http/1.1", &http.Transport{TLSClientConfig: &tls.Config{RootCAs: roots, MinVersion: tls.VersionTLS13}, TLSNextProto: map[string]func(string, *tls.Conn) http.RoundTripper{}}, 1},
+		{"h2", &http.Transport{TLSClientConfig: &tls.Config{RootCAs: roots, MinVersion: tls.VersionTLS13, NextProtos: []string{"h2"}}, ForceAttemptHTTP2: true}, 2, "h2"},
+		{"http/1.1", &http.Transport{TLSClientConfig: &tls.Config{RootCAs: roots, MinVersion: tls.VersionTLS13, NextProtos: []string{"http/1.1"}}, TLSNextProto: map[string]func(string, *tls.Conn) http.RoundTripper{}}, 1, "http/1.1"},
 	} {
 		name := c.name
 		res, err := (&http.Client{Transport: c.transport}).Get("https://localhost:" + port + "/healthz")
@@ -411,6 +412,9 @@ func TestRunServesTLS(t *testing.T) {
 		}
 		if res.ProtoMajor != c.proto {
 			t.Errorf("%s: proto = %s, want HTTP/%d", name, res.Proto, c.proto)
+		}
+		if res.TLS.NegotiatedProtocol != c.alpn {
+			t.Errorf("%s: ALPN = %q, want %q", name, res.TLS.NegotiatedProtocol, c.alpn)
 		}
 		if res.TLS.Version != tls.VersionTLS13 {
 			t.Errorf("%s: TLS version = %#x, want TLS 1.3 (%#x)", name, res.TLS.Version, tls.VersionTLS13)

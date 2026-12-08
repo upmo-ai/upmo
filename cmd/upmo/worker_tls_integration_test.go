@@ -6,6 +6,7 @@ import (
 	"context"
 	"crypto/rand"
 	"encoding/base64"
+	"encoding/hex"
 	"maps"
 	"net/url"
 	"path/filepath"
@@ -15,6 +16,7 @@ import (
 	"github.com/upmo-ai/upmo/internal/platform/migrate"
 	"github.com/upmo-ai/upmo/internal/platform/svcsig"
 	"github.com/upmo-ai/upmo/internal/testutil/pgtest"
+	"github.com/upmo-ai/upmo/internal/testutil/pgtls"
 )
 
 // The worker loads its TLS pair before it opens the owner pool, so a pair it
@@ -63,5 +65,29 @@ func TestWorkerRefusesAnUnreadableTLSPairBeforeMigrating(t *testing.T) {
 	}
 	if !maps.Equal(after, before) {
 		t.Fatalf("schemas after = %v, want %v unchanged", after, before)
+	}
+}
+
+func TestWorkerRefusesAMissingTLSPairInProduction(t *testing.T) {
+	fresh := func(n int) []byte {
+		raw := make([]byte, n)
+		if _, err := rand.Read(raw); err != nil {
+			t.Fatal(err)
+		}
+		return raw
+	}
+	t.Setenv("UPMO_ENV", "")
+	t.Setenv("UPMO_DATABASE_URL", pgtls.URL(t, "upmo:"+hex.EncodeToString(fresh(16))))
+	t.Setenv("UPMO_PUBLIC_URL", "https://app.example.com")
+	t.Setenv("UPMO_MASTER_KEY", base64.StdEncoding.EncodeToString(fresh(32)))
+	t.Setenv("UPMO_WORKER_BRAIN_KEY", "upmo_svc_worker-brain_"+base64.StdEncoding.EncodeToString(fresh(32)))
+	t.Setenv("UPMO_WORKER_GATEWAY_KEY", "upmo_svc_worker-gateway_"+base64.StdEncoding.EncodeToString(fresh(32)))
+	t.Setenv("UPMO_WORKER_SANDBOXD_KEY", "upmo_svc_worker-sandboxd_"+base64.StdEncoding.EncodeToString(fresh(32)))
+	t.Setenv("UPMO_TLS_CERT_FILE", "")
+	t.Setenv("UPMO_TLS_KEY_FILE", "")
+
+	const want = "httpserver: UPMO_TLS_CERT_FILE and UPMO_TLS_KEY_FILE are required in production"
+	if err := command("worker", nil); err == nil || err.Error() != want {
+		t.Fatalf("worker err = %v, want %q", err, want)
 	}
 }

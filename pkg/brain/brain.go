@@ -42,6 +42,7 @@ import (
 	"github.com/upmo-ai/upmo/internal/platform/metrics"
 	"github.com/upmo-ai/upmo/internal/platform/notices"
 	"github.com/upmo-ai/upmo/internal/platform/svcsig"
+	"github.com/upmo-ai/upmo/internal/platform/tlscheck"
 	"github.com/upmo-ai/upmo/internal/platform/trustfence"
 	"github.com/upmo-ai/upmo/internal/runtime"
 	"github.com/upmo-ai/upmo/internal/tasks"
@@ -202,6 +203,7 @@ type options struct {
 	app           *pgxpool.Pool
 	runner        *pgxpool.Pool
 	logger        *slog.Logger
+	handlerOnly   bool
 	extraRoutes   []func(mux *http.ServeMux, deps Deps)
 	extraWorkers  []func(workers *river.Workers, deps Deps)
 	extraPeriodic []func(deps Deps) []*river.PeriodicJob
@@ -209,6 +211,12 @@ type options struct {
 
 // Option customizes brain composition in New or Run.
 type Option func(*options)
+
+// WithHandlerOnly composes brain for Handler() embedding without serving a
+// TCP listener. Serve refuses an app created with WithHandlerOnly.
+func WithHandlerOnly() Option {
+	return func(o *options) { o.handlerOnly = true }
+}
 
 // WithExtraRoutes registers additional HTTP routes on the brain mux.
 func WithExtraRoutes(fn func(mux *http.ServeMux, deps Deps)) Option {
@@ -267,6 +275,7 @@ type App struct {
 	ownsRunner  bool
 	ownsApp     bool
 	tlsConfig   *tls.Config
+	handlerOnly bool
 	closeOnce   sync.Once
 	stopOnce    sync.Once
 }
@@ -284,6 +293,9 @@ func (a *App) Deps() Deps {
 // Serve runs the HTTP server (and optional metrics server) until ctx is
 // canceled, then gracefully drains background jobs and sandbox provisioning.
 func (a *App) Serve(ctx context.Context) error {
+	if a.handlerOnly {
+		return errors.New("brain: Serve cannot run an app created with WithHandlerOnly")
+	}
 	cfg := a.deps.Config
 	log := a.deps.Logger
 	log.Info("brain started", "version", a.buildRaw.Version, "commit", a.buildRaw.Commit, "build_time", a.buildRaw.BuildTime)
@@ -454,6 +466,26 @@ func New(ctx context.Context, cfg Config, opts ...Option) (*App, error) {
 	if err := config.CheckConfig(internal, false, os.LookupEnv, os.Environ()); err != nil {
 		return nil, err
 	}
+	var o options
+	for _, opt := range opts {
+		if opt != nil {
+			opt(&o)
+		}
+	}
+	tlsCfg, err := httpserver.LoadTLSConfig(cfg.TLSCertFile, cfg.TLSKeyFile, !o.handlerOnly && env != config.EnvDevelopment)
+	if err != nil {
+		return nil, err
+	}
+	if o.app == nil && (env != config.EnvDevelopment || cfg.DatabaseAppURL != "") {
+		if err := tlscheck.PostgresURL("UPMO_DATABASE_APP_URL", cfg.DatabaseAppURL, env == config.EnvDevelopment); err != nil {
+			return nil, err
+		}
+	}
+	if o.runner == nil && (env != config.EnvDevelopment || cfg.DatabaseRunnerURL != "") {
+		if err := tlscheck.PostgresURL("UPMO_DATABASE_RUNNER_URL", cfg.DatabaseRunnerURL, env == config.EnvDevelopment); err != nil {
+			return nil, err
+		}
+	}
 	if cfg.ArtifactsDir != "" {
 		if err := os.MkdirAll(cfg.ArtifactsDir, 0o700); err != nil {
 			return nil, fmt.Errorf("brain: create artifacts directory: %w", err)
@@ -470,12 +502,6 @@ func New(ctx context.Context, cfg Config, opts ...Option) (*App, error) {
 		}
 	}
 
-	var o options
-	for _, opt := range opts {
-		if opt != nil {
-			opt(&o)
-		}
-	}
 	log := o.logger
 	if log == nil {
 		log = logging.New(os.Stdout, cfg.LogLevel)
@@ -842,6 +868,8 @@ func New(ctx context.Context, cfg Config, opts ...Option) (*App, error) {
 		runner:      runner,
 		ownsRunner:  ownsRunner,
 		ownsApp:     ownsApp,
+		tlsConfig:   tlsCfg,
+		handlerOnly: o.handlerOnly,
 	}, nil
 }
 

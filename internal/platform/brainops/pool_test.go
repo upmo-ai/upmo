@@ -1,11 +1,28 @@
 package brainops
 
 import (
+	"bytes"
 	"context"
+	"crypto/ecdsa"
+	"crypto/elliptic"
+	"crypto/rand"
 	"crypto/tls"
+	"crypto/x509"
+	"crypto/x509/pkix"
+	"encoding/binary"
+	"encoding/pem"
+	"fmt"
+	"io"
+	"math/big"
+	"net"
+	"os"
+	"path/filepath"
 	"slices"
 	"strings"
 	"testing"
+	"time"
+
+	"github.com/jackc/pgx/v5"
 
 	"github.com/upmo-ai/upmo/internal/testutil/pgtls"
 )
@@ -203,5 +220,197 @@ func TestPostgresTLSEnforcesTLS13PQC(t *testing.T) {
 	}
 	if plainCfg.TLSConfig != nil {
 		t.Fatalf("TLSConfig = %+v for sslmode=disable, want nil", plainCfg.TLSConfig)
+	}
+}
+
+func TestPostgresTLSHandshakeEnforcesTLS13PQC(t *testing.T) {
+	dir := t.TempDir()
+	genKey := func() *ecdsa.PrivateKey {
+		k, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return k
+	}
+	writeKey := func(path string, k *ecdsa.PrivateKey) {
+		der, err := x509.MarshalECPrivateKey(k)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(path, pem.EncodeToMemory(&pem.Block{Type: "EC PRIVATE KEY", Bytes: der}), 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	caKey := genKey()
+	caTmpl := &x509.Certificate{
+		SerialNumber: big.NewInt(1), Subject: pkix.Name{CommonName: "pg-test-ca"},
+		NotBefore: time.Now().Add(-time.Hour), NotAfter: time.Now().Add(time.Hour),
+		IsCA: true, BasicConstraintsValid: true, KeyUsage: x509.KeyUsageCertSign,
+	}
+	caDER, err := x509.CreateCertificate(rand.Reader, caTmpl, caTmpl, &caKey.PublicKey, caKey)
+	if err != nil {
+		t.Fatal(err)
+	}
+	caCert, err := x509.ParseCertificate(caDER)
+	if err != nil {
+		t.Fatal(err)
+	}
+	caFile := filepath.Join(dir, "ca.crt")
+	if err := os.WriteFile(caFile, pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: caDER}), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	caPool := x509.NewCertPool()
+	caPool.AddCert(caCert)
+
+	srvKey := genKey()
+	srvTmpl := &x509.Certificate{
+		SerialNumber: big.NewInt(2), Subject: pkix.Name{CommonName: "localhost"},
+		DNSNames: []string{"localhost"}, IPAddresses: []net.IP{net.ParseIP("127.0.0.1")},
+		NotBefore: time.Now().Add(-time.Hour), NotAfter: time.Now().Add(time.Hour),
+		KeyUsage: x509.KeyUsageDigitalSignature, ExtKeyUsage: []x509.ExtKeyUsage{x509.ExtKeyUsageServerAuth},
+	}
+	srvDER, err := x509.CreateCertificate(rand.Reader, srvTmpl, caCert, &srvKey.PublicKey, caKey)
+	if err != nil {
+		t.Fatal(err)
+	}
+	srvPair := tls.Certificate{Certificate: [][]byte{srvDER}, PrivateKey: srvKey}
+
+	cliKey := genKey()
+	cliTmpl := &x509.Certificate{
+		SerialNumber: big.NewInt(3), Subject: pkix.Name{CommonName: "upmo_app"},
+		NotBefore: time.Now().Add(-time.Hour), NotAfter: time.Now().Add(time.Hour),
+		KeyUsage: x509.KeyUsageDigitalSignature, ExtKeyUsage: []x509.ExtKeyUsage{x509.ExtKeyUsageClientAuth},
+	}
+	cliDER, err := x509.CreateCertificate(rand.Reader, cliTmpl, caCert, &cliKey.PublicKey, caKey)
+	if err != nil {
+		t.Fatal(err)
+	}
+	cliCertFile := filepath.Join(dir, "client.crt")
+	cliKeyFile := filepath.Join(dir, "client.key")
+	if err := os.WriteFile(cliCertFile, pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: cliDER}), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	writeKey(cliKeyFile, cliKey)
+
+	const marker = "stop after tls handshake"
+	runProbe := func(refuseSSL bool, srvTLS *tls.Config) (state tls.ConnectionState, srvErr, cliErr error) {
+		ln, err := net.Listen("tcp", "127.0.0.1:0")
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer func() { _ = ln.Close() }()
+
+		done := make(chan struct{})
+		go func() {
+			defer close(done)
+			c, err := ln.Accept()
+			if err != nil {
+				srvErr = err
+				return
+			}
+			defer func() { _ = c.Close() }()
+			sslReq := make([]byte, 8)
+			if _, err := io.ReadFull(c, sslReq); err != nil {
+				srvErr = err
+				return
+			}
+			if wantReq := []byte{0, 0, 0, 8, 4, 0xd2, 0x16, 0x2f}; !bytes.Equal(sslReq, wantReq) {
+				srvErr = fmt.Errorf("unexpected startup %x", sslReq)
+				return
+			}
+			if refuseSSL {
+				_, srvErr = c.Write([]byte{'N'})
+				return
+			}
+			if _, err := c.Write([]byte{'S'}); err != nil {
+				srvErr = err
+				return
+			}
+			tc := tls.Server(c, srvTLS)
+			if err := tc.Handshake(); err != nil {
+				srvErr = err
+				return
+			}
+			state = tc.ConnectionState()
+			var hdr [4]byte
+			if _, err := io.ReadFull(tc, hdr[:]); err == nil {
+				n := int(binary.BigEndian.Uint32(hdr[:])) - 4
+				if n > 0 && n < 64*1024 {
+					_, _ = io.ReadFull(tc, make([]byte, n))
+				}
+			}
+			payload := append([]byte{'S'}, "FATAL\x00"...)
+			payload = append(payload, 'C')
+			payload = append(payload, "28000\x00"...)
+			payload = append(payload, 'M')
+			payload = append(payload, marker+"\x00"...)
+			payload = append(payload, 0)
+			msg := make([]byte, 5+len(payload))
+			msg[0] = 'E'
+			msg[4] = byte(4 + len(payload)) // #nosec G115 -- fixed short error payload (< 64 bytes)
+			copy(msg[5:], payload)
+			_, _ = tc.Write(msg)
+		}()
+
+		port := ln.Addr().(*net.TCPAddr).Port
+		dsn := fmt.Sprintf("postgres://upmo_app:s3cret@localhost:%d/upmo?sslmode=verify-full&sslrootcert=%s&sslcert=%s&sslkey=%s",
+			port, caFile, cliCertFile, cliKeyFile)
+		cfg, err := ParseListenConfig("UPMO_DATABASE_APP_URL", dsn)
+		if err != nil {
+			t.Fatal(err)
+		}
+		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		defer cancel()
+		conn, err := pgx.ConnectConfig(ctx, cfg)
+		if conn != nil {
+			_ = conn.Close(ctx)
+		}
+		<-done
+		return state, srvErr, err
+	}
+
+	state, srvErr, cliErr := runProbe(false, &tls.Config{
+		Certificates:     []tls.Certificate{srvPair},
+		ClientCAs:        caPool,
+		ClientAuth:       tls.RequireAndVerifyClientCert,
+		MinVersion:       tls.VersionTLS13,
+		CurvePreferences: []tls.CurveID{tls.X25519MLKEM768},
+	})
+	if srvErr != nil {
+		t.Fatalf("tls13_pqc server err = %v", srvErr)
+	}
+	if state.Version != tls.VersionTLS13 || state.CurveID != tls.X25519MLKEM768 {
+		t.Fatalf("tls13_pqc negotiated (%#x, %v), want (TLS 1.3, X25519MLKEM768)", state.Version, state.CurveID)
+	}
+	if cliErr == nil || !strings.Contains(cliErr.Error(), marker) {
+		t.Fatalf("tls13_pqc pgx err = %v, want %q", cliErr, marker)
+	}
+
+	_, srvErr, cliErr = runProbe(false, &tls.Config{
+		Certificates:     []tls.Certificate{srvPair},
+		ClientCAs:        caPool,
+		ClientAuth:       tls.RequireAndVerifyClientCert,
+		MinVersion:       tls.VersionTLS13,
+		CurvePreferences: []tls.CurveID{tls.X25519},
+	})
+	if srvErr == nil || cliErr == nil || strings.Contains(cliErr.Error(), marker) {
+		t.Fatalf("classical_only unexpected result: srvErr=%v cliErr=%v", srvErr, cliErr)
+	}
+
+	_, srvErr, cliErr = runProbe(false, &tls.Config{ // #nosec G402 -- verify TLS 1.2 server is refused
+		Certificates: []tls.Certificate{srvPair},
+		ClientCAs:    caPool,
+		ClientAuth:   tls.RequireAndVerifyClientCert,
+		MinVersion:   tls.VersionTLS12,
+		MaxVersion:   tls.VersionTLS12,
+	})
+	if srvErr == nil || cliErr == nil || strings.Contains(cliErr.Error(), marker) {
+		t.Fatalf("tls12_only unexpected result: srvErr=%v cliErr=%v", srvErr, cliErr)
+	}
+
+	_, srvErr, cliErr = runProbe(true, nil)
+	if srvErr != nil || cliErr == nil || strings.Contains(cliErr.Error(), marker) {
+		t.Fatalf("plaintext_refused unexpected result: srvErr=%v cliErr=%v", srvErr, cliErr)
 	}
 }
