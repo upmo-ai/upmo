@@ -955,6 +955,18 @@ func TestStartTaskCrashRecovery(t *testing.T) {
 		t.Fatalf("(f) tasks %s log %s, want 0 done", keyed(f), logState(f))
 	}
 
+	// (h) A completed start_task row for other arguments with a saved result:
+	// never its output.
+	h := held()
+	h.digest = "wrong digest"
+	logged(h, "start_task", "done")
+	saved(h)
+	e.approve(t, h.chatID, h.holdID, h.replyID, `{}`, "done")
+	e.wantToolMessage(t, h.replyID, "blocked: call id reused by another call", true)
+	if keyed(h) != "0" || logState(h) != "done" {
+		t.Fatalf("(h) tasks %s log %s, want 0 done", keyed(h), logState(h))
+	}
+
 	// (g) The author lost task:view after the result was saved: the saved
 	// result of a done row, and of a dialing row, is refused.
 	g1, g2 := held(), held()

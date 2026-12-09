@@ -188,13 +188,16 @@ func noReply(ctx context.Context, tx pgx.Tx, chatID, lineID string) error {
 // failStaleRuns fails any run of the chat that outlived LiveFor, under the
 // chat's lock already held. A run whose process died holds the chat for
 // LiveFor; after that the next Say or Retry fails it so a fresh reply can be
-// reserved.
+// reserved. A run resumed from an approved start_task call that is not yet
+// resolved waits for River's rescue: it is stale only after RecoverFor and
+// the same minute LiveFor allows.
 func failStaleRuns(ctx context.Context, tx pgx.Tx, chatID string) error {
 	rows, err := tx.Query(ctx, `
 		SELECT id::text FROM chat.runs
 		WHERE chat_id = $1::uuid AND state = 'running'
 		  AND created_at <= now() - make_interval(secs => $2::float8)
-		FOR UPDATE`, chatID, app.LiveFor.Seconds())
+		  AND (created_at <= now() - make_interval(secs => $3::float8) OR NOT chat.run_recovering(id))
+		FOR UPDATE`, chatID, app.LiveFor.Seconds(), (app.RecoverFor + app.LiveFor - app.DefaultReplyTimeout).Seconds())
 	if err != nil {
 		return fmt.Errorf("chat: stale runs: %w", err)
 	}

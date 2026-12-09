@@ -19,6 +19,7 @@ import (
 	"github.com/upmo-ai/upmo/internal/kernel"
 	"github.com/upmo-ai/upmo/internal/memory"
 	"github.com/upmo-ai/upmo/internal/platform/agentloop"
+	"github.com/upmo-ai/upmo/internal/platform/jobs"
 	"github.com/upmo-ai/upmo/internal/platform/trustfence"
 )
 
@@ -57,6 +58,46 @@ const LiveFor = DefaultReplyTimeout + time.Minute
 // finishTimeout bounds the write of a line after the reply's own context has
 // ended.
 const finishTimeout = 15 * time.Second
+
+// RecoverFor is how long after its created_at a reply resumed from an
+// approved call may still be recovered. River rescues a crashed attempt after
+// jobs.RescueStuckAfter, and the rescue resolves the approved calls within a
+// reply timeout of its own, ending by RecoverFor. A rescue after it resolves
+// nothing. Stale cleanup leaves a reply with an unresolved approved start_task
+// call running until RecoverFor and the minute LiveFor allows.
+const RecoverFor = jobs.RescueStuckAfter + DefaultReplyTimeout
+
+// DialWriteTimeout bounds each write that records an approved call's outcome
+// on a context detached from the reply's: the saved output, the log row's
+// state, and the history. A write held up past it, on a lock say, fails, the
+// attempt returns for River to try again, and the call is recovered from its
+// log row then.
+const DialWriteTimeout = 5 * time.Second
+
+// errDialWrite marks a detached write of a call's outcome that ran out of
+// DialWriteTimeout.
+var errDialWrite = errors.New("chat: dial write timed out")
+
+// dialWrite runs one detached write of a call's outcome within
+// DialWriteTimeout. Any other failure is returned as it is.
+func dialWrite(ctx context.Context, write func(context.Context) error) error {
+	wctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), DialWriteTimeout)
+	defer cancel()
+	err := write(wctx)
+	if err != nil && wctx.Err() != nil {
+		return fmt.Errorf("%w: %w", errDialWrite, err)
+	}
+	return err
+}
+
+// boundedLog is an action log whose FinishDial is a dial write.
+type boundedLog struct{ agentloop.ActionLog }
+
+func (l boundedLog) FinishDial(ctx context.Context, scopeID, callID string, state agentloop.ActionState, responseDigest, errText string, completedAt time.Time) error {
+	return dialWrite(ctx, func(wctx context.Context) error {
+		return l.ActionLog.FinishDial(wctx, scopeID, callID, state, responseDigest, errText, completedAt)
+	})
+}
 
 // ReplyJobArgs is the River payload of one round of the reply to a user line.
 // LineID is that user line. ReplyID is the id the assistant line will get and
@@ -461,17 +502,18 @@ func (w *replyWorker) Work(ctx context.Context, job *river.Job[ReplyJobArgs]) er
 			Attempts: closeAttempts(claim.Attempts, &ModelError{Class: "canceled", Model: claim.Model})})
 	}
 	recovering := false
-	if !time.Now().Before(claim.CreatedAt.Add(w.cfg.Timeout)) {
+	if now := time.Now(); !now.Before(claim.CreatedAt.Add(w.cfg.Timeout)) {
 		// River rescues a crashed attempt only after the reply's time is up. A
 		// rescued resume still resolves its approved calls, in a window of its
-		// own, so a call that crashed mid-dial is never left unresolved.
-		if job.Attempt < 2 || claim.DecidedHold == nil || claim.DecidedHold.State != "approved" {
+		// own up to RecoverFor, so a call that crashed mid-dial is never left
+		// unresolved.
+		if job.Attempt < 2 || claim.DecidedHold == nil || claim.DecidedHold.State != "approved" || !now.Before(claim.CreatedAt.Add(RecoverFor)) {
 			return w.finish(ctx, access, claim, ReplyEnd{Model: claim.Model,
 				Attempts: closeAttempts(claim.Attempts, &ModelError{Class: "timeout", Model: claim.Model})})
 		}
 		recovering = true
 	}
-	return w.round(ctx, access, claim, recovering)
+	return w.round(ctx, access, claim, recovering, last)
 }
 
 // refuse ends a reply whose author may no longer write to the chat, so the
@@ -561,13 +603,18 @@ func (w *replyWorker) refresh(ctx context.Context, live *liveAccess, args ReplyJ
 // AccessEvery and before every write; when edit access is gone the call is
 // stopped and the reply fails.
 // recovering is a rescued resume past the reply's time: it starts a window
-// of Timeout now, resolves the approved calls, and ends the reply as timed
-// out without another model round.
-func (w *replyWorker) round(ctx context.Context, access Access, claim Claim, recovering bool) error {
+// of Timeout now, no later than RecoverFor, resolves the approved calls, and
+// ends the reply as timed out without another model round. A call's outcome
+// that could not be written is returned for River to try again, unless this
+// is the last attempt.
+func (w *replyWorker) round(ctx context.Context, access Access, claim Claim, recovering, last bool) error {
 	args := claim.Job
 	deadline := claim.CreatedAt.Add(w.cfg.Timeout)
 	if recovering {
 		deadline = time.Now().Add(w.cfg.Timeout)
+		if end := claim.CreatedAt.Add(RecoverFor); end.Before(deadline) {
+			deadline = end
+		}
 	}
 	replyCtx, stopReply := context.WithDeadline(ctx, deadline)
 	defer stopReply()
@@ -704,6 +751,9 @@ func (w *replyWorker) round(ctx context.Context, access Access, claim Claim, rec
 			tail, werr := sink.finish()
 			close(watching)
 			<-watched
+			if errors.Is(err, errDialWrite) && !last {
+				return err
+			}
 			return w.end(ctx, replyCtx, live, claim, tail, werr, err, attempts, writing)
 		}
 	}
@@ -802,7 +852,9 @@ func (w *replyWorker) resolveHeldBatch(ctx context.Context, live *liveAccess, cl
 			if !ok {
 				return errRevoked
 			}
-			if err := w.deps.Rows.SaveHistory(context.WithoutCancel(ctx), current, claim, messages, []agentloop.Message{msg}, run.Seq+1, run.Exposure); err != nil {
+			if err := dialWrite(ctx, func(wctx context.Context) error {
+				return w.deps.Rows.SaveHistory(wctx, current, claim, messages, []agentloop.Message{msg}, run.Seq+1, run.Exposure)
+			}); err != nil {
 				return err
 			}
 			run.Seq++
@@ -877,12 +929,13 @@ func (w *replyWorker) resolveHeldBatch(ctx context.Context, live *liveAccess, cl
 			replayed = true
 		}
 		if !found && def.SelfIdempotent {
-			// A saved result answers only the call its row was written for.
+			// A saved result answers only the call its row was written for, and
+			// only a dialing row without one may run again.
 			rec, ok, err := w.deps.Rows.LoadDialRecord(ctx, claim.Scope, claim.Job.ChatID, claim.Job.ReplyID, scopedID)
 			if err != nil {
 				return err
 			}
-			if ok && (rec.ToolName != call.ToolName || rec.ArgsDigest != call.ArgsDigest || rec.Output != nil) {
+			if ok && (rec.ToolName != call.ToolName || rec.ArgsDigest != call.ArgsDigest || rec.Output != nil || rec.State != string(agentloop.ActionStateDialing)) {
 				if res, err = w.answerDial(ctx, live, claim, run, engine, *call, scopedID, rec, nil); err != nil {
 					return err
 				}
@@ -895,7 +948,7 @@ func (w *replyWorker) resolveHeldBatch(ctx context.Context, live *liveAccess, cl
 			}
 		}
 		if !found {
-			err = agentloop.ExecuteAtMostOnce(ctx, engine.ActionLog, agentloop.ActionRecord{
+			err = agentloop.ExecuteAtMostOnce(ctx, boundedLog{engine.ActionLog}, agentloop.ActionRecord{
 				CallID: scopedID, RunID: run.RunID, ObjectID: run.ObjectID, UserID: run.UserID,
 				ToolName: call.ToolName, Action: call.Action, Preview: call.Preview,
 				UntrustedOrigin: call.UntrustedOrigin, UserLineID: run.UserLineID, ArgsDigest: call.ArgsDigest,
@@ -907,11 +960,16 @@ func (w *replyWorker) resolveHeldBatch(ctx context.Context, live *liveAccess, cl
 					res.Output = execErr.Error()
 					res.IsError = true
 				}
-				if err := w.deps.Rows.SaveCachedToolOutput(context.WithoutCancel(execCtx), claim.Scope, claim.Job.ChatID, claim.Job.ReplyID, run.UserID, call.ToolName, scopedID, res); err != nil {
+				if err := dialWrite(execCtx, func(wctx context.Context) error {
+					return w.deps.Rows.SaveCachedToolOutput(wctx, claim.Scope, claim.Job.ChatID, claim.Job.ReplyID, run.UserID, call.ToolName, scopedID, res)
+				}); err != nil {
 					return "", err
 				}
 				return res.ResponseDigest, execErr
 			})
+			if errors.Is(err, errDialWrite) {
+				return err
+			}
 			if errors.Is(err, agentloop.ErrDuplicateAction) && def.SelfIdempotent {
 				res, err = w.recoverDial(ctx, live, claim, run, engine, *call, scopedID, err)
 				if err != nil {
@@ -970,7 +1028,7 @@ func (w *replyWorker) answerDial(ctx context.Context, live *liveAccess, claim Cl
 			if rec.Output.IsError {
 				state, errText = agentloop.ActionStateFailed, rec.Output.Output
 			}
-			if err := engine.ActionLog.FinishDial(context.WithoutCancel(ctx), run.RunID, scopedID, state, "", errText, time.Now().UTC()); err != nil {
+			if err := (boundedLog{engine.ActionLog}).FinishDial(ctx, run.RunID, scopedID, state, "", errText, time.Now().UTC()); err != nil {
 				return agentloop.ToolResult{}, err
 			}
 		}
@@ -986,14 +1044,16 @@ func (w *replyWorker) answerDial(ctx context.Context, live *liveAccess, claim Cl
 		if execErr != nil && res.Output == "" {
 			res = agentloop.ToolResult{Output: execErr.Error(), IsError: true}
 		}
-		if err := w.deps.Rows.SaveCachedToolOutput(context.WithoutCancel(ctx), claim.Scope, claim.Job.ChatID, claim.Job.ReplyID, run.UserID, call.ToolName, scopedID, res); err != nil {
+		if err := dialWrite(ctx, func(wctx context.Context) error {
+			return w.deps.Rows.SaveCachedToolOutput(wctx, claim.Scope, claim.Job.ChatID, claim.Job.ReplyID, run.UserID, call.ToolName, scopedID, res)
+		}); err != nil {
 			return agentloop.ToolResult{}, err
 		}
 		state, errText := agentloop.ActionStateDone, ""
 		if execErr != nil {
 			state, errText = agentloop.ActionStateFailed, execErr.Error()
 		}
-		if err := engine.ActionLog.FinishDial(context.WithoutCancel(ctx), run.RunID, scopedID, state, res.ResponseDigest, errText, time.Now().UTC()); err != nil {
+		if err := (boundedLog{engine.ActionLog}).FinishDial(ctx, run.RunID, scopedID, state, res.ResponseDigest, errText, time.Now().UTC()); err != nil {
 			return agentloop.ToolResult{}, err
 		}
 		return res, nil
