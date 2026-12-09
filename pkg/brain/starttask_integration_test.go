@@ -848,10 +848,19 @@ func TestStartTaskCrashRecovery(t *testing.T) {
 			e.text(t, `SELECT calls[1]->>'args_digest' FROM chat.holds WHERE id = $1::uuid`, holdID),
 			agentloop.DeriveIdempotencyKey(replyID, scoped)}
 	}
-	dialing := func(c crash, tool string) {
+	logged := func(c crash, tool, state string) {
 		if _, err := e.owner.Exec(e.ctx, `
 			INSERT INTO chat.action_logs (scope_id, call_id, chat_id, line_id, user_id, tool_name, state, args_digest)
-			VALUES ($1::uuid, $2, $3::uuid, $1::uuid, $4::uuid, $5, 'dialing', $6)`, c.replyID, c.scoped, c.chatID, startTaskAuthor, tool, c.digest); err != nil {
+			VALUES ($1::uuid, $2, $3::uuid, $1::uuid, $4::uuid, $5, $7, $6)`, c.replyID, c.scoped, c.chatID, startTaskAuthor, tool, c.digest, state); err != nil {
+			t.Fatal(err)
+		}
+	}
+	dialing := func(c crash, tool string) { logged(c, tool, "dialing") }
+	saved := func(c crash) {
+		if _, err := e.owner.Exec(e.ctx, `
+			INSERT INTO chat.findings (chat_id, line_id, kind, title, body, source_ref, author_id)
+			VALUES ($1::uuid, $2::uuid, 'output', 'start_task', $3, $4, $5::uuid)`,
+			c.chatID, c.replyID, `{"Output":"{\"saved\":true}","IsError":false,"Untrusted":false,"Private":false}`, c.scoped, startTaskAuthor); err != nil {
 			t.Fatal(err)
 		}
 	}
@@ -881,6 +890,23 @@ func TestStartTaskCrashRecovery(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	// The runner moves it on before the recovery; the receipt stays the open's.
+	advance, err := e.owner.Begin(e.ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := advance.Exec(e.ctx, `SET LOCAL session_replication_role = 'replica'`); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := advance.Exec(e.ctx, `UPDATE tasks.tasks SET status = 'Working' WHERE id = $1::uuid`, opened.ID); err != nil {
+		t.Fatal(err)
+	}
+	if err := advance.Commit(e.ctx); err != nil {
+		t.Fatal(err)
+	}
+	if got := e.text(t, `SELECT status FROM tasks.tasks WHERE id = $1::uuid`, opened.ID); got != "Working" {
+		t.Fatalf("(b) task status = %s, want Working", got)
+	}
 	e.approve(t, b.chatID, b.holdID, b.replyID, `{}`, "done")
 	e.wantToolMessage(t, b.replyID, output(opened.ID), false)
 	if keyed(b) != "1" || logState(b) != "done" {
@@ -890,12 +916,7 @@ func TestStartTaskCrashRecovery(t *testing.T) {
 	// (c) Crash after the output was saved: the saved output answers, nothing runs.
 	c := held()
 	dialing(c, "start_task")
-	if _, err := e.owner.Exec(e.ctx, `
-		INSERT INTO chat.findings (chat_id, line_id, kind, title, body, source_ref, author_id)
-		VALUES ($1::uuid, $2::uuid, 'output', 'start_task', $3, $4, $5::uuid)`,
-		c.chatID, c.replyID, `{"Output":"{\"saved\":true}","IsError":false,"Untrusted":false,"Private":false}`, c.scoped, startTaskAuthor); err != nil {
-		t.Fatal(err)
-	}
+	saved(c)
 	e.approve(t, c.chatID, c.holdID, c.replyID, `{}`, "done")
 	e.wantToolMessage(t, c.replyID, `{"saved":true}`, false)
 	findings := e.count(t, `SELECT count(*) FROM chat.findings WHERE line_id = $1::uuid AND source_ref = $2`, c.replyID, c.scoped)
@@ -922,6 +943,35 @@ func TestStartTaskCrashRecovery(t *testing.T) {
 	e.wantToolMessage(t, x.replyID, "blocked: call id reused by another call", true)
 	if keyed(x) != "0" || logState(x) != "dialing" {
 		t.Fatalf("(e) tasks %s log %s, want 0 dialing", keyed(x), logState(x))
+	}
+
+	// (f) A completed row of another tool with a saved result: never its output.
+	f := held()
+	logged(f, "open_task", "done")
+	saved(f)
+	e.approve(t, f.chatID, f.holdID, f.replyID, `{}`, "done")
+	e.wantToolMessage(t, f.replyID, "blocked: call id reused by another call", true)
+	if keyed(f) != "0" || logState(f) != "done" {
+		t.Fatalf("(f) tasks %s log %s, want 0 done", keyed(f), logState(f))
+	}
+
+	// (g) The author lost task:view after the result was saved: the saved
+	// result of a done row, and of a dialing row, is refused.
+	g1, g2 := held(), held()
+	logged(g1, "start_task", "done")
+	saved(g1)
+	dialing(g2, "start_task")
+	saved(g2)
+	noView := e.role(t, "Author without view", "task:view")
+	if _, err := e.owner.Exec(e.ctx, `UPDATE identity.users SET role_id = $2::uuid WHERE id = $1::uuid`, startTaskAuthor, noView); err != nil {
+		t.Fatal(err)
+	}
+	for name, g := range map[string]crash{"done": g1, "dialing": g2} {
+		e.approve(t, g.chatID, g.holdID, g.replyID, `{}`, "done")
+		e.wantToolMessage(t, g.replyID, "tasks: access", true)
+		if keyed(g) != "0" || logState(g) != "done" {
+			t.Fatalf("(g) %s: tasks %s log %s, want 0 done", name, keyed(g), logState(g))
+		}
 	}
 }
 

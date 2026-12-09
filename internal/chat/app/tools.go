@@ -79,6 +79,9 @@ type ActionTools interface {
 	ListTasks(ctx context.Context, access Access, scope agentloop.AccessScope, limit int) ([]TaskItem, error)
 	OpenTask(ctx context.Context, access Access, scope agentloop.AccessScope, in NewTaskInput) (TaskItem, error)
 	StartTask(ctx context.Context, access Access, scope agentloop.AccessScope, in StartTaskInput) (StartedTask, error)
+	// CheckStartTask is StartTask's live access check alone, run before a
+	// saved start_task result is returned.
+	CheckStartTask(ctx context.Context, access Access, scope agentloop.AccessScope) error
 	SaveMemory(ctx context.Context, userID, claim string) (string, error)
 	ListAgents(ctx context.Context, access Access, scope agentloop.AccessScope) ([]AgentItem, error)
 	CreateAutomation(ctx context.Context, access Access, scope agentloop.AccessScope, in AutomationInput) (templateID, automationID string, err error)

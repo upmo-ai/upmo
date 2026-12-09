@@ -86,13 +86,21 @@ func (t rigActionTools) OpenTask(ctx context.Context, access chat.Access, _ chat
 	}, nil
 }
 
-// StartTask makes the production calls with a gate that is always ready.
-func (t rigActionTools) StartTask(ctx context.Context, access chat.Access, _ chat.AccessScope, in chat.StartTaskInput) (chat.StartedTask, error) {
+// CheckStartTask is the production allow-list check.
+func (t rigActionTools) CheckStartTask(_ context.Context, access chat.Access, _ chat.AccessScope) error {
 	allow := strings.Split(access.Allow, ",")
 	for _, need := range []string{"task:create", "task:edit", "task:view"} {
 		if !slices.Contains(allow, need) {
-			return chat.StartedTask{}, tasks.ErrAccess
+			return tasks.ErrAccess
 		}
+	}
+	return nil
+}
+
+// StartTask makes the production calls with a gate that is always ready.
+func (t rigActionTools) StartTask(ctx context.Context, access chat.Access, scope chat.AccessScope, in chat.StartTaskInput) (chat.StartedTask, error) {
+	if err := t.CheckStartTask(ctx, access, scope); err != nil {
+		return chat.StartedTask{}, err
 	}
 	taskAccess := tasks.Access{UserID: access.UserID, Allow: access.Allow, Teams: access.Teams, SharedView: access.SharedView, SharedEdit: access.SharedEdit}
 	digest, err := tasks.AutoOpenDigest(in.Goal, in.AgentID, tasks.DefaultBudget)
@@ -110,7 +118,7 @@ func (t rigActionTools) StartTask(ctx context.Context, access chat.Access, _ cha
 			return chat.StartedTask{}, err
 		}
 	}
-	return chat.StartedTask{ID: res.Task.ID, Status: string(res.Task.State), Goal: res.Task.Title, AgentID: res.Task.AgentID, Budget: res.Task.BudgetMicroUSD}, nil
+	return chat.StartedTask{ID: res.Task.ID, Status: string(tasks.Planning), Goal: in.Goal, AgentID: in.AgentID, Budget: tasks.DefaultBudget}, nil
 }
 
 func (t rigActionTools) SaveMemory(ctx context.Context, userID, claim string) (string, error) {
@@ -1476,5 +1484,89 @@ func TestOrdinaryDialingCallNeverRunsAgain(t *testing.T) {
 	}
 	if err := r.owner.QueryRow(ctx, `SELECT state FROM chat.action_logs WHERE scope_id = $1::uuid AND call_id = $2`, resumeJob.Args.ReplyID, scopedID).Scan(&logState); err != nil || logState != "dialing" {
 		t.Fatalf("log state = %q: %v, want dialing", logState, err)
+	}
+}
+
+// TestStartTaskRescuedPastTimeoutResolvesApprovedCall runs the worker entry
+// point the way River rescues a crashed resume: attempt 2, after the reply's
+// ten minutes. The approved call is still resolved, once, and the reply then
+// ends as timed out without another model round.
+func TestStartTaskRescuedPastTimeoutResolvesApprovedCall(t *testing.T) {
+	r, tools := newToolsRig(t)
+	seedToolsIdentity(t, r)
+	ctx := context.Background()
+	ownerFull := chat.Access{UserID: ownerUser, Allow: "chat:create,chat:view,chat:edit,task:create,task:view,task:edit,agent:create,agent:view,agent:edit", Teams: "{" + toolsTeamA + "}"}
+	r.setAccess(ownerUser, ownerFull)
+	agent := r.agent(ownerAccess, agents.AgentFields{Name: "Runner", Enabled: true})
+	r.stub.reply(func(call int, s *frames) {
+		s.doneCalls("m1", 1, 1, nil, stubTool{ID: "c1", Name: "start_task", Args: `{"goal":"Start the run"}`})
+	})
+	for _, committed := range []bool{false, true} {
+		chatID := r.open()
+		if err := app.Say(ctx, r.store, ownerFull, chatID, "start it", app.Picks{AgentID: agent.ID}); err != nil {
+			t.Fatal(err)
+		}
+		if err := r.run(r.lastJob(), 1); err != nil {
+			t.Fatal(err)
+		}
+		var holdID, digest string
+		var seq int
+		if err := r.owner.QueryRow(ctx, `SELECT id::text, hold_turn_seq, calls[1]->>'args_digest' FROM chat.holds WHERE chat_id = $1::uuid AND state = 'pending'`, chatID).Scan(&holdID, &seq, &digest); err != nil {
+			t.Fatal(err)
+		}
+		if err := r.store.ApproveHold(ctx, ownerFull, chatID, holdID, false); err != nil {
+			t.Fatal(err)
+		}
+		// Attempt 1 claims the round, begins the dial and dies.
+		resumeJob := r.lastJob()
+		replyID := resumeJob.Args.ReplyID
+		claim, err := r.store.Claim(ctx, ownerFull, resumeJob.Args, "018f3b2c-7a10-7c4a-8e11-eeeeeeeeeeee")
+		if err != nil || claim.DecidedHold == nil {
+			t.Fatalf("resume claim = %+v: %v", claim, err)
+		}
+		scopedID := agentloop.ScopedCallID(seq, "c1")
+		key := agentloop.DeriveIdempotencyKey(replyID, scopedID)
+		if err := r.store.ActionLog(claim.Scope).BeginDial(ctx, agentloop.ActionRecord{CallID: scopedID, RunID: replyID, ObjectID: chatID, UserID: ownerUser, ToolName: "start_task", Action: "start", Preview: "start", ArgsDigest: digest}); err != nil {
+			t.Fatal(err)
+		}
+		if committed {
+			if _, err := tools.StartTask(ctx, ownerFull, claim.Scope, chat.StartTaskInput{Goal: "Start the run", AgentID: agent.ID, OpenKey: key}); err != nil {
+				t.Fatal(err)
+			}
+		}
+		// River rescues it after RescueStuckAfter, past the reply's Timeout.
+		if _, err := r.owner.Exec(ctx, `UPDATE chat.runs SET created_at = now() - interval '16 minutes' WHERE id = $1::uuid`, replyID); err != nil {
+			t.Fatal(err)
+		}
+		calls := len(r.stub.seen())
+		if err := r.run(resumeJob, 2); err != nil {
+			t.Fatal(err)
+		}
+		var taskID, body, logState, runState string
+		var isError bool
+		var keyed int
+		if err := r.owner.QueryRow(ctx, `SELECT body, is_error FROM chat.turns WHERE line_id = $1::uuid AND role = 'tool' AND tool_id = 'c1' ORDER BY seq DESC LIMIT 1`, replyID).Scan(&body, &isError); err != nil {
+			t.Fatalf("committed=%v: tool message: %v", committed, err)
+		}
+		if err := r.owner.QueryRow(ctx, `SELECT count(*), COALESCE(min(id::text), '') FROM tasks.tasks WHERE open_key = $1::uuid`, key).Scan(&keyed, &taskID); err != nil || keyed != 1 {
+			t.Fatalf("committed=%v: tasks for key = %d: %v, want 1 (tool message %q)", committed, keyed, err, body)
+		}
+		want := `{"id":"` + taskID + `","status":"Planning","goal":"Start the run","agent_id":"` + agent.ID + `","budget":2000000}`
+		if body != want || isError {
+			t.Fatalf("committed=%v: tool message = %q error=%v, want %q", committed, body, isError, want)
+		}
+		if err := r.owner.QueryRow(ctx, `SELECT state FROM chat.action_logs WHERE scope_id = $1::uuid AND call_id = $2`, replyID, scopedID).Scan(&logState); err != nil || logState != "done" {
+			t.Fatalf("committed=%v: log state = %q: %v, want done", committed, logState, err)
+		}
+		if err := r.owner.QueryRow(ctx, `SELECT state FROM chat.runs WHERE id = $1::uuid`, replyID).Scan(&runState); err != nil || runState != "failed" {
+			t.Fatalf("committed=%v: run state = %q: %v, want failed", committed, runState, err)
+		}
+		if got := len(r.stub.seen()); got != calls {
+			t.Fatalf("committed=%v: model calls = %d, want %d", committed, got, calls)
+		}
+	}
+	var total int
+	if err := r.owner.QueryRow(ctx, `SELECT count(*) FROM tasks.tasks WHERE goal = 'Start the run'`).Scan(&total); err != nil || total != 2 {
+		t.Fatalf("tasks = %d: %v, want 2", total, err)
 	}
 }

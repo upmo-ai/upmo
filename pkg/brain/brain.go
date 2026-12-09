@@ -1770,23 +1770,40 @@ func (t chatActionTools) OpenTask(ctx context.Context, current chat.Access, scop
 	}, nil
 }
 
-// StartTask opens a runner-owned task for the author with the reply's agent
-// and the default budget, or replays the one its open key opened. The live
-// allow list needs create, edit and view: the replay lookup itself needs
-// only view, so this check runs first.
-func (t chatActionTools) StartTask(ctx context.Context, current chat.Access, scope chat.AccessScope, in chat.StartTaskInput) (chat.StartedTask, error) {
+// startAccess is the author's task access when the live allow list has
+// create, edit and view, else tasks.ErrAccess.
+func (t chatActionTools) startAccess(ctx context.Context, current chat.Access, scope chat.AccessScope) (tasks.Access, error) {
 	access, err := t.taskAccess(ctx, current.UserID, scope, false)
 	if errors.Is(err, identity.ErrNoSuchMember) {
-		return chat.StartedTask{}, tasks.ErrAccess
+		return tasks.Access{}, tasks.ErrAccess
 	}
 	if err != nil {
-		return chat.StartedTask{}, err
+		return tasks.Access{}, err
 	}
 	allow := strings.Split(access.Allow, ",")
 	for _, need := range []string{"task:create", "task:edit", "task:view"} {
 		if !slices.Contains(allow, need) {
-			return chat.StartedTask{}, tasks.ErrAccess
+			return tasks.Access{}, tasks.ErrAccess
 		}
+	}
+	return access, nil
+}
+
+// CheckStartTask is the live access check of StartTask, for a saved result.
+func (t chatActionTools) CheckStartTask(ctx context.Context, current chat.Access, scope chat.AccessScope) error {
+	_, err := t.startAccess(ctx, current, scope)
+	return err
+}
+
+// StartTask opens a runner-owned task for the author with the reply's agent
+// and the default budget, or replays the one its open key opened. The live
+// allow list needs create, edit and view: the replay lookup itself needs
+// only view, so this check runs first. The receipt is the request the key
+// matched, so a replay after the runner moved the task still says Planning.
+func (t chatActionTools) StartTask(ctx context.Context, current chat.Access, scope chat.AccessScope, in chat.StartTaskInput) (chat.StartedTask, error) {
+	access, err := t.startAccess(ctx, current, scope)
+	if err != nil {
+		return chat.StartedTask{}, err
 	}
 	digest, err := tasks.AutoOpenDigest(in.Goal, in.AgentID, tasks.DefaultBudget)
 	if err != nil {
@@ -1804,7 +1821,7 @@ func (t chatActionTools) StartTask(ctx context.Context, current chat.Access, sco
 			return chat.StartedTask{}, err
 		}
 	}
-	return chat.StartedTask{ID: res.Task.ID, Status: string(res.Task.State), Goal: res.Task.Title, AgentID: res.Task.AgentID, Budget: res.Task.BudgetMicroUSD}, nil
+	return chat.StartedTask{ID: res.Task.ID, Status: string(tasks.Planning), Goal: in.Goal, AgentID: in.AgentID, Budget: tasks.DefaultBudget}, nil
 }
 
 func (t chatActionTools) SaveMemory(ctx context.Context, userID, claim string) (string, error) {

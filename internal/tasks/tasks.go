@@ -102,6 +102,9 @@ func AddSettleWorker(workers *river.Workers, store Store) {
 // Open is the task transition input kind that opens a new task.
 const Open = domain.Open
 
+// Planning is the status an auto-run task opens in.
+const Planning = domain.Planning
+
 // ErrAccess is a missing person or an empty allow list.
 var ErrAccess = app.ErrAccess
 

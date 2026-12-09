@@ -458,11 +458,18 @@ func (w *replyWorker) Work(ctx context.Context, job *river.Job[ReplyJobArgs]) er
 		return w.finish(ctx, access, claim, ReplyEnd{Model: claim.Model,
 			Attempts: closeAttempts(claim.Attempts, &ModelError{Class: "canceled", Model: claim.Model})})
 	}
+	recovering := false
 	if !time.Now().Before(claim.CreatedAt.Add(w.cfg.Timeout)) {
-		return w.finish(ctx, access, claim, ReplyEnd{Model: claim.Model,
-			Attempts: closeAttempts(claim.Attempts, &ModelError{Class: "timeout", Model: claim.Model})})
+		// River rescues a crashed attempt only after the reply's time is up. A
+		// rescued resume still resolves its approved calls, in a window of its
+		// own, so a call that crashed mid-dial is never left unresolved.
+		if job.Attempt < 2 || claim.DecidedHold == nil || claim.DecidedHold.State != "approved" {
+			return w.finish(ctx, access, claim, ReplyEnd{Model: claim.Model,
+				Attempts: closeAttempts(claim.Attempts, &ModelError{Class: "timeout", Model: claim.Model})})
+		}
+		recovering = true
 	}
-	return w.round(ctx, access, claim)
+	return w.round(ctx, access, claim, recovering)
 }
 
 // refuse ends a reply whose author may no longer write to the chat, so the
@@ -551,9 +558,16 @@ func (w *replyWorker) refresh(ctx context.Context, live *liveAccess, args ReplyJ
 // attempt then finds the deltas. The author's access is looked up again every
 // AccessEvery and before every write; when edit access is gone the call is
 // stopped and the reply fails.
-func (w *replyWorker) round(ctx context.Context, access Access, claim Claim) error {
+// recovering is a rescued resume past the reply's time: it starts a window
+// of Timeout now, resolves the approved calls, and ends the reply as timed
+// out without another model round.
+func (w *replyWorker) round(ctx context.Context, access Access, claim Claim, recovering bool) error {
 	args := claim.Job
-	replyCtx, stopReply := context.WithDeadline(ctx, claim.CreatedAt.Add(w.cfg.Timeout))
+	deadline := claim.CreatedAt.Add(w.cfg.Timeout)
+	if recovering {
+		deadline = time.Now().Add(w.cfg.Timeout)
+	}
+	replyCtx, stopReply := context.WithDeadline(ctx, deadline)
 	defer stopReply()
 	var agent *Agent
 	if args.AgentID != "" {
@@ -690,6 +704,12 @@ func (w *replyWorker) round(ctx context.Context, access Access, claim Claim) err
 			<-watched
 			return w.end(ctx, replyCtx, live, claim, tail, werr, err, attempts, writing)
 		}
+	}
+	if recovering {
+		tail, werr := sink.finish()
+		close(watching)
+		<-watched
+		return w.end(ctx, replyCtx, live, claim, tail, werr, &ModelError{Class: "timeout", Model: claim.Model}, attempts, writing)
 	}
 	if args.Round == 1 {
 		var err error
@@ -854,7 +874,19 @@ func (w *replyWorker) resolveHeldBatch(ctx context.Context, live *liveAccess, cl
 		} else if found {
 			replayed = true
 		}
-		if !found {
+		if !found && def.SelfIdempotent {
+			// A saved result answers only the call its row was written for.
+			rec, ok, err := w.deps.Rows.LoadDialRecord(ctx, claim.Scope, claim.Job.ChatID, claim.Job.ReplyID, scopedID)
+			if err != nil {
+				return err
+			}
+			if ok && (rec.ToolName != call.ToolName || rec.ArgsDigest != call.ArgsDigest || rec.Output != nil) {
+				if res, err = w.answerDial(ctx, live, claim, run, engine, *call, scopedID, rec, nil); err != nil {
+					return err
+				}
+				found = true
+			}
+		} else if !found {
 			res, found, err = w.deps.Rows.LoadCachedToolOutput(ctx, claim.Scope, claim.Job.ChatID, claim.Job.ReplyID, scopedID)
 			if err != nil {
 				return err
@@ -879,7 +911,7 @@ func (w *replyWorker) resolveHeldBatch(ctx context.Context, live *liveAccess, cl
 				return res.ResponseDigest, execErr
 			})
 			if errors.Is(err, agentloop.ErrDuplicateAction) && def.SelfIdempotent {
-				res, err = w.recoverDial(ctx, claim, run, engine, *call, scopedID, err)
+				res, err = w.recoverDial(ctx, live, claim, run, engine, *call, scopedID, err)
 				if err != nil {
 					return err
 				}
@@ -911,15 +943,23 @@ func (w *replyWorker) resolveHeldBatch(ctx context.Context, live *liveAccess, cl
 // exists, after a crash: the saved output when there is one, else the call
 // runs again under the same idempotency key while the row is still dialing.
 // A row of another call, or one in any other state, never runs the handler.
-func (w *replyWorker) recoverDial(ctx context.Context, claim Claim, run *agentloop.RunState, engine *agentloop.Engine, call agentloop.HeldCall, scopedID string, dupErr error) (agentloop.ToolResult, error) {
-	duplicate := agentloop.ToolResult{Output: dupErr.Error(), IsError: true}
+func (w *replyWorker) recoverDial(ctx context.Context, live *liveAccess, claim Claim, run *agentloop.RunState, engine *agentloop.Engine, call agentloop.HeldCall, scopedID string, dupErr error) (agentloop.ToolResult, error) {
 	rec, found, err := w.deps.Rows.LoadDialRecord(ctx, claim.Scope, claim.Job.ChatID, claim.Job.ReplyID, scopedID)
 	if err != nil {
 		return agentloop.ToolResult{}, err
 	}
+	if !found {
+		return agentloop.ToolResult{Output: dupErr.Error(), IsError: true}, nil
+	}
+	return w.answerDial(ctx, live, claim, run, engine, call, scopedID, rec, dupErr)
+}
+
+// answerDial answers a self-idempotent call from its action log row: blocked
+// when the row is another call's, the saved output while the author still
+// has the tool's live access, a second run under the same key while it is
+// dialing, else the duplicate error dupErr.
+func (w *replyWorker) answerDial(ctx context.Context, live *liveAccess, claim Claim, run *agentloop.RunState, engine *agentloop.Engine, call agentloop.HeldCall, scopedID string, rec DialRecord, dupErr error) (agentloop.ToolResult, error) {
 	switch {
-	case !found:
-		return duplicate, nil
 	case rec.ToolName != call.ToolName || rec.ArgsDigest != call.ArgsDigest:
 		return agentloop.ToolResult{Output: "blocked: call id reused by another call", IsError: true}, nil
 	case rec.Output != nil:
@@ -931,6 +971,11 @@ func (w *replyWorker) recoverDial(ctx context.Context, claim Claim, run *agentlo
 			if err := engine.ActionLog.FinishDial(context.WithoutCancel(ctx), run.RunID, scopedID, state, "", errText, time.Now().UTC()); err != nil {
 				return agentloop.ToolResult{}, err
 			}
+		}
+		if err := w.savedAccess(ctx, live, claim, call.ToolName); errors.Is(err, errRevoked) {
+			return agentloop.ToolResult{}, err
+		} else if err != nil {
+			return agentloop.ToolResult{Output: err.Error(), IsError: true}, nil
 		}
 		return *rec.Output, nil
 	case rec.State == string(agentloop.ActionStateDialing):
@@ -950,9 +995,25 @@ func (w *replyWorker) recoverDial(ctx context.Context, claim Claim, run *agentlo
 			return agentloop.ToolResult{}, err
 		}
 		return res, nil
+	case dupErr == nil:
+		return agentloop.ToolResult{Output: fmt.Sprintf("%v: state=%s", agentloop.ErrDuplicateAction, rec.State), IsError: true}, nil
 	default:
-		return duplicate, nil
+		return agentloop.ToolResult{Output: dupErr.Error(), IsError: true}, nil
 	}
+}
+
+// savedAccess is the live access check a self-idempotent tool's handler
+// makes, run again before its saved output is returned. A tool without one
+// is refused.
+func (w *replyWorker) savedAccess(ctx context.Context, live *liveAccess, claim Claim, toolName string) error {
+	current, ok := live.get()
+	if !ok {
+		return errRevoked
+	}
+	if toolName != "start_task" || w.deps.Tools == nil {
+		return fmt.Errorf("chat: no live access check for %s", toolName)
+	}
+	return w.deps.Tools.CheckStartTask(ctx, narrowChatAccess(current, claim.Scope), claim.Scope)
 }
 
 // route is where every round of this reply goes: the route and the pin
