@@ -150,6 +150,13 @@ export function ChatPage() {
   const [deleteError, setDeleteError] = useState<string>();
   const [draft, setDraft] = useState("");
   const [attachments, setAttachments] = useState<File[]>([]);
+  // What the composer holds right now, for a send that waits on the chat being made.
+  const draftRef = useRef("");
+  const attachmentsRef = useRef<File[]>([]);
+  useEffect(() => {
+    draftRef.current = draft;
+    attachmentsRef.current = attachments;
+  }, [draft, attachments]);
   const fileInputRef = useRef<HTMLInputElement>(null);
   // What this browser remembered; a pick that names something gone is Auto again once the lists are read.
   const [remembered, setRemembered] = useState<Picks>(loadPicks);
@@ -458,27 +465,40 @@ export function ChatPage() {
   };
 
   const handleSendMessage = async () => {
-    const text = draft.trim();
-    if (!text || thinking || send.isPending || create.isPending) return;
-    const limitErr = attachmentLimitError(attachments);
+    if (!draftRef.current.trim() || thinking || send.isPending || create.isPending) return;
+    const limitErr = attachmentLimitError(attachmentsRef.current);
     if (limitErr) {
       setSendError(limitErr);
       return;
     }
-    const filesToSend = attachments;
     setSendError(undefined);
     let id = activeId;
+    let made = false;
     if (id === undefined) {
       // No chat yet: the first line starts one. The draft stays until it exists.
       try {
         id = (await create.mutateAsync()).id;
+        made = true;
       } catch {
         return; // the create write has put the reason in the composer
       }
+      // A search hides the new chat, so clear it; the fresh list is read first so the new chat stays open.
+      if (query !== "") {
+        await queryClient.fetchQuery({ queryKey: chatsQueryKey(""), queryFn: () => api.chats.list("") }).catch(() => undefined);
+        setQuery("");
+      }
+    }
+    // The person may have typed or attached more while the chat was made: send what the composer holds now.
+    const text = draftRef.current.trim();
+    const filesToSend = attachmentsRef.current;
+    const limitAfter = attachmentLimitError(filesToSend);
+    if (!text || limitAfter) {
+      setSendError(limitAfter);
+      return;
     }
     setDraft("");
     setAttachments([]);
-    awaited.current.set(id, id === activeId ? lines.at(-1)?.id : undefined);
+    awaited.current.set(id, made ? undefined : lines.at(-1)?.id);
     const picksToSend: ChatPicks = filesToSend.length > 0 ? { ...currentPicks(), files: filesToSend } : currentPicks();
     send.mutate({ id, body: text, picks: picksToSend });
   };
@@ -530,6 +550,7 @@ export function ChatPage() {
       dismissDrawer();
       return;
     }
+    if (create.isPending) return;
     create.mutate();
   };
 
