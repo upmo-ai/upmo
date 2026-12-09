@@ -831,7 +831,8 @@ CREATE POLICY chat_holds_owner ON chat.holds
 CREATE POLICY chat_holds_select ON chat.holds
   FOR SELECT
   USING (
-    'chat:view' = ANY (string_to_array(NULLIF(current_setting('upmo.allow', true), ''), ','))
+    user_id = NULLIF(current_setting('upmo.user_id', true), '')::uuid
+    AND 'chat:view' = ANY (string_to_array(NULLIF(current_setting('upmo.allow', true), ''), ','))
     AND EXISTS (SELECT 1 FROM chat.chats chat WHERE chat.id = chat_id AND identity.may('view', chat.object_type, chat.owner_user_id, chat.visibility, chat.visibility_team_id, chat.id))
   );
 
