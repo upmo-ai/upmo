@@ -1378,3 +1378,103 @@ func TestSharedChatReplyRunsAsAuthorStripsPersonalMemoryAndIsolatesHolds(t *test
 		t.Fatalf("editor DenyHold = %v", err)
 	}
 }
+
+// A bad open_task goal is blocked by the policy: never held, even with no allowance.
+func TestOpenTaskBadGoalBlockedNotHeld(t *testing.T) {
+	r, _ := newToolsRig(t)
+	seedToolsIdentity(t, r)
+	ctx := context.Background()
+	ownerFull := chat.Access{UserID: ownerUser, Allow: "chat:create,chat:view,chat:edit,task:create,task:view,task:edit", Teams: "{" + toolsTeamA + "}"}
+	r.setAccess(ownerUser, ownerFull)
+	chatID := r.open()
+	if err := app.Say(ctx, r.store, ownerFull, chatID, "open a task", app.Picks{}); err != nil {
+		t.Fatal(err)
+	}
+	r.stub.reply(func(call int, s *frames) {
+		if call == 1 {
+			s.doneCalls("m1", 1, 1, nil, stubTool{ID: "badgoal", Name: "open_task", Args: `{"goal":"a","Goal":"b"}`})
+			return
+		}
+		s.delta("blocked")
+		s.done("m1", 1, 1, nil)
+	})
+	job := r.lastJob()
+	if err := r.run(job, 1); err != nil {
+		t.Fatal(err)
+	}
+	// The round with the blocked call ends; the next round writes the reply.
+	if err := r.run(r.lastJob(), 1); err != nil {
+		t.Fatal(err)
+	}
+	var holds int
+	if err := r.owner.QueryRow(ctx, `SELECT count(*) FROM chat.holds WHERE chat_id = $1::uuid`, chatID).Scan(&holds); err != nil || holds != 0 {
+		t.Fatalf("holds = %d: %v, want 0", holds, err)
+	}
+	var body, state string
+	var isError bool
+	if err := r.owner.QueryRow(ctx, `SELECT body, is_error FROM chat.turns WHERE line_id = $1::uuid AND role = 'tool' AND tool_id = 'badgoal' ORDER BY seq DESC LIMIT 1`, job.Args.ReplyID).Scan(&body, &isError); err != nil || body != "blocked: invalid arguments" || !isError {
+		t.Fatalf("tool message = %q error=%v: %v", body, isError, err)
+	}
+	if err := r.owner.QueryRow(ctx, `SELECT state FROM chat.runs WHERE id = $1::uuid`, job.Args.ReplyID).Scan(&state); err != nil || state != "done" {
+		t.Fatalf("reply state = %q: %v, want done", state, err)
+	}
+}
+
+// An ordinary call whose log row is still dialing never runs its handler again.
+func TestOrdinaryDialingCallNeverRunsAgain(t *testing.T) {
+	r, _ := newToolsRig(t)
+	seedToolsIdentity(t, r)
+	ctx := context.Background()
+	ownerFull := chat.Access{UserID: ownerUser, Allow: "chat:create,chat:view,chat:edit,task:create,task:view,task:edit", Teams: "{" + toolsTeamA + "}"}
+	r.setAccess(ownerUser, ownerFull)
+	crashChat := r.open()
+	if err := app.Say(ctx, r.store, ownerFull, crashChat, "make the task", app.Picks{}); err != nil {
+		t.Fatal(err)
+	}
+	r.stub.reply(func(call int, s *frames) {
+		if call == 1 {
+			s.doneCalls("m1", 1, 1, nil, stubTool{ID: "c1", Name: "open_task", Args: `{"goal":"First task"}`})
+			return
+		}
+		s.delta("done")
+		s.done("m1", 1, 1, nil)
+	})
+	crashJob := r.lastJob()
+	if err := r.run(crashJob, 1); err != nil {
+		t.Fatal(err)
+	}
+	var seq int
+	var holdID string
+	if err := r.owner.QueryRow(ctx, `SELECT id::text, hold_turn_seq FROM chat.holds WHERE chat_id = $1::uuid AND state = 'pending'`, crashChat).Scan(&holdID, &seq); err != nil {
+		t.Fatal(err)
+	}
+	if err := r.store.ApproveHold(ctx, ownerFull, crashChat, holdID, false); err != nil {
+		t.Fatal(err)
+	}
+	resumeJob := r.lastJob()
+	claim, err := r.store.Claim(ctx, ownerFull, resumeJob.Args, "018f3b2c-7a10-7c4a-8e11-eeeeeeeeeeee")
+	if err != nil || claim.DecidedHold == nil {
+		t.Fatalf("resume claim = %+v: %v", claim, err)
+	}
+	scopedID := agentloop.ScopedCallID(seq, "c1")
+	digest := agentloop.CallDigest("open_task", agentloop.OpChange, json.RawMessage(`{"goal":"First task"}`))
+	if err := r.store.ActionLog(claim.Scope).BeginDial(ctx, agentloop.ActionRecord{CallID: scopedID, RunID: resumeJob.Args.ReplyID, ObjectID: crashChat, UserID: ownerUser, ToolName: "open_task", Action: "change open_task", Preview: "open_task()", ArgsDigest: digest}); err != nil {
+		t.Fatal(err)
+	}
+	if err := r.run(resumeJob, 2); err != nil {
+		t.Fatal(err)
+	}
+	var body, logState string
+	var isError bool
+	if err := r.owner.QueryRow(ctx, `SELECT body, is_error FROM chat.turns WHERE line_id = $1::uuid AND role = 'tool' AND tool_id = 'c1' ORDER BY seq DESC LIMIT 1`, resumeJob.Args.ReplyID).Scan(&body, &isError); err != nil ||
+		body != "agentloop: action already dialing or done: state=dialing" || !isError {
+		t.Fatalf("c1 tool message = %q error=%v: %v", body, isError, err)
+	}
+	var count int
+	if err := r.owner.QueryRow(ctx, `SELECT count(*) FROM tasks.tasks WHERE goal = 'First task'`).Scan(&count); err != nil || count != 0 {
+		t.Fatalf("tasks = %d: %v, want 0", count, err)
+	}
+	if err := r.owner.QueryRow(ctx, `SELECT state FROM chat.action_logs WHERE scope_id = $1::uuid AND call_id = $2`, resumeJob.Args.ReplyID, scopedID).Scan(&logState); err != nil || logState != "dialing" {
+		t.Fatalf("log state = %q: %v, want dialing", logState, err)
+	}
+}

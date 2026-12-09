@@ -1776,6 +1776,9 @@ func (t chatActionTools) OpenTask(ctx context.Context, current chat.Access, scop
 // only view, so this check runs first.
 func (t chatActionTools) StartTask(ctx context.Context, current chat.Access, scope chat.AccessScope, in chat.StartTaskInput) (chat.StartedTask, error) {
 	access, err := t.taskAccess(ctx, current.UserID, scope, false)
+	if errors.Is(err, identity.ErrNoSuchMember) {
+		return chat.StartedTask{}, tasks.ErrAccess
+	}
 	if err != nil {
 		return chat.StartedTask{}, err
 	}

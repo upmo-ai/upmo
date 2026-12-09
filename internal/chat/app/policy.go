@@ -34,10 +34,10 @@ var (
 )
 
 // CanAllowForChat reports whether "Allow for this chat" can cover a call.
-// Delete tools, create_automation and tainted chats never qualify.
+// Delete tools, create_automation, start_task and tainted chats never qualify.
 func CanAllowForChat(toolName string, op agentloop.ToolOp, tainted bool) bool {
 	name := strings.TrimSpace(toolName)
-	return !tainted && op == agentloop.OpChange && name != "" && name != "create_automation"
+	return !tainted && op == agentloop.OpChange && name != "" && name != "create_automation" && name != "start_task"
 }
 
 // ChatWritePolicy is the chat's write policy: a call runs without a hold only
@@ -56,8 +56,14 @@ type ChatWritePolicy struct {
 
 // Decide answers allow or ask for one call.
 func (p ChatWritePolicy) Decide(ctx context.Context, _ string, toolName string, op agentloop.ToolOp, args json.RawMessage) (agentloop.PolicyDecision, error) {
-	if strings.TrimSpace(toolName) == "start_task" {
+	switch strings.TrimSpace(toolName) {
+	case "start_task":
 		return p.decideStartTask(args), nil
+	case "open_task":
+		// A bad goal is refused here, so it is never held and never allowed.
+		if _, err := taskGoal(args); err != nil {
+			return agentloop.PolicyDecision{Verdict: "block", Reason: err.Error()}, nil
+		}
 	}
 	ask := agentloop.PolicyDecision{Verdict: string(writeguard.Ask)}
 	allow := agentloop.PolicyDecision{Verdict: string(writeguard.Allow)}
@@ -91,6 +97,14 @@ func (p ChatWritePolicy) Decide(ctx context.Context, _ string, toolName string, 
 // decideStartTask always asks: the person approves every start_task call on
 // a fixed preview that quotes the agent and the goal on one line each.
 func (p ChatWritePolicy) decideStartTask(args json.RawMessage) agentloop.PolicyDecision {
+	switch {
+	case p.Run == nil:
+		return agentloop.PolicyDecision{Verdict: "block", Reason: errUnknownContext.Error()}
+	case p.Run.Exposure.Tainted:
+		return agentloop.PolicyDecision{Verdict: "block", Reason: errTaintedContext.Error()}
+	case strings.TrimSpace(p.Run.AgentID) == "":
+		return agentloop.PolicyDecision{Verdict: "block", Reason: errNoAgent.Error()}
+	}
 	goal, err := taskGoal(args)
 	if err != nil {
 		return agentloop.PolicyDecision{Verdict: "block", Reason: err.Error()}

@@ -21,7 +21,6 @@ import (
 const (
 	defaultTaskListLimit = 20
 	maxTaskListLimit     = 50
-	maxTaskGoalRunes     = 2000
 	maxMemoryClaimRunes  = 500
 	maxAutoGoalRunes     = 500
 	maxAutoSpecRunes     = 200
@@ -96,7 +95,7 @@ var (
 	openTaskTool = agentloop.ToolDef{
 		Name:        "open_task",
 		Description: "open a new task in Preparing status for the author",
-		Schema:      json.RawMessage(`{"type":"object","properties":{"goal":{"type":"string","minLength":1,"maxLength":2000}},"required":["goal"],"additionalProperties":false}`),
+		Schema:      json.RawMessage(`{"type":"object","properties":{"goal":{"type":"string","minLength":1,"maxLength":200}},"required":["goal"],"additionalProperties":false}`),
 		Category:    agentloop.CategoryDirect,
 		Op:          agentloop.OpChange,
 	}
@@ -298,13 +297,8 @@ func directTools(w *replyWorker, claim Claim, live *liveAccess) map[string]agent
 			if !ok {
 				return agentloop.ToolResult{Output: errRevoked.Error(), IsError: true}, errRevoked
 			}
-			var args NewTaskInput
-			if err := decodeToolArgs(call.Arguments, &args); err != nil {
-				return agentloop.ToolResult{Output: "invalid arguments", IsError: true}, err
-			}
-			cleanGoal := strings.TrimSpace(trustfence.NeutralizeSlot(args.Goal))
-			if cleanGoal == "" || utf8.RuneCountInString(cleanGoal) > maxTaskGoalRunes {
-				err := errors.New("goal must be between 1 and 2000 characters")
+			cleanGoal, err := taskGoal(call.Arguments)
+			if err != nil {
 				return agentloop.ToolResult{Output: err.Error(), IsError: true}, err
 			}
 			narrowed := narrowChatAccess(current, claim.Scope)

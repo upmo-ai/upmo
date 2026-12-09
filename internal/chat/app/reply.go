@@ -150,6 +150,15 @@ type ReplyRows interface {
 	SaveHistory(ctx context.Context, access Access, claim Claim, messages, appended []agentloop.Message, seqStart int, exposure agentloop.ExposureState) error
 	LoadCachedToolOutput(ctx context.Context, scope agentloop.AccessScope, chatID, replyID, scopedCallID string) (agentloop.ToolResult, bool, error)
 	SaveCachedToolOutput(ctx context.Context, scope agentloop.AccessScope, chatID, replyID, authorUserID, toolName, scopedCallID string, res agentloop.ToolResult) error
+	// LoadDialRecord reads the action log row of a call and its newest saved
+	// output in any state; found is false when the call has no row.
+	LoadDialRecord(ctx context.Context, scope agentloop.AccessScope, chatID, replyID, scopedCallID string) (DialRecord, bool, error)
+}
+
+// DialRecord is a call's action log row and the output saved for it, if any.
+type DialRecord struct {
+	State, ToolName, ArgsDigest string
+	Output                      *agentloop.ToolResult
 }
 
 type MemoryLookup interface {
@@ -826,11 +835,17 @@ func (w *replyWorker) resolveHeldBatch(ctx context.Context, live *liveAccess, cl
 		}
 		scopedID := agentloop.ScopedCallID(holdTurnSeq, call.CallID)
 		replayed := false
-		res, found, err := agentloop.CachedMutating(ctx, engine.ActionLog, agentloop.ActionRecord{
-			CallID: scopedID, RunID: run.RunID, ObjectID: run.ObjectID, UserID: run.UserID,
-			ToolName: call.ToolName, Action: call.Action, Preview: call.Preview,
-			UntrustedOrigin: call.UntrustedOrigin, UserLineID: run.UserLineID, ArgsDigest: call.ArgsDigest,
-		})
+		var res agentloop.ToolResult
+		var found bool
+		var err error
+		// A self-idempotent tool never answers from a prior reply's result.
+		if !def.SelfIdempotent {
+			res, found, err = agentloop.CachedMutating(ctx, engine.ActionLog, agentloop.ActionRecord{
+				CallID: scopedID, RunID: run.RunID, ObjectID: run.ObjectID, UserID: run.UserID,
+				ToolName: call.ToolName, Action: call.Action, Preview: call.Preview,
+				UntrustedOrigin: call.UntrustedOrigin, UserLineID: run.UserLineID, ArgsDigest: call.ArgsDigest,
+			})
+		}
 		if errors.Is(err, agentloop.ErrDuplicateAction) {
 			res = agentloop.ToolResult{Output: err.Error(), IsError: true}
 			found = true
@@ -863,7 +878,12 @@ func (w *replyWorker) resolveHeldBatch(ctx context.Context, live *liveAccess, cl
 				}
 				return res.ResponseDigest, execErr
 			})
-			if errors.Is(err, agentloop.ErrDuplicateAction) {
+			if errors.Is(err, agentloop.ErrDuplicateAction) && def.SelfIdempotent {
+				res, err = w.recoverDial(ctx, claim, run, engine, *call, scopedID, err)
+				if err != nil {
+					return err
+				}
+			} else if errors.Is(err, agentloop.ErrDuplicateAction) {
 				res, found, _ = w.deps.Rows.LoadCachedToolOutput(ctx, claim.Scope, claim.Job.ChatID, claim.Job.ReplyID, scopedID)
 				if !found {
 					res = agentloop.ToolResult{Output: err.Error(), IsError: true}
@@ -885,6 +905,54 @@ func (w *replyWorker) resolveHeldBatch(ctx context.Context, live *liveAccess, cl
 		}
 	}
 	return nil
+}
+
+// recoverDial answers a self-idempotent call whose action log row already
+// exists, after a crash: the saved output when there is one, else the call
+// runs again under the same idempotency key while the row is still dialing.
+// A row of another call, or one in any other state, never runs the handler.
+func (w *replyWorker) recoverDial(ctx context.Context, claim Claim, run *agentloop.RunState, engine *agentloop.Engine, call agentloop.HeldCall, scopedID string, dupErr error) (agentloop.ToolResult, error) {
+	duplicate := agentloop.ToolResult{Output: dupErr.Error(), IsError: true}
+	rec, found, err := w.deps.Rows.LoadDialRecord(ctx, claim.Scope, claim.Job.ChatID, claim.Job.ReplyID, scopedID)
+	if err != nil {
+		return agentloop.ToolResult{}, err
+	}
+	switch {
+	case !found:
+		return duplicate, nil
+	case rec.ToolName != call.ToolName || rec.ArgsDigest != call.ArgsDigest:
+		return agentloop.ToolResult{Output: "blocked: call id reused by another call", IsError: true}, nil
+	case rec.Output != nil:
+		if rec.State == string(agentloop.ActionStateDialing) {
+			state, errText := agentloop.ActionStateDone, ""
+			if rec.Output.IsError {
+				state, errText = agentloop.ActionStateFailed, rec.Output.Output
+			}
+			if err := engine.ActionLog.FinishDial(context.WithoutCancel(ctx), run.RunID, scopedID, state, "", errText, time.Now().UTC()); err != nil {
+				return agentloop.ToolResult{}, err
+			}
+		}
+		return *rec.Output, nil
+	case rec.State == string(agentloop.ActionStateDialing):
+		tc := agentloop.ToolCall{ID: call.CallID, Name: call.ToolName, Arguments: call.Arguments, IdempotencyKey: agentloop.DeriveIdempotencyKey(run.RunID, scopedID)}
+		res, execErr := engine.Executor.Execute(ctx, run, tc)
+		if execErr != nil && res.Output == "" {
+			res = agentloop.ToolResult{Output: execErr.Error(), IsError: true}
+		}
+		if err := w.deps.Rows.SaveCachedToolOutput(context.WithoutCancel(ctx), claim.Scope, claim.Job.ChatID, claim.Job.ReplyID, run.UserID, call.ToolName, scopedID, res); err != nil {
+			return agentloop.ToolResult{}, err
+		}
+		state, errText := agentloop.ActionStateDone, ""
+		if execErr != nil {
+			state, errText = agentloop.ActionStateFailed, execErr.Error()
+		}
+		if err := engine.ActionLog.FinishDial(context.WithoutCancel(ctx), run.RunID, scopedID, state, res.ResponseDigest, errText, time.Now().UTC()); err != nil {
+			return agentloop.ToolResult{}, err
+		}
+		return res, nil
+	default:
+		return duplicate, nil
+	}
 }
 
 // route is where every round of this reply goes: the route and the pin

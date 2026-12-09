@@ -1661,3 +1661,62 @@ func TestAutoRunNulGoalStepUpAndRunsIndex(t *testing.T) {
 		t.Fatalf("tasks for bigKey = %d, want 1", got)
 	}
 }
+
+// Every gate refusal stops OpenAutoChecked before the real store writes.
+func TestAutoGateRefusalsRealStore(t *testing.T) {
+	owner := up(t)
+	ctx := context.Background()
+	if err := brainops.MigrateAll(ctx, owner); err != nil {
+		t.Fatal(err)
+	}
+	appPool := pgtest.App(t, owner)
+	workers := river.NewWorkers()
+	app.AddRunWorker(workers, wakeTestRunner{})
+	riverClient, err := jobs.Open(appPool, jobs.WithWorkers(workers))
+	if err != nil {
+		t.Fatal(err)
+	}
+	store := postgres.Store{Pool: appPool, Runner: pgtest.Runner(t, owner), Enqueuer: riverClient, RunnerReady: func() bool { return true }}
+	agentID := "018f3b2c-7a10-7c4a-8e11-aaaaaaaaaa09"
+	ready := func() bool { return true }
+	usable := allowAgents(agentID)
+	cases := []struct {
+		name string
+		gate app.AutoGate
+		want error
+	}{
+		{"worker not registered", app.AutoGate{Registered: func() bool { return false }, AgentUsable: usable}, app.ErrRunnerUnavailable},
+		{"nil registered", app.AutoGate{AgentUsable: usable}, app.ErrRunnerUnavailable},
+		{"nil agent check", app.AutoGate{Registered: ready}, app.ErrRunnerUnavailable},
+		{"agent check error", app.AutoGate{Registered: ready, AgentUsable: func(context.Context, string, string) (bool, error) {
+			return false, errors.New("agent store unavailable")
+		}}, app.ErrRunnerUnavailable},
+		{"agent not usable", app.AutoGate{Registered: ready, AgentUsable: allowAgents()}, app.ErrAgentUnusable},
+	}
+	open := func(gate app.AutoGate, key string) error {
+		in := app.AutoOpenInput{Goal: "Gate refusal", AgentID: agentID, Budget: domain.DefaultBudget, OpenKey: key}
+		digest, err := app.AutoOpenDigest(in.Goal, in.AgentID, in.Budget)
+		if err != nil {
+			t.Fatal(err)
+		}
+		in.OpenDigest = digest
+		_, err = app.OpenAutoChecked(ctx, store, gate, ownerAccess, in)
+		return err
+	}
+	for _, tc := range cases {
+		key := uuid.NewString()
+		if err := open(tc.gate, key); !errors.Is(err, tc.want) {
+			t.Fatalf("%s: OpenAutoChecked = %v, want %v", tc.name, err, tc.want)
+		}
+		if got := taskInt(t, owner, `SELECT count(*) FROM tasks.tasks WHERE open_key = $1::uuid`, key); got != 0 {
+			t.Fatalf("%s: tasks = %d, want 0", tc.name, got)
+		}
+	}
+	key := uuid.NewString()
+	if err := open(app.AutoGate{Registered: ready, AgentUsable: usable}, key); err != nil {
+		t.Fatalf("passing gate: %v", err)
+	}
+	if got := taskInt(t, owner, `SELECT count(*) FROM tasks.tasks WHERE open_key = $1::uuid`, key); got != 1 {
+		t.Fatalf("passing gate: tasks = %d, want 1", got)
+	}
+}

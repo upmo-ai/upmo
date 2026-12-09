@@ -205,7 +205,8 @@ func (e Engine) RunTurn(ctx context.Context, run *RunState, messages []Message, 
 				continue
 			}
 
-			if !run.DryRun {
+			// A self-idempotent tool never answers from a prior reply's result.
+			if !run.DryRun && !def.SelfIdempotent {
 				msg, handled, rerr := e.replayMutating(ctx, run, call, def)
 				if rerr != nil {
 					return TurnOutcome{}, rerr

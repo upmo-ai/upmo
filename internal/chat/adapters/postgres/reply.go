@@ -479,6 +479,45 @@ func (s Store) LoadCachedToolOutput(ctx context.Context, scope agentloop.AccessS
 	return agentloop.ToolResult{Output: cached.Output, IsError: cached.IsError, Untrusted: cached.Untrusted, Private: cached.Private}, true, nil
 }
 
+// LoadDialRecord reads the action log row of one call of the reply and the
+// newest output saved for it, in any state, so a crashed self-idempotent call
+// can be recovered.
+func (s Store) LoadDialRecord(ctx context.Context, scope agentloop.AccessScope, chatID, replyID, scopedCallID string) (app.DialRecord, bool, error) {
+	tx, err := s.Pool.Begin(ctx)
+	if err != nil {
+		return app.DialRecord{}, false, err
+	}
+	defer func() { _ = tx.Rollback(ctx) }()
+	if err := agentloop.ApplyRLSTx(ctx, tx, agentloop.NarrowRLS(scope)); err != nil {
+		return app.DialRecord{}, false, err
+	}
+	var rec app.DialRecord
+	var raw *string
+	err = tx.QueryRow(ctx, `SELECT log.state, log.tool_name, log.args_digest, finding.body FROM chat.action_logs log
+		LEFT JOIN LATERAL (SELECT f.body FROM chat.findings f WHERE f.chat_id = log.chat_id AND f.line_id = log.scope_id AND f.source_ref = log.call_id AND f.kind = 'output' ORDER BY f.created_at DESC, f.id DESC LIMIT 1) finding ON true
+		WHERE log.scope_id = $1::uuid AND log.call_id = $2 AND log.chat_id = $3::uuid`, replyID, scopedCallID, chatID).Scan(&rec.State, &rec.ToolName, &rec.ArgsDigest, &raw)
+	if errors.Is(err, pgx.ErrNoRows) {
+		return app.DialRecord{}, false, nil
+	}
+	if err != nil {
+		return app.DialRecord{}, false, err
+	}
+	if raw != nil {
+		var cached struct {
+			Output                      string
+			IsError, Untrusted, Private bool
+		}
+		if err := json.Unmarshal([]byte(*raw), &cached); err != nil {
+			return app.DialRecord{}, false, err
+		}
+		rec.Output = &agentloop.ToolResult{Output: cached.Output, IsError: cached.IsError, Untrusted: cached.Untrusted, Private: cached.Private}
+	}
+	if err := tx.Commit(ctx); err != nil {
+		return app.DialRecord{}, false, err
+	}
+	return rec, true, nil
+}
+
 // CommitRound stores one round: its turns, the run's history and its costs,
 // and the line when the round ends the reply. A hold is refused before any
 // write. The write runs on a context that outlives the reply's own.
