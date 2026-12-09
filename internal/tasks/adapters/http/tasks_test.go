@@ -2,6 +2,8 @@ package httpapi
 
 import (
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
 	"encoding/json"
 	"net/http"
 	"net/http/httptest"
@@ -671,10 +673,9 @@ func TestAutoRunOpenInputValidation(t *testing.T) {
 		}
 
 		// Replay of above-default open without step-up -> 200 without calling OpenAuto.
-		digest, err := canonicalAutoOpenDigest("Big budget", validAgent, 3_000_000)
-		if err != nil {
-			t.Fatal(err)
-		}
+		// The literal bytes of the stored digest format: a format change fails this replay.
+		sum := sha256.Sum256([]byte(`{"auto_run":true,"goal":"Big budget","agent_id":"` + validAgent + `","budget":3000000}`))
+		digest := hex.EncodeToString(sum[:])
 		_, autoReplay, hReplay := newHandlerWith(false, func(context.Context, app.Access, string) (bool, string, app.TaskView, error) {
 			return true, digest, app.TaskView{TaskSummary: app.TaskSummary{
 				ID: taskID, Title: "Big budget", State: domain.Planning, Status: domain.ShownWorking,

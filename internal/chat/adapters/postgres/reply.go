@@ -691,8 +691,8 @@ func (s Store) decideHold(ctx context.Context, access app.Access, chatID, holdID
 		return app.ErrHoldDecided
 	}
 	var round int
-	var runLineID string
-	err = tx.QueryRow(ctx, `SELECT round, line_id::text FROM chat.runs WHERE id = $1::uuid AND chat_id = $2::uuid AND state = 'waiting' FOR UPDATE`, lineID, chatID).Scan(&round, &runLineID)
+	var runLineID, agentID string
+	err = tx.QueryRow(ctx, `SELECT round, line_id::text, COALESCE(agent_id::text, '') FROM chat.runs WHERE id = $1::uuid AND chat_id = $2::uuid AND state = 'waiting' FOR UPDATE`, lineID, chatID).Scan(&round, &runLineID, &agentID)
 	if errors.Is(err, pgx.ErrNoRows) {
 		return app.ErrHoldDecided
 	}
@@ -719,9 +719,9 @@ func (s Store) decideHold(ctx context.Context, access app.Access, chatID, holdID
 			}
 		}
 	}
-	var route, pinAccount, pinModel, agentID string
+	var route, pinAccount, pinModel string
 	var routePicked bool
-	if err := tx.QueryRow(ctx, `SELECT COALESCE(route, ''), route IS NOT NULL, COALESCE(pin_account_id::text, ''), COALESCE(pin_model, ''), COALESCE(agent_id::text, '') FROM chat.lines WHERE id = $1::uuid AND chat_id = $2::uuid`, runLineID, chatID).Scan(&route, &routePicked, &pinAccount, &pinModel, &agentID); err != nil {
+	if err := tx.QueryRow(ctx, `SELECT COALESCE(route, ''), route IS NOT NULL, COALESCE(pin_account_id::text, ''), COALESCE(pin_model, '') FROM chat.lines WHERE id = $1::uuid AND chat_id = $2::uuid`, runLineID, chatID).Scan(&route, &routePicked, &pinAccount, &pinModel); err != nil {
 		return err
 	}
 	if route == "" {

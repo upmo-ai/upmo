@@ -194,7 +194,7 @@ func TestNeverFromChatListAndValidateChatToolBlockAllForbiddenDomains(t *testing
 	wantTools := []string{
 		"retrieve_output", "find_tool", "open_lesson",
 		"search_memory", "search_knowledge",
-		"list_tasks", "open_task", "save_memory", "list_agents", "create_automation",
+		"list_tasks", "open_task", "start_task", "save_memory", "list_agents", "create_automation",
 	}
 	gotTools := prodCat.PromptTools()
 	if len(gotTools) != len(wantTools) {

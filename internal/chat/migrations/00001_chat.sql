@@ -430,6 +430,7 @@ CREATE TABLE chat.runs (
   chat_id uuid NOT NULL REFERENCES chat.chats (id) ON DELETE CASCADE,
   line_id uuid NOT NULL REFERENCES chat.lines (id) ON DELETE CASCADE,
   author_id uuid NOT NULL,
+  agent_id uuid,
   state text NOT NULL DEFAULT 'running',
   round int NOT NULL DEFAULT 0,
   claim uuid,

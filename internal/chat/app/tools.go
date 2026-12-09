@@ -5,13 +5,17 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"io"
 	"strings"
 	"unicode/utf8"
 
+	"github.com/google/uuid"
+
 	"github.com/upmo-ai/upmo/internal/chat/domain"
 	"github.com/upmo-ai/upmo/internal/platform/agentloop"
 	"github.com/upmo-ai/upmo/internal/platform/trustfence"
+	"github.com/upmo-ai/upmo/internal/tasks"
 )
 
 const (
@@ -27,6 +31,23 @@ const (
 // NewTaskInput holds the arguments for opening a task from chat.
 type NewTaskInput struct {
 	Goal string `json:"goal"`
+}
+
+// StartTaskInput holds the arguments for starting a runner-owned task from
+// chat: the goal, the reply's agent and the call's idempotency key.
+type StartTaskInput struct {
+	Goal    string
+	AgentID string
+	OpenKey string
+}
+
+// StartedTask is the task start_task opened or replayed.
+type StartedTask struct {
+	ID      string `json:"id"`
+	Status  string `json:"status"`
+	Goal    string `json:"goal"`
+	AgentID string `json:"agent_id"`
+	Budget  int64  `json:"budget"`
 }
 
 // TaskItem is one task summary returned to the chat model.
@@ -58,6 +79,7 @@ type AutomationInput struct {
 type ActionTools interface {
 	ListTasks(ctx context.Context, access Access, scope agentloop.AccessScope, limit int) ([]TaskItem, error)
 	OpenTask(ctx context.Context, access Access, scope agentloop.AccessScope, in NewTaskInput) (TaskItem, error)
+	StartTask(ctx context.Context, access Access, scope agentloop.AccessScope, in StartTaskInput) (StartedTask, error)
 	SaveMemory(ctx context.Context, userID, claim string) (string, error)
 	ListAgents(ctx context.Context, access Access, scope agentloop.AccessScope) ([]AgentItem, error)
 	CreateAutomation(ctx context.Context, access Access, scope agentloop.AccessScope, in AutomationInput) (templateID, automationID string, err error)
@@ -77,6 +99,14 @@ var (
 		Schema:      json.RawMessage(`{"type":"object","properties":{"goal":{"type":"string","minLength":1,"maxLength":2000}},"required":["goal"],"additionalProperties":false}`),
 		Category:    agentloop.CategoryDirect,
 		Op:          agentloop.OpChange,
+	}
+	startTaskTool = agentloop.ToolDef{
+		Name:           "start_task",
+		Description:    "start a task that runs on its own with the reply's agent, after the person approves",
+		Schema:         json.RawMessage(`{"type":"object","properties":{"goal":{"type":"string","minLength":1,"maxLength":200}},"required":["goal"],"additionalProperties":false}`),
+		Category:       agentloop.CategoryDirect,
+		Op:             agentloop.OpChange,
+		SelfIdempotent: true,
 	}
 	saveMemoryTool = agentloop.ToolDef{
 		Name:        "save_memory",
@@ -191,6 +221,40 @@ func decodeToolArgs(raw json.RawMessage, dst any) error {
 	return nil
 }
 
+var errInvalidArgs = errors.New("invalid arguments")
+
+// taskGoal reads the goal of a task tool's arguments: exactly one object with
+// the one string key goal and nothing after it. The goal is neutralized,
+// trimmed and checked on its decoded value.
+func taskGoal(raw json.RawMessage) (string, error) {
+	dec := json.NewDecoder(bytes.NewReader(raw))
+	if tok, err := dec.Token(); err != nil || tok != json.Delim('{') {
+		return "", errInvalidArgs
+	}
+	if tok, err := dec.Token(); err != nil || tok != "goal" {
+		return "", errInvalidArgs
+	}
+	tok, err := dec.Token()
+	value, ok := tok.(string)
+	if err != nil || !ok {
+		return "", errInvalidArgs
+	}
+	if tok, err := dec.Token(); err != nil || tok != json.Delim('}') {
+		return "", errInvalidArgs
+	}
+	if _, err := dec.Token(); !errors.Is(err, io.EOF) {
+		return "", errInvalidArgs
+	}
+	goal := strings.TrimSpace(trustfence.NeutralizeSlot(value))
+	if strings.ContainsRune(goal, 0) {
+		return "", errors.New("the goal has a NUL character")
+	}
+	if goal == "" || utf8.RuneCountInString(goal) > tasks.GoalRunes {
+		return "", fmt.Errorf("goal must be between 1 and %d characters", tasks.GoalRunes)
+	}
+	return goal, nil
+}
+
 func directTools(w *replyWorker, claim Claim, live *liveAccess) map[string]agentloop.ToolHandler {
 	if w.deps.Tools == nil {
 		return nil
@@ -257,6 +321,39 @@ func directTools(w *replyWorker, claim Claim, live *liveAccess) map[string]agent
 				Status: created.Status,
 				Goal:   created.Title,
 			})
+			if err != nil {
+				return agentloop.ToolResult{IsError: true}, err
+			}
+			return agentloop.ToolResult{Output: string(raw)}, nil
+		},
+		"start_task": func(ctx context.Context, run *agentloop.RunState, call agentloop.ToolCall) (agentloop.ToolResult, error) {
+			current, ok := live.get()
+			if !ok {
+				return agentloop.ToolResult{Output: errRevoked.Error(), IsError: true}, errRevoked
+			}
+			var refusal error
+			switch {
+			case run == nil:
+				refusal = errUnknownContext
+			case run.Exposure.Tainted:
+				refusal = errTaintedContext
+			case strings.TrimSpace(run.AgentID) == "":
+				refusal = errNoAgent
+			case uuid.Validate(call.IdempotencyKey) != nil:
+				refusal = errors.New("invalid idempotency key")
+			}
+			if refusal != nil {
+				return agentloop.ToolResult{Output: refusal.Error(), IsError: true}, refusal
+			}
+			goal, err := taskGoal(call.Arguments)
+			if err != nil {
+				return agentloop.ToolResult{Output: err.Error(), IsError: true}, err
+			}
+			started, err := w.deps.Tools.StartTask(ctx, narrowChatAccess(current, claim.Scope), claim.Scope, StartTaskInput{Goal: goal, AgentID: run.AgentID, OpenKey: call.IdempotencyKey})
+			if err != nil {
+				return agentloop.ToolResult{Output: err.Error(), IsError: true}, err
+			}
+			raw, err := json.Marshal(started)
 			if err != nil {
 				return agentloop.ToolResult{IsError: true}, err
 			}

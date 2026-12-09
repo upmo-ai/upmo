@@ -9,6 +9,7 @@ import (
 	"fmt"
 	"net/http"
 	"net/http/httptest"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -83,6 +84,33 @@ func (t rigActionTools) OpenTask(ctx context.Context, access chat.Access, _ chat
 		Status: string(created.Status),
 		Phase:  string(created.Status),
 	}, nil
+}
+
+// StartTask makes the production calls with a gate that is always ready.
+func (t rigActionTools) StartTask(ctx context.Context, access chat.Access, _ chat.AccessScope, in chat.StartTaskInput) (chat.StartedTask, error) {
+	allow := strings.Split(access.Allow, ",")
+	for _, need := range []string{"task:create", "task:edit", "task:view"} {
+		if !slices.Contains(allow, need) {
+			return chat.StartedTask{}, tasks.ErrAccess
+		}
+	}
+	taskAccess := tasks.Access{UserID: access.UserID, Allow: access.Allow, Teams: access.Teams, SharedView: access.SharedView, SharedEdit: access.SharedEdit}
+	digest, err := tasks.AutoOpenDigest(in.Goal, in.AgentID, tasks.DefaultBudget)
+	if err != nil {
+		return chat.StartedTask{}, err
+	}
+	res, found, err := tasks.ReplayAutoOpen(ctx, t.tasks, taskAccess, in.OpenKey, digest)
+	if err != nil {
+		return chat.StartedTask{}, err
+	}
+	if !found {
+		gate := tasks.AutoGate{Registered: func() bool { return true }, AgentUsable: func(context.Context, string, string) (bool, error) { return true, nil }}
+		res, err = tasks.OpenAutoChecked(ctx, t.tasks, gate, taskAccess, tasks.AutoOpenInput{Goal: in.Goal, AgentID: in.AgentID, Budget: tasks.DefaultBudget, OpenKey: in.OpenKey, OpenDigest: digest})
+		if err != nil {
+			return chat.StartedTask{}, err
+		}
+	}
+	return chat.StartedTask{ID: res.Task.ID, Status: string(res.Task.State), Goal: res.Task.Title, AgentID: res.Task.AgentID, Budget: res.Task.BudgetMicroUSD}, nil
 }
 
 func (t rigActionTools) SaveMemory(ctx context.Context, userID, claim string) (string, error) {

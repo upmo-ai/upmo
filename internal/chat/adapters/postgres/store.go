@@ -232,9 +232,9 @@ func (s Store) reserveRun(ctx context.Context, tx pgx.Tx, access app.Access, cha
 		return err
 	}
 	if _, err := tx.Exec(ctx, `
-		INSERT INTO chat.runs (id, chat_id, line_id, author_id)
-		VALUES ($1::uuid, $2::uuid, $3::uuid, $4::uuid)`,
-		replyID, chatID, lineID, access.UserID); err != nil {
+		INSERT INTO chat.runs (id, chat_id, line_id, author_id, agent_id)
+		VALUES ($1::uuid, $2::uuid, $3::uuid, $4::uuid, NULLIF($5, '')::uuid)`,
+		replyID, chatID, lineID, access.UserID, picks.AgentID); err != nil {
 		var pgErr *pgconn.PgError
 		if errors.As(err, &pgErr) && pgErr.Code == uniqueViolation && pgErr.ConstraintName == "runs_one_running" {
 			return app.ErrBusy

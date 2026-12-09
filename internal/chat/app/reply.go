@@ -661,7 +661,11 @@ func (w *replyWorker) round(ctx context.Context, access Access, claim Claim) err
 	run := &agentloop.RunState{RunID: args.ReplyID, ObjectID: args.ChatID, ObjectType: "chat",
 		UserID: args.UserID, AgentID: args.AgentID, Access: claim.Scope, Catalog: cat, Seq: claim.TurnSeq,
 		UserLineID: args.LineID, Exposure: claim.Exposure}
-	engine.WritePolicy = ChatWritePolicy{ChatID: args.ChatID, Run: run, Allowed: claim.AllowedTools,
+	var agentName string
+	if agent != nil {
+		agentName = agent.Name
+	}
+	engine.WritePolicy = ChatWritePolicy{ChatID: args.ChatID, Run: run, AgentName: agentName, Allowed: claim.AllowedTools,
 		Allowances: w.deps.Rows, Access: func() (Access, error) {
 			current, ok := live.get()
 			if !ok {
@@ -798,6 +802,8 @@ func (w *replyWorker) resolveHeldBatch(ctx context.Context, live *liveAccess, cl
 		blockReason := ""
 		if !ok || ValidateChatTool(def) != nil {
 			blockReason = "unknown or inactive tool"
+		} else if call.AgentID != run.AgentID {
+			blockReason = "agent changed since approval"
 		} else if agentloop.CallDigest(call.ToolName, def.Op, call.Arguments) != call.ArgsDigest {
 			blockReason = "argument digest mismatch"
 		} else {

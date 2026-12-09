@@ -68,6 +68,8 @@ type (
 	KnowledgeLookup = app.KnowledgeLookup
 	ActionTools     = app.ActionTools
 	NewTaskInput    = app.NewTaskInput
+	StartTaskInput  = app.StartTaskInput
+	StartedTask     = app.StartedTask
 	TaskItem        = app.TaskItem
 	AgentItem       = app.AgentItem
 	AutomationInput = app.AutomationInput

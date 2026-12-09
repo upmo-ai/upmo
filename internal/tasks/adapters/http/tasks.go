@@ -4,8 +4,6 @@ package httpapi
 import (
 	"bytes"
 	"context"
-	"crypto/sha256"
-	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -280,27 +278,19 @@ func (h Handler) openAuto(w http.ResponseWriter, r *http.Request, access app.Acc
 		writeError(w, http.StatusBadRequest, errMsg)
 		return
 	}
-	digest, err := canonicalAutoOpenDigest(goal, agentID, budget)
+	digest, err := app.AutoOpenDigest(goal, agentID, budget)
 	if err != nil {
 		writeError(w, http.StatusInternalServerError, "task")
 		return
 	}
 	opener := h.autoOpener()
-	if opener == nil {
-		writeError(w, http.StatusServiceUnavailable, "task runner unavailable")
-		return
-	}
-	found, existingDigest, existing, err := opener.LookupOpenKey(r.Context(), access, openKey)
+	replay, found, err := app.ReplayAutoOpen(r.Context(), opener, access, openKey, digest)
 	if refuse(w, err) {
 		return
 	}
 	if found {
-		if existingDigest != digest {
-			writeError(w, http.StatusConflict, "idempotency key reused")
-			return
-		}
 		audit.NoChange(r.Context())
-		writeJSON(w, http.StatusOK, taskBody(existing))
+		writeJSON(w, http.StatusOK, taskBody(replay.Task))
 		return
 	}
 	// Any repo needs a sandbox, so even a malformed one gets the sandbox answer.
@@ -325,21 +315,8 @@ func (h Handler) openAuto(w http.ResponseWriter, r *http.Request, access app.Acc
 	if budget > domain.DefaultBudget && !h.stepUp(w, r) {
 		return
 	}
-	if h.TaskWorkerRegistered == nil || !h.TaskWorkerRegistered() || h.AgentUsable == nil {
-		writeError(w, http.StatusServiceUnavailable, "task runner unavailable")
-		return
-	}
-	usable, err := h.AgentUsable(r.Context(), access.UserID, agentID)
-	if err != nil {
-		writeError(w, http.StatusServiceUnavailable, "task runner unavailable")
-		return
-	}
-	if !usable {
-		writeError(w, http.StatusBadRequest, "agent not usable")
-		return
-	}
-
-	res, err := opener.OpenAuto(r.Context(), access, app.AutoOpenInput{
+	gate := app.AutoGate{Registered: h.TaskWorkerRegistered, AgentUsable: h.AgentUsable}
+	res, err := app.OpenAutoChecked(r.Context(), opener, gate, access, app.AutoOpenInput{
 		Goal:       goal,
 		AgentID:    agentID,
 		Budget:     budget,
@@ -424,26 +401,6 @@ func parseIdempotencyKey(raw string) (string, string) {
 		return "", "Idempotency-Key must be a uuid"
 	}
 	return parsed.String(), ""
-}
-
-func canonicalAutoOpenDigest(goal, agentID string, budget int64) (string, error) {
-	payload := struct {
-		AutoRun bool   `json:"auto_run"`
-		Goal    string `json:"goal"`
-		AgentID string `json:"agent_id"`
-		Budget  int64  `json:"budget"`
-	}{
-		AutoRun: true,
-		Goal:    goal,
-		AgentID: agentID,
-		Budget:  budget,
-	}
-	encoded, err := json.Marshal(payload)
-	if err != nil {
-		return "", err
-	}
-	sum := sha256.Sum256(encoded)
-	return hex.EncodeToString(sum[:]), nil
 }
 
 func (h Handler) step(w http.ResponseWriter, r *http.Request) {

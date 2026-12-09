@@ -47,6 +47,7 @@ type (
 	AutoOpener     = app.AutoOpener
 	AutoOpenInput  = app.AutoOpenInput
 	AutoOpenResult = app.AutoOpenResult
+	AutoGate       = app.AutoGate
 	Lister         = app.Lister
 	TemplateBook   = app.TemplateBook
 	Automations    = app.Automations
@@ -103,6 +104,27 @@ const Open = domain.Open
 
 // ErrAccess is a missing person or an empty allow list.
 var ErrAccess = app.ErrAccess
+
+// GoalRunes is the longest task goal; DefaultBudget is the budget of an
+// open that names none, in micro-USD.
+const (
+	GoalRunes     = domain.GoalRunes
+	DefaultBudget = domain.DefaultBudget
+)
+
+var (
+	ErrRunnerUnavailable   = app.ErrRunnerUnavailable
+	ErrAgentUnusable       = app.ErrAgentUnusable
+	ErrIdempotencyConflict = app.ErrIdempotencyConflict
+)
+
+// AutoOpenDigest, ReplayAutoOpen and OpenAutoChecked are the auto open steps
+// that HTTP and chat share.
+var (
+	AutoOpenDigest  = app.AutoOpenDigest
+	ReplayAutoOpen  = app.ReplayAutoOpen
+	OpenAutoChecked = app.OpenAutoChecked
+)
 
 // OpenTask opens a task in Preparing (delegating to app.OpenTask -> app.ApplyTransition).
 // Passing boxes == nil opens a task that does not provision a sandbox at open time.

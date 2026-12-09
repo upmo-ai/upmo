@@ -174,10 +174,11 @@ func (e Engine) RunTurn(ctx context.Context, run *RunState, messages []Message, 
 
 		isMutating := def.Op == OpChange || def.Op == OpDelete || (def.External && def.Op != OpRead)
 		if isMutating {
-			verdict, target, reason, err := e.evaluateWriteVerdict(ctx, run, call, def)
+			dec, err := e.evaluateWriteVerdict(ctx, run, call, def)
 			if err != nil {
 				return TurnOutcome{}, err
 			}
+			verdict, target, reason := dec.Verdict, dec.Resource, dec.Reason
 			if verdict == "block" {
 				action, preview := RenderCallPreview(call.Name, def.Op, call.Arguments)
 				ev := TimelineEvent{
@@ -264,6 +265,13 @@ func (e Engine) RunTurn(ctx context.Context, run *RunState, messages []Message, 
 
 			held := BuildHeldCall(call, def, target, run.Exposure.Tainted)
 			if verdict == string(writeguard.Ask) {
+				if dec.Action != "" {
+					held.Action = dec.Action
+				}
+				if dec.Preview != "" {
+					held.Preview = dec.Preview
+				}
+				held.AgentID = run.AgentID
 				expectedDigest, approved := approvedCalls[call.ID]
 				if !approved || expectedDigest == "" || expectedDigest != held.ArgsDigest {
 					heldCalls = append(heldCalls, held)
@@ -429,36 +437,39 @@ func (e Engine) RunTurn(ctx context.Context, run *RunState, messages []Message, 
 	return outcome, nil
 }
 
-func (e Engine) evaluateWriteVerdict(ctx context.Context, run *RunState, call ToolCall, def ToolDef) (verdict, target, reason string, err error) {
+// evaluateWriteVerdict returns the policy's decision with Verdict tightened
+// by writeguard.
+func (e Engine) evaluateWriteVerdict(ctx context.Context, run *RunState, call ToolCall, def ToolDef) (PolicyDecision, error) {
 	base := string(writeguard.Ask)
+	var dec PolicyDecision
 	if e.WritePolicy != nil {
-		dec, derr := e.WritePolicy.Decide(ctx, run.UserID, call.Name, def.Op, call.Arguments)
+		got, derr := e.WritePolicy.Decide(ctx, run.UserID, call.Name, def.Op, call.Arguments)
 		if derr != nil {
-			return "", "", "", derr
+			return PolicyDecision{}, derr
 		}
-		target = dec.Resource
-		reason = dec.Reason
+		dec = got
 		switch dec.Verdict {
 		case "":
 			// Keep default "ask".
 		case string(writeguard.Allow), string(writeguard.Ask), "block":
 			base = dec.Verdict
 		default:
-			if reason == "" {
-				reason = "invalid_policy_verdict"
+			if dec.Reason == "" {
+				dec.Reason = "invalid_policy_verdict"
 			}
-			return "block", target, reason, nil
+			dec.Verdict = "block"
+			return dec, nil
 		}
 	}
-	tight := writeguard.Tighten(base, writeguard.Exposure{
+	dec.Verdict = writeguard.Tighten(base, writeguard.Exposure{
 		Untrusted: run.Exposure.Tainted,
 		Private:   run.Exposure.PrivateRead,
 		External:  def.External,
 	})
-	if tight == string(writeguard.Ask) && base != string(writeguard.Ask) && reason == "" {
-		reason = "untrusted_write_guard"
+	if dec.Verdict == string(writeguard.Ask) && base != string(writeguard.Ask) && dec.Reason == "" {
+		dec.Reason = "untrusted_write_guard"
 	}
-	return tight, target, reason, nil
+	return dec, nil
 }
 
 // replayMutating serves a mutating call from an earlier done action on the
