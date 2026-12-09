@@ -28,10 +28,12 @@ import (
 
 const signInAgainBody = "{\"error\":\"sign in again\"}\n"
 
+// Anchor the frozen test clock to wall time so sessions started with MaxAge
+// (14 days) stay valid against Postgres now() in SECURITY DEFINER grant checks.
 var (
-	stepUpNow  = time.Date(2026, 11, 25, 0, 11, 0, 0, time.UTC)
-	stepUpTen  = time.Date(2026, 11, 25, 0, 10, 0, 0, time.UTC)
-	stepUpPast = time.Date(2026, 11, 24, 0, 11, 0, 0, time.UTC)
+	stepUpNow  = time.Now().UTC().Truncate(time.Second)
+	stepUpTen  = stepUpNow.Add(-time.Minute)
+	stepUpPast = stepUpNow.Add(-24 * time.Hour)
 )
 
 // stepUpEnv is the brain handler on a pinned clock with Ada, an owner who has
