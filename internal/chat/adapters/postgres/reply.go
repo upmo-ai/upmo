@@ -449,7 +449,7 @@ func (s Store) SaveCachedToolOutput(ctx context.Context, scope agentloop.AccessS
 	})
 }
 
-func (s Store) LoadCachedToolOutput(ctx context.Context, scope agentloop.AccessScope, chatID, replyID, scopedCallID string) (agentloop.ToolResult, bool, error) {
+func (s Store) LoadCachedToolOutput(ctx context.Context, scope agentloop.AccessScope, chatID, replyID, toolName, argsDigest, scopedCallID string) (agentloop.ToolResult, bool, error) {
 	tx, err := s.Pool.Begin(ctx)
 	if err != nil {
 		return agentloop.ToolResult{}, false, err
@@ -459,7 +459,7 @@ func (s Store) LoadCachedToolOutput(ctx context.Context, scope agentloop.AccessS
 		return agentloop.ToolResult{}, false, err
 	}
 	var raw string
-	err = tx.QueryRow(ctx, `SELECT finding.body FROM chat.action_logs log JOIN chat.findings finding ON finding.chat_id = log.chat_id AND finding.line_id = log.scope_id AND finding.source_ref = log.call_id AND finding.kind = 'output' WHERE log.scope_id = $1::uuid AND log.call_id = $2 AND log.state IN ('done', 'failed') AND log.chat_id = $3::uuid`, replyID, scopedCallID, chatID).Scan(&raw)
+	err = tx.QueryRow(ctx, `SELECT finding.body FROM chat.action_logs log JOIN chat.findings finding ON finding.chat_id = log.chat_id AND finding.line_id = log.scope_id AND finding.source_ref = log.call_id AND finding.kind = 'output' WHERE log.scope_id = $1::uuid AND log.call_id = $2 AND log.state IN ('done', 'failed') AND log.chat_id = $3::uuid AND log.tool_name = $4 AND log.args_digest = $5`, replyID, scopedCallID, chatID, toolName, argsDigest).Scan(&raw)
 	if errors.Is(err, pgx.ErrNoRows) {
 		return agentloop.ToolResult{}, false, nil
 	}

@@ -148,7 +148,9 @@ type ReplyRows interface {
 	// ActionLog is the chat's log of tool calls that act outside it.
 	ActionLog(scope agentloop.AccessScope) agentloop.ActionLog
 	SaveHistory(ctx context.Context, access Access, claim Claim, messages, appended []agentloop.Message, seqStart int, exposure agentloop.ExposureState) error
-	LoadCachedToolOutput(ctx context.Context, scope agentloop.AccessScope, chatID, replyID, scopedCallID string) (agentloop.ToolResult, bool, error)
+	// LoadCachedToolOutput is the saved output of a done or failed call, only
+	// when its action log row is this tool with these arguments.
+	LoadCachedToolOutput(ctx context.Context, scope agentloop.AccessScope, chatID, replyID, toolName, argsDigest, scopedCallID string) (agentloop.ToolResult, bool, error)
 	SaveCachedToolOutput(ctx context.Context, scope agentloop.AccessScope, chatID, replyID, authorUserID, toolName, scopedCallID string, res agentloop.ToolResult) error
 	// LoadDialRecord reads the action log row of a call and its newest saved
 	// output in any state; found is false when the call has no row.
@@ -887,7 +889,7 @@ func (w *replyWorker) resolveHeldBatch(ctx context.Context, live *liveAccess, cl
 				found = true
 			}
 		} else if !found {
-			res, found, err = w.deps.Rows.LoadCachedToolOutput(ctx, claim.Scope, claim.Job.ChatID, claim.Job.ReplyID, scopedID)
+			res, found, err = w.deps.Rows.LoadCachedToolOutput(ctx, claim.Scope, claim.Job.ChatID, claim.Job.ReplyID, call.ToolName, call.ArgsDigest, scopedID)
 			if err != nil {
 				return err
 			}
@@ -916,7 +918,7 @@ func (w *replyWorker) resolveHeldBatch(ctx context.Context, live *liveAccess, cl
 					return err
 				}
 			} else if errors.Is(err, agentloop.ErrDuplicateAction) {
-				res, found, _ = w.deps.Rows.LoadCachedToolOutput(ctx, claim.Scope, claim.Job.ChatID, claim.Job.ReplyID, scopedID)
+				res, found, _ = w.deps.Rows.LoadCachedToolOutput(ctx, claim.Scope, claim.Job.ChatID, claim.Job.ReplyID, call.ToolName, call.ArgsDigest, scopedID)
 				if !found {
 					res = agentloop.ToolResult{Output: err.Error(), IsError: true}
 				}

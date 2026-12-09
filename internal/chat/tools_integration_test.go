@@ -1123,7 +1123,9 @@ func TestApprovedCallRevalidationAndCrashRecoveryWithoutSecondDial(t *testing.T)
 	}
 	scopedID := agentloop.ScopedCallID(seq, "c1")
 	log := r.store.ActionLog(scope)
-	if err := log.BeginDial(ctx, agentloop.ActionRecord{CallID: scopedID, RunID: resumeJob.Args.ReplyID, ObjectID: crashChat, UserID: ownerUser, ToolName: "open_task", Action: "change open_task", Preview: "open_task()"}); err != nil {
+	// The row a real dial writes: this tool with these arguments.
+	digest := agentloop.CallDigest("open_task", agentloop.OpChange, json.RawMessage(`{"goal":"First task"}`))
+	if err := log.BeginDial(ctx, agentloop.ActionRecord{CallID: scopedID, RunID: resumeJob.Args.ReplyID, ObjectID: crashChat, UserID: ownerUser, ToolName: "open_task", Action: "change open_task", Preview: "open_task()", ArgsDigest: digest}); err != nil {
 		t.Fatal(err)
 	}
 	if err := log.FinishDial(ctx, resumeJob.Args.ReplyID, scopedID, agentloop.ActionStateDone, "cached", "", time.Now()); err != nil {
@@ -1484,6 +1486,69 @@ func TestOrdinaryDialingCallNeverRunsAgain(t *testing.T) {
 	}
 	if err := r.owner.QueryRow(ctx, `SELECT state FROM chat.action_logs WHERE scope_id = $1::uuid AND call_id = $2`, resumeJob.Args.ReplyID, scopedID).Scan(&logState); err != nil || logState != "dialing" {
 		t.Fatalf("log state = %q: %v, want dialing", logState, err)
+	}
+}
+
+// A done row of another call under the same scoped call id, with a saved
+// output, never answers an ordinary approved call.
+func TestOrdinaryCallNeverTakesForeignSavedOutput(t *testing.T) {
+	r, _ := newToolsRig(t)
+	seedToolsIdentity(t, r)
+	ctx := context.Background()
+	ownerFull := chat.Access{UserID: ownerUser, Allow: "chat:create,chat:view,chat:edit,task:create,task:view,task:edit", Teams: "{" + toolsTeamA + "}"}
+	r.setAccess(ownerUser, ownerFull)
+	chatID := r.open()
+	if err := app.Say(ctx, r.store, ownerFull, chatID, "make the task", app.Picks{}); err != nil {
+		t.Fatal(err)
+	}
+	r.stub.reply(func(call int, s *frames) {
+		if call == 1 {
+			s.doneCalls("m1", 1, 1, nil, stubTool{ID: "c1", Name: "open_task", Args: `{"goal":"First task"}`})
+			return
+		}
+		s.delta("done")
+		s.done("m1", 1, 1, nil)
+	})
+	if err := r.run(r.lastJob(), 1); err != nil {
+		t.Fatal(err)
+	}
+	var seq int
+	var holdID string
+	if err := r.owner.QueryRow(ctx, `SELECT id::text, hold_turn_seq FROM chat.holds WHERE chat_id = $1::uuid AND state = 'pending'`, chatID).Scan(&holdID, &seq); err != nil {
+		t.Fatal(err)
+	}
+	if err := r.store.ApproveHold(ctx, ownerFull, chatID, holdID, false); err != nil {
+		t.Fatal(err)
+	}
+	resumeJob := r.lastJob()
+	replyID := resumeJob.Args.ReplyID
+	claim, err := r.store.Claim(ctx, ownerFull, resumeJob.Args, "018f3b2c-7a10-7c4a-8e11-eeeeeeeeeeee")
+	if err != nil || claim.DecidedHold == nil {
+		t.Fatalf("resume claim = %+v: %v", claim, err)
+	}
+	scopedID := agentloop.ScopedCallID(seq, "c1")
+	log := r.store.ActionLog(claim.Scope)
+	if err := log.BeginDial(ctx, agentloop.ActionRecord{CallID: scopedID, RunID: replyID, ObjectID: chatID, UserID: ownerUser, ToolName: "save_memory", Action: "change save_memory", Preview: "save_memory()", ArgsDigest: "foreign"}); err != nil {
+		t.Fatal(err)
+	}
+	if err := r.store.SaveCachedToolOutput(ctx, claim.Scope, chatID, replyID, ownerUser, "save_memory", scopedID, agentloop.ToolResult{Output: "foreign output"}); err != nil {
+		t.Fatal(err)
+	}
+	if err := log.FinishDial(ctx, replyID, scopedID, agentloop.ActionStateDone, "", "", time.Now().UTC()); err != nil {
+		t.Fatal(err)
+	}
+	if err := r.run(resumeJob, 2); err != nil {
+		t.Fatal(err)
+	}
+	var body string
+	var isError bool
+	if err := r.owner.QueryRow(ctx, `SELECT body, is_error FROM chat.turns WHERE line_id = $1::uuid AND role = 'tool' AND tool_id = 'c1' ORDER BY seq DESC LIMIT 1`, replyID).Scan(&body, &isError); err != nil ||
+		body != "agentloop: action already dialing or done: state=done" || !isError {
+		t.Fatalf("c1 tool message = %q error=%v: %v", body, isError, err)
+	}
+	var count int
+	if err := r.owner.QueryRow(ctx, `SELECT count(*) FROM tasks.tasks WHERE goal = 'First task'`).Scan(&count); err != nil || count != 0 {
+		t.Fatalf("tasks = %d: %v, want 0", count, err)
 	}
 }
 
