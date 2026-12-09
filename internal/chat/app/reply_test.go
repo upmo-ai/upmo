@@ -58,7 +58,7 @@ func TestAReplyAsksWithTheRouteTheModelAndTheSystemTextTheAgentLeavesOpen(t *tes
 
 	// No agent: the line's own route, standing rules + workspace header, no pin.
 	route, got = w.route(ReplyJobArgs{UserID: "u", Route: "chat"}, nil, claim, "")
-	if want := (TurnRoute{Route: "chat", MaxOutputTokens: DefaultMaxOutputTokens}); !reflect.DeepEqual(route, want) {
+	if want := (TurnRoute{Route: "chat", DefaultRoute: true, MaxOutputTokens: DefaultMaxOutputTokens}); !reflect.DeepEqual(route, want) {
 		t.Fatalf("route = %+v, want %+v", route, want)
 	}
 	if got != base {

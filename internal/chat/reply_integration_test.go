@@ -5,6 +5,8 @@ package chat_test
 import (
 	"context"
 	"errors"
+	"net/http"
+	"net/http/httptest"
 	"strings"
 	"sync"
 	"testing"
@@ -16,6 +18,9 @@ import (
 	"github.com/upmo-ai/upmo/internal/chat"
 	"github.com/upmo-ai/upmo/internal/chat/app"
 	"github.com/upmo-ai/upmo/internal/chat/domain"
+	"github.com/upmo-ai/upmo/internal/gateway"
+	"github.com/upmo-ai/upmo/internal/platform/svcsig"
+	"github.com/upmo-ai/upmo/internal/testutil/pgtest"
 )
 
 func TestSayQueuesNoReplyWhenRepliesAreOff(t *testing.T) {
@@ -1506,5 +1511,82 @@ func TestFailReply_UPM252_WorksForAnOwnerThatIsNeitherSuperuserNorBypassRLS(t *t
 	}
 	if left := r.deltas(chatID); len(left) != 0 {
 		t.Fatalf("deltas = %+v", left)
+	}
+}
+
+// ownSecrets hands the production gateway the key behind a credential ref.
+type ownSecrets map[string]string
+
+func (s ownSecrets) Get(ref string) (string, error) {
+	if v, ok := s[ref]; ok {
+		return v, nil
+	}
+	return "", errors.New("no secret")
+}
+
+func TestAFirstChatWithNoRouteRepliesFromTheOwnAccount(t *testing.T) {
+	r := newRig(t, app.ReplyConfig{})
+	ctx := context.Background()
+	if _, err := r.owner.Exec(ctx, `INSERT INTO identity.users (id, email, email_hash, email_hash_key_id, name, role_id, joined_at) VALUES ($1::uuid, $2, sha256(convert_to($2, 'UTF8')), 'k1', $2, (SELECT id FROM identity.roles WHERE key = 'owner'), now()) ON CONFLICT (id) DO NOTHING`, ownerUser, "first-chat@example.com"); err != nil {
+		t.Fatal(err)
+	}
+	var account string
+	if err := r.owner.QueryRow(ctx, `
+		INSERT INTO gateway.provider_accounts (owner_user_id, visibility, name, adapter, credential_ref, plan_kind, house, status)
+		VALUES ($1::uuid, 'private', 'mine', 'fake', 'ref_own', 'local', false, 'Connected')
+		RETURNING id::text`, ownerUser).Scan(&account); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := r.owner.Exec(ctx, `INSERT INTO gateway.provider_models (account_id, model, position) VALUES ($1::uuid, 'fake-ok', 1)`, account); err != nil {
+		t.Fatal(err)
+	}
+	var routes int
+	if err := r.owner.QueryRow(ctx, `SELECT count(*) FROM gateway.routes`).Scan(&routes); err != nil || routes != 0 {
+		t.Fatalf("routes=%d err=%v", routes, err)
+	}
+
+	mux := http.NewServeMux()
+	gateway.Mount(mux, pgtest.Login(t, r.owner, "upmo_gateway"), ownSecrets{"ref_own": "k"}, nil)
+	derived, err := svcsig.ParseAudienceKey(serviceKey('k'), svcsig.AudienceGateway)
+	if err != nil {
+		t.Fatal(err)
+	}
+	signed, err := svcsig.Handler([][]byte{derived}, svcsig.AudienceGateway, 1<<20, mux)
+	if err != nil {
+		t.Fatal(err)
+	}
+	srv := httptest.NewServer(signed)
+	t.Cleanup(srv.Close)
+	if r.deps.Turns, err = chat.OpenTurns(srv.URL, serviceKey('k'), true, ""); err != nil {
+		t.Fatal(err)
+	}
+	if r.worker, err = app.NewReplyWorker(r.deps); err != nil {
+		t.Fatal(err)
+	}
+
+	chatID := r.open()
+	r.say(chatID, "hi", "")
+	if err := r.run(r.lastJob(), 1); err != nil {
+		t.Fatal(err)
+	}
+	// The fake adapter streams each word with a space after it.
+	var reply *lineRow
+	for _, l := range r.lines(chatID) {
+		if l.Role == "assistant" {
+			reply = &l
+		}
+	}
+	if reply == nil || strings.TrimSpace(reply.Body) != "fake-ok says: this reply is scripted so the browser checks can read it whole." || reply.Model == nil || *reply.Model != "fake-ok" {
+		t.Fatalf("reply = %+v", reply)
+	}
+	var route, accountID, class string
+	var position, rows int
+	if err := r.owner.QueryRow(ctx, `
+		SELECT count(*) OVER (), route, link_position, COALESCE(provider_account_id::text, ''), failure_class
+		FROM gateway.ledger WHERE source = 'chat' AND source_id = $1::uuid`, chatID).Scan(&rows, &route, &position, &accountID, &class); err != nil {
+		t.Fatal(err)
+	}
+	if rows != 1 || route != "chat" || position != 1 || accountID != account || class != "" {
+		t.Fatalf("ledger rows=%d route=%q position=%d account=%q class=%q", rows, route, position, accountID, class)
 	}
 }

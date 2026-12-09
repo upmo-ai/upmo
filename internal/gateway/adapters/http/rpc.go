@@ -106,6 +106,9 @@ type chatBody struct {
 	MaxOutputTokens int               `json:"max_output_tokens"`
 	// Pin, on a stream, is the account and model tried before the route.
 	Pin *pinBody `json:"pin"`
+	// DefaultRoute, on a chat stream, says Route is the install's default, so
+	// a missing route is served from the person's own accounts.
+	DefaultRoute bool `json:"default_route"`
 	actorBody
 }
 
@@ -309,6 +312,9 @@ func (h Handler) streamReply(ctx context.Context, w http.ResponseWriter, body ch
 			httpserver.Fail(w, h.Log, "internal", http.StatusInternalServerError, err)
 		}
 	}()
+	if body.DefaultRoute && body.Source == domain.SourceChat {
+		return h.Dispatch.ChatStreamDefault(ctx, body.Route, body.CredentialRef, body.principal(), in, body.pin(), body.MaxOutputTokens, out)
+	}
 	return h.Dispatch.ChatStreamPinned(ctx, body.Route, body.CredentialRef, body.principal(), in, body.pin(), body.MaxOutputTokens, out)
 }
 

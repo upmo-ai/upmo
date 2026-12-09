@@ -6,8 +6,10 @@ import (
 
 // TurnRoute is where every round of one reply goes: the route, the chat it
 // is billed to, and the pin, as settled by the reply worker's request.
+// DefaultRoute says the route is the install's default.
 type TurnRoute struct {
 	Route            string
+	DefaultRoute     bool
 	ChatID           string
 	CredentialRef    string
 	PinAccount       string

@@ -23,8 +23,9 @@ type Store struct {
 }
 
 var (
-	_ app.Teams      = Store{}
-	_ app.UserRoutes = Store{}
+	_ app.Teams        = Store{}
+	_ app.UserRoutes   = Store{}
+	_ app.ChatAccounts = Store{}
 )
 
 // accountTeams is the ids of the teams an account is shared with, as text. It
@@ -291,6 +292,109 @@ func (s Store) PinProvider(ctx context.Context, user string, teams []string, pro
 		return domain.Account{}, false, err
 	}
 	return a, true, nil
+}
+
+// ChatAccounts lists the enabled accounts a person, who is on teams, may chat
+// with, as the table owner like PinProvider: own, then team, then everyone,
+// then house, each by name. Only accounts whose status may pass a call
+// (Connected, Rate limited, Offline) and that list a model are read, each
+// with its models and their catalog kinds. A person that is not a UUID has
+// none.
+// shortcut: reads every candidate account in one query, page it if a workspace ever has thousands of accounts.
+func (s Store) ChatAccounts(ctx context.Context, user string, teams []string) ([]domain.Provider, error) {
+	if _, err := uuid.Parse(user); err != nil {
+		return nil, nil
+	}
+	if teams == nil {
+		teams = []string{}
+	}
+	tx, err := s.Pool.Begin(ctx)
+	if err != nil {
+		return nil, err
+	}
+	defer func() { _ = tx.Rollback(ctx) }()
+	if _, err := tx.Exec(ctx, `SELECT set_config('upmo.user_id', $1, true)`, user); err != nil {
+		return nil, err
+	}
+	rows, err := tx.Query(ctx, `
+		SELECT a.id::text, COALESCE(NULLIF(a.provider, ''), a.adapter), a.name, a.adapter, a.credential_ref,
+		       a.plan_kind, a.base_url, a.status, a.house, `+accountReach("a")+`
+		FROM gateway.provider_accounts AS a
+		WHERE a.enabled
+		  AND a.status IN ('Connected', 'Rate limited', 'Offline')
+		  AND identity.can_use($1::uuid, COALESCE($2::uuid[], '{}'), a.owner_user_id, a.visibility, a.team_ids)
+		  AND (a.visibility <> 'private' OR identity.member_providers_allowed())
+		  AND EXISTS (SELECT 1 FROM gateway.provider_models AS m WHERE m.account_id = a.id AND NOT m.retired)
+		ORDER BY
+			CASE
+				WHEN a.visibility = 'private' THEN 0
+				WHEN a.visibility = 'team' THEN 1
+				WHEN NOT a.house THEN 2
+				ELSE 3
+			END,
+			a.name`, user, teams)
+	if err != nil {
+		return nil, err
+	}
+	var out []domain.Provider
+	var ids []string
+	for rows.Next() {
+		var p domain.Provider
+		if err := rows.Scan(&p.ID, &p.Provider, &p.Name, &p.Adapter, &p.CredentialRef, &p.PlanKind, &p.BaseURL, &p.Status, &p.Share.House, &p.OwnerUserID, &p.Share.Visibility, &p.Share.TeamIDs); err != nil {
+			rows.Close()
+			return nil, err
+		}
+		p.Enabled = true
+		ids = append(ids, p.ID)
+		out = append(out, p)
+	}
+	rows.Close()
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	if len(ids) == 0 {
+		return nil, tx.Commit(ctx)
+	}
+	entries, err := modelEntriesOf(ctx, tx, ids)
+	if err != nil {
+		return nil, err
+	}
+	for i := range out {
+		out[i].EnabledModels = entries[out[i].ID]
+		out[i].Models = modelNames(out[i].EnabledModels)
+	}
+	// The connection goes back before the catalog read, which takes its own.
+	if err := tx.Commit(ctx); err != nil {
+		return nil, err
+	}
+	seen := map[domain.VendorModel]bool{}
+	var pairs []domain.VendorModel
+	for _, p := range out {
+		vendor := domain.PricingVendorFor(p.Adapter, p.BaseURL)
+		for _, m := range p.Models {
+			k := domain.VendorModel{Vendor: vendor, Model: m}
+			if !seen[k] {
+				seen[k] = true
+				pairs = append(pairs, k)
+			}
+		}
+	}
+	kinds, err := s.ModelKinds(ctx, pairs)
+	if err != nil {
+		return nil, err
+	}
+	for i := range out {
+		vendor := domain.PricingVendorFor(out[i].Adapter, out[i].BaseURL)
+		for _, m := range out[i].Models {
+			if k, ok := kinds[domain.VendorModel{Vendor: vendor, Model: m}]; ok {
+				if out[i].ModelKinds == nil {
+					out[i].ModelKinds = map[string]domain.ModelKind{}
+				}
+				out[i].ModelKinds[m] = k
+			}
+		}
+	}
+	return out, nil
 }
 
 // Names lists shared and installed route names for the Models endpoint.

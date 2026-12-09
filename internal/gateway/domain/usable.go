@@ -166,3 +166,46 @@ func UsableAgent(a AgentView, routes []UsableRouteView, accounts []Provider, def
 	}
 	return false
 }
+
+// shortcut: a fixed cap of 10 implicit links tried per turn, make it a setting if people need more.
+const MaxImplicitLinks = 10
+
+// ImplicitChatRoute is the chat route a person gets when the default route
+// does not exist: one link per chat model of each account, in account order
+// and then model order. An account that is Rate limited or Offline still
+// gives links, so the walk's own gates decide whether it is called now. It
+// may return no links.
+func ImplicitChatRoute(name string, accounts []Provider) Route {
+	route := Route{Name: name, Capability: CapChat}
+	for _, p := range accounts {
+		switch p.Status {
+		case StatusConnected, StatusRateLimited, StatusOffline:
+		default:
+			continue
+		}
+		connected := p
+		connected.Status = StatusConnected
+		for _, model := range UsableModels(connected) {
+			route.Links = append(route.Links, Link{
+				Position: len(route.Links) + 1,
+				Account: Account{
+					ID:            p.ID,
+					Provider:      p.Provider,
+					Adapter:       p.Adapter,
+					CredentialRef: p.CredentialRef,
+					PlanKind:      p.PlanKind,
+					Disabled:      p.Disabled,
+					BaseURL:       p.BaseURL,
+					OwnerUserID:   p.OwnerUserID,
+					House:         p.Share.House,
+					Visibility:    p.Share.Visibility,
+					TeamIDs:       p.Share.TeamIDs,
+				},
+				Model:       model,
+				Weight:      1,
+				RetryBudget: 0,
+			})
+		}
+	}
+	return route
+}

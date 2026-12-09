@@ -60,10 +60,10 @@ type vertexStreamSink struct {
 	fail  *app.StreamFail
 }
 
-func (s *vertexStreamSink) Delta(text string) error             { s.text.WriteString(text); return nil }
-func (s *vertexStreamSink) Notice(app.StreamNotice) error       { return nil }
-func (s *vertexStreamSink) Done(d app.StreamDone)               { s.done = &d }
-func (s *vertexStreamSink) Fail(f app.StreamFail)               { s.fail = &f }
+func (s *vertexStreamSink) Delta(text string) error       { s.text.WriteString(text); return nil }
+func (s *vertexStreamSink) Notice(app.StreamNotice) error { return nil }
+func (s *vertexStreamSink) Done(d app.StreamDone)         { s.done = &d }
+func (s *vertexStreamSink) Fail(f app.StreamFail)         { s.fail = &f }
 func (s *vertexStreamSink) ToolCallDelta(d app.ToolCallDelta) error {
 	s.tools = append(s.tools, d)
 	return nil

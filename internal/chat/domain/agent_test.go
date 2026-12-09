@@ -120,20 +120,20 @@ func TestResolveSettlesTheRouteAndTheModelEachOnItsOwn(t *testing.T) {
 		install string
 		want    Resolved
 	}{
-		{"nothing at all", Picked{}, nil, "chat", Resolved{Route: "chat"}},
+		{"nothing at all", Picked{}, nil, "chat", Resolved{Route: "chat", Default: true}},
 		{"composer route over agent route", Picked{Route: "fast"}, agent, "chat",
 			Resolved{Route: "fast", PinProvider: "OpenAI", PinModel: "gpt-x"}},
 		{"agent route over install", Picked{}, routeOnly, "chat", Resolved{Route: "deep"}},
 		{"install route when neither", Picked{}, modelOnly, "chat",
-			Resolved{Route: "chat", PinProvider: "OpenAI", PinModel: "gpt-x"}},
+			Resolved{Route: "chat", PinProvider: "OpenAI", PinModel: "gpt-x", Default: true}},
 		{"composer pin over agent model", Picked{PinAccount: account, PinModel: "gpt-y"}, agent, "chat",
 			Resolved{Route: "deep", PinAccount: account, PinModel: "gpt-y"}},
 		{"agent model when the composer pinned none", Picked{Route: "fast"}, modelOnly, "chat",
 			Resolved{Route: "fast", PinProvider: "OpenAI", PinModel: "gpt-x"}},
 		{"composer pin without an agent", Picked{PinAccount: account, PinModel: "gpt-y"}, nil, "chat",
-			Resolved{Route: "chat", PinAccount: account, PinModel: "gpt-y"}},
+			Resolved{Route: "chat", PinAccount: account, PinModel: "gpt-y", Default: true}},
 		{"no pin leaves the chain alone", Picked{Route: "fast"}, routeOnly, "chat", Resolved{Route: "fast"}},
-		{"half an agent model is none", Picked{}, &Defaults{ModelProvider: "OpenAI"}, "chat", Resolved{Route: "chat"}},
+		{"half an agent model is none", Picked{}, &Defaults{ModelProvider: "OpenAI"}, "chat", Resolved{Route: "chat", Default: true}},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			if got := Resolve(tc.picked, tc.agent, tc.install); got != tc.want {
