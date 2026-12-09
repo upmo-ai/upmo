@@ -471,6 +471,26 @@ describe("UPM-201 chats from the API", () => {
     expect(create).toHaveBeenCalledTimes(1);
   });
 
+  it("UPM-472 sends to the new chat before reading the list a search had hidden", async () => {
+    const base = quick();
+    const create = vi.fn<ApiClient["chats"]["create"]>(base.chats.create);
+    const send = vi.fn<ApiClient["chats"]["send"]>(base.chats.send);
+    const list: ApiClient["chats"]["list"] = (query) =>
+      !query && create.mock.calls.length > 0 ? new Promise(() => {}) : base.chats.list(query);
+    renderChat("/chat", { ...base, chats: { ...base.chats, create, send, list } });
+    const nav = await findChatList();
+    await within(nav).findByRole("button", { name: /Roadmap priorities/ });
+    fireEvent.change(within(nav).getByRole("textbox", { name: "Search chats" }), { target: { value: "zzz" } });
+    expect(await within(nav).findByText("No chats match.")).toBeTruthy();
+
+    await type("Hello");
+    fireEvent.click(screen.getByRole("button", { name: "Send" }));
+
+    await waitFor(() => expect(send).toHaveBeenCalledTimes(1));
+    expect(send.mock.calls[0]?.[1]).toBe("Hello");
+    expect(create).toHaveBeenCalledTimes(1);
+  });
+
   it("UPM-472 sends what the composer holds when the chat is made, not what it held at Send", async () => {
     const base = await emptyStub();
     const { create, release } = gatedCreate(base);

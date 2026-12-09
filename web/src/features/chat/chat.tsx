@@ -482,11 +482,6 @@ export function ChatPage() {
       } catch {
         return; // the create write has put the reason in the composer
       }
-      // A search hides the new chat, so clear it; the fresh list is read first so the new chat stays open.
-      if (query !== "") {
-        await queryClient.fetchQuery({ queryKey: chatsQueryKey(""), queryFn: () => api.chats.list("") }).catch(() => undefined);
-        setQuery("");
-      }
     }
     // The person may have typed or attached more while the chat was made: send what the composer holds now.
     const text = draftRef.current.trim();
@@ -501,6 +496,12 @@ export function ChatPage() {
     awaited.current.set(id, made ? undefined : lines.at(-1)?.id);
     const picksToSend: ChatPicks = filesToSend.length > 0 ? { ...currentPicks(), files: filesToSend } : currentPicks();
     send.mutate({ id, body: text, picks: picksToSend });
+    // A search hides the chat this send made, so clear it. After the send, so no click fits between
+    // create and send; the fresh list is read first so the new chat stays open.
+    if (made && query !== "") {
+      await queryClient.fetchQuery({ queryKey: chatsQueryKey(""), queryFn: () => api.chats.list("") }).catch(() => undefined);
+      setQuery("");
+    }
   };
 
   const handleRetry = (lineId: string) => {
