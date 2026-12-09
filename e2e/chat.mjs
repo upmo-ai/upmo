@@ -466,6 +466,34 @@ try {
   await messageLog(page).getByText("Review attached notes", { exact: true }).waitFor();
   await messageLog(page).getByText("notes.md", { exact: true }).waitFor();
 
+  // UPM-472: with no chats at all, typing is enough. Send is open, and pressing
+  // it starts a chat that takes the line, without a click on New chat. Last in
+  // the flow, because it removes the person's chats.
+  await openFreshChatPage(page, pricesTitle);
+  const loneItems = page.getByRole("navigation", { name: "Chat list" }).locator(".chat-list-item");
+  while ((await loneItems.count()) > 0) {
+    const before = await loneItems.count();
+    await page.getByRole("button", { name: "Delete chat" }).click();
+    await page.getByRole("button", { name: "Confirm delete chat" }).click();
+    await until("UPM-472 a deleted chat leaves the list", async () => {
+      const now = await loneItems.count();
+      return { ok: now < before, now, before };
+    });
+  }
+  await page.getByText("No chats yet.").waitFor();
+  const lone = "Hello with no chat open";
+  await page.getByRole("textbox", { name: "Message" }).fill(lone);
+  if ((await page.getByRole("button", { name: "Send", exact: true }).getAttribute("aria-disabled")) === "true") {
+    throw new Error("UPM-472: Send is disabled with no chat open");
+  }
+  await page.getByRole("button", { name: "Send", exact: true }).click();
+  await page.getByRole("heading", { level: 2, name: lone }).waitFor();
+  await messageLog(page).getByText(lone, { exact: true }).waitFor();
+  await until("UPM-472 exactly one chat was made", async () => {
+    const titles = await loneItems.allInnerTexts();
+    return { ok: titles.length === 1 && titles[0].includes(lone), titles };
+  });
+
   console.log("chat check passed");
 } finally {
   await browser.close();

@@ -388,6 +388,212 @@ describe("UPM-201 chats from the API", () => {
     expect(box.value).toBe("Second");
   });
 
+  // A stub with every chat removed: the person has no chats yet.
+  async function emptyStub() {
+    const base = quick();
+    for (const chat of await base.chats.list()) await base.chats.remove(chat.id);
+    return base;
+  }
+
+  it("UPM-472 sends from a page with no chats: one chat is made, takes the line and shows it", async () => {
+    const base = await emptyStub();
+    const create = vi.fn<ApiClient["chats"]["create"]>(base.chats.create);
+    const send = vi.fn<ApiClient["chats"]["send"]>(base.chats.send);
+    renderChat("/chat", { ...base, chats: { ...base.chats, create, send } });
+    expect(await screen.findByText("No chats yet.")).toBeTruthy();
+
+    const box = await type("First words");
+    const button = screen.getByRole("button", { name: "Send" });
+    expect(button.getAttribute("aria-disabled")).toBeNull();
+
+    fireEvent.click(button);
+    fireEvent.click(button);
+
+    expect(await within(messageLog()).findByText("First words")).toBeTruthy();
+    expect(await screen.findByRole("heading", { level: 2, name: "First words" })).toBeTruthy();
+    expect(create).toHaveBeenCalledTimes(1);
+    expect(send).toHaveBeenCalledTimes(1);
+    const created = await create.mock.results[0]?.value;
+    expect(send.mock.calls[0]?.[0]).toBe(created.id);
+    expect(send.mock.calls[0]?.[1]).toBe("First words");
+    expect(box.value).toBe("");
+    expect(await base.chats.list()).toHaveLength(1);
+    expect(await within(messageLog()).findByText(/A stubbed reply to: "First words"/, {}, replyTimeout)).toBeTruthy();
+  });
+
+  it("UPM-472 keeps the draft and says why when the first chat cannot be made, and sends nothing", async () => {
+    const base = await emptyStub();
+    const send = vi.fn<ApiClient["chats"]["send"]>(base.chats.send);
+    const create = async (): Promise<ChatSummary> => {
+      throw new Error("Chats are not available.");
+    };
+    renderChat("/chat", { ...base, chats: { ...base.chats, create, send } });
+    const box = await type("Keep these words");
+
+    fireEvent.click(screen.getByRole("button", { name: "Send" }));
+
+    expect(await screen.findByText("Chats are not available.")).toBeTruthy();
+    expect(box.value).toBe("Keep these words");
+    expect(send).not.toHaveBeenCalled();
+    expect(screen.getByRole("button", { name: "Send" }).getAttribute("aria-disabled")).toBeNull();
+  });
+
+  // A create the test settles by hand, so the page can be used while the chat is being made.
+  function gatedCreate(base: ApiClient) {
+    let release = () => {};
+    const gate = new Promise<void>((resolve) => {
+      release = resolve;
+    });
+    const create = vi.fn<ApiClient["chats"]["create"]>(async () => {
+      await gate;
+      return base.chats.create();
+    });
+    return { create, release };
+  }
+
+  it("UPM-472 clears a search that hides the new chat, so the chat is listed, open and shows the line", async () => {
+    const base = quick();
+    const create = vi.fn<ApiClient["chats"]["create"]>(base.chats.create);
+    renderChat("/chat", { ...base, chats: { ...base.chats, create } });
+    const nav = await findChatList();
+    await within(nav).findByRole("button", { name: /Roadmap priorities/ });
+    fireEvent.change(within(nav).getByRole("textbox", { name: "Search chats" }), { target: { value: "zzz" } });
+    expect(await within(nav).findByText("No chats match.")).toBeTruthy();
+
+    await type("Hello");
+    fireEvent.click(screen.getByRole("button", { name: "Send" }));
+
+    expect(await screen.findByRole("heading", { level: 2, name: "Hello" })).toBeTruthy();
+    expect(await within(messageLog()).findByText("Hello")).toBeTruthy();
+    expect((within(nav).getByRole("textbox", { name: "Search chats" }) as HTMLInputElement).value).toBe("");
+    expect(await within(nav).findByRole("button", { name: /Hello/ })).toBeTruthy();
+    expect(within(nav).getByRole("button", { name: /Hello/ }).getAttribute("aria-current")).toBe("page");
+    expect(create).toHaveBeenCalledTimes(1);
+  });
+
+  it("UPM-472 sends to the new chat before reading the list a search had hidden", async () => {
+    const base = quick();
+    const create = vi.fn<ApiClient["chats"]["create"]>(base.chats.create);
+    const send = vi.fn<ApiClient["chats"]["send"]>(base.chats.send);
+    const list: ApiClient["chats"]["list"] = (query) =>
+      !query && create.mock.calls.length > 0 ? new Promise(() => {}) : base.chats.list(query);
+    renderChat("/chat", { ...base, chats: { ...base.chats, create, send, list } });
+    const nav = await findChatList();
+    await within(nav).findByRole("button", { name: /Roadmap priorities/ });
+    fireEvent.change(within(nav).getByRole("textbox", { name: "Search chats" }), { target: { value: "zzz" } });
+    expect(await within(nav).findByText("No chats match.")).toBeTruthy();
+
+    await type("Hello");
+    fireEvent.click(screen.getByRole("button", { name: "Send" }));
+
+    await waitFor(() => expect(send).toHaveBeenCalledTimes(1));
+    expect(send.mock.calls[0]?.[1]).toBe("Hello");
+    expect(create).toHaveBeenCalledTimes(1);
+  });
+
+  it("UPM-472 sends what the composer holds when the chat is made, not what it held at Send", async () => {
+    const base = await emptyStub();
+    const { create, release } = gatedCreate(base);
+    const send = vi.fn<ApiClient["chats"]["send"]>(base.chats.send);
+    renderChat("/chat", { ...base, chats: { ...base.chats, create, send } });
+    await screen.findByText("No chats yet.");
+    const box = await type("Hello");
+    fireEvent.click(screen.getByRole("button", { name: "Send" }));
+    await waitFor(() => expect(create).toHaveBeenCalledTimes(1));
+
+    fireEvent.change(box, { target: { value: "Hello world" } });
+    const note = new File(["# Notes"], "notes.md", { type: "text/markdown" });
+    fireEvent.change(screen.getByLabelText("Attach files"), { target: { files: [note] } });
+    release();
+
+    await waitFor(() => expect(send).toHaveBeenCalledTimes(1));
+    expect(send.mock.calls[0]?.[1]).toBe("Hello world");
+    expect(send.mock.calls[0]?.[2]?.files?.map((file) => file.name)).toEqual(["notes.md"]);
+    expect(box.value).toBe("");
+    expect(screen.queryByRole("list", { name: "Selected attachments" })).toBeNull();
+  });
+
+  it("UPM-472 sends nothing when the words are cleared while the chat is made", async () => {
+    const base = await emptyStub();
+    const { create, release } = gatedCreate(base);
+    const send = vi.fn<ApiClient["chats"]["send"]>(base.chats.send);
+    renderChat("/chat", { ...base, chats: { ...base.chats, create, send } });
+    await screen.findByText("No chats yet.");
+    const box = await type("Hello");
+    fireEvent.click(screen.getByRole("button", { name: "Send" }));
+    await waitFor(() => expect(create).toHaveBeenCalledTimes(1));
+
+    fireEvent.change(box, { target: { value: "" } });
+    release();
+
+    expect(await screen.findByRole("heading", { level: 2, name: "Chat" })).toBeTruthy();
+    expect(send).not.toHaveBeenCalled();
+  });
+
+  it("UPM-472 makes one chat when New chat is clicked while Send is making the first one", async () => {
+    const base = await emptyStub();
+    const { create, release } = gatedCreate(base);
+    renderChat("/chat", { ...base, chats: { ...base.chats, create } });
+    await screen.findByText("No chats yet.");
+    await type("Hello");
+    fireEvent.click(screen.getByRole("button", { name: "Send" }));
+    await waitFor(() => expect(create).toHaveBeenCalledTimes(1));
+
+    fireEvent.click(screen.getByRole("button", { name: "New chat" }));
+    release();
+
+    expect(await within(messageLog()).findByText("Hello")).toBeTruthy();
+    expect(create).toHaveBeenCalledTimes(1);
+    expect(await base.chats.list()).toHaveLength(1);
+  });
+
+  it("UPM-472 keeps the attachment chips when the first chat cannot be made", async () => {
+    const base = await emptyStub();
+    const create = async (): Promise<ChatSummary> => {
+      throw new Error("Chats are not available.");
+    };
+    renderChat("/chat", { ...base, chats: { ...base.chats, create } });
+    await screen.findByText("No chats yet.");
+    fireEvent.change(screen.getByLabelText("Attach files"), {
+      target: { files: [new File(["x"], "keep.txt", { type: "text/plain" })] },
+    });
+    await type("Keep these");
+
+    fireEvent.click(screen.getByRole("button", { name: "Send" }));
+
+    expect(await screen.findByText("Chats are not available.")).toBeTruthy();
+    expect(within(screen.getByRole("list", { name: "Selected attachments" })).getByText("keep.txt")).toBeTruthy();
+  });
+
+  it("UPM-472 makes no chat while the list is loading", async () => {
+    const base = quick();
+    const create = vi.fn<ApiClient["chats"]["create"]>(base.chats.create);
+    const list = () => new Promise<ChatSummary[]>(() => {});
+    renderChat("/chat", { ...base, chats: { ...base.chats, create, list } });
+    await type("Too early");
+
+    fireEvent.click(screen.getByRole("button", { name: "Send" }));
+    fireEvent.keyDown(screen.getByRole("textbox", { name: "Message" }), { key: "Enter" });
+
+    expect(create).not.toHaveBeenCalled();
+  });
+
+  it("UPM-472 makes no chat while the list has failed", async () => {
+    const base = quick();
+    const create = vi.fn<ApiClient["chats"]["create"]>(base.chats.create);
+    const list = vi.fn<ApiClient["chats"]["list"]>(async () => {
+      throw new Error("The list is down.");
+    });
+    renderChat("/chat", { ...base, chats: { ...base.chats, create, list } });
+    await type("Not now");
+    await waitFor(() => expect(list).toHaveBeenCalled());
+
+    fireEvent.click(screen.getByRole("button", { name: "Send" }));
+    fireEvent.keyDown(screen.getByRole("textbox", { name: "Message" }), { key: "Enter" });
+
+    expect(create).not.toHaveBeenCalled();
+  });
+
   it("UPM-201 returns to a chat that is still awaiting its reply and finds the reply", async () => {
     renderChat("/chat", createStubApi({ replyDelayMs: 700 }));
     const list = await findChatList();

@@ -150,6 +150,13 @@ export function ChatPage() {
   const [deleteError, setDeleteError] = useState<string>();
   const [draft, setDraft] = useState("");
   const [attachments, setAttachments] = useState<File[]>([]);
+  // What the composer holds right now, for a send that waits on the chat being made.
+  const draftRef = useRef("");
+  const attachmentsRef = useRef<File[]>([]);
+  useEffect(() => {
+    draftRef.current = draft;
+    attachmentsRef.current = attachments;
+  }, [draft, attachments]);
   const fileInputRef = useRef<HTMLInputElement>(null);
   // What this browser remembered; a pick that names something gone is Auto again once the lists are read.
   const [remembered, setRemembered] = useState<Picks>(loadPicks);
@@ -393,10 +400,12 @@ export function ChatPage() {
   );
 
   const create = useWrite(() => api.chats.create(), [chatsQueryKey()], {
+    shown: true,
     onSuccess: (created) => {
       setSelectedId(created.id);
       dismissDrawer();
     },
+    onError: (error) => setSendError(sendRefusal(error)),
   });
 
   const rename = useWrite(
@@ -455,21 +464,44 @@ export function ChatPage() {
     setSendError(attachmentLimitError(next));
   };
 
-  const handleSendMessage = () => {
-    const text = draft.trim();
-    if (!text || !activeId || thinking || send.isPending) return;
-    const limitErr = attachmentLimitError(attachments);
+  const handleSendMessage = async () => {
+    if (!draftRef.current.trim() || thinking || send.isPending || create.isPending) return;
+    const limitErr = attachmentLimitError(attachmentsRef.current);
     if (limitErr) {
       setSendError(limitErr);
       return;
     }
-    const filesToSend = attachments;
     setSendError(undefined);
+    let id = activeId;
+    let made = false;
+    if (id === undefined) {
+      // No chat yet: the first line starts one. The draft stays until it exists.
+      try {
+        id = (await create.mutateAsync()).id;
+        made = true;
+      } catch {
+        return; // the create write has put the reason in the composer
+      }
+    }
+    // The person may have typed or attached more while the chat was made: send what the composer holds now.
+    const text = draftRef.current.trim();
+    const filesToSend = attachmentsRef.current;
+    const limitAfter = attachmentLimitError(filesToSend);
+    if (!text || limitAfter) {
+      setSendError(limitAfter);
+      return;
+    }
     setDraft("");
     setAttachments([]);
-    awaited.current.set(activeId, lines.at(-1)?.id);
+    awaited.current.set(id, made ? undefined : lines.at(-1)?.id);
     const picksToSend: ChatPicks = filesToSend.length > 0 ? { ...currentPicks(), files: filesToSend } : currentPicks();
-    send.mutate({ id: activeId, body: text, picks: picksToSend });
+    send.mutate({ id, body: text, picks: picksToSend });
+    // A search hides the chat this send made, so clear it. After the send, so no click fits between
+    // create and send; the fresh list is read first so the new chat stays open.
+    if (made && query !== "") {
+      await queryClient.fetchQuery({ queryKey: chatsQueryKey(""), queryFn: () => api.chats.list("") }).catch(() => undefined);
+      setQuery("");
+    }
   };
 
   const handleRetry = (lineId: string) => {
@@ -519,6 +551,7 @@ export function ChatPage() {
       dismissDrawer();
       return;
     }
+    if (create.isPending) return;
     create.mutate();
   };
 
@@ -831,8 +864,8 @@ export function ChatPage() {
             <Composer
               value={draft}
               onChange={handleDraftChange}
-              onSend={handleSendMessage}
-              disabled={activeId === undefined}
+              onSend={() => void handleSendMessage()}
+              disabled={(activeId === undefined && !chats.isSuccess) || create.isPending}
               streaming={thinking || send.isPending}
               config={{
                 label: "Agent, route and model",
