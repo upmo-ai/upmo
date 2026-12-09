@@ -69,9 +69,8 @@ const RecoverFor = jobs.RescueStuckAfter + DefaultReplyTimeout
 
 // DialWriteTimeout bounds each write that records an approved call's outcome
 // on a context detached from the reply's: the saved output, the log row's
-// state, and the history. A write held up past it, on a lock say, fails, the
-// attempt returns for River to try again, and the call is recovered from its
-// log row then.
+// state, and the history. A write held up past it, on a lock say, fails the
+// reply; the call is not run again.
 const DialWriteTimeout = 5 * time.Second
 
 // errDialWrite marks a detached write of a call's outcome that ran out of
@@ -513,7 +512,7 @@ func (w *replyWorker) Work(ctx context.Context, job *river.Job[ReplyJobArgs]) er
 		}
 		recovering = true
 	}
-	return w.round(ctx, access, claim, recovering, last)
+	return w.round(ctx, access, claim, recovering)
 }
 
 // refuse ends a reply whose author may no longer write to the chat, so the
@@ -604,10 +603,8 @@ func (w *replyWorker) refresh(ctx context.Context, live *liveAccess, args ReplyJ
 // stopped and the reply fails.
 // recovering is a rescued resume past the reply's time: it starts a window
 // of Timeout now, no later than RecoverFor, resolves the approved calls, and
-// ends the reply as timed out without another model round. A call's outcome
-// that could not be written is returned for River to try again, unless this
-// is the last attempt.
-func (w *replyWorker) round(ctx context.Context, access Access, claim Claim, recovering, last bool) error {
+// ends the reply as timed out without another model round.
+func (w *replyWorker) round(ctx context.Context, access Access, claim Claim, recovering bool) error {
 	args := claim.Job
 	deadline := claim.CreatedAt.Add(w.cfg.Timeout)
 	if recovering {
@@ -751,9 +748,6 @@ func (w *replyWorker) round(ctx context.Context, access Access, claim Claim, rec
 			tail, werr := sink.finish()
 			close(watching)
 			<-watched
-			if errors.Is(err, errDialWrite) && !last {
-				return err
-			}
 			return w.end(ctx, replyCtx, live, claim, tail, werr, err, attempts, writing)
 		}
 	}

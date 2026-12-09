@@ -1805,15 +1805,12 @@ func TestStaleCleanupKeepsApprovedStartTaskForRescue(t *testing.T) {
 	}
 }
 
-// A recovery whose detached write waits on a held row lock ends within
-// DialWriteTimeout, leaves the call recoverable, and the next attempt answers
-// from the saved output without a second dial.
-func TestRecoveryUnderLockEndsWithinDialWriteTimeout(t *testing.T) {
-	r, tools, access, agentID := startTaskRig(t)
+// heldAttempt runs attempt 1 of resume while, once the task is open, another
+// transaction holds the locks of lockSQL until the attempt returns. It
+// returns how long the attempt took and its error.
+func heldAttempt(t *testing.T, r *rig, tools *countingTools, resume job, limit time.Duration, lockSQL ...string) (time.Duration, error) {
+	t.Helper()
 	ctx := context.Background()
-	chatID, resume, scopedID, key := approvedStartTask(t, r, access, agentID)
-	replyID := resume.Args.ReplyID
-	crashBeforeCommit(t, r, access, chatID, resume, scopedID)
 	var lock pgx.Tx
 	tools.after = func() {
 		var err error
@@ -1821,8 +1818,10 @@ func TestRecoveryUnderLockEndsWithinDialWriteTimeout(t *testing.T) {
 			t.Error(err)
 			return
 		}
-		if _, err := lock.Exec(ctx, `SELECT 1 FROM chat.action_logs WHERE scope_id = $1::uuid AND call_id = $2 FOR UPDATE`, replyID, scopedID); err != nil {
-			t.Error(err)
+		for _, q := range lockSQL {
+			if _, err := lock.Exec(ctx, q); err != nil {
+				t.Error(err)
+			}
 		}
 	}
 	done := make(chan error, 1)
@@ -1831,8 +1830,8 @@ func TestRecoveryUnderLockEndsWithinDialWriteTimeout(t *testing.T) {
 	var err error
 	select {
 	case err = <-done:
-	case <-time.After(app.DialWriteTimeout + 10*time.Second):
-		t.Errorf("recovery still waiting on the lock after %v", time.Since(start))
+	case <-time.After(limit + 10*time.Second):
+		t.Errorf("attempt still waiting on the lock after %v", time.Since(start))
 		if lock != nil {
 			_ = lock.Rollback(ctx)
 		}
@@ -1843,70 +1842,144 @@ func TestRecoveryUnderLockEndsWithinDialWriteTimeout(t *testing.T) {
 	if lock != nil {
 		_ = lock.Rollback(ctx)
 	}
-	if err == nil || !strings.Contains(err.Error(), "chat: dial write timed out") || elapsed > app.DialWriteTimeout+5*time.Second {
-		t.Fatalf("attempt under the lock = %v after %v, want the dial write error within %v", err, elapsed, app.DialWriteTimeout+5*time.Second)
-	}
-	state := r.text(`SELECT state || ' ' || (SELECT count(*) FROM chat.findings WHERE line_id = $1::uuid AND source_ref = $2) || ' ' || (SELECT state FROM chat.runs WHERE id = $1::uuid) FROM chat.action_logs WHERE scope_id = $1::uuid AND call_id = $2`, replyID, scopedID)
-	if state != "dialing 1 running" {
-		t.Fatalf("log, saved outputs, run = %s, want dialing 1 running", state)
-	}
-	if err := r.run(resume, 2); err != nil {
-		t.Fatal(err)
-	}
-	taskID := r.text(`SELECT COALESCE(min(id::text), '') || ' ' || count(*) FROM tasks.tasks WHERE open_key = $1::uuid`, key)
-	id, _, _ := strings.Cut(taskID, " ")
-	if !strings.HasSuffix(taskID, " 1") || tools.starts.Load() != 1 {
-		t.Fatalf("tasks for key = %q, handler runs = %d, want 1 and 1", taskID, tools.starts.Load())
-	}
-	want := `{"id":"` + id + `","status":"Planning","goal":"Start the run","agent_id":"` + agentID + `","budget":2000000} error=false`
-	if got := r.toolMessage(replyID); got != want {
-		t.Fatalf("tool message = %q, want %q", got, want)
-	}
-	if got := r.text(`SELECT state FROM chat.action_logs WHERE scope_id = $1::uuid AND call_id = $2`, replyID, scopedID); got != "done" {
-		t.Fatalf("log state = %s, want done", got)
-	}
+	return elapsed, err
 }
 
-// A start_task call whose output could not be saved, so its row records
-// failed, never runs its handler again on the next attempt.
+// failedOnce checks that the reply failed with one task for key and one
+// handler run, and that a second attempt opens no task and runs no handler.
+func failedOnce(t *testing.T, r *rig, tools *countingTools, resume job, key string) {
+	t.Helper()
+	check := func(when string) {
+		t.Helper()
+		got := r.text(`SELECT (SELECT state FROM chat.runs WHERE id = $1::uuid) || ' ' || (SELECT count(*) FROM tasks.tasks WHERE open_key = $2::uuid)`, resume.Args.ReplyID, key)
+		if got != "failed 1" || tools.starts.Load() != 1 {
+			t.Fatalf("%s: run and tasks for key = %s, handler runs = %d, want failed 1 and 1", when, got, tools.starts.Load())
+		}
+	}
+	check("after attempt 1")
+	if err := r.run(resume, 2); err != nil {
+		t.Fatalf("attempt 2 = %v, want nil", err)
+	}
+	check("after attempt 2")
+}
+
+// A recovery whose detached write waits on a held row lock ends within
+// DialWriteTimeout and fails the reply; the call is never run again.
+func TestRecoveryUnderLockEndsWithinDialWriteTimeout(t *testing.T) {
+	r, tools, access, agentID := startTaskRig(t)
+	chatID, resume, scopedID, key := approvedStartTask(t, r, access, agentID)
+	replyID := resume.Args.ReplyID
+	crashBeforeCommit(t, r, access, chatID, resume, scopedID)
+	elapsed, err := heldAttempt(t, r, tools, resume, app.DialWriteTimeout,
+		`SELECT 1 FROM chat.action_logs WHERE scope_id = '`+replyID+`'::uuid AND call_id = '`+scopedID+`' FOR UPDATE`)
+	if err != nil || elapsed > app.DialWriteTimeout+5*time.Second {
+		t.Fatalf("attempt under the lock = %v after %v, want nil within %v", err, elapsed, app.DialWriteTimeout+5*time.Second)
+	}
+	failedOnce(t, r, tools, resume, key)
+}
+
+// A start_task call whose output could not be saved fails the reply and
+// never runs its handler again.
 func TestFailedStartTaskWithoutOutputNeverRunsAgain(t *testing.T) {
 	r, tools, access, agentID := startTaskRig(t)
-	ctx := context.Background()
 	_, resume, scopedID, key := approvedStartTask(t, r, access, agentID)
 	replyID := resume.Args.ReplyID
-	var lock pgx.Tx
-	tools.after = func() {
-		var err error
-		if lock, err = r.owner.Begin(ctx); err != nil {
-			t.Error(err)
-			return
-		}
-		if _, err := lock.Exec(ctx, `LOCK TABLE chat.findings IN SHARE MODE`); err != nil {
-			t.Error(err)
-		}
-	}
-	err := r.run(resume, 1)
-	tools.after = nil
-	if lock != nil {
-		_ = lock.Rollback(ctx)
-	}
-	if err == nil || !strings.Contains(err.Error(), "chat: dial write timed out") {
-		t.Fatalf("attempt with the save held = %v, want the dial write error", err)
+	elapsed, err := heldAttempt(t, r, tools, resume, app.DialWriteTimeout, `LOCK TABLE chat.findings IN SHARE MODE`)
+	if err != nil || elapsed > app.DialWriteTimeout+5*time.Second {
+		t.Fatalf("attempt with the save held = %v after %v, want nil within %v", err, elapsed, app.DialWriteTimeout+5*time.Second)
 	}
 	state := r.text(`SELECT state || ' ' || (SELECT count(*) FROM chat.findings WHERE line_id = $1::uuid AND source_ref = $2) || ' ' || (SELECT count(*) FROM chat.turns WHERE line_id = $1::uuid AND role = 'tool' AND body <> 'awaiting approval') FROM chat.action_logs WHERE scope_id = $1::uuid AND call_id = $2`, replyID, scopedID)
 	if state != "failed 0 0" {
 		t.Fatalf("log, saved outputs, tool messages = %s, want failed 0 0", state)
 	}
-	if err := r.run(resume, 2); err != nil {
+	failedOnce(t, r, tools, resume, key)
+}
+
+// When both the saved output and the log row's state time out after the task
+// commits, the reply fails with one task and one handler run in all.
+func TestBothDialWritesTimeOutOpenOneTask(t *testing.T) {
+	r, tools, access, agentID := startTaskRig(t)
+	_, resume, scopedID, key := approvedStartTask(t, r, access, agentID)
+	replyID := resume.Args.ReplyID
+	limit := 2 * app.DialWriteTimeout
+	elapsed, err := heldAttempt(t, r, tools, resume, limit,
+		`LOCK TABLE chat.findings IN SHARE MODE`,
+		`SELECT 1 FROM chat.action_logs WHERE scope_id = '`+replyID+`'::uuid AND call_id = '`+scopedID+`' FOR UPDATE`)
+	if err != nil || elapsed > limit+5*time.Second {
+		t.Fatalf("attempt with both writes held = %v after %v, want nil within %v", err, elapsed, limit+5*time.Second)
+	}
+	state := r.text(`SELECT state || ' ' || (SELECT count(*) FROM chat.findings WHERE line_id = $1::uuid AND source_ref = $2) FROM chat.action_logs WHERE scope_id = $1::uuid AND call_id = $2`, replyID, scopedID)
+	if state != "dialing 0" {
+		t.Fatalf("log, saved outputs = %s, want dialing 0", state)
+	}
+	failedOnce(t, r, tools, resume, key)
+}
+
+// An approved hold of someone other than the run's author does not keep the
+// run from stale cleanup.
+func TestStaleCleanupIgnoresAnotherEditorsHold(t *testing.T) {
+	r, _, access, agentID := startTaskRig(t)
+	ctx := context.Background()
+	chatID := r.open()
+	if _, err := r.owner.Exec(ctx, `INSERT INTO identity.shares (object_type, object_id, user_id, level, granted_by) VALUES ('chat', $1::uuid, $2::uuid, 'editor', $3::uuid)`, chatID, otherUser, ownerUser); err != nil {
 		t.Fatal(err)
 	}
-	if got := r.toolMessage(replyID); got != "agentloop: action already dialing or done: state=failed error=true" {
-		t.Fatalf("tool message = %q", got)
+	if err := app.Say(ctx, r.store, access, chatID, "start it", app.Picks{AgentID: agentID}); err != nil {
+		t.Fatal(err)
 	}
-	if got := r.text(`SELECT count(*)::text FROM tasks.tasks WHERE open_key = $1::uuid`, key); got != "1" || tools.starts.Load() != 1 {
-		t.Fatalf("tasks for key = %s, handler runs = %d, want 1 and 1", got, tools.starts.Load())
+	if err := r.run(r.lastJob(), 1); err != nil {
+		t.Fatal(err)
 	}
-	if got := r.text(`SELECT state FROM chat.action_logs WHERE scope_id = $1::uuid AND call_id = $2`, replyID, scopedID); got != "failed" {
-		t.Fatalf("log state = %s, want failed", got)
+	var replyID string
+	if err := r.owner.QueryRow(ctx, `
+		UPDATE chat.holds SET user_id = $2::uuid WHERE chat_id = $1::uuid AND state = 'pending'
+		RETURNING line_id::text`, chatID, otherUser).Scan(&replyID); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := r.owner.Exec(ctx, `UPDATE chat.holds SET state = 'approved', decided_at = now() WHERE chat_id = $1::uuid AND state = 'pending'`, chatID); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := r.owner.Exec(ctx, `UPDATE chat.runs SET state = 'running', created_at = now() - interval '11 minutes' WHERE id = $1::uuid`, replyID); err != nil {
+		t.Fatal(err)
+	}
+	if err := app.Say(ctx, r.store, access, chatID, "are you there", app.Picks{AgentID: agentID}); err != nil {
+		t.Fatalf("say at 11 minutes = %v, want nil", err)
+	}
+	if got := r.text(`SELECT state FROM chat.runs WHERE id = $1::uuid`, replyID); got != "failed" {
+		t.Fatalf("run after cleanup = %s, want failed", got)
+	}
+}
+
+// chat.run_recovering answers false to a caller who cannot view the chat,
+// even when the run has an approved start_task call not yet resolved.
+func TestRunRecoveringHidesOtherChatsAppRole(t *testing.T) {
+	r, _, access, agentID := startTaskRig(t)
+	ctx := context.Background()
+	chatID, resume, scopedID, _ := approvedStartTask(t, r, access, agentID)
+	crashBeforeCommit(t, r, access, chatID, resume, scopedID)
+	recovering := func(who chat.Access) bool {
+		t.Helper()
+		tx, err := r.pool.Begin(ctx)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer func() { _ = tx.Rollback(ctx) }()
+		var out bool
+		if err := tx.QueryRow(ctx, `
+			SELECT set_config('upmo.user_id', $1, true) IS NOT NULL AND set_config('upmo.allow', $2, true) IS NOT NULL
+			   AND set_config('upmo.teams', '{}', true) IS NOT NULL AND set_config('upmo.shared_view', '{}', true) IS NOT NULL
+			   AND set_config('upmo.shared_edit', '{}', true) IS NOT NULL`, who.UserID, who.Allow).Scan(&out); err != nil {
+			t.Fatal(err)
+		}
+		if err := tx.QueryRow(ctx, `SELECT chat.run_recovering($1::uuid)`, resume.Args.ReplyID).Scan(&out); err != nil {
+			t.Fatal(err)
+		}
+		return out
+	}
+	if !recovering(access) {
+		t.Fatal("run_recovering for the author = false, want true")
+	}
+	if recovering(otherAccess) {
+		t.Fatal("run_recovering for a caller without chat access = true, want false")
 	}
 }

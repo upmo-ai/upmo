@@ -876,15 +876,20 @@ GRANT UPDATE (state, decided_at) ON chat.holds TO upmo_app;
 -- has not answered yet (its history still holds the call's placeholder), which
 -- River's rescue may still resolve. Stale cleanup
 -- asks it under any editor's access, so it reads the author's hold as owner.
+-- Only the run author's hold counts, and a caller who cannot view the chat
+-- gets false.
 -- +goose StatementBegin
 CREATE FUNCTION chat.run_recovering(target_run_id uuid)
 RETURNS boolean LANGUAGE sql STABLE SECURITY DEFINER SET search_path = pg_catalog AS $$
   SELECT EXISTS (
     SELECT 1
     FROM chat.runs AS run
+    JOIN chat.chats AS c ON c.id = run.chat_id
     JOIN chat.holds AS hold ON hold.chat_id = run.chat_id AND hold.line_id = run.id
     CROSS JOIN LATERAL pg_catalog.unnest(hold.calls) AS call
     WHERE run.id = target_run_id AND run.state = 'running'
+      AND identity.may('view', c.object_type, c.owner_user_id, c.visibility, c.visibility_team_id, c.id)
+      AND hold.user_id = run.author_id
       AND hold.state = 'approved' AND hold.decided_at >= run.created_at
       AND call ->> 'tool_name' = 'start_task'
       AND run.history @> pg_catalog.jsonb_build_array(pg_catalog.jsonb_build_object('held_placeholder', true, 'tool_id', call ->> 'call_id'))
