@@ -393,10 +393,12 @@ export function ChatPage() {
   );
 
   const create = useWrite(() => api.chats.create(), [chatsQueryKey()], {
+    shown: true,
     onSuccess: (created) => {
       setSelectedId(created.id);
       dismissDrawer();
     },
+    onError: (error) => setSendError(sendRefusal(error)),
   });
 
   const rename = useWrite(
@@ -455,9 +457,9 @@ export function ChatPage() {
     setSendError(attachmentLimitError(next));
   };
 
-  const handleSendMessage = () => {
+  const handleSendMessage = async () => {
     const text = draft.trim();
-    if (!text || !activeId || thinking || send.isPending) return;
+    if (!text || thinking || send.isPending || create.isPending) return;
     const limitErr = attachmentLimitError(attachments);
     if (limitErr) {
       setSendError(limitErr);
@@ -465,11 +467,20 @@ export function ChatPage() {
     }
     const filesToSend = attachments;
     setSendError(undefined);
+    let id = activeId;
+    if (id === undefined) {
+      // No chat yet: the first line starts one. The draft stays until it exists.
+      try {
+        id = (await create.mutateAsync()).id;
+      } catch {
+        return; // the create write has put the reason in the composer
+      }
+    }
     setDraft("");
     setAttachments([]);
-    awaited.current.set(activeId, lines.at(-1)?.id);
+    awaited.current.set(id, id === activeId ? lines.at(-1)?.id : undefined);
     const picksToSend: ChatPicks = filesToSend.length > 0 ? { ...currentPicks(), files: filesToSend } : currentPicks();
-    send.mutate({ id: activeId, body: text, picks: picksToSend });
+    send.mutate({ id, body: text, picks: picksToSend });
   };
 
   const handleRetry = (lineId: string) => {
@@ -831,8 +842,8 @@ export function ChatPage() {
             <Composer
               value={draft}
               onChange={handleDraftChange}
-              onSend={handleSendMessage}
-              disabled={activeId === undefined}
+              onSend={() => void handleSendMessage()}
+              disabled={(activeId === undefined && !chats.isSuccess) || create.isPending}
               streaming={thinking || send.isPending}
               config={{
                 label: "Agent, route and model",

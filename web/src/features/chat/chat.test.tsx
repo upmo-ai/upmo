@@ -388,6 +388,56 @@ describe("UPM-201 chats from the API", () => {
     expect(box.value).toBe("Second");
   });
 
+  // A stub with every chat removed: the person has no chats yet.
+  async function emptyStub() {
+    const base = quick();
+    for (const chat of await base.chats.list()) await base.chats.remove(chat.id);
+    return base;
+  }
+
+  it("UPM-472 sends from a page with no chats: one chat is made, takes the line and shows it", async () => {
+    const base = await emptyStub();
+    const create = vi.fn<ApiClient["chats"]["create"]>(base.chats.create);
+    const send = vi.fn<ApiClient["chats"]["send"]>(base.chats.send);
+    renderChat("/chat", { ...base, chats: { ...base.chats, create, send } });
+    expect(await screen.findByText("No chats yet.")).toBeTruthy();
+
+    const box = await type("First words");
+    const button = screen.getByRole("button", { name: "Send" });
+    expect(button.getAttribute("aria-disabled")).toBeNull();
+
+    fireEvent.click(button);
+    fireEvent.click(button);
+
+    expect(await within(messageLog()).findByText("First words")).toBeTruthy();
+    expect(await screen.findByRole("heading", { level: 2, name: "First words" })).toBeTruthy();
+    expect(create).toHaveBeenCalledTimes(1);
+    expect(send).toHaveBeenCalledTimes(1);
+    const created = await create.mock.results[0]?.value;
+    expect(send.mock.calls[0]?.[0]).toBe(created.id);
+    expect(send.mock.calls[0]?.[1]).toBe("First words");
+    expect(box.value).toBe("");
+    expect(await base.chats.list()).toHaveLength(1);
+    expect(await within(messageLog()).findByText(/A stubbed reply to: "First words"/, {}, replyTimeout)).toBeTruthy();
+  });
+
+  it("UPM-472 keeps the draft and says why when the first chat cannot be made, and sends nothing", async () => {
+    const base = await emptyStub();
+    const send = vi.fn<ApiClient["chats"]["send"]>(base.chats.send);
+    const create = async (): Promise<ChatSummary> => {
+      throw new Error("Chats are not available.");
+    };
+    renderChat("/chat", { ...base, chats: { ...base.chats, create, send } });
+    const box = await type("Keep these words");
+
+    fireEvent.click(screen.getByRole("button", { name: "Send" }));
+
+    expect(await screen.findByText("Chats are not available.")).toBeTruthy();
+    expect(box.value).toBe("Keep these words");
+    expect(send).not.toHaveBeenCalled();
+    expect(screen.getByRole("button", { name: "Send" }).getAttribute("aria-disabled")).toBeNull();
+  });
+
   it("UPM-201 returns to a chat that is still awaiting its reply and finds the reply", async () => {
     renderChat("/chat", createStubApi({ replyDelayMs: 700 }));
     const list = await findChatList();
