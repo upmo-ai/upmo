@@ -1895,6 +1895,23 @@ func TestFailedStartTaskWithoutOutputNeverRunsAgain(t *testing.T) {
 	failedOnce(t, r, tools, resume, key)
 }
 
+// A rescued job that finds a failed start_task row without output, while the
+// run is still running, answers the duplicate error and never runs the handler.
+func TestRescuedFailedStartTaskRowNeverRunsHandler(t *testing.T) {
+	r, tools, access, agentID := startTaskRig(t)
+	chatID, resume, scopedID, _ := approvedStartTask(t, r, access, agentID)
+	crashBeforeCommit(t, r, access, chatID, resume, scopedID)
+	if _, err := r.owner.Exec(context.Background(), `UPDATE chat.action_logs SET state = 'failed', completed_at = now() WHERE scope_id = $1::uuid AND call_id = $2`, resume.Args.ReplyID, scopedID); err != nil {
+		t.Fatal(err)
+	}
+	if err := r.run(resume, 2); err != nil {
+		t.Fatalf("rescue attempt = %v, want nil", err)
+	}
+	if got := tools.starts.Load(); got != 0 {
+		t.Fatalf("handler runs = %d, want 0 from a failed row", got)
+	}
+}
+
 // When both the saved output and the log row's state time out after the task
 // commits, the reply fails with one task and one handler run in all.
 func TestBothDialWritesTimeOutOpenOneTask(t *testing.T) {
