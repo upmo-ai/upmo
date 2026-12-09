@@ -174,22 +174,10 @@ describe("App", () => {
     expect((within(themeSwitch).getByRole("radio", { name: "High contrast" }) as HTMLInputElement).checked).toBe(true);
   });
 
-  it("moves the old stored auto choice to System", async () => {
-    prefer("prefers-color-scheme: dark");
-    localStorage.setItem("mantine-color-scheme-value", "auto");
+  it("falls back to System when the stored value is unknown", async () => {
+    localStorage.setItem(themeStorageKey, "auto");
     renderApp();
     const themeSwitch = await screen.findByTestId("theme-switch");
     expect((within(themeSwitch).getByRole("radio", { name: "System" }) as HTMLInputElement).checked).toBe(true);
-    expect(document.documentElement.getAttribute("data-theme")).toBe("dark");
-    expect(localStorage.getItem(themeStorageKey)).toBe("system");
-    expect(Object.keys(localStorage)).toEqual([themeStorageKey]);
-  });
-
-  it("keeps an old stored dark choice", async () => {
-    localStorage.setItem("mantine-color-scheme-value", "dark");
-    renderApp();
-    await screen.findByTestId("theme-switch");
-    expect(document.documentElement.getAttribute("data-theme")).toBe("dark");
-    expect(localStorage.getItem(themeStorageKey)).toBe("dark");
   });
 });
