@@ -4,9 +4,6 @@ import { createContext, useCallback, useContext, useMemo, useState, type ReactNo
 export type ThemeChoice = UpmoThemeName | "system";
 
 export const themeStorageKey = "upmo-theme";
-// Before the design system provider, Mantine stored the choice under this key,
-// with "auto" for System.
-const legacyStorageKey = "mantine-color-scheme-value";
 
 const choices: { label: string; value: ThemeChoice }[] = [
   { label: "Light", value: "light" },
@@ -22,14 +19,7 @@ function isChoice(value: string | null): value is ThemeChoice {
 function readChoice(): ThemeChoice {
   try {
     const stored = localStorage.getItem(themeStorageKey);
-    if (isChoice(stored)) return stored;
-    const legacy = localStorage.getItem(legacyStorageKey);
-    if (legacy === null) return "system";
-    localStorage.removeItem(legacyStorageKey);
-    const migrated = legacy === "auto" ? "system" : legacy;
-    if (!isChoice(migrated)) return "system";
-    localStorage.setItem(themeStorageKey, migrated);
-    return migrated;
+    return isChoice(stored) ? stored : "system";
   } catch {
     return "system";
   }
