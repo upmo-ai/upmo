@@ -65,6 +65,7 @@ var AllowedDirectChatTools = map[string]bool{
 	"search_knowledge":  true,
 	"list_tasks":        true,
 	"open_task":         true,
+	"start_task":        true,
 	"save_memory":       true,
 	"list_agents":       true,
 	"create_automation": true,

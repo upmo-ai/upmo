@@ -100,7 +100,8 @@ func ScopedCallID(seq int, callID string) string {
 		return ""
 	}
 	scoped := "t" + strconv.Itoa(seq) + ":" + callID
-	if len(scoped) <= 180 {
+	// An id that looks hashed is hashed again, so the two forms never collide.
+	if len(scoped) <= 180 && !strings.HasPrefix(callID, "sha256:") {
 		return scoped
 	}
 	sum := sha256.Sum256([]byte(scoped))

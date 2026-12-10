@@ -3,6 +3,9 @@ package app
 
 import (
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
+	"encoding/json"
 	"errors"
 
 	"github.com/google/uuid"
@@ -50,6 +53,80 @@ type AutoOpenResult struct {
 type AutoOpener interface {
 	LookupOpenKey(ctx context.Context, access Access, openKey string) (found bool, digest string, task TaskView, err error)
 	OpenAuto(ctx context.Context, access Access, in AutoOpenInput) (AutoOpenResult, error)
+}
+
+// AutoGate is the readiness check every auto open passes before it opens:
+// a registered task worker and an agent the person may use.
+type AutoGate struct {
+	Registered  func() bool
+	AgentUsable func(ctx context.Context, userID, agentID string) (bool, error)
+}
+
+// Check fails closed: a missing hook or a failed lookup is ErrRunnerUnavailable.
+func (g AutoGate) Check(ctx context.Context, userID, agentID string) error {
+	if g.Registered == nil || !g.Registered() || g.AgentUsable == nil {
+		return ErrRunnerUnavailable
+	}
+	usable, err := g.AgentUsable(ctx, userID, agentID)
+	if err != nil {
+		return ErrRunnerUnavailable
+	}
+	if !usable {
+		return ErrAgentUnusable
+	}
+	return nil
+}
+
+// AutoOpenDigest is the digest of an auto open's payload that an open key
+// is bound to. Its bytes must not change: stored open_digest rows replay by it.
+func AutoOpenDigest(goal, agentID string, budget int64) (string, error) {
+	payload := struct {
+		AutoRun bool   `json:"auto_run"`
+		Goal    string `json:"goal"`
+		AgentID string `json:"agent_id"`
+		Budget  int64  `json:"budget"`
+	}{
+		AutoRun: true,
+		Goal:    goal,
+		AgentID: agentID,
+		Budget:  budget,
+	}
+	encoded, err := json.Marshal(payload)
+	if err != nil {
+		return "", err
+	}
+	sum := sha256.Sum256(encoded)
+	return hex.EncodeToString(sum[:]), nil
+}
+
+// ReplayAutoOpen finds the task an open key already opened. The bool is
+// false on a miss; the same key with another digest is ErrIdempotencyConflict.
+func ReplayAutoOpen(ctx context.Context, o AutoOpener, a Access, openKey, digest string) (AutoOpenResult, bool, error) {
+	if o == nil {
+		return AutoOpenResult{}, false, ErrRunnerUnavailable
+	}
+	found, existing, task, err := o.LookupOpenKey(ctx, a, openKey)
+	if err != nil {
+		return AutoOpenResult{}, false, err
+	}
+	if !found {
+		return AutoOpenResult{}, false, nil
+	}
+	if existing != digest {
+		return AutoOpenResult{}, false, ErrIdempotencyConflict
+	}
+	return AutoOpenResult{Task: task, Replayed: true}, true, nil
+}
+
+// OpenAutoChecked opens a runner-owned task after the gate passes.
+func OpenAutoChecked(ctx context.Context, o AutoOpener, g AutoGate, a Access, in AutoOpenInput) (AutoOpenResult, error) {
+	if o == nil {
+		return AutoOpenResult{}, ErrRunnerUnavailable
+	}
+	if err := g.Check(ctx, a.UserID, in.AgentID); err != nil {
+		return AutoOpenResult{}, err
+	}
+	return o.OpenAuto(ctx, a, in)
 }
 
 // Access is the person and the allow list for this transaction.

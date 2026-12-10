@@ -194,7 +194,7 @@ func TestNeverFromChatListAndValidateChatToolBlockAllForbiddenDomains(t *testing
 	wantTools := []string{
 		"retrieve_output", "find_tool", "open_lesson",
 		"search_memory", "search_knowledge",
-		"list_tasks", "open_task", "save_memory", "list_agents", "create_automation",
+		"list_tasks", "open_task", "start_task", "save_memory", "list_agents", "create_automation",
 	}
 	gotTools := prodCat.PromptTools()
 	if len(gotTools) != len(wantTools) {
@@ -291,5 +291,78 @@ func TestNarrowTeamLiteralHardInvariant(t *testing.T) {
 	})
 	if got.Teams != "{"+teamA+"}" || got.SharedView != "{}" || got.SharedEdit != "{}" {
 		t.Fatalf("narrowChatAccess = %+v, want Teams={%s} SharedView={} SharedEdit={}", got, teamA)
+	}
+}
+
+func TestTaskGoal(t *testing.T) {
+	cases := []struct {
+		raw, goal, err string
+	}{
+		{`{"goal":"Summarize the mail"}`, "Summarize the mail", ""},
+		{" {\n \"goal\" : \"  padded  \" }\n", "padded", ""},
+		{`{"goal":"a\\u0000b"}`, `a\u0000b`, ""},
+		{`{"goal":"a\u0000b"}`, "", "the goal has a NUL character"},
+		{`{"goal":"` + strings.Repeat("x", 200) + `"}`, strings.Repeat("x", 200), ""},
+		{`{"goal":"` + strings.Repeat("x", 201) + `"}`, "", "goal must be between 1 and 200 characters"},
+		{`{"goal":"   "}`, "", "goal must be between 1 and 200 characters"},
+		{``, "", "invalid arguments"},
+		{`{}`, "", "invalid arguments"},
+		{`{"Goal":"a"}`, "", "invalid arguments"},
+		{`{"goal":"a","Goal":"b"}`, "", "invalid arguments"},
+		{`{"goal":"a","goal":"b"}`, "", "invalid arguments"},
+		{`{"goal":"a","agent_id":"x"}`, "", "invalid arguments"},
+		{`{"goal":1}`, "", "invalid arguments"},
+		{`{"goal":null}`, "", "invalid arguments"},
+		{`{"goal":"a"} {}`, "", "invalid arguments"},
+		{`["goal","a"]`, "", "invalid arguments"},
+	}
+	for _, tc := range cases {
+		goal, err := taskGoal(json.RawMessage(tc.raw))
+		gotErr := ""
+		if err != nil {
+			gotErr = err.Error()
+		}
+		if goal != tc.goal || gotErr != tc.err {
+			t.Errorf("taskGoal(%q) = %q, %q; want %q, %q", tc.raw, goal, gotErr, tc.goal, tc.err)
+		}
+	}
+	if goal, _ := taskGoal(json.RawMessage(`{"goal":"a\\u0000b"}`)); len(goal) != 8 {
+		t.Fatalf("literal escape goal has %d bytes, want 8", len(goal))
+	}
+}
+
+// refusingStartTools fails the test when the handler reaches StartTask.
+type refusingStartTools struct {
+	ActionTools
+	t *testing.T
+}
+
+func (r refusingStartTools) StartTask(context.Context, Access, agentloop.AccessScope, StartTaskInput) (StartedTask, error) {
+	r.t.Fatal("StartTask called for a refused call")
+	return StartedTask{}, nil
+}
+
+func TestStartTaskHandlerRefusesUnknownContext(t *testing.T) {
+	w := &replyWorker{deps: ReplyDeps{Tools: refusingStartTools{t: t}}}
+	handler := directTools(w, Claim{}, &liveAccess{access: Access{UserID: "u"}})["start_task"]
+	call := agentloop.ToolCall{ID: "c1", Name: "start_task", Arguments: json.RawMessage(`{"goal":"Summarize the mail"}`), IdempotencyKey: "018f3b2c-7a10-7c4a-8e11-aaaaaaaaaaaa"}
+	cases := []struct {
+		name string
+		run  *agentloop.RunState
+		key  string
+		want string
+	}{
+		{"unknown context", nil, call.IdempotencyKey, "refuse auto-run from an unknown context"},
+		{"tainted", &agentloop.RunState{AgentID: "a1", Exposure: agentloop.ExposureState{Tainted: true}}, call.IdempotencyKey, "refuse auto-run from a tainted context"},
+		{"no agent", &agentloop.RunState{}, call.IdempotencyKey, "this reply has no agent; open the task with open_task instead, or ask the person to pick an agent"},
+		{"bad key", &agentloop.RunState{AgentID: "a1"}, "c1", "invalid idempotency key"},
+	}
+	for _, tc := range cases {
+		c := call
+		c.IdempotencyKey = tc.key
+		res, err := handler(context.Background(), tc.run, c)
+		if err == nil || res.Output != tc.want || !res.IsError {
+			t.Errorf("%s: handler = %+v, %v; want %q as an error", tc.name, res, err, tc.want)
+		}
 	}
 }

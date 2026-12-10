@@ -430,6 +430,7 @@ CREATE TABLE chat.runs (
   chat_id uuid NOT NULL REFERENCES chat.chats (id) ON DELETE CASCADE,
   line_id uuid NOT NULL REFERENCES chat.lines (id) ON DELETE CASCADE,
   author_id uuid NOT NULL,
+  agent_id uuid,
   state text NOT NULL DEFAULT 'running',
   round int NOT NULL DEFAULT 0,
   claim uuid,
@@ -871,6 +872,33 @@ CREATE POLICY chat_holds_update ON chat.holds
 GRANT SELECT, INSERT ON chat.holds TO upmo_app;
 GRANT UPDATE (state, decided_at) ON chat.holds TO upmo_app;
 
+-- Whether a running reply was resumed from an approved start_task call that it
+-- has not answered yet (its history still holds the call's placeholder), which
+-- River's rescue may still resolve. Stale cleanup
+-- asks it under any editor's access, so it reads the author's hold as owner.
+-- Only the run author's hold counts, and a caller who cannot view the chat
+-- gets false.
+-- +goose StatementBegin
+CREATE FUNCTION chat.run_recovering(target_run_id uuid)
+RETURNS boolean LANGUAGE sql STABLE SECURITY DEFINER SET search_path = pg_catalog AS $$
+  SELECT EXISTS (
+    SELECT 1
+    FROM chat.runs AS run
+    JOIN chat.chats AS c ON c.id = run.chat_id
+    JOIN chat.holds AS hold ON hold.chat_id = run.chat_id AND hold.line_id = run.id
+    CROSS JOIN LATERAL pg_catalog.unnest(hold.calls) AS call
+    WHERE run.id = target_run_id AND run.state = 'running'
+      AND identity.may('view', c.object_type, c.owner_user_id, c.visibility, c.visibility_team_id, c.id)
+      AND hold.user_id = run.author_id
+      AND hold.state = 'approved' AND hold.decided_at >= run.created_at
+      AND call ->> 'tool_name' = 'start_task'
+      AND run.history @> pg_catalog.jsonb_build_array(pg_catalog.jsonb_build_object('held_placeholder', true, 'tool_id', call ->> 'call_id'))
+  )
+$$;
+-- +goose StatementEnd
+REVOKE ALL ON FUNCTION chat.run_recovering(uuid) FROM PUBLIC;
+GRANT EXECUTE ON FUNCTION chat.run_recovering(uuid) TO upmo_app;
+
 -- +goose StatementBegin
 CREATE FUNCTION chat.decide_hold_once() RETURNS trigger LANGUAGE plpgsql SET search_path = pg_catalog AS $$
 BEGIN
@@ -1206,6 +1234,7 @@ DROP TABLE IF EXISTS chat.tool_allowances;
 DROP FUNCTION IF EXISTS chat.hold_status(uuid, uuid);
 DROP TRIGGER IF EXISTS chat_holds_decide_once ON chat.holds;
 DROP FUNCTION IF EXISTS chat.decide_hold_once();
+DROP FUNCTION IF EXISTS chat.run_recovering(uuid);
 DROP FUNCTION IF EXISTS chat.fail_waiting_runs(uuid);
 DROP FUNCTION IF EXISTS chat.close_waiting_run(uuid, text, text);
 DROP FUNCTION IF EXISTS chat.delete_chat(uuid);

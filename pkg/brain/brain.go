@@ -781,7 +781,9 @@ func New(ctx context.Context, cfg Config, opts ...Option) (*App, error) {
 			Profiles:  memoryFacts,
 			Memory:    chatMemoryLookup{facts: memoryFacts, embed: func(userID string) memory.Embedder { return gw.For(userID) }},
 			Knowledge: chatKnowledgeLookup{folders: knowledgeBook, finder: knowledgeBook, embedFor: func(userID string) knowledge.Embedder { return gw.For(userID) }, members: members},
-			Tools:     chatActionTools{tasks: tasks.NewStore(pool, runner, lazy), agents: agentStore, memory: memoryFacts, members: members},
+			Tools: chatActionTools{tasks: tasks.NewStore(pool, runner, lazy), agents: agentStore, memory: memoryFacts, members: members,
+				// The worker registers below; the gate reads the flag at call time.
+				gate: tasks.AutoGate{Registered: func() bool { return ideps.taskWorkerRegistered }, AgentUsable: agentUsable(members, agentStore)}},
 			Access: func(ctx context.Context, userID string) (chat.Access, bool, error) {
 				person, err := identity.ParseUserID(userID)
 				if err != nil {
@@ -953,24 +955,7 @@ func buildHandler(
 		TaskWorkerRegistered: func() bool {
 			return ideps.taskWorkerRegistered
 		},
-		AgentUsable: func(ctx context.Context, userID, agentID string) (bool, error) {
-			person, err := identity.ParseUserID(userID)
-			if err != nil {
-				return false, err
-			}
-			who, ok, err := agentAccess(ctx, members, person)
-			if err != nil || !ok {
-				return false, err
-			}
-			_, _, err = ideps.agents.AgentForUse(ctx, who, agentID)
-			if errors.Is(err, agents.ErrAgentNotFound) {
-				return false, nil
-			}
-			if err != nil {
-				return false, err
-			}
-			return true, nil
-		},
+		AgentUsable: agentUsable(members, ideps.agents),
 		Access: func(r *http.Request) (tasks.Access, bool) {
 			person, ok := identity.SessionFrom(r.Context())
 			if !ok {
@@ -1687,11 +1672,35 @@ func (s chatKnowledgeLookup) SearchKnowledge(ctx context.Context, chatAccess cha
 	return out, nil
 }
 
+// agentUsable reports whether the person may run the agent: the one check
+// of HTTP auto_run and chat start_task.
+func agentUsable(members identity.MemberService, store agents.Store) func(ctx context.Context, userID, agentID string) (bool, error) {
+	return func(ctx context.Context, userID, agentID string) (bool, error) {
+		person, err := identity.ParseUserID(userID)
+		if err != nil {
+			return false, err
+		}
+		who, ok, err := agentAccess(ctx, members, person)
+		if err != nil || !ok {
+			return false, err
+		}
+		_, _, err = store.AgentForUse(ctx, who, agentID)
+		if errors.Is(err, agents.ErrAgentNotFound) {
+			return false, nil
+		}
+		if err != nil {
+			return false, err
+		}
+		return true, nil
+	}
+}
+
 type chatActionTools struct {
 	tasks   tasks.Store
 	agents  agents.Store
 	memory  memory.Editor
 	members identity.MemberService
+	gate    tasks.AutoGate
 }
 
 func (t chatActionTools) taskAccess(ctx context.Context, userID string, scope chat.AccessScope, needCreate bool) (tasks.Access, error) {
@@ -1759,6 +1768,60 @@ func (t chatActionTools) OpenTask(ctx context.Context, current chat.Access, scop
 		Status: string(created.Status),
 		Phase:  string(created.Status),
 	}, nil
+}
+
+// startAccess is the author's task access when the live allow list has
+// create, edit and view, else tasks.ErrAccess.
+func (t chatActionTools) startAccess(ctx context.Context, current chat.Access, scope chat.AccessScope) (tasks.Access, error) {
+	access, err := t.taskAccess(ctx, current.UserID, scope, false)
+	if errors.Is(err, identity.ErrNoSuchMember) {
+		return tasks.Access{}, tasks.ErrAccess
+	}
+	if err != nil {
+		return tasks.Access{}, err
+	}
+	allow := strings.Split(access.Allow, ",")
+	for _, need := range []string{"task:create", "task:edit", "task:view"} {
+		if !slices.Contains(allow, need) {
+			return tasks.Access{}, tasks.ErrAccess
+		}
+	}
+	return access, nil
+}
+
+// CheckStartTask is the live access check of StartTask, for a saved result.
+func (t chatActionTools) CheckStartTask(ctx context.Context, current chat.Access, scope chat.AccessScope) error {
+	_, err := t.startAccess(ctx, current, scope)
+	return err
+}
+
+// StartTask opens a runner-owned task for the author with the reply's agent
+// and the default budget, or replays the one its open key opened. The live
+// allow list needs create, edit and view: the replay lookup itself needs
+// only view, so this check runs first. The receipt is the request the key
+// matched, so a replay after the runner moved the task still says Planning.
+func (t chatActionTools) StartTask(ctx context.Context, current chat.Access, scope chat.AccessScope, in chat.StartTaskInput) (chat.StartedTask, error) {
+	access, err := t.startAccess(ctx, current, scope)
+	if err != nil {
+		return chat.StartedTask{}, err
+	}
+	digest, err := tasks.AutoOpenDigest(in.Goal, in.AgentID, tasks.DefaultBudget)
+	if err != nil {
+		return chat.StartedTask{}, err
+	}
+	res, found, err := tasks.ReplayAutoOpen(ctx, t.tasks, access, in.OpenKey, digest)
+	if err != nil {
+		return chat.StartedTask{}, err
+	}
+	if !found {
+		res, err = tasks.OpenAutoChecked(ctx, t.tasks, t.gate, access, tasks.AutoOpenInput{
+			Goal: in.Goal, AgentID: in.AgentID, Budget: tasks.DefaultBudget, OpenKey: in.OpenKey, OpenDigest: digest,
+		})
+		if err != nil {
+			return chat.StartedTask{}, err
+		}
+	}
+	return chat.StartedTask{ID: res.Task.ID, Status: string(tasks.Planning), Goal: in.Goal, AgentID: in.AgentID, Budget: tasks.DefaultBudget}, nil
 }
 
 func (t chatActionTools) SaveMemory(ctx context.Context, userID, claim string) (string, error) {

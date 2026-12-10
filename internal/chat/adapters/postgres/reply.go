@@ -449,7 +449,7 @@ func (s Store) SaveCachedToolOutput(ctx context.Context, scope agentloop.AccessS
 	})
 }
 
-func (s Store) LoadCachedToolOutput(ctx context.Context, scope agentloop.AccessScope, chatID, replyID, scopedCallID string) (agentloop.ToolResult, bool, error) {
+func (s Store) LoadCachedToolOutput(ctx context.Context, scope agentloop.AccessScope, chatID, replyID, toolName, argsDigest, scopedCallID string) (agentloop.ToolResult, bool, error) {
 	tx, err := s.Pool.Begin(ctx)
 	if err != nil {
 		return agentloop.ToolResult{}, false, err
@@ -459,7 +459,7 @@ func (s Store) LoadCachedToolOutput(ctx context.Context, scope agentloop.AccessS
 		return agentloop.ToolResult{}, false, err
 	}
 	var raw string
-	err = tx.QueryRow(ctx, `SELECT finding.body FROM chat.action_logs log JOIN chat.findings finding ON finding.chat_id = log.chat_id AND finding.line_id = log.scope_id AND finding.source_ref = log.call_id AND finding.kind = 'output' WHERE log.scope_id = $1::uuid AND log.call_id = $2 AND log.state IN ('done', 'failed') AND log.chat_id = $3::uuid`, replyID, scopedCallID, chatID).Scan(&raw)
+	err = tx.QueryRow(ctx, `SELECT finding.body FROM chat.action_logs log JOIN chat.findings finding ON finding.chat_id = log.chat_id AND finding.line_id = log.scope_id AND finding.source_ref = log.call_id AND finding.kind = 'output' WHERE log.scope_id = $1::uuid AND log.call_id = $2 AND log.state IN ('done', 'failed') AND log.chat_id = $3::uuid AND log.tool_name = $4 AND log.args_digest = $5`, replyID, scopedCallID, chatID, toolName, argsDigest).Scan(&raw)
 	if errors.Is(err, pgx.ErrNoRows) {
 		return agentloop.ToolResult{}, false, nil
 	}
@@ -477,6 +477,45 @@ func (s Store) LoadCachedToolOutput(ctx context.Context, scope agentloop.AccessS
 		return agentloop.ToolResult{}, false, err
 	}
 	return agentloop.ToolResult{Output: cached.Output, IsError: cached.IsError, Untrusted: cached.Untrusted, Private: cached.Private}, true, nil
+}
+
+// LoadDialRecord reads the action log row of one call of the reply and the
+// newest output saved for it, in any state, so a crashed self-idempotent call
+// can be recovered.
+func (s Store) LoadDialRecord(ctx context.Context, scope agentloop.AccessScope, chatID, replyID, scopedCallID string) (app.DialRecord, bool, error) {
+	tx, err := s.Pool.Begin(ctx)
+	if err != nil {
+		return app.DialRecord{}, false, err
+	}
+	defer func() { _ = tx.Rollback(ctx) }()
+	if err := agentloop.ApplyRLSTx(ctx, tx, agentloop.NarrowRLS(scope)); err != nil {
+		return app.DialRecord{}, false, err
+	}
+	var rec app.DialRecord
+	var raw *string
+	err = tx.QueryRow(ctx, `SELECT log.state, log.tool_name, log.args_digest, finding.body FROM chat.action_logs log
+		LEFT JOIN LATERAL (SELECT f.body FROM chat.findings f WHERE f.chat_id = log.chat_id AND f.line_id = log.scope_id AND f.source_ref = log.call_id AND f.kind = 'output' ORDER BY f.created_at DESC, f.id DESC LIMIT 1) finding ON true
+		WHERE log.scope_id = $1::uuid AND log.call_id = $2 AND log.chat_id = $3::uuid`, replyID, scopedCallID, chatID).Scan(&rec.State, &rec.ToolName, &rec.ArgsDigest, &raw)
+	if errors.Is(err, pgx.ErrNoRows) {
+		return app.DialRecord{}, false, nil
+	}
+	if err != nil {
+		return app.DialRecord{}, false, err
+	}
+	if raw != nil {
+		var cached struct {
+			Output                      string
+			IsError, Untrusted, Private bool
+		}
+		if err := json.Unmarshal([]byte(*raw), &cached); err != nil {
+			return app.DialRecord{}, false, err
+		}
+		rec.Output = &agentloop.ToolResult{Output: cached.Output, IsError: cached.IsError, Untrusted: cached.Untrusted, Private: cached.Private}
+	}
+	if err := tx.Commit(ctx); err != nil {
+		return app.DialRecord{}, false, err
+	}
+	return rec, true, nil
 }
 
 // CommitRound stores one round: its turns, the run's history and its costs,
@@ -691,8 +730,8 @@ func (s Store) decideHold(ctx context.Context, access app.Access, chatID, holdID
 		return app.ErrHoldDecided
 	}
 	var round int
-	var runLineID string
-	err = tx.QueryRow(ctx, `SELECT round, line_id::text FROM chat.runs WHERE id = $1::uuid AND chat_id = $2::uuid AND state = 'waiting' FOR UPDATE`, lineID, chatID).Scan(&round, &runLineID)
+	var runLineID, agentID string
+	err = tx.QueryRow(ctx, `SELECT round, line_id::text, COALESCE(agent_id::text, '') FROM chat.runs WHERE id = $1::uuid AND chat_id = $2::uuid AND state = 'waiting' FOR UPDATE`, lineID, chatID).Scan(&round, &runLineID, &agentID)
 	if errors.Is(err, pgx.ErrNoRows) {
 		return app.ErrHoldDecided
 	}
@@ -719,9 +758,9 @@ func (s Store) decideHold(ctx context.Context, access app.Access, chatID, holdID
 			}
 		}
 	}
-	var route, pinAccount, pinModel, agentID string
+	var route, pinAccount, pinModel string
 	var routePicked bool
-	if err := tx.QueryRow(ctx, `SELECT COALESCE(route, ''), route IS NOT NULL, COALESCE(pin_account_id::text, ''), COALESCE(pin_model, ''), COALESCE(agent_id::text, '') FROM chat.lines WHERE id = $1::uuid AND chat_id = $2::uuid`, runLineID, chatID).Scan(&route, &routePicked, &pinAccount, &pinModel, &agentID); err != nil {
+	if err := tx.QueryRow(ctx, `SELECT COALESCE(route, ''), route IS NOT NULL, COALESCE(pin_account_id::text, ''), COALESCE(pin_model, '') FROM chat.lines WHERE id = $1::uuid AND chat_id = $2::uuid`, runLineID, chatID).Scan(&route, &routePicked, &pinAccount, &pinModel); err != nil {
 		return err
 	}
 	if route == "" {

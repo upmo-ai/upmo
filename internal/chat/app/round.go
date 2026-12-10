@@ -55,7 +55,7 @@ func catalog(agent *Agent, private bool, hasMemory, hasKnowledge, hasTools bool)
 		defs = append(defs, searchKnowledgeTool)
 	}
 	if hasTools {
-		defs = append(defs, listTasksTool, openTaskTool, listAgentsTool, createAutomationTool)
+		defs = append(defs, listTasksTool, openTaskTool, startTaskTool, listAgentsTool, createAutomationTool)
 		if private {
 			defs = append(defs, saveMemoryTool)
 		}

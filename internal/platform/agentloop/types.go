@@ -59,6 +59,9 @@ type ToolDef struct {
 	External    bool            `json:"external,omitempty"`
 	Connector   string          `json:"connector,omitempty"`
 	ResourceArg string          `json:"resource_arg,omitempty"`
+	// SelfIdempotent tools dedupe their own effect by the call's idempotency
+	// key, so a replay from an earlier reply never stands in for a new call.
+	SelfIdempotent bool `json:"-"`
 }
 
 // ToolCall is a single tool invocation requested by the model.
@@ -176,6 +179,9 @@ type PolicyDecision struct {
 	Verdict  string
 	Resource string
 	Reason   string
+	// Action and Preview, when set, replace the rendered approval text of a held call.
+	Action  string
+	Preview string
 }
 
 // WritePolicy evaluates connector/tool permission before writeguard tightening.

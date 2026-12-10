@@ -9,9 +9,13 @@ import (
 	"fmt"
 	"net/http"
 	"net/http/httptest"
+	"slices"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
+
+	"github.com/jackc/pgx/v5"
 
 	"github.com/upmo-ai/upmo/internal/agents"
 	"github.com/upmo-ai/upmo/internal/chat"
@@ -83,6 +87,41 @@ func (t rigActionTools) OpenTask(ctx context.Context, access chat.Access, _ chat
 		Status: string(created.Status),
 		Phase:  string(created.Status),
 	}, nil
+}
+
+// CheckStartTask is the production allow-list check.
+func (t rigActionTools) CheckStartTask(_ context.Context, access chat.Access, _ chat.AccessScope) error {
+	allow := strings.Split(access.Allow, ",")
+	for _, need := range []string{"task:create", "task:edit", "task:view"} {
+		if !slices.Contains(allow, need) {
+			return tasks.ErrAccess
+		}
+	}
+	return nil
+}
+
+// StartTask makes the production calls with a gate that is always ready.
+func (t rigActionTools) StartTask(ctx context.Context, access chat.Access, scope chat.AccessScope, in chat.StartTaskInput) (chat.StartedTask, error) {
+	if err := t.CheckStartTask(ctx, access, scope); err != nil {
+		return chat.StartedTask{}, err
+	}
+	taskAccess := tasks.Access{UserID: access.UserID, Allow: access.Allow, Teams: access.Teams, SharedView: access.SharedView, SharedEdit: access.SharedEdit}
+	digest, err := tasks.AutoOpenDigest(in.Goal, in.AgentID, tasks.DefaultBudget)
+	if err != nil {
+		return chat.StartedTask{}, err
+	}
+	res, found, err := tasks.ReplayAutoOpen(ctx, t.tasks, taskAccess, in.OpenKey, digest)
+	if err != nil {
+		return chat.StartedTask{}, err
+	}
+	if !found {
+		gate := tasks.AutoGate{Registered: func() bool { return true }, AgentUsable: func(context.Context, string, string) (bool, error) { return true, nil }}
+		res, err = tasks.OpenAutoChecked(ctx, t.tasks, gate, taskAccess, tasks.AutoOpenInput{Goal: in.Goal, AgentID: in.AgentID, Budget: tasks.DefaultBudget, OpenKey: in.OpenKey, OpenDigest: digest})
+		if err != nil {
+			return chat.StartedTask{}, err
+		}
+	}
+	return chat.StartedTask{ID: res.Task.ID, Status: string(tasks.Planning), Goal: in.Goal, AgentID: in.AgentID, Budget: tasks.DefaultBudget}, nil
 }
 
 func (t rigActionTools) SaveMemory(ctx context.Context, userID, claim string) (string, error) {
@@ -1087,7 +1126,9 @@ func TestApprovedCallRevalidationAndCrashRecoveryWithoutSecondDial(t *testing.T)
 	}
 	scopedID := agentloop.ScopedCallID(seq, "c1")
 	log := r.store.ActionLog(scope)
-	if err := log.BeginDial(ctx, agentloop.ActionRecord{CallID: scopedID, RunID: resumeJob.Args.ReplyID, ObjectID: crashChat, UserID: ownerUser, ToolName: "open_task", Action: "change open_task", Preview: "open_task()"}); err != nil {
+	// The row a real dial writes: this tool with these arguments.
+	digest := agentloop.CallDigest("open_task", agentloop.OpChange, json.RawMessage(`{"goal":"First task"}`))
+	if err := log.BeginDial(ctx, agentloop.ActionRecord{CallID: scopedID, RunID: resumeJob.Args.ReplyID, ObjectID: crashChat, UserID: ownerUser, ToolName: "open_task", Action: "change open_task", Preview: "open_task()", ArgsDigest: digest}); err != nil {
 		t.Fatal(err)
 	}
 	if err := log.FinishDial(ctx, resumeJob.Args.ReplyID, scopedID, agentloop.ActionStateDone, "cached", "", time.Now()); err != nil {
@@ -1348,5 +1389,614 @@ func TestSharedChatReplyRunsAsAuthorStripsPersonalMemoryAndIsolatesHolds(t *test
 	}
 	if err := app.DenyHold(ctx, r.store, editorFull, chatID, holdID); err != nil {
 		t.Fatalf("editor DenyHold = %v", err)
+	}
+}
+
+// A bad open_task goal is blocked by the policy: never held, even with no allowance.
+func TestOpenTaskBadGoalBlockedNotHeld(t *testing.T) {
+	r, _ := newToolsRig(t)
+	seedToolsIdentity(t, r)
+	ctx := context.Background()
+	ownerFull := chat.Access{UserID: ownerUser, Allow: "chat:create,chat:view,chat:edit,task:create,task:view,task:edit", Teams: "{" + toolsTeamA + "}"}
+	r.setAccess(ownerUser, ownerFull)
+	chatID := r.open()
+	if err := app.Say(ctx, r.store, ownerFull, chatID, "open a task", app.Picks{}); err != nil {
+		t.Fatal(err)
+	}
+	r.stub.reply(func(call int, s *frames) {
+		if call == 1 {
+			s.doneCalls("m1", 1, 1, nil, stubTool{ID: "badgoal", Name: "open_task", Args: `{"goal":"a","Goal":"b"}`})
+			return
+		}
+		s.delta("blocked")
+		s.done("m1", 1, 1, nil)
+	})
+	job := r.lastJob()
+	if err := r.run(job, 1); err != nil {
+		t.Fatal(err)
+	}
+	// The round with the blocked call ends; the next round writes the reply.
+	if err := r.run(r.lastJob(), 1); err != nil {
+		t.Fatal(err)
+	}
+	var holds int
+	if err := r.owner.QueryRow(ctx, `SELECT count(*) FROM chat.holds WHERE chat_id = $1::uuid`, chatID).Scan(&holds); err != nil || holds != 0 {
+		t.Fatalf("holds = %d: %v, want 0", holds, err)
+	}
+	var body, state string
+	var isError bool
+	if err := r.owner.QueryRow(ctx, `SELECT body, is_error FROM chat.turns WHERE line_id = $1::uuid AND role = 'tool' AND tool_id = 'badgoal' ORDER BY seq DESC LIMIT 1`, job.Args.ReplyID).Scan(&body, &isError); err != nil || body != "blocked: invalid arguments" || !isError {
+		t.Fatalf("tool message = %q error=%v: %v", body, isError, err)
+	}
+	if err := r.owner.QueryRow(ctx, `SELECT state FROM chat.runs WHERE id = $1::uuid`, job.Args.ReplyID).Scan(&state); err != nil || state != "done" {
+		t.Fatalf("reply state = %q: %v, want done", state, err)
+	}
+}
+
+// An ordinary call whose log row is still dialing never runs its handler again.
+func TestOrdinaryDialingCallNeverRunsAgain(t *testing.T) {
+	r, _ := newToolsRig(t)
+	seedToolsIdentity(t, r)
+	ctx := context.Background()
+	ownerFull := chat.Access{UserID: ownerUser, Allow: "chat:create,chat:view,chat:edit,task:create,task:view,task:edit", Teams: "{" + toolsTeamA + "}"}
+	r.setAccess(ownerUser, ownerFull)
+	crashChat := r.open()
+	if err := app.Say(ctx, r.store, ownerFull, crashChat, "make the task", app.Picks{}); err != nil {
+		t.Fatal(err)
+	}
+	r.stub.reply(func(call int, s *frames) {
+		if call == 1 {
+			s.doneCalls("m1", 1, 1, nil, stubTool{ID: "c1", Name: "open_task", Args: `{"goal":"First task"}`})
+			return
+		}
+		s.delta("done")
+		s.done("m1", 1, 1, nil)
+	})
+	crashJob := r.lastJob()
+	if err := r.run(crashJob, 1); err != nil {
+		t.Fatal(err)
+	}
+	var seq int
+	var holdID string
+	if err := r.owner.QueryRow(ctx, `SELECT id::text, hold_turn_seq FROM chat.holds WHERE chat_id = $1::uuid AND state = 'pending'`, crashChat).Scan(&holdID, &seq); err != nil {
+		t.Fatal(err)
+	}
+	if err := r.store.ApproveHold(ctx, ownerFull, crashChat, holdID, false); err != nil {
+		t.Fatal(err)
+	}
+	resumeJob := r.lastJob()
+	claim, err := r.store.Claim(ctx, ownerFull, resumeJob.Args, "018f3b2c-7a10-7c4a-8e11-eeeeeeeeeeee")
+	if err != nil || claim.DecidedHold == nil {
+		t.Fatalf("resume claim = %+v: %v", claim, err)
+	}
+	scopedID := agentloop.ScopedCallID(seq, "c1")
+	digest := agentloop.CallDigest("open_task", agentloop.OpChange, json.RawMessage(`{"goal":"First task"}`))
+	if err := r.store.ActionLog(claim.Scope).BeginDial(ctx, agentloop.ActionRecord{CallID: scopedID, RunID: resumeJob.Args.ReplyID, ObjectID: crashChat, UserID: ownerUser, ToolName: "open_task", Action: "change open_task", Preview: "open_task()", ArgsDigest: digest}); err != nil {
+		t.Fatal(err)
+	}
+	if err := r.run(resumeJob, 2); err != nil {
+		t.Fatal(err)
+	}
+	var body, logState string
+	var isError bool
+	if err := r.owner.QueryRow(ctx, `SELECT body, is_error FROM chat.turns WHERE line_id = $1::uuid AND role = 'tool' AND tool_id = 'c1' ORDER BY seq DESC LIMIT 1`, resumeJob.Args.ReplyID).Scan(&body, &isError); err != nil ||
+		body != "agentloop: action already dialing or done: state=dialing" || !isError {
+		t.Fatalf("c1 tool message = %q error=%v: %v", body, isError, err)
+	}
+	var count int
+	if err := r.owner.QueryRow(ctx, `SELECT count(*) FROM tasks.tasks WHERE goal = 'First task'`).Scan(&count); err != nil || count != 0 {
+		t.Fatalf("tasks = %d: %v, want 0", count, err)
+	}
+	if err := r.owner.QueryRow(ctx, `SELECT state FROM chat.action_logs WHERE scope_id = $1::uuid AND call_id = $2`, resumeJob.Args.ReplyID, scopedID).Scan(&logState); err != nil || logState != "dialing" {
+		t.Fatalf("log state = %q: %v, want dialing", logState, err)
+	}
+}
+
+// A done row of another call under the same scoped call id, with a saved
+// output, never answers an ordinary approved call.
+func TestOrdinaryCallNeverTakesForeignSavedOutput(t *testing.T) {
+	r, _ := newToolsRig(t)
+	seedToolsIdentity(t, r)
+	ctx := context.Background()
+	ownerFull := chat.Access{UserID: ownerUser, Allow: "chat:create,chat:view,chat:edit,task:create,task:view,task:edit", Teams: "{" + toolsTeamA + "}"}
+	r.setAccess(ownerUser, ownerFull)
+	// Each case is its own chat of two model calls: open_task, then text.
+	r.stub.reply(func(call int, s *frames) {
+		if call%2 == 1 {
+			s.doneCalls("m1", 1, 1, nil, stubTool{ID: "c1", Name: "open_task", Args: `{"goal":"First task"}`})
+			return
+		}
+		s.delta("done")
+		s.done("m1", 1, 1, nil)
+	})
+	// Another tool's row, and the same tool's row for other arguments.
+	for _, foreign := range []struct{ tool, digest string }{{"save_memory", "foreign"}, {"open_task", "wrong digest"}} {
+		chatID := r.open()
+		if err := app.Say(ctx, r.store, ownerFull, chatID, "make the task", app.Picks{}); err != nil {
+			t.Fatal(err)
+		}
+		if err := r.run(r.lastJob(), 1); err != nil {
+			t.Fatal(err)
+		}
+		var seq int
+		var holdID string
+		if err := r.owner.QueryRow(ctx, `SELECT id::text, hold_turn_seq FROM chat.holds WHERE chat_id = $1::uuid AND state = 'pending'`, chatID).Scan(&holdID, &seq); err != nil {
+			t.Fatal(err)
+		}
+		if err := r.store.ApproveHold(ctx, ownerFull, chatID, holdID, false); err != nil {
+			t.Fatal(err)
+		}
+		resumeJob := r.lastJob()
+		replyID := resumeJob.Args.ReplyID
+		claim, err := r.store.Claim(ctx, ownerFull, resumeJob.Args, "018f3b2c-7a10-7c4a-8e11-eeeeeeeeeeee")
+		if err != nil || claim.DecidedHold == nil {
+			t.Fatalf("resume claim = %+v: %v", claim, err)
+		}
+		scopedID := agentloop.ScopedCallID(seq, "c1")
+		log := r.store.ActionLog(claim.Scope)
+		if err := log.BeginDial(ctx, agentloop.ActionRecord{CallID: scopedID, RunID: replyID, ObjectID: chatID, UserID: ownerUser, ToolName: foreign.tool, Action: "change " + foreign.tool, Preview: foreign.tool + "()", ArgsDigest: foreign.digest}); err != nil {
+			t.Fatal(err)
+		}
+		if err := r.store.SaveCachedToolOutput(ctx, claim.Scope, chatID, replyID, ownerUser, foreign.tool, scopedID, agentloop.ToolResult{Output: "foreign output"}); err != nil {
+			t.Fatal(err)
+		}
+		if err := log.FinishDial(ctx, replyID, scopedID, agentloop.ActionStateDone, "", "", time.Now().UTC()); err != nil {
+			t.Fatal(err)
+		}
+		if err := r.run(resumeJob, 2); err != nil {
+			t.Fatal(err)
+		}
+		var body string
+		var isError bool
+		if err := r.owner.QueryRow(ctx, `SELECT body, is_error FROM chat.turns WHERE line_id = $1::uuid AND role = 'tool' AND tool_id = 'c1' ORDER BY seq DESC LIMIT 1`, replyID).Scan(&body, &isError); err != nil ||
+			body != "agentloop: action already dialing or done: state=done" || !isError {
+			t.Fatalf("%s: c1 tool message = %q error=%v: %v", foreign.tool, body, isError, err)
+		}
+		var count int
+		if err := r.owner.QueryRow(ctx, `SELECT count(*) FROM tasks.tasks WHERE goal = 'First task'`).Scan(&count); err != nil || count != 0 {
+			t.Fatalf("%s: tasks = %d: %v, want 0", foreign.tool, count, err)
+		}
+	}
+}
+
+// TestStartTaskRescuedPastTimeoutResolvesApprovedCall runs the worker entry
+// point the way River rescues a crashed resume: attempt 2, after the reply's
+// ten minutes. The approved call is still resolved, once, and the reply then
+// ends as timed out without another model round.
+func TestStartTaskRescuedPastTimeoutResolvesApprovedCall(t *testing.T) {
+	r, tools := newToolsRig(t)
+	seedToolsIdentity(t, r)
+	ctx := context.Background()
+	ownerFull := chat.Access{UserID: ownerUser, Allow: "chat:create,chat:view,chat:edit,task:create,task:view,task:edit,agent:create,agent:view,agent:edit", Teams: "{" + toolsTeamA + "}"}
+	r.setAccess(ownerUser, ownerFull)
+	agent := r.agent(ownerAccess, agents.AgentFields{Name: "Runner", Enabled: true})
+	r.stub.reply(func(call int, s *frames) {
+		s.doneCalls("m1", 1, 1, nil, stubTool{ID: "c1", Name: "start_task", Args: `{"goal":"Start the run"}`})
+	})
+	for _, committed := range []bool{false, true} {
+		chatID := r.open()
+		if err := app.Say(ctx, r.store, ownerFull, chatID, "start it", app.Picks{AgentID: agent.ID}); err != nil {
+			t.Fatal(err)
+		}
+		if err := r.run(r.lastJob(), 1); err != nil {
+			t.Fatal(err)
+		}
+		var holdID, digest string
+		var seq int
+		if err := r.owner.QueryRow(ctx, `SELECT id::text, hold_turn_seq, calls[1]->>'args_digest' FROM chat.holds WHERE chat_id = $1::uuid AND state = 'pending'`, chatID).Scan(&holdID, &seq, &digest); err != nil {
+			t.Fatal(err)
+		}
+		if err := r.store.ApproveHold(ctx, ownerFull, chatID, holdID, false); err != nil {
+			t.Fatal(err)
+		}
+		// Attempt 1 claims the round, begins the dial and dies.
+		resumeJob := r.lastJob()
+		replyID := resumeJob.Args.ReplyID
+		claim, err := r.store.Claim(ctx, ownerFull, resumeJob.Args, "018f3b2c-7a10-7c4a-8e11-eeeeeeeeeeee")
+		if err != nil || claim.DecidedHold == nil {
+			t.Fatalf("resume claim = %+v: %v", claim, err)
+		}
+		scopedID := agentloop.ScopedCallID(seq, "c1")
+		key := agentloop.DeriveIdempotencyKey(replyID, scopedID)
+		if err := r.store.ActionLog(claim.Scope).BeginDial(ctx, agentloop.ActionRecord{CallID: scopedID, RunID: replyID, ObjectID: chatID, UserID: ownerUser, ToolName: "start_task", Action: "start", Preview: "start", ArgsDigest: digest}); err != nil {
+			t.Fatal(err)
+		}
+		if committed {
+			if _, err := tools.StartTask(ctx, ownerFull, claim.Scope, chat.StartTaskInput{Goal: "Start the run", AgentID: agent.ID, OpenKey: key}); err != nil {
+				t.Fatal(err)
+			}
+		}
+		// River rescues it after RescueStuckAfter, past the reply's Timeout.
+		if _, err := r.owner.Exec(ctx, `UPDATE chat.runs SET created_at = now() - interval '16 minutes' WHERE id = $1::uuid`, replyID); err != nil {
+			t.Fatal(err)
+		}
+		calls := len(r.stub.seen())
+		if err := r.run(resumeJob, 2); err != nil {
+			t.Fatal(err)
+		}
+		var taskID, body, logState, runState string
+		var isError bool
+		var keyed int
+		if err := r.owner.QueryRow(ctx, `SELECT body, is_error FROM chat.turns WHERE line_id = $1::uuid AND role = 'tool' AND tool_id = 'c1' ORDER BY seq DESC LIMIT 1`, replyID).Scan(&body, &isError); err != nil {
+			t.Fatalf("committed=%v: tool message: %v", committed, err)
+		}
+		if err := r.owner.QueryRow(ctx, `SELECT count(*), COALESCE(min(id::text), '') FROM tasks.tasks WHERE open_key = $1::uuid`, key).Scan(&keyed, &taskID); err != nil || keyed != 1 {
+			t.Fatalf("committed=%v: tasks for key = %d: %v, want 1 (tool message %q)", committed, keyed, err, body)
+		}
+		want := `{"id":"` + taskID + `","status":"Planning","goal":"Start the run","agent_id":"` + agent.ID + `","budget":2000000}`
+		if body != want || isError {
+			t.Fatalf("committed=%v: tool message = %q error=%v, want %q", committed, body, isError, want)
+		}
+		if err := r.owner.QueryRow(ctx, `SELECT state FROM chat.action_logs WHERE scope_id = $1::uuid AND call_id = $2`, replyID, scopedID).Scan(&logState); err != nil || logState != "done" {
+			t.Fatalf("committed=%v: log state = %q: %v, want done", committed, logState, err)
+		}
+		if err := r.owner.QueryRow(ctx, `SELECT state FROM chat.runs WHERE id = $1::uuid`, replyID).Scan(&runState); err != nil || runState != "failed" {
+			t.Fatalf("committed=%v: run state = %q: %v, want failed", committed, runState, err)
+		}
+		if got := len(r.stub.seen()); got != calls {
+			t.Fatalf("committed=%v: model calls = %d, want %d", committed, got, calls)
+		}
+	}
+	var total int
+	if err := r.owner.QueryRow(ctx, `SELECT count(*) FROM tasks.tasks WHERE goal = 'Start the run'`).Scan(&total); err != nil || total != 2 {
+		t.Fatalf("tasks = %d: %v, want 2", total, err)
+	}
+}
+
+// countingTools counts the start_task handler runs and calls after once the
+// task is open, before the call's outcome is written.
+type countingTools struct {
+	rigActionTools
+	starts *atomic.Int32
+	after  func()
+}
+
+func (t countingTools) StartTask(ctx context.Context, access chat.Access, scope chat.AccessScope, in chat.StartTaskInput) (chat.StartedTask, error) {
+	t.starts.Add(1)
+	res, err := t.rigActionTools.StartTask(ctx, access, scope, in)
+	if t.after != nil {
+		t.after()
+	}
+	return res, err
+}
+
+// startTaskRig is a tools rig whose start_task handler is counted, with an
+// agent and a model that always asks for one start_task call.
+func startTaskRig(t *testing.T) (*rig, *countingTools, chat.Access, string) {
+	t.Helper()
+	r, tools := newToolsRig(t)
+	seedToolsIdentity(t, r)
+	access := chat.Access{UserID: ownerUser, Allow: "chat:create,chat:view,chat:edit,task:create,task:view,task:edit,agent:create,agent:view,agent:edit", Teams: "{" + toolsTeamA + "}"}
+	r.setAccess(ownerUser, access)
+	agent := r.agent(ownerAccess, agents.AgentFields{Name: "Runner", Enabled: true})
+	r.stub.reply(func(call int, s *frames) {
+		s.doneCalls("m1", 1, 1, nil, stubTool{ID: "c1", Name: "start_task", Args: `{"goal":"Start the run"}`})
+	})
+	counting := &countingTools{rigActionTools: tools, starts: &atomic.Int32{}}
+	r.deps.Tools = counting
+	worker, err := app.NewReplyWorker(r.deps)
+	if err != nil {
+		t.Fatal(err)
+	}
+	r.worker = worker
+	return r, counting, access, agent.ID
+}
+
+// approvedStartTask opens a chat whose reply holds one start_task call, approves
+// it, and returns the resume job, the call's scoped id and its open key.
+func approvedStartTask(t *testing.T, r *rig, access chat.Access, agentID string) (string, job, string, string) {
+	t.Helper()
+	ctx := context.Background()
+	chatID := r.open()
+	if err := app.Say(ctx, r.store, access, chatID, "start it", app.Picks{AgentID: agentID}); err != nil {
+		t.Fatal(err)
+	}
+	if err := r.run(r.lastJob(), 1); err != nil {
+		t.Fatal(err)
+	}
+	var holdID string
+	var seq int
+	if err := r.owner.QueryRow(ctx, `SELECT id::text, hold_turn_seq FROM chat.holds WHERE chat_id = $1::uuid AND state = 'pending'`, chatID).Scan(&holdID, &seq); err != nil {
+		t.Fatal(err)
+	}
+	if err := r.store.ApproveHold(ctx, access, chatID, holdID, false); err != nil {
+		t.Fatal(err)
+	}
+	resume := r.lastJob()
+	scopedID := agentloop.ScopedCallID(seq, "c1")
+	return chatID, resume, scopedID, agentloop.DeriveIdempotencyKey(resume.Args.ReplyID, scopedID)
+}
+
+// crashBeforeCommit is attempt 1 of a resume that claims the round, begins
+// the dial and dies before the task commits.
+func crashBeforeCommit(t *testing.T, r *rig, access chat.Access, chatID string, resume job, scopedID string) {
+	t.Helper()
+	ctx := context.Background()
+	claim, err := r.store.Claim(ctx, access, resume.Args, "018f3b2c-7a10-7c4a-8e11-eeeeeeeeeeee")
+	if err != nil || claim.DecidedHold == nil {
+		t.Fatalf("resume claim = %+v: %v", claim, err)
+	}
+	digest := claim.DecidedHold.Calls[0].ArgsDigest
+	if err := r.store.ActionLog(claim.Scope).BeginDial(ctx, agentloop.ActionRecord{CallID: scopedID, RunID: resume.Args.ReplyID, ObjectID: chatID, UserID: ownerUser, ToolName: "start_task", Action: "start", Preview: "start", ArgsDigest: digest}); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func (r *rig) text(query string, args ...any) string {
+	r.t.Helper()
+	var out string
+	if err := r.owner.QueryRow(context.Background(), query, args...).Scan(&out); err != nil {
+		r.t.Fatalf("%s: %v", query, err)
+	}
+	return out
+}
+
+func (r *rig) toolMessage(replyID string) string {
+	r.t.Helper()
+	// The first answer of c1; a later round's c1 is held again.
+	return r.text(`SELECT body || ' error=' || is_error FROM chat.turns WHERE line_id = $1::uuid AND role = 'tool' AND tool_id = 'c1' AND body <> 'awaiting approval' ORDER BY seq LIMIT 1`, replyID)
+}
+
+// Stale cleanup leaves a reply whose approved start_task call is not yet
+// resolved to River's rescue, until RecoverFor and a minute; after that it
+// fails it and a late rescue resolves nothing.
+func TestStaleCleanupKeepsApprovedStartTaskForRescue(t *testing.T) {
+	r, tools, access, agentID := startTaskRig(t)
+	ctx := context.Background()
+	age := func(replyID, by string) {
+		if _, err := r.owner.Exec(ctx, `UPDATE chat.runs SET created_at = now() - $2::interval WHERE id = $1::uuid`, replyID, by); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	chatID, resume, scopedID, key := approvedStartTask(t, r, access, agentID)
+	replyID := resume.Args.ReplyID
+	crashBeforeCommit(t, r, access, chatID, resume, scopedID)
+	age(replyID, "11 minutes")
+	if err := app.Say(ctx, r.store, access, chatID, "are you there", app.Picks{AgentID: agentID}); !errors.Is(err, app.ErrBusy) {
+		t.Fatalf("say at 11 minutes = %v, want app.ErrBusy", err)
+	}
+	if got := r.text(`SELECT state FROM chat.runs WHERE id = $1::uuid`, replyID); got != "running" {
+		t.Fatalf("run after cleanup = %s, want running", got)
+	}
+	age(replyID, "16 minutes")
+	if err := r.run(resume, 2); err != nil {
+		t.Fatal(err)
+	}
+	taskID := r.text(`SELECT COALESCE(min(id::text), '') || ' ' || count(*) FROM tasks.tasks WHERE open_key = $1::uuid`, key)
+	id, _, _ := strings.Cut(taskID, " ")
+	if !strings.HasSuffix(taskID, " 1") || tools.starts.Load() != 1 {
+		t.Fatalf("tasks for key = %q, handler runs = %d, want 1 and 1", taskID, tools.starts.Load())
+	}
+	want := `{"id":"` + id + `","status":"Planning","goal":"Start the run","agent_id":"` + agentID + `","budget":2000000} error=false`
+	if got := r.toolMessage(replyID); got != want {
+		t.Fatalf("tool message = %q, want %q", got, want)
+	}
+	if got := r.text(`SELECT state FROM chat.action_logs WHERE scope_id = $1::uuid AND call_id = $2`, replyID, scopedID); got != "done" {
+		t.Fatalf("log state = %s, want done", got)
+	}
+	if got := r.text(`SELECT state FROM chat.runs WHERE id = $1::uuid`, replyID); got != "failed" {
+		t.Fatalf("run state = %s, want failed", got)
+	}
+
+	// A rescue past RecoverFor resolves nothing and ends the reply as timed out.
+	past, pastResume, pastScoped, pastKey := approvedStartTask(t, r, access, agentID)
+	crashBeforeCommit(t, r, access, past, pastResume, pastScoped)
+	age(pastResume.Args.ReplyID, "25 minutes 30 seconds")
+	if err := r.run(pastResume, 2); err != nil {
+		t.Fatal(err)
+	}
+	if got := r.text(`SELECT state || ' ' || (SELECT count(*) FROM tasks.tasks WHERE open_key = $2::uuid) FROM chat.runs WHERE id = $1::uuid`, pastResume.Args.ReplyID, pastKey); got != "failed 0" || tools.starts.Load() != 1 {
+		t.Fatalf("rescue past RecoverFor: run and tasks = %s, handler runs = %d, want failed 0 and 1", got, tools.starts.Load())
+	}
+
+	// Past RecoverFor and the minute: cleanup fails it, the rescue does nothing.
+	late, lateResume, lateScoped, lateKey := approvedStartTask(t, r, access, agentID)
+	crashBeforeCommit(t, r, access, late, lateResume, lateScoped)
+	age(lateResume.Args.ReplyID, "27 minutes")
+	if err := app.Say(ctx, r.store, access, late, "are you there", app.Picks{AgentID: agentID}); err != nil {
+		t.Fatalf("say at 27 minutes = %v, want nil", err)
+	}
+	if err := r.run(lateResume, 2); err != nil {
+		t.Fatal(err)
+	}
+	if got := r.text(`SELECT state || ' ' || (SELECT count(*) FROM tasks.tasks WHERE open_key = $2::uuid) FROM chat.runs WHERE id = $1::uuid`, lateResume.Args.ReplyID, lateKey); got != "failed 0" || tools.starts.Load() != 1 {
+		t.Fatalf("late run and tasks = %s, handler runs = %d, want failed 0 and 1", got, tools.starts.Load())
+	}
+}
+
+// heldAttempt runs attempt 1 of resume while, once the task is open, another
+// transaction holds the locks of lockSQL until the attempt returns. It
+// returns how long the attempt took and its error.
+func heldAttempt(t *testing.T, r *rig, tools *countingTools, resume job, limit time.Duration, lockSQL ...string) (time.Duration, error) {
+	t.Helper()
+	ctx := context.Background()
+	var lock pgx.Tx
+	tools.after = func() {
+		var err error
+		if lock, err = r.owner.Begin(ctx); err != nil {
+			t.Error(err)
+			return
+		}
+		for _, q := range lockSQL {
+			if _, err := lock.Exec(ctx, q); err != nil {
+				t.Error(err)
+			}
+		}
+	}
+	done := make(chan error, 1)
+	start := time.Now()
+	go func() { done <- r.run(resume, 1) }()
+	var err error
+	select {
+	case err = <-done:
+	case <-time.After(limit + 10*time.Second):
+		t.Errorf("attempt still waiting on the lock after %v", time.Since(start))
+		if lock != nil {
+			_ = lock.Rollback(ctx)
+		}
+		err = <-done
+	}
+	elapsed := time.Since(start)
+	tools.after = nil
+	if lock != nil {
+		_ = lock.Rollback(ctx)
+	}
+	return elapsed, err
+}
+
+// failedOnce checks that the reply failed with one task for key and one
+// handler run, and that a second attempt opens no task and runs no handler.
+func failedOnce(t *testing.T, r *rig, tools *countingTools, resume job, key string) {
+	t.Helper()
+	check := func(when string) {
+		t.Helper()
+		got := r.text(`SELECT (SELECT state FROM chat.runs WHERE id = $1::uuid) || ' ' || (SELECT count(*) FROM tasks.tasks WHERE open_key = $2::uuid)`, resume.Args.ReplyID, key)
+		if got != "failed 1" || tools.starts.Load() != 1 {
+			t.Fatalf("%s: run and tasks for key = %s, handler runs = %d, want failed 1 and 1", when, got, tools.starts.Load())
+		}
+	}
+	check("after attempt 1")
+	if err := r.run(resume, 2); err != nil {
+		t.Fatalf("attempt 2 = %v, want nil", err)
+	}
+	check("after attempt 2")
+}
+
+// A recovery whose detached write waits on a held row lock ends within
+// DialWriteTimeout and fails the reply; the call is never run again.
+func TestRecoveryUnderLockEndsWithinDialWriteTimeout(t *testing.T) {
+	r, tools, access, agentID := startTaskRig(t)
+	chatID, resume, scopedID, key := approvedStartTask(t, r, access, agentID)
+	replyID := resume.Args.ReplyID
+	crashBeforeCommit(t, r, access, chatID, resume, scopedID)
+	elapsed, err := heldAttempt(t, r, tools, resume, app.DialWriteTimeout,
+		`SELECT 1 FROM chat.action_logs WHERE scope_id = '`+replyID+`'::uuid AND call_id = '`+scopedID+`' FOR UPDATE`)
+	if err != nil || elapsed > app.DialWriteTimeout+5*time.Second {
+		t.Fatalf("attempt under the lock = %v after %v, want nil within %v", err, elapsed, app.DialWriteTimeout+5*time.Second)
+	}
+	failedOnce(t, r, tools, resume, key)
+}
+
+// A start_task call whose output could not be saved fails the reply and
+// never runs its handler again.
+func TestFailedStartTaskWithoutOutputNeverRunsAgain(t *testing.T) {
+	r, tools, access, agentID := startTaskRig(t)
+	_, resume, scopedID, key := approvedStartTask(t, r, access, agentID)
+	replyID := resume.Args.ReplyID
+	elapsed, err := heldAttempt(t, r, tools, resume, app.DialWriteTimeout, `LOCK TABLE chat.findings IN SHARE MODE`)
+	if err != nil || elapsed > app.DialWriteTimeout+5*time.Second {
+		t.Fatalf("attempt with the save held = %v after %v, want nil within %v", err, elapsed, app.DialWriteTimeout+5*time.Second)
+	}
+	state := r.text(`SELECT state || ' ' || (SELECT count(*) FROM chat.findings WHERE line_id = $1::uuid AND source_ref = $2) || ' ' || (SELECT count(*) FROM chat.turns WHERE line_id = $1::uuid AND role = 'tool' AND body <> 'awaiting approval') FROM chat.action_logs WHERE scope_id = $1::uuid AND call_id = $2`, replyID, scopedID)
+	if state != "failed 0 0" {
+		t.Fatalf("log, saved outputs, tool messages = %s, want failed 0 0", state)
+	}
+	failedOnce(t, r, tools, resume, key)
+}
+
+// A rescued job that finds a failed start_task row without output, while the
+// run is still running, answers the duplicate error and never runs the handler.
+func TestRescuedFailedStartTaskRowNeverRunsHandler(t *testing.T) {
+	r, tools, access, agentID := startTaskRig(t)
+	chatID, resume, scopedID, _ := approvedStartTask(t, r, access, agentID)
+	crashBeforeCommit(t, r, access, chatID, resume, scopedID)
+	if _, err := r.owner.Exec(context.Background(), `UPDATE chat.action_logs SET state = 'failed', completed_at = now() WHERE scope_id = $1::uuid AND call_id = $2`, resume.Args.ReplyID, scopedID); err != nil {
+		t.Fatal(err)
+	}
+	if err := r.run(resume, 2); err != nil {
+		t.Fatalf("rescue attempt = %v, want nil", err)
+	}
+	if got := tools.starts.Load(); got != 0 {
+		t.Fatalf("handler runs = %d, want 0 from a failed row", got)
+	}
+}
+
+// When both the saved output and the log row's state time out after the task
+// commits, the reply fails with one task and one handler run in all.
+func TestBothDialWritesTimeOutOpenOneTask(t *testing.T) {
+	r, tools, access, agentID := startTaskRig(t)
+	_, resume, scopedID, key := approvedStartTask(t, r, access, agentID)
+	replyID := resume.Args.ReplyID
+	limit := 2 * app.DialWriteTimeout
+	elapsed, err := heldAttempt(t, r, tools, resume, limit,
+		`LOCK TABLE chat.findings IN SHARE MODE`,
+		`SELECT 1 FROM chat.action_logs WHERE scope_id = '`+replyID+`'::uuid AND call_id = '`+scopedID+`' FOR UPDATE`)
+	if err != nil || elapsed > limit+5*time.Second {
+		t.Fatalf("attempt with both writes held = %v after %v, want nil within %v", err, elapsed, limit+5*time.Second)
+	}
+	state := r.text(`SELECT state || ' ' || (SELECT count(*) FROM chat.findings WHERE line_id = $1::uuid AND source_ref = $2) FROM chat.action_logs WHERE scope_id = $1::uuid AND call_id = $2`, replyID, scopedID)
+	if state != "dialing 0" {
+		t.Fatalf("log, saved outputs = %s, want dialing 0", state)
+	}
+	failedOnce(t, r, tools, resume, key)
+}
+
+// An approved hold of someone other than the run's author does not keep the
+// run from stale cleanup.
+func TestStaleCleanupIgnoresAnotherEditorsHold(t *testing.T) {
+	r, _, access, agentID := startTaskRig(t)
+	ctx := context.Background()
+	chatID := r.open()
+	if _, err := r.owner.Exec(ctx, `INSERT INTO identity.shares (object_type, object_id, user_id, level, granted_by) VALUES ('chat', $1::uuid, $2::uuid, 'editor', $3::uuid)`, chatID, otherUser, ownerUser); err != nil {
+		t.Fatal(err)
+	}
+	if err := app.Say(ctx, r.store, access, chatID, "start it", app.Picks{AgentID: agentID}); err != nil {
+		t.Fatal(err)
+	}
+	if err := r.run(r.lastJob(), 1); err != nil {
+		t.Fatal(err)
+	}
+	var replyID string
+	if err := r.owner.QueryRow(ctx, `
+		UPDATE chat.holds SET user_id = $2::uuid WHERE chat_id = $1::uuid AND state = 'pending'
+		RETURNING line_id::text`, chatID, otherUser).Scan(&replyID); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := r.owner.Exec(ctx, `UPDATE chat.holds SET state = 'approved', decided_at = now() WHERE chat_id = $1::uuid AND state = 'pending'`, chatID); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := r.owner.Exec(ctx, `UPDATE chat.runs SET state = 'running', created_at = now() - interval '11 minutes' WHERE id = $1::uuid`, replyID); err != nil {
+		t.Fatal(err)
+	}
+	if err := app.Say(ctx, r.store, access, chatID, "are you there", app.Picks{AgentID: agentID}); err != nil {
+		t.Fatalf("say at 11 minutes = %v, want nil", err)
+	}
+	if got := r.text(`SELECT state FROM chat.runs WHERE id = $1::uuid`, replyID); got != "failed" {
+		t.Fatalf("run after cleanup = %s, want failed", got)
+	}
+}
+
+// chat.run_recovering answers false to a caller who cannot view the chat,
+// even when the run has an approved start_task call not yet resolved.
+func TestRunRecoveringHidesOtherChatsAppRole(t *testing.T) {
+	r, _, access, agentID := startTaskRig(t)
+	ctx := context.Background()
+	chatID, resume, scopedID, _ := approvedStartTask(t, r, access, agentID)
+	crashBeforeCommit(t, r, access, chatID, resume, scopedID)
+	recovering := func(who chat.Access) bool {
+		t.Helper()
+		tx, err := r.pool.Begin(ctx)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer func() { _ = tx.Rollback(ctx) }()
+		var out bool
+		if err := tx.QueryRow(ctx, `
+			SELECT set_config('upmo.user_id', $1, true) IS NOT NULL AND set_config('upmo.allow', $2, true) IS NOT NULL
+			   AND set_config('upmo.teams', '{}', true) IS NOT NULL AND set_config('upmo.shared_view', '{}', true) IS NOT NULL
+			   AND set_config('upmo.shared_edit', '{}', true) IS NOT NULL`, who.UserID, who.Allow).Scan(&out); err != nil {
+			t.Fatal(err)
+		}
+		if err := tx.QueryRow(ctx, `SELECT chat.run_recovering($1::uuid)`, resume.Args.ReplyID).Scan(&out); err != nil {
+			t.Fatal(err)
+		}
+		return out
+	}
+	if !recovering(access) {
+		t.Fatal("run_recovering for the author = false, want true")
+	}
+	if recovering(otherAccess) {
+		t.Fatal("run_recovering for a caller without chat access = true, want false")
 	}
 }

@@ -136,10 +136,11 @@ func newRig(t *testing.T, cfg app.ReplyConfig) *rig {
 		Config: cfg,
 	}
 	// River only takes a job whose kind has a worker. The scout and the
-	// extract that Say also queues get ones that do nothing, since the River
-	// client is never started here.
+	// extract that Say also queues, and the first run start_task queues, get
+	// ones that do nothing, since the River client is never started here.
 	workers := river.NewWorkers()
 	river.AddWorker(workers, river.WorkFunc(func(context.Context, *river.Job[tasks.ScoutJobArgs]) error { return nil }))
+	river.AddWorker(workers, river.WorkFunc(func(context.Context, *river.Job[tasks.RunJobArgs]) error { return nil }))
 	river.AddWorker(workers, river.WorkFunc(func(context.Context, *river.Job[memory.ExtractJobArgs]) error { return nil }))
 	r.work, err = jobs.Open(pool, jobs.WithWorkers(workers))
 	if err != nil {

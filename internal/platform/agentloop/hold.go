@@ -51,6 +51,8 @@ type HeldCall struct {
 	Preview         string          `json:"preview"`
 	UntrustedOrigin bool            `json:"untrusted_origin"`
 	NovelSinks      []string        `json:"novel_sinks,omitempty"`
+	// AgentID is the run's agent when the call was held; resume refuses another.
+	AgentID string `json:"agent_id,omitempty"`
 }
 
 // BatchHold groups all held change/delete calls from a single turn.
