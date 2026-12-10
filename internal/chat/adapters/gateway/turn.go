@@ -53,6 +53,7 @@ func (m turnModel) Complete(ctx context.Context, req agentloop.PromptRequest) (a
 	var text strings.Builder
 	done, err := m.client.ChatStream(ctx, Request{
 		Route:           m.route.Route,
+		DefaultRoute:    m.route.DefaultRoute,
 		ChatID:          m.route.ChatID,
 		CredentialRef:   m.route.CredentialRef,
 		UserID:          req.UserID,

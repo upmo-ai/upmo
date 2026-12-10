@@ -121,6 +121,9 @@ type Resolved struct {
 	PinAccount  string
 	PinProvider string
 	PinModel    string
+	// Default says Route is the install's default, which the gateway may
+	// serve from the person's own accounts when no such route exists.
+	Default bool
 }
 
 // Resolve settles each axis on its own. The route is the composer's, else the
@@ -135,7 +138,7 @@ func Resolve(picked Picked, agent *Defaults, install string) Resolved {
 	case agent != nil && agent.Route != "":
 		out.Route = agent.Route
 	default:
-		out.Route = install
+		out.Route, out.Default = install, true
 	}
 	switch {
 	case picked.PinModel != "":

@@ -1102,6 +1102,7 @@ func (w *replyWorker) route(args ReplyJobArgs, agent *Agent, claim Claim, profil
 	resolved := domain.Resolve(picked, defaults, install)
 	return TurnRoute{
 		Route:           resolved.Route,
+		DefaultRoute:    resolved.Default,
 		ChatID:          args.ChatID,
 		PinAccount:      resolved.PinAccount,
 		PinProvider:     resolved.PinProvider,

@@ -189,6 +189,12 @@ type PinAccounts interface {
 	PinProvider(ctx context.Context, user string, teams []string, provider, model string) (account domain.Account, ok bool, err error)
 }
 
+// ChatAccounts lists the provider accounts a person, who is on teams, may
+// chat with when the default chat route does not exist, best reach first.
+type ChatAccounts interface {
+	ChatAccounts(ctx context.Context, user string, teams []string) ([]domain.Provider, error)
+}
+
 // Secrets resolves a credential_ref. Implementations must not log the value.
 type Secrets interface {
 	Get(ref string) (string, error)
@@ -204,12 +210,15 @@ type VendorCaps func(vendor, model string) (have []string, ok bool)
 
 // Dispatch walks a route's links using the failover table.
 type Dispatch struct {
-	Routes  Routes
-	Pins    PinAccounts
-	Secrets Secrets
-	Prices  Prices
-	Ledger  Ledger
-	Limits  Limits
+	Routes Routes
+	Pins   PinAccounts
+	// Accounts builds a person's chat route when the default one does not
+	// exist. Nil keeps the missing route an ErrNoRoute.
+	Accounts ChatAccounts
+	Secrets  Secrets
+	Prices   Prices
+	Ledger   Ledger
+	Limits   Limits
 	// TimeZone returns the workspace IANA time zone for monthly spend periods.
 	// Nil defaults to UTC.
 	TimeZone func(ctx context.Context) (string, error)
@@ -989,8 +998,27 @@ func (d Dispatch) ChatStreamCall(ctx context.Context, routeName, credentialRef s
 // is skipped, and the sink hears a notice that names the pinned model before
 // the chain starts. The zero pin leaves the call as ChatStreamCall made it.
 func (d Dispatch) ChatStreamPinned(ctx context.Context, routeName, credentialRef string, who domain.Principal, in domain.Input, pin domain.Pin, maxOutputTokens int, sink StreamSink) error {
+	return d.chatStream(ctx, routeName, credentialRef, who, in, pin, maxOutputTokens, sink, false)
+}
+
+// ChatStreamDefault is ChatStreamPinned on the install's default chat route.
+// When that route does not exist, a person's chat call with no credential ref
+// is served from the accounts they may use, as if the route listed every chat
+// model of theirs, their teams' and the workspace's.
+func (d Dispatch) ChatStreamDefault(ctx context.Context, routeName, credentialRef string, who domain.Principal, in domain.Input, pin domain.Pin, maxOutputTokens int, sink StreamSink) error {
+	return d.chatStream(ctx, routeName, credentialRef, who, in, pin, maxOutputTokens, sink, true)
+}
+
+func (d Dispatch) chatStream(ctx context.Context, routeName, credentialRef string, who domain.Principal, in domain.Input, pin domain.Pin, maxOutputTokens int, sink StreamSink, defaultRoute bool) error {
 	if err := pin.Check(); err != nil {
 		return err
+	}
+	if defaultRoute {
+		name, verr := domain.CleanRouteName(routeName)
+		if verr != nil {
+			return verr // a domain.Invalid, so 400
+		}
+		routeName = name
 	}
 	if !pin.IsZero() && (who.User == "" || credentialRef != "") {
 		return domain.ErrPinCaller
@@ -1024,6 +1052,17 @@ func (d Dispatch) ChatStreamPinned(ctx context.Context, routeName, credentialRef
 	// ByName checks the route, and a route with no hops is a config error that
 	// a pin does not bypass.
 	route, err := d.routeByName(ctx, routeName, who)
+	implicit := defaultRoute && who.Source == domain.SourceChat && who.User != "" && credentialRef == "" && errors.Is(err, domain.ErrNoRoute)
+	if implicit {
+		if d.Accounts == nil {
+			return err
+		}
+		accounts, aerr := d.Accounts.ChatAccounts(ctx, who.User, teams)
+		if aerr != nil {
+			return aerr
+		}
+		route, err = domain.ImplicitChatRoute(routeName, accounts), nil
+	}
 	if err != nil {
 		return err
 	}
@@ -1038,12 +1077,35 @@ func (d Dispatch) ChatStreamPinned(ctx context.Context, routeName, credentialRef
 	} else {
 		links, err = route.LinksFor(credentialRef)
 	}
+	if implicit && len(links) == 0 && d.pinLink(route, account, found, via, pin) == nil {
+		return domain.WithRouteError(domain.ErrNoLink, "gateway: no usable chat model for this person")
+	}
 	var (
 		last      error
 		lastModel string
 		lastClass domain.FailureClass
 		pinFirst  bool
 	)
+	used := 0 // implicit links the walk has tried, the pin aside
+	// nextAt names the model the walk will call next from the given index.
+	nextAt := func(from int) string {
+		for j := from; j < len(links); j++ {
+			if !implicit {
+				return links[j].Model
+			}
+			if used >= domain.MaxImplicitLinks {
+				return ""
+			}
+			if d.Stream[links[j].Account.Adapter] == nil {
+				continue
+			}
+			if skip, _ := d.skip(links[j]); skip {
+				continue
+			}
+			return links[j].Model
+		}
+		return ""
+	}
 	if !pin.IsZero() {
 		pinned := d.pinLink(route, account, found, via, pin)
 		if reach == domain.ReachOwn {
@@ -1064,10 +1126,7 @@ func (d Dispatch) ChatStreamPinned(ctx context.Context, routeName, credentialRef
 			if links, ferr = d.filterSupportedInputs(ctx, links, built.RequiredInputs(), false); ferr != nil {
 				return ferr
 			}
-			next := ""
-			if len(links) > 0 {
-				next = links[0].Model
-			}
+			next := nextAt(0)
 			if nerr := sink.Notice(StreamNotice{FailedModel: pin.Model, Class: domain.ClassModelAccess, NextModel: next}); nerr != nil {
 				return nerr
 			}
@@ -1090,10 +1149,7 @@ func (d Dispatch) ChatStreamPinned(ctx context.Context, routeName, credentialRef
 			return nil
 		}
 		lastModel, lastClass = link.Model, domain.ClassModelAccess
-		next := ""
-		if len(links) > 1 {
-			next = links[1].Model
-		}
+		next := nextAt(1)
 		return sink.Notice(StreamNotice{FailedModel: link.Model, Class: domain.ClassModelAccess, NextModel: next})
 	}
 	allCooling := len(links) > 0
@@ -1116,6 +1172,12 @@ func (d Dispatch) ChatStreamPinned(ctx context.Context, routeName, credentialRef
 			continue
 		}
 		allCooling = false
+		if implicit && (!pinFirst || i != 0) {
+			if used == domain.MaxImplicitLinks {
+				break
+			}
+			used++
+		}
 		started := time.Now()
 		secret, err := d.Secrets.Get(link.Account.CredentialRef)
 		if err != nil {
@@ -1123,10 +1185,7 @@ func (d Dispatch) ChatStreamPinned(ctx context.Context, routeName, credentialRef
 				return werr
 			}
 			last, lastModel, lastClass = err, link.Model, domain.ClassCredential
-			next := ""
-			if i+1 < len(links) {
-				next = links[i+1].Model
-			}
+			next := nextAt(i + 1)
 			if nerr := sink.Notice(StreamNotice{FailedModel: link.Model, Class: domain.ClassCredential, NextModel: next}); nerr != nil {
 				return nerr
 			}
@@ -1204,10 +1263,7 @@ func (d Dispatch) ChatStreamPinned(ctx context.Context, routeName, credentialRef
 				retries--
 				continue
 			case domain.ActionNext:
-				next := ""
-				if i+1 < len(links) {
-					next = links[i+1].Model
-				}
+				next := nextAt(i + 1)
 				if nerr := sink.Notice(StreamNotice{FailedModel: link.Model, Class: class, NextModel: next}); nerr != nil {
 					return nerr
 				}

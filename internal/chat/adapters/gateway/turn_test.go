@@ -133,3 +133,28 @@ func TestTurnsCompleteMapsGatewayFailuresToModelError(t *testing.T) {
 		t.Fatalf("model error = %+v", modelErr)
 	}
 }
+
+func TestBindCarriesTheDefaultRoute(t *testing.T) {
+	secret := serviceKey(t, 'k')
+	var body map[string]any
+	srv := httptest.NewServer(mustGateway(t, secret, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
+			t.Error(err)
+			w.WriteHeader(http.StatusBadRequest)
+			return
+		}
+		_, _ = fmt.Fprintln(w, `{"done":{"model":"m"}}`)
+	})))
+	t.Cleanup(srv.Close)
+	client, err := Open(srv.URL, secret, true, "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	model := Turns{Client: client}.Bind(app.TurnRoute{Route: "chat", ChatID: "chat-1", DefaultRoute: true}, nil, nil)
+	_, err = model.Complete(t.Context(), agentloop.PromptRequest{
+		UserID: "u", Messages: []agentloop.Message{{Role: agentloop.RoleUser, Text: "hi"}},
+	})
+	if err != nil || body["default_route"] != true {
+		t.Fatalf("body=%+v err=%v", body, err)
+	}
+}

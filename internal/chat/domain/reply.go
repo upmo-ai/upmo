@@ -58,6 +58,10 @@ func Reason(class string) string {
 		return "key rejected"
 	case "model_access", "overloaded":
 		return "model unavailable"
+	case "no_model":
+		return "no usable model yet: add a provider and enable a model"
+	case "no_route":
+		return "the chosen route does not exist"
 	case "timeout":
 		return "timed out"
 	case "rounds":

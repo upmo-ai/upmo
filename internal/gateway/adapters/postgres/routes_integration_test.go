@@ -12,6 +12,9 @@ import (
 	"testing"
 	"time"
 
+	"github.com/jackc/pgx/v5"
+	"github.com/jackc/pgx/v5/pgxpool"
+
 	"github.com/upmo-ai/upmo/internal/gateway"
 	httpapi "github.com/upmo-ai/upmo/internal/gateway/adapters/http"
 	"github.com/upmo-ai/upmo/internal/gateway/adapters/postgres"
@@ -255,7 +258,7 @@ func TestStoreByNameForWorkerUserAndTeamIsolation(t *testing.T) {
 	}
 }
 
-func TestChatStreamRPCNoUsableLink400Body(t *testing.T) {
+func TestChatStreamRPCNoUsableLinkIsAFrameForChatAndA400ForTasks(t *testing.T) {
 	ctx := context.Background()
 	pool := pgtest.New(t)
 	if err := migrate.Up(ctx, pool, gateway.Schema, gateway.Migrations()); err != nil {
@@ -317,6 +320,9 @@ func TestChatStreamRPCNoUsableLink400Body(t *testing.T) {
 	}
 	addRoute("retired-only-link", retiredAcctID, "m-retired")
 	addRoute("private-only-link", hiddenAcctID, "m-hidden")
+	if _, err := pool.Exec(ctx, `INSERT INTO gateway.routes (name, capability, installed) VALUES ('empty-route', 'chat', true)`); err != nil {
+		t.Fatal(err)
+	}
 
 	if _, err := store.ByNameFor(ctx, "retired-only-link", domain.Principal{User: alice}); !errors.Is(err, domain.ErrNoLink) {
 		t.Fatalf("ByNameFor(retired-only-link) = %v, want ErrNoLink", err)
@@ -332,33 +338,113 @@ func TestChatStreamRPCNoUsableLink400Body(t *testing.T) {
 	mux := http.NewServeMux()
 	httpapi.Handler{Dispatch: disp}.Mount(mux)
 
+	const noModel = `{"error":{"failure_class":"no_model","model":"","message":"no usable model yet"}}` + "\n"
 	for _, tc := range []struct {
-		name     string
-		route    string
-		wantBody string
+		route, source string
+		status        int
+		wantBody      string
 	}{
-		{
-			name:     "retired only link preserves exact has no links 400 body",
-			route:    "retired-only-link",
-			wantBody: fmt.Sprintf("gateway: route %q has no links\n", "retired-only-link"),
-		},
-		{
-			name:     "private only link preserves exact has no link for this person 400 body",
-			route:    "private-only-link",
-			wantBody: fmt.Sprintf("gateway: route %q has no link for this person\n", "private-only-link"),
-		},
+		{"retired-only-link", "chat", http.StatusOK, noModel},
+		{"private-only-link", "chat", http.StatusOK, noModel},
+		{"empty-route", "chat", http.StatusBadRequest, "gateway: route \"empty-route\" has no links\n"},
+		{"retired-only-link", "task", http.StatusBadRequest, "gateway: route \"retired-only-link\" has no links\n"},
+		{"private-only-link", "task", http.StatusBadRequest, "gateway: route \"private-only-link\" has no link for this person\n"},
 	} {
-		t.Run(tc.name, func(t *testing.T) {
-			body := fmt.Sprintf(`{"route":%q,"prompt":"hi","user_id":%q,"source":"chat","source_id":%q}`, tc.route, alice, alice)
+		t.Run(tc.source+"/"+tc.route, func(t *testing.T) {
+			body := fmt.Sprintf(`{"route":%q,"prompt":"hi","user_id":%q,"source":%q,"source_id":%q}`, tc.route, alice, tc.source, alice)
 			req := httptest.NewRequest(http.MethodPost, httpapi.PathChatStream, strings.NewReader(body))
 			rec := httptest.NewRecorder()
 			mux.ServeHTTP(rec, req)
-			if rec.Code != http.StatusBadRequest {
-				t.Fatalf("status = %d body = %q, want 400", rec.Code, rec.Body.String())
-			}
-			if rec.Body.String() != tc.wantBody {
-				t.Fatalf("400 body = %q, want %q", rec.Body.String(), tc.wantBody)
+			if rec.Code != tc.status || rec.Body.String() != tc.wantBody {
+				t.Fatalf("status = %d body = %q, want %d %q", rec.Code, rec.Body.String(), tc.status, tc.wantBody)
 			}
 		})
+	}
+}
+
+func postRouteChat(d app.Dispatch, body string) *httptest.ResponseRecorder {
+	mux := http.NewServeMux()
+	httpapi.Handler{Dispatch: d}.Mount(mux)
+	rec := httptest.NewRecorder()
+	mux.ServeHTTP(rec, httptest.NewRequest(http.MethodPost, httpapi.PathChatStream, strings.NewReader(body)))
+	return rec
+}
+
+type beforeRouteLinks func(context.Context)
+
+func (f beforeRouteLinks) TraceQueryStart(ctx context.Context, _ *pgx.Conn, data pgx.TraceQueryStartData) context.Context {
+	if strings.Contains(data.SQL, "FROM gateway.route_links AS link") {
+		f(ctx)
+	}
+	return ctx
+}
+
+func (beforeRouteLinks) TraceQueryEnd(context.Context, *pgx.Conn, pgx.TraceQueryEndData) {}
+
+func TestChatStreamRPCDeletedRouteIsMissing(t *testing.T) {
+	w := newPinWorld(t, nil)
+	cfg := w.pool.Config()
+	cfg.ConnConfig.Tracer = beforeRouteLinks(func(ctx context.Context) {
+		tag, err := w.pool.Exec(ctx, `DELETE FROM gateway.routes WHERE name = 'pin-mixed'`)
+		if err != nil || tag.RowsAffected() != 1 {
+			t.Fatalf("delete between route and link reads: %s, %v", tag, err)
+		}
+	})
+	pool, err := pgxpool.NewWithConfig(t.Context(), cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(pool.Close)
+	w.disp.Routes = postgres.Store{Pool: pool}
+
+	body := fmt.Sprintf(`{"route":"pin-mixed","prompt":"hi","source":"chat","user_id":%q}`, pinAuthor)
+	rec := postRouteChat(w.disp, body)
+	const noRoute = `{"error":{"failure_class":"no_route","model":"","message":"the chosen route does not exist"}}` + "\n"
+	if rec.Code != http.StatusOK || rec.Body.String() != noRoute {
+		t.Fatalf("status=%d body=%q, want 200 %q", rec.Code, rec.Body.String(), noRoute)
+	}
+}
+
+func TestChatStreamRPCWithCredentialRefKeepsTheLiteralRouteName(t *testing.T) {
+	w := newPinWorld(t, nil)
+	body := fmt.Sprintf(`{"route":" pin-mixed ","prompt":"hi","source":"chat","user_id":%q,"credential_ref":"pin_mine","default_route":true}`, pinAuthor)
+	rec := postRouteChat(w.disp, body)
+	const want = "gateway: no route \" pin-mixed \"\n"
+	if rec.Code != http.StatusBadRequest || rec.Body.String() != want || len(w.adapter.calls) != 0 {
+		t.Fatalf("status=%d body=%q provider calls=%d, want 400 %q and no calls", rec.Code, rec.Body.String(), len(w.adapter.calls), want)
+	}
+}
+
+func TestChatStreamRPCUppercaseIDsReachOwnAndTeamAccounts(t *testing.T) {
+	w := newPinWorld(t, map[string]domain.FailureClass{"m-mine": domain.ClassModelAccess})
+	ctx := t.Context()
+	const team = "018f3b2c-7a10-7c4a-8e11-cccccccccccc"
+	if _, err := w.pool.Exec(ctx, `
+		WITH payer AS (
+			INSERT INTO identity.users (id, email, email_hash, email_hash_key_id, name, role_id, joined_at)
+			VALUES ($1::uuid, 'payer@example.com', sha256('payer@example.com'), 'k1', 'Payer',
+				(SELECT id FROM identity.roles WHERE key = 'owner'), now()) RETURNING id
+		), team AS (
+			INSERT INTO identity.teams (id, name) VALUES ($2::uuid, 'Chat team') RETURNING id
+		)
+		INSERT INTO identity.team_members (team_id, user_id) SELECT team.id, payer.id FROM team, payer`, pinAuthor, team); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := w.pool.Exec(ctx, `
+		UPDATE gateway.provider_accounts SET status = 'Connected' WHERE id = $1::uuid`, pinMine); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := w.pool.Exec(ctx, `
+		UPDATE gateway.provider_accounts SET status = 'Connected', visibility = 'team', team_ids = ARRAY[$2::uuid]
+		WHERE id = $1::uuid`, pinMine2, team); err != nil {
+		t.Fatal(err)
+	}
+	store := postgres.Store{Pool: w.pool}
+	w.disp.Accounts, w.disp.Teams = store, store
+
+	body := fmt.Sprintf(`{"route":"chat","prompt":"hi","source":"chat","user_id":%q,"team_id":%q,"default_route":true}`, strings.ToUpper(pinAuthor), strings.ToUpper(team))
+	rec := postRouteChat(w.disp, body)
+	if rec.Code != http.StatusOK || w.adapter.keysSpent() != "key-mine,key-mine2" || !strings.Contains(rec.Body.String(), `"delta":"from x"`) {
+		t.Fatalf("status=%d models=%q body=%q, want a reply from the team model after trying the payer's model", rec.Code, w.adapter.models(), rec.Body.String())
 	}
 }

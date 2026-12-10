@@ -8,6 +8,7 @@ import (
 	"testing"
 
 	"github.com/riverqueue/river"
+
 	"github.com/upmo-ai/upmo/internal/platform/jobs"
 	taskapp "github.com/upmo-ai/upmo/internal/tasks/app"
 	"github.com/upmo-ai/upmo/internal/tasks/domain"

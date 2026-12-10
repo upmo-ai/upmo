@@ -64,7 +64,9 @@ type ToolChoice struct {
 const ClassLimitReached = "limit_reached"
 
 // Request is one chat turn: a prompt, or a message history when the turn
-// builds on earlier lines. Route names the gateway chat route for this turn;
+// builds on earlier lines. Route names the gateway chat route for this turn,
+// and DefaultRoute says it is the install's default, which the gateway may
+// serve from the person's own accounts when no such route exists;
 // CredentialRef, when set, spends a bring-your-own key instead of the house
 // one. PinModel with PinAccount, or with PinProvider, names the model the
 // gateway tries before the route: on that provider account, or on the
@@ -73,6 +75,7 @@ const ClassLimitReached = "limit_reached"
 // when set.
 type Request struct {
 	Route           string
+	DefaultRoute    bool
 	ChatID          string
 	CredentialRef   string
 	UserID          string
@@ -186,6 +189,7 @@ func (c Client) ChatStream(ctx context.Context, req Request, onDelta func(string
 	}
 	raw, err := json.Marshal(chatTurn{
 		Route:           req.Route,
+		DefaultRoute:    req.DefaultRoute,
 		CredentialRef:   req.CredentialRef,
 		Prompt:          req.Prompt,
 		System:          req.System,
@@ -243,6 +247,7 @@ func (c Client) ChatStream(ctx context.Context, req Request, onDelta func(string
 
 type chatTurn struct {
 	Route           string     `json:"route"`
+	DefaultRoute    bool       `json:"default_route,omitempty"`
 	CredentialRef   string     `json:"credential_ref,omitempty"`
 	Prompt          string     `json:"prompt,omitempty"`
 	System          string     `json:"system,omitempty"`
