@@ -43,13 +43,20 @@ type actorBody struct {
 	AutomationID string `json:"automation_id"`
 }
 
+func canonicalUUID(id string) string {
+	if parsed, err := uuid.Parse(id); err == nil {
+		return parsed.String()
+	}
+	return id
+}
+
 func (a actorBody) principal() domain.Principal {
 	return domain.Principal{
-		User:         a.UserID,
+		User:         canonicalUUID(a.UserID),
 		Agent:        a.AgentID,
 		Run:          a.RunID,
 		Parent:       a.ParentRunID,
-		TeamID:       a.TeamID,
+		TeamID:       canonicalUUID(a.TeamID),
 		Source:       a.Source,
 		SourceID:     a.SourceID,
 		AutomationID: a.AutomationID,
@@ -317,7 +324,7 @@ func (h Handler) streamReply(ctx context.Context, w http.ResponseWriter, body ch
 			httpserver.Fail(w, h.Log, "internal", http.StatusInternalServerError, err)
 		}
 	}()
-	if body.DefaultRoute && body.Source == domain.SourceChat {
+	if body.DefaultRoute && body.Source == domain.SourceChat && body.CredentialRef == "" {
 		return h.Dispatch.ChatStreamDefault(ctx, body.Route, body.CredentialRef, body.principal(), in, body.pin(), body.MaxOutputTokens, out)
 	}
 	return h.Dispatch.ChatStreamPinned(ctx, body.Route, body.CredentialRef, body.principal(), in, body.pin(), body.MaxOutputTokens, out)

@@ -188,12 +188,18 @@ func (s Store) loadRouteLinks(ctx context.Context, routeID string, r domain.Rout
 	if err := rows.Err(); err != nil {
 		return domain.Route{}, err
 	}
-	if len(r.Links) == 0 && who.User != "" {
+	if len(r.Links) == 0 {
 		var hasAnyLink bool
-		if qerr := tx.QueryRow(ctx, `SELECT EXISTS (SELECT 1 FROM gateway.route_links WHERE route_id = $1::uuid)`, routeID).Scan(&hasAnyLink); qerr != nil {
-			return domain.Route{}, qerr
+		err := tx.QueryRow(ctx, `
+			SELECT EXISTS (SELECT 1 FROM gateway.route_links WHERE route_id = $1::uuid)
+			FROM gateway.routes WHERE id = $1::uuid`, routeID).Scan(&hasAnyLink)
+		if errors.Is(err, pgx.ErrNoRows) {
+			return domain.Route{}, domain.WithRouteError(domain.ErrNoRoute, fmt.Sprintf("gateway: no route %q", r.Name))
 		}
-		if hasAnyLink {
+		if err != nil {
+			return domain.Route{}, err
+		}
+		if hasAnyLink && who.User != "" {
 			return domain.Route{}, domain.WithRouteError(domain.ErrNoLink, fmt.Sprintf("gateway: route %q has no links", r.Name))
 		}
 	}
