@@ -11,6 +11,7 @@ import (
 	"net/http"
 	"net/url"
 	"os"
+	"slices"
 	"strings"
 	"syscall"
 	"testing"
@@ -240,6 +241,158 @@ func TestTeamsOfReturnsTeamIDsOnly(t *testing.T) {
 	}
 	if _, err := gw.Exec(ctx, `SELECT * FROM identity.team_members`); sqlState(err) != "42501" {
 		t.Fatalf("upmo_gateway SELECT team_members = %v, want 42501", err)
+	}
+}
+
+func chatAccountsOwner(t *testing.T) (*pgxpool.Pool, string) {
+	t.Helper()
+	owner := pgtest.New(t)
+	if err := migrate.Up(t.Context(), owner, gateway.Schema, gateway.Migrations()); err != nil {
+		t.Fatal(err)
+	}
+	chatAccountsPerson(t, owner, "founder", "owner")
+	return owner, chatAccountsPerson(t, owner, "alice", "member")
+}
+
+func chatAccountsPerson(t *testing.T, owner *pgxpool.Pool, name, role string) string {
+	t.Helper()
+	var id string
+	if err := owner.QueryRow(t.Context(), `
+		INSERT INTO identity.users (email, email_hash, email_hash_key_id, name, role_id, joined_at)
+		VALUES ($1, sha256(convert_to($1, 'UTF8')), 'k1', $2, (SELECT id FROM identity.roles WHERE key = $3), now())
+		RETURNING id::text`, name+"@example.com", name, role).Scan(&id); err != nil {
+		t.Fatal(err)
+	}
+	return id
+}
+
+type chatAccountRow struct {
+	name, user, visibility, status string
+	teams                          []string
+	disabled, retired              bool
+}
+
+func addChatAccount(t *testing.T, owner *pgxpool.Pool, row chatAccountRow) string {
+	t.Helper()
+	var id string
+	if err := owner.QueryRow(t.Context(), `
+		INSERT INTO gateway.provider_accounts (owner_user_id, visibility, team_ids, name, adapter, credential_ref, plan_kind, house, status, enabled)
+		VALUES (NULLIF($1, '')::uuid, $2, COALESCE($3::uuid[], '{}'), $4, 'fake', $4, 'subscription', $1 = '', $5, $6)
+		RETURNING id::text`, row.user, row.visibility, row.teams, row.name, row.status, !row.disabled).Scan(&id); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := owner.Exec(t.Context(), `
+		INSERT INTO gateway.provider_models (account_id, model, position, retired)
+		VALUES ($1::uuid, 'm-chat', 1, $2)`, id, row.retired); err != nil {
+		t.Fatal(err)
+	}
+	return id
+}
+
+func chatAccountIDs(accounts []domain.Provider) []string {
+	ids := make([]string, 0, len(accounts))
+	for _, p := range accounts {
+		ids = append(ids, p.ID)
+	}
+	return ids
+}
+
+func TestChatAccountsListsOnlyWhatThePersonMayUse(t *testing.T) {
+	owner, person := chatAccountsOwner(t)
+	other := chatAccountsPerson(t, owner, "bob", "member")
+	var teams []string
+	for _, name := range []string{"Team A", "Team B"} {
+		var id string
+		if err := owner.QueryRow(t.Context(), `INSERT INTO identity.teams (name) VALUES ($1) RETURNING id::text`, name).Scan(&id); err != nil {
+			t.Fatal(err)
+		}
+		teams = append(teams, id)
+	}
+	if _, err := owner.Exec(t.Context(), `INSERT INTO identity.team_members (team_id, user_id) VALUES ($1::uuid, $2::uuid)`, teams[0], person); err != nil {
+		t.Fatal(err)
+	}
+	own := addChatAccount(t, owner, chatAccountRow{name: "zz-own", user: person, visibility: "private", status: domain.StatusConnected})
+	team := addChatAccount(t, owner, chatAccountRow{name: "yy-team", user: other, visibility: "team", status: domain.StatusRateLimited, teams: teams[:1]})
+	everyone := addChatAccount(t, owner, chatAccountRow{name: "bb-everyone", user: other, visibility: "everyone", status: domain.StatusOffline})
+	house := addChatAccount(t, owner, chatAccountRow{name: "aa-house", visibility: "everyone", status: domain.StatusConnected})
+	for _, row := range []chatAccountRow{
+		{name: "team-b", user: other, visibility: "team", status: domain.StatusConnected, teams: teams[1:]},
+		{name: "other-private", user: other, visibility: "private", status: domain.StatusConnected},
+		{name: "disabled", user: person, visibility: "private", status: domain.StatusConnected, disabled: true},
+		{name: "not-connected", user: person, visibility: "private", status: domain.StatusNotConnected},
+		{name: "key-rejected", user: person, visibility: "private", status: domain.StatusKeyRejected},
+		{name: "retired-only", user: person, visibility: "private", status: domain.StatusConnected, retired: true},
+	} {
+		addChatAccount(t, owner, row)
+	}
+
+	store := postgres.Store{Pool: dispatchPool(t, owner)}
+	check := func(teamIDs, want []string) {
+		t.Helper()
+		got, err := store.ChatAccounts(t.Context(), person, teamIDs)
+		if ids := chatAccountIDs(got); err != nil || !slices.Equal(ids, want) {
+			t.Fatalf("teams=%v got=%v want=%v err=%v", teamIDs, ids, want, err)
+		}
+	}
+	check(teams[:1], []string{own, team, everyone, house})
+	check(nil, []string{own, everyone, house})
+	check([]string{}, []string{own, everyone, house})
+	if _, err := owner.Exec(t.Context(), `UPDATE identity.workspace SET allow_member_providers = false`); err != nil {
+		t.Fatal(err)
+	}
+	check(teams[:1], []string{team, everyone, house})
+	if got, err := store.ChatAccounts(t.Context(), "u", nil); got != nil || err != nil {
+		t.Fatalf("invalid user: got=%v err=%v", got, err)
+	}
+}
+
+func TestChatAccountsHoldsOneConnection(t *testing.T) {
+	owner, person := chatAccountsOwner(t)
+	id := addChatAccount(t, owner, chatAccountRow{name: "own", user: person, visibility: "private", status: domain.StatusConnected})
+	many := postgres.Store{Pool: dispatchPool(t, owner)}
+	want, err := many.ChatAccounts(t.Context(), person, nil)
+	if err != nil || !slices.Equal(chatAccountIDs(want), []string{id}) {
+		t.Fatalf("four-connection pool: got=%v err=%v", want, err)
+	}
+	cfg, err := pgxpool.ParseConfig(pgtest.LoginURL(t, owner, "upmo_gateway"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	cfg.MaxConns = 1
+	one, err := pgxpool.NewWithConfig(t.Context(), cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(one.Close)
+	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+	defer cancel()
+	got, err := (postgres.Store{Pool: one}).ChatAccounts(ctx, person, nil)
+	if err != nil || !slices.Equal(chatAccountIDs(got), chatAccountIDs(want)) {
+		t.Fatalf("one-connection pool: got=%v err=%v", got, err)
+	}
+}
+
+func TestChatAccountsKnowsAnEmbeddingModelFromTheCatalog(t *testing.T) {
+	owner, person := chatAccountsOwner(t)
+	id := addChatAccount(t, owner, chatAccountRow{name: "own", user: person, visibility: "private", status: domain.StatusConnected})
+	if _, err := owner.Exec(t.Context(), `
+		INSERT INTO gateway.provider_models (account_id, model, position)
+		VALUES ($1::uuid, 'upm474-embed', 2)`, id); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := owner.Exec(t.Context(), `
+		INSERT INTO gateway.prices (vendor, model, version, kind)
+		VALUES ('', 'upm474-embed', 'v1', 'embedding')`); err != nil {
+		t.Fatal(err)
+	}
+	store := postgres.Store{Pool: dispatchPool(t, owner)}
+	got, err := store.ChatAccounts(t.Context(), person, nil)
+	if err != nil || len(got) != 1 || got[0].ID != id || got[0].ModelKinds["upm474-embed"] != domain.KindEmbedding {
+		t.Fatalf("accounts=%+v err=%v", got, err)
+	}
+	links := domain.ImplicitChatRoute("chat", got).Links
+	if len(links) != 1 || links[0].Model != "m-chat" {
+		t.Fatalf("links=%+v", links)
 	}
 }
 

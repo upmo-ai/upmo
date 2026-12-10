@@ -253,3 +253,49 @@ func TestRetiredModelIsExcludedFromUsableChecks(t *testing.T) {
 		t.Fatal("UsableAgent rejected an active model")
 	}
 }
+
+func TestImplicitChatRouteKeepsAccountThenModelOrder(t *testing.T) {
+	first := connected
+	first.Models = []string{"z", "a"}
+	route := ImplicitChatRoute("chat", []Provider{first, houseAcct})
+	if route.Name != "chat" || route.Capability != CapChat || len(route.Links) != 3 {
+		t.Fatalf("route=%+v", route)
+	}
+	for i, model := range []string{"z", "a", "h1"} {
+		link := route.Links[i]
+		wantAccount := first.ID
+		if i == 2 {
+			wantAccount = houseAcct.ID
+		}
+		if link.Position != i+1 || link.Model != model || link.Account.ID != wantAccount ||
+			link.Weight != 1 || link.RetryBudget != 0 || len(link.Need) != 0 {
+			t.Fatalf("link %d=%+v, want %s on %s", i, link, model, wantAccount)
+		}
+	}
+}
+
+func TestImplicitChatRouteAdmitsTransientStatusesAndChatModelsOnly(t *testing.T) {
+	p := connected
+	p.Models = []string{"chat", "embedding", "retired"}
+	p.ModelKinds = map[string]ModelKind{"embedding": KindEmbedding}
+	p.EnabledModels = []EnabledModel{{ID: "retired", Retired: true}}
+	for _, tc := range []struct {
+		status string
+		want   int
+	}{
+		{StatusConnected, 1},
+		{StatusRateLimited, 1},
+		{StatusOffline, 1},
+		{StatusNotConnected, 0},
+		{StatusKeyRejected, 0},
+	} {
+		p.Status = tc.status
+		links := ImplicitChatRoute("chat", []Provider{p}).Links
+		if len(links) != tc.want || (tc.want > 0 && links[0].Model != "chat") {
+			t.Errorf("status=%q links=%+v", tc.status, links)
+		}
+		if tc.status == StatusOffline && len(UsableModels(p)) != 0 {
+			t.Errorf("offline picker models=%v", UsableModels(p))
+		}
+	}
+}

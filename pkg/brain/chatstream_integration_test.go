@@ -103,22 +103,25 @@ func newStreamRig(t *testing.T, writeTimeout time.Duration, flaky, solid app.Str
 		},
 	}
 	led := &rigLedger{}
+	return mountStreamRig(t, writeTimeout, app.Dispatch{
+		Routes:  rigRoutes{route},
+		Secrets: rigSecrets{map[string]string{house: "secret"}},
+		Ledger:  led,
+		Stream:  map[string]app.StreamChatter{"flaky": flaky, "solid": solid},
+	}), led
+}
+
+func mountStreamRig(t *testing.T, writeTimeout time.Duration, dispatch app.Dispatch) *httptest.Server {
+	t.Helper()
 	mux := http.NewServeMux()
-	httpapi.Handler{
-		Dispatch: app.Dispatch{
-			Routes:  rigRoutes{route},
-			Secrets: rigSecrets{map[string]string{house: "secret"}},
-			Ledger:  led,
-			Stream:  map[string]app.StreamChatter{"flaky": flaky, "solid": solid},
-		},
-	}.Mount(mux)
+	httpapi.Handler{Dispatch: dispatch}.Mount(mux)
 	srv := httptest.NewUnstartedServer(httpserver.Protect(mustGateway(t, serviceKey(t, 'k'), mux)))
 	if writeTimeout > 0 {
 		srv.Config.WriteTimeout = writeTimeout
 	}
 	srv.Start()
 	t.Cleanup(srv.Close)
-	return srv, led
+	return srv
 }
 
 func rigClient(t *testing.T, srv *httptest.Server) chatgateway.Client {
@@ -249,6 +252,20 @@ func TestChatStreamRefusalBeforeTheStreamStaysPlainHTTP(t *testing.T) {
 	var failure *chatgateway.Failure
 	if err == nil || errors.Is(err, chatgateway.ErrCut) || errors.As(err, &failure) {
 		t.Fatalf("err = %v", err)
+	}
+}
+
+func TestChatStreamNoModelIsAFailureFrame(t *testing.T) {
+	route := domain.Route{Name: "draft", Capability: domain.CapChat, Links: []domain.Link{{
+		Position: 1, Model: "private-model",
+		Account: domain.Account{ID: "foreign", OwnerUserID: rigChatID, Visibility: domain.VisibilityPrivate},
+	}}}
+	srv := mountStreamRig(t, 0, app.Dispatch{Routes: rigRoutes{route}})
+	client := rigClient(t, srv)
+	_, err := client.ChatStream(t.Context(), chatgateway.Request{Route: "draft", ChatID: rigChatID, UserID: rigUserID, Prompt: "hi"}, nil, nil)
+	var failure *chatgateway.Failure
+	if !errors.As(err, &failure) || failure.Class != "no_model" || failure.Model != "" {
+		t.Fatalf("failure=%+v err=%v", failure, err)
 	}
 }
 

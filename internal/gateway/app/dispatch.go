@@ -1077,12 +1077,35 @@ func (d Dispatch) chatStream(ctx context.Context, routeName, credentialRef strin
 	} else {
 		links, err = route.LinksFor(credentialRef)
 	}
+	if implicit && len(links) == 0 && d.pinLink(route, account, found, via, pin) == nil {
+		return domain.WithRouteError(domain.ErrNoLink, "gateway: no usable chat model for this person")
+	}
 	var (
 		last      error
 		lastModel string
 		lastClass domain.FailureClass
 		pinFirst  bool
 	)
+	used := 0 // implicit links the walk has tried, the pin aside
+	// nextAt names the model the walk will call next from the given index.
+	nextAt := func(from int) string {
+		for j := from; j < len(links); j++ {
+			if !implicit {
+				return links[j].Model
+			}
+			if used >= domain.MaxImplicitLinks {
+				return ""
+			}
+			if d.Stream[links[j].Account.Adapter] == nil {
+				continue
+			}
+			if skip, _ := d.skip(links[j]); skip {
+				continue
+			}
+			return links[j].Model
+		}
+		return ""
+	}
 	if !pin.IsZero() {
 		pinned := d.pinLink(route, account, found, via, pin)
 		if reach == domain.ReachOwn {
@@ -1103,10 +1126,7 @@ func (d Dispatch) chatStream(ctx context.Context, routeName, credentialRef strin
 			if links, ferr = d.filterSupportedInputs(ctx, links, built.RequiredInputs(), false); ferr != nil {
 				return ferr
 			}
-			next := ""
-			if len(links) > 0 {
-				next = links[0].Model
-			}
+			next := nextAt(0)
 			if nerr := sink.Notice(StreamNotice{FailedModel: pin.Model, Class: domain.ClassModelAccess, NextModel: next}); nerr != nil {
 				return nerr
 			}
@@ -1129,10 +1149,7 @@ func (d Dispatch) chatStream(ctx context.Context, routeName, credentialRef strin
 			return nil
 		}
 		lastModel, lastClass = link.Model, domain.ClassModelAccess
-		next := ""
-		if len(links) > 1 {
-			next = links[1].Model
-		}
+		next := nextAt(1)
 		return sink.Notice(StreamNotice{FailedModel: link.Model, Class: domain.ClassModelAccess, NextModel: next})
 	}
 	allCooling := len(links) > 0
@@ -1155,6 +1172,12 @@ func (d Dispatch) chatStream(ctx context.Context, routeName, credentialRef strin
 			continue
 		}
 		allCooling = false
+		if implicit && (!pinFirst || i != 0) {
+			if used == domain.MaxImplicitLinks {
+				break
+			}
+			used++
+		}
 		started := time.Now()
 		secret, err := d.Secrets.Get(link.Account.CredentialRef)
 		if err != nil {
@@ -1162,10 +1185,7 @@ func (d Dispatch) chatStream(ctx context.Context, routeName, credentialRef strin
 				return werr
 			}
 			last, lastModel, lastClass = err, link.Model, domain.ClassCredential
-			next := ""
-			if i+1 < len(links) {
-				next = links[i+1].Model
-			}
+			next := nextAt(i + 1)
 			if nerr := sink.Notice(StreamNotice{FailedModel: link.Model, Class: domain.ClassCredential, NextModel: next}); nerr != nil {
 				return nerr
 			}
@@ -1243,10 +1263,7 @@ func (d Dispatch) chatStream(ctx context.Context, routeName, credentialRef strin
 				retries--
 				continue
 			case domain.ActionNext:
-				next := ""
-				if i+1 < len(links) {
-					next = links[i+1].Model
-				}
+				next := nextAt(i + 1)
 				if nerr := sink.Notice(StreamNotice{FailedModel: link.Model, Class: class, NextModel: next}); nerr != nil {
 					return nerr
 				}

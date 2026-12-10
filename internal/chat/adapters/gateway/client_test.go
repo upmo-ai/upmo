@@ -649,3 +649,35 @@ func TestChatGatewayServiceTLS(t *testing.T) {
 		})
 	}
 }
+
+func TestChatStreamSendsDefaultRouteOnlyWhenSet(t *testing.T) {
+	secret := serviceKey(t, 'k')
+	var bodies []map[string]any
+	srv := httptest.NewServer(mustGateway(t, secret, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		var body map[string]any
+		if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
+			t.Error(err)
+			w.WriteHeader(http.StatusBadRequest)
+			return
+		}
+		bodies = append(bodies, body)
+		_, _ = fmt.Fprintln(w, `{"done":{"model":"m"}}`)
+	})))
+	t.Cleanup(srv.Close)
+	client, err := Open(srv.URL, secret, true, "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, def := range []bool{true, false} {
+		req := Request{Route: "chat", UserID: "u", ChatID: "chat-1", Prompt: "hi", DefaultRoute: def}
+		if _, err := client.ChatStream(t.Context(), req, nil, nil); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if len(bodies) != 2 || bodies[0]["default_route"] != true {
+		t.Fatalf("request bodies=%+v", bodies)
+	}
+	if _, found := bodies[1]["default_route"]; found {
+		t.Fatalf("explicit route body=%+v", bodies[1])
+	}
+}

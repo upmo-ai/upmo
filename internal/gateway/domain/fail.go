@@ -1,7 +1,6 @@
 package domain
 
-// FailureClass is the one reason a provider attempt failed. Dispatch
-// consults it; code never special-cases a provider name.
+// FailureClass is the reason a gateway call or provider attempt failed.
 type FailureClass string
 
 const (
@@ -14,6 +13,8 @@ const (
 	ClassModelAccess FailureClass = "model_access"
 	ClassCaller      FailureClass = "caller"
 	ClassCanceled    FailureClass = "canceled"
+	ClassNoModel     FailureClass = "no_model"
+	ClassNoRoute     FailureClass = "no_route"
 	// ClassInternal is a gateway fault, such as a panic in an adapter; it
 	// is never retried and never advances the route.
 	ClassInternal FailureClass = "internal"

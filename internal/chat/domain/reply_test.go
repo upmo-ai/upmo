@@ -27,6 +27,8 @@ func TestReasonNamesEveryClassWithoutProviderWords(t *testing.T) {
 		"transient":        "not reachable",
 		"credential":       "key rejected",
 		"model_access":     "model unavailable",
+		"no_model":         "no usable model yet: add a provider and enable a model",
+		"no_route":         "the chosen route does not exist",
 		"overloaded":       "model unavailable",
 		"timeout":          "timed out",
 		"rounds":           "the reply took too many steps",

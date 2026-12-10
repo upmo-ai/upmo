@@ -263,9 +263,9 @@ const writeDeadline = 30 * time.Second
 //	{"error":{"failure_class":"...","model":"...","message":"..."}}
 //
 // Exactly one done or error frame ends the stream. The error message is a
-// fixed phrase by failure class; the real error is logged server-side. A
-// refusal before the first frame, such as a bad body or an unknown route,
-// stays a plain HTTP error as for Chat.
+// fixed phrase by failure class. For chat without a credential ref, a missing
+// route or usable model ends the stream with an error frame. Other refusals
+// before the first frame use a plain HTTP error as for Chat.
 func (h Handler) chatStream(w http.ResponseWriter, r *http.Request) {
 	var body chatBody
 	if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
@@ -280,7 +280,12 @@ func (h Handler) chatStream(w http.ResponseWriter, r *http.Request) {
 	who := body.principal()
 	out := &chatStreamOut{w: w, rc: http.NewResponseController(w), log: h.Log, who: who}
 	if err := h.streamReply(r.Context(), w, body, in, out); err != nil {
+		chat := who.Source == domain.SourceChat && body.CredentialRef == ""
 		switch {
+		case chat && errors.Is(err, domain.ErrNoLink):
+			out.Fail(app.StreamFail{Class: domain.ClassNoModel, Err: domain.ErrNoLink})
+		case chat && errors.Is(err, domain.ErrNoRoute):
+			out.Fail(app.StreamFail{Class: domain.ClassNoRoute, Err: domain.ErrNoRoute})
 		case !out.started:
 			h.failDispatch(w, who, err)
 		case !out.ended:
@@ -513,6 +518,10 @@ func wireMessage(class domain.FailureClass) string {
 		return "the account credential was refused"
 	case domain.ClassModelAccess:
 		return "the model was not available"
+	case domain.ClassNoModel:
+		return "no usable model yet"
+	case domain.ClassNoRoute:
+		return "the chosen route does not exist"
 	case domain.ClassCaller:
 		return "the provider refused the request"
 	case domain.ClassCanceled:

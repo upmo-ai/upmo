@@ -255,7 +255,7 @@ func TestStoreByNameForWorkerUserAndTeamIsolation(t *testing.T) {
 	}
 }
 
-func TestChatStreamRPCNoUsableLink400Body(t *testing.T) {
+func TestChatStreamRPCNoUsableLinkIsAFrameForChatAndA400ForTasks(t *testing.T) {
 	ctx := context.Background()
 	pool := pgtest.New(t)
 	if err := migrate.Up(ctx, pool, gateway.Schema, gateway.Migrations()); err != nil {
@@ -332,32 +332,24 @@ func TestChatStreamRPCNoUsableLink400Body(t *testing.T) {
 	mux := http.NewServeMux()
 	httpapi.Handler{Dispatch: disp}.Mount(mux)
 
+	const noModel = `{"error":{"failure_class":"no_model","model":"","message":"no usable model yet"}}` + "\n"
 	for _, tc := range []struct {
-		name     string
-		route    string
-		wantBody string
+		route, source string
+		status        int
+		wantBody      string
 	}{
-		{
-			name:     "retired only link preserves exact has no links 400 body",
-			route:    "retired-only-link",
-			wantBody: fmt.Sprintf("gateway: route %q has no links\n", "retired-only-link"),
-		},
-		{
-			name:     "private only link preserves exact has no link for this person 400 body",
-			route:    "private-only-link",
-			wantBody: fmt.Sprintf("gateway: route %q has no link for this person\n", "private-only-link"),
-		},
+		{"retired-only-link", "chat", http.StatusOK, noModel},
+		{"private-only-link", "chat", http.StatusOK, noModel},
+		{"retired-only-link", "task", http.StatusBadRequest, "gateway: route \"retired-only-link\" has no links\n"},
+		{"private-only-link", "task", http.StatusBadRequest, "gateway: route \"private-only-link\" has no link for this person\n"},
 	} {
-		t.Run(tc.name, func(t *testing.T) {
-			body := fmt.Sprintf(`{"route":%q,"prompt":"hi","user_id":%q,"source":"chat","source_id":%q}`, tc.route, alice, alice)
+		t.Run(tc.source+"/"+tc.route, func(t *testing.T) {
+			body := fmt.Sprintf(`{"route":%q,"prompt":"hi","user_id":%q,"source":%q,"source_id":%q}`, tc.route, alice, tc.source, alice)
 			req := httptest.NewRequest(http.MethodPost, httpapi.PathChatStream, strings.NewReader(body))
 			rec := httptest.NewRecorder()
 			mux.ServeHTTP(rec, req)
-			if rec.Code != http.StatusBadRequest {
-				t.Fatalf("status = %d body = %q, want 400", rec.Code, rec.Body.String())
-			}
-			if rec.Body.String() != tc.wantBody {
-				t.Fatalf("400 body = %q, want %q", rec.Body.String(), tc.wantBody)
+			if rec.Code != tc.status || rec.Body.String() != tc.wantBody {
+				t.Fatalf("status = %d body = %q, want %d %q", rec.Code, rec.Body.String(), tc.status, tc.wantBody)
 			}
 		})
 	}
