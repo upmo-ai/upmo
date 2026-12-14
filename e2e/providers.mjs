@@ -12,7 +12,7 @@ if (!url) {
 
 const name = "e2e-fake";
 const routeName = "e2e-providers-route";
-// The workspace account e2e/seed-tasks.sql gives every person.
+// The workspace account e2e/seed-gateway.sql gives every person.
 const houseAccount = "e2e00000-0000-7000-8000-00000000f001";
 // A member without settings:manage, invited by the owner through the live API.
 const memberEmail = "morgan.prices@example.com";

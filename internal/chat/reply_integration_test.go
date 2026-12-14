@@ -4,7 +4,9 @@ package chat_test
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
+	"io"
 	"net/http"
 	"net/http/httptest"
 	"strings"
@@ -561,6 +563,48 @@ func TestReplyKeepsThePartialTextWhenTheStreamFails(t *testing.T) {
 	}
 	if left := r.deltas(chatID); len(left) != 0 {
 		t.Fatalf("deltas = %+v", left)
+	}
+}
+
+func TestAFailedReplyLogsItsClassWithoutTheError(t *testing.T) {
+	r := newRig(t, app.ReplyConfig{})
+	r.stub.reply(func(_ int, s *frames) { s.fail("no_model", "") })
+	chatID := r.open()
+	r.say(chatID, "hi", "")
+	queued := r.lastJob()
+	if err := r.run(queued, 1); err != nil {
+		t.Fatal(err)
+	}
+	lines := r.lines(chatID)
+	if len(lines) != 2 || lines[1].ID != queued.Args.ReplyID || lines[1].Status != "failed" ||
+		len(lines[1].Attempts) != 1 || lines[1].Attempts[0] != (domain.Attempt{Class: "no_model"}) {
+		t.Fatalf("stored lines = %+v", lines)
+	}
+	logs := r.logs.String()
+	if strings.Contains(logs, "chat: model no_model on ") {
+		t.Fatalf("log includes error text: %s", logs)
+	}
+	decoder := json.NewDecoder(strings.NewReader(logs))
+	count := 0
+	for {
+		var record map[string]any
+		if err := decoder.Decode(&record); err != nil {
+			if errors.Is(err, io.EOF) {
+				break
+			}
+			t.Fatal(err)
+		}
+		if record["msg"] != "chat reply failed" {
+			continue
+		}
+		count++
+		if len(record) != 6 || record["time"] == nil || record["level"] != "WARN" ||
+			record["chat"] != chatID || record["line"] != queued.Args.ReplyID || record["class"] != "no_model" {
+			t.Fatalf("reply failure log = %v", record)
+		}
+	}
+	if count != 1 {
+		t.Fatalf("expected one reply failure log, got %d: %s", count, logs)
 	}
 }
 
