@@ -156,6 +156,7 @@ func newRig(t *testing.T, cfg app.ReplyConfig) *rig {
 	deps.Rows = r.store
 	al := &agentLookup{store: r.agents}
 	deps.Agents = al
+	deps.Defaults = r.store
 	deps.Lessons = lessonLookup{store: r.agents}
 	deps.Profiles = memory.NewFacts(pool)
 	r.agentLookup = al

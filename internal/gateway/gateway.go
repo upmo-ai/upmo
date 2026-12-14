@@ -310,6 +310,13 @@ func UsableAgent(enabled bool, route, modelProvider, modelID string, routes []Li
 	return app.UsableAgent(enabled, route, modelProvider, modelID, routes, accounts, defaultRoute)
 }
 
+// UsableModel reports whether a model of an account can carry a chat call
+// now. It does not check whether the person may use the account.
+func UsableModel(p Provider, model string) bool { return domain.UsableModel(p, model) }
+
+// MarkUsable sets Usable on each route from the accounts the person can use.
+func MarkUsable(routes []ListedRoute, accounts []Provider) { app.MarkUsable(routes, accounts) }
+
 // Message roles, input modalities, model kinds, and cache breakpoints.
 const (
 	RoleUser           = domain.RoleUser

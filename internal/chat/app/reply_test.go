@@ -69,7 +69,9 @@ func TestAReplyAsksWithTheRouteTheModelAndTheSystemTextTheAgentLeavesOpen(t *tes
 
 type noAgents struct{}
 
-func (noAgents) Agent(context.Context, Access, string) (Agent, error) { return Agent{}, ErrAgentNotFound }
+func (noAgents) Agent(context.Context, Access, string) (Agent, error) {
+	return Agent{}, ErrAgentNotFound
+}
 
 func TestTheReplyWorkerRefusesToBeBuiltWithoutADefaultReader(t *testing.T) {
 	_, err := NewReplyWorker(ReplyDeps{Agents: noAgents{}})

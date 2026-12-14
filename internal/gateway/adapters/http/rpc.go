@@ -158,7 +158,7 @@ func (b chatBody) storedChoice(stream bool) (stored bool, routeID string, err er
 		}
 		return false, "", nil
 	}
-	if !stream || b.Source != domain.SourceChat || b.UserID == "" || b.CredentialRef != "" || !b.DefaultRoute {
+	if !stream || b.Source != domain.SourceChat || !isUUID(b.UserID) || b.CredentialRef != "" || !b.DefaultRoute {
 		return false, "", errStoredChoice
 	}
 	if _, err := domain.CleanRouteName(b.Route); err != nil {

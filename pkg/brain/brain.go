@@ -776,6 +776,7 @@ func New(ctx context.Context, cfg Config, opts ...Option) (*App, error) {
 		if err := chat.AddReplyWorker(workers, chat.ReplyDeps{
 			Rows:      chat.NewStore(pool, lazy),
 			Agents:    chatAgentLookup{store: agentStore, access: agentWho},
+			Defaults:  chat.NewStore(pool, nil),
 			Lessons:   chatLessons{store: agentStore, access: agentWho},
 			Turns:     chatTurns,
 			Profiles:  memoryFacts,
@@ -1057,6 +1058,10 @@ func buildHandler(
 			return chatAccess(ctx, members, person.UserID)
 		},
 	}.Mount(mux, func(next http.Handler) http.Handler {
+		return identity.RequireSession(sessions, next)
+	})
+
+	chatDefaults{store: chatBook, providers: ideps.providers, routes: ideps.routes, log: log}.mount(mux, func(next http.Handler) http.Handler {
 		return identity.RequireSession(sessions, next)
 	})
 
