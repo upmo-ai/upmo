@@ -1,6 +1,7 @@
 package app
 
 import (
+	"context"
 	"errors"
 	"reflect"
 	"testing"
@@ -39,7 +40,7 @@ func TestAReplyAsksWithTheRouteTheModelAndTheSystemTextTheAgentLeavesOpen(t *tes
 	system := base + "\n\n# Agent: Research\n\nBe brief."
 
 	// The composer picked no route: the line carries the install's default.
-	route, got := w.route(ReplyJobArgs{UserID: "u", Route: "chat", AgentID: "a"}, agent, claim, "")
+	route, got := w.route(ReplyJobArgs{UserID: "u", Route: "chat", AgentID: "a"}, agent, nil, claim, "")
 	if want := (TurnRoute{Route: "deep", PinProvider: "OpenAI", PinModel: "gpt-x", MaxOutputTokens: DefaultMaxOutputTokens}); !reflect.DeepEqual(route, want) {
 		t.Fatalf("route = %+v, want %+v", route, want)
 	}
@@ -48,7 +49,7 @@ func TestAReplyAsksWithTheRouteTheModelAndTheSystemTextTheAgentLeavesOpen(t *tes
 	}
 
 	// The composer picked a route and a model: both win, the text stays.
-	route, got = w.route(ReplyJobArgs{UserID: "u", Route: "fast", RoutePicked: true, PinAccount: "acct", PinModel: "gpt-y", AgentID: "a"}, agent, claim, "")
+	route, got = w.route(ReplyJobArgs{UserID: "u", Route: "fast", RoutePicked: true, PinAccount: "acct", PinModel: "gpt-y", AgentID: "a"}, agent, nil, claim, "")
 	if want := (TurnRoute{Route: "fast", PinAccount: "acct", PinModel: "gpt-y", MaxOutputTokens: DefaultMaxOutputTokens}); !reflect.DeepEqual(route, want) {
 		t.Fatalf("route = %+v, want %+v", route, want)
 	}
@@ -57,12 +58,23 @@ func TestAReplyAsksWithTheRouteTheModelAndTheSystemTextTheAgentLeavesOpen(t *tes
 	}
 
 	// No agent: the line's own route, standing rules + workspace header, no pin.
-	route, got = w.route(ReplyJobArgs{UserID: "u", Route: "chat"}, nil, claim, "")
+	route, got = w.route(ReplyJobArgs{UserID: "u", Route: "chat"}, nil, nil, claim, "")
 	if want := (TurnRoute{Route: "chat", DefaultRoute: true, MaxOutputTokens: DefaultMaxOutputTokens}); !reflect.DeepEqual(route, want) {
 		t.Fatalf("route = %+v, want %+v", route, want)
 	}
 	if got != base {
 		t.Fatalf("system = %q, want %q", got, base)
+	}
+}
+
+type noAgents struct{}
+
+func (noAgents) Agent(context.Context, Access, string) (Agent, error) { return Agent{}, ErrAgentNotFound }
+
+func TestTheReplyWorkerRefusesToBeBuiltWithoutADefaultReader(t *testing.T) {
+	_, err := NewReplyWorker(ReplyDeps{Agents: noAgents{}})
+	if err == nil || err.Error() != "chat: reply worker needs a default reader" {
+		t.Fatalf("NewReplyWorker without Defaults = %v", err)
 	}
 }
 

@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"log/slog"
 	"net/http"
+	"strings"
 	"time"
 
 	"github.com/google/uuid"
@@ -116,7 +117,77 @@ type chatBody struct {
 	// DefaultRoute, on a chat stream, says Route is the install's default, so
 	// a missing route is served from the person's own accounts.
 	DefaultRoute bool `json:"default_route"`
+	// Stored, on a chat stream, says the pin or RouteID is the person's saved
+	// default: a stale one is skipped instead of refused. Only the chat worker
+	// sets it. Both stay raw so an explicit null is told from an absent field.
+	Stored  json.RawMessage `json:"stored"`
+	RouteID json.RawMessage `json:"route_id"`
 	actorBody
+}
+
+// errStoredChoice is a stored chat choice outside the accepted shapes.
+var errStoredChoice = domain.Invalid("Use a valid stored chat choice.")
+
+// errBadBody is a body that does not decode, answered as "bad request".
+var errBadBody = errors.New("bad request")
+
+// storedChoice reads the stored choice of a chat body: whether it is stored,
+// and the saved route id. A field of the wrong JSON type is errBadBody; a
+// shape outside the stored rules, or any stored choice off a chat stream, is
+// errStoredChoice.
+func (b chatBody) storedChoice(stream bool) (stored bool, routeID string, err error) {
+	if b.Stored == nil && b.RouteID == nil {
+		return false, "", nil
+	}
+	if isNull(b.Stored) || isNull(b.RouteID) {
+		return false, "", errStoredChoice
+	}
+	if b.Stored != nil {
+		if json.Unmarshal(b.Stored, &stored) != nil {
+			return false, "", errBadBody
+		}
+	}
+	if b.RouteID != nil {
+		if json.Unmarshal(b.RouteID, &routeID) != nil {
+			return false, "", errBadBody
+		}
+	}
+	if !stored {
+		if b.RouteID != nil {
+			return false, "", errStoredChoice
+		}
+		return false, "", nil
+	}
+	if !stream || b.Source != domain.SourceChat || b.UserID == "" || b.CredentialRef != "" || !b.DefaultRoute {
+		return false, "", errStoredChoice
+	}
+	if _, err := domain.CleanRouteName(b.Route); err != nil {
+		return false, "", errStoredChoice
+	}
+	pin := b.pin()
+	switch {
+	case b.RouteID != nil:
+		// A saved route is sent by id with no pin.
+		if !pin.IsZero() || b.Pin != nil || !isUUID(routeID) {
+			return false, "", errStoredChoice
+		}
+		return true, canonicalUUID(routeID), nil
+	default:
+		// A saved model is an account and a model, never a provider name.
+		if b.Pin == nil || pin.Provider != "" || pin.AccountID == "" || pin.Check() != nil {
+			return false, "", errStoredChoice
+		}
+		return true, "", nil
+	}
+}
+
+func isNull(raw json.RawMessage) bool {
+	return raw != nil && strings.TrimSpace(string(raw)) == "null"
+}
+
+func isUUID(id string) bool {
+	_, err := uuid.Parse(id)
+	return err == nil && len(id) == 36
 }
 
 func chatInput(body chatBody) domain.Input {
@@ -238,6 +309,10 @@ func (h Handler) chat(w http.ResponseWriter, r *http.Request) {
 		httpserver.Fail(w, nil, err.Error(), http.StatusBadRequest, err)
 		return
 	}
+	if _, _, err := body.storedChoice(false); err != nil {
+		failStored(w, err)
+		return
+	}
 	res, err := h.Dispatch.ChatCall(r.Context(), body.Route, body.CredentialRef, body.principal(), chatInput(body))
 	if err != nil {
 		h.failDispatch(w, body.principal(), err)
@@ -283,6 +358,10 @@ func (h Handler) chatStream(w http.ResponseWriter, r *http.Request) {
 		httpserver.Fail(w, nil, err.Error(), http.StatusBadRequest, err)
 		return
 	}
+	if _, _, err := body.storedChoice(true); err != nil {
+		failStored(w, err)
+		return
+	}
 	in := chatInput(body)
 	who := body.principal()
 	out := &chatStreamOut{w: w, rc: http.NewResponseController(w), log: h.Log, who: who}
@@ -324,6 +403,13 @@ func (h Handler) streamReply(ctx context.Context, w http.ResponseWriter, body ch
 			httpserver.Fail(w, h.Log, "internal", http.StatusInternalServerError, err)
 		}
 	}()
+	if stored, routeID, _ := body.storedChoice(true); stored {
+		if routeID != "" {
+			// shortcut: saved routes are not dispatched yet, so the call fails closed; UPM-476 run 2 adds ByIDFor.
+			return errStoredChoice
+		}
+		return h.Dispatch.ChatStreamStored(ctx, body.Route, body.principal(), in, body.pin(), body.MaxOutputTokens, out)
+	}
 	if body.DefaultRoute && body.Source == domain.SourceChat && body.CredentialRef == "" {
 		return h.Dispatch.ChatStreamDefault(ctx, body.Route, body.CredentialRef, body.principal(), in, body.pin(), body.MaxOutputTokens, out)
 	}
@@ -466,6 +552,15 @@ func (s *chatStreamOut) limitFailure(err domain.LimitReached) {
 		FailureClass: "limit_reached",
 		Message:      err.Error(),
 	}})
+}
+
+// failStored refuses a body whose stored choice is wrong before any frame.
+func failStored(w http.ResponseWriter, err error) {
+	if errors.Is(err, errBadBody) {
+		httpserver.Fail(w, nil, "bad request", http.StatusBadRequest, err)
+		return
+	}
+	httpserver.Fail(w, nil, err.Error(), http.StatusBadRequest, err)
 }
 
 func (h Handler) failDispatch(w http.ResponseWriter, who domain.Principal, err error) {

@@ -308,6 +308,12 @@ func TestMigrateCommandAppliesAllSchemasAndAgents(t *testing.T) {
 			Insert: []string{"created_at", "id", "object_type", "owner_user_id", "private_read", "rolling_summary", "summary_up_to_line_id", "summary_up_to_seq", "tainted", "title", "visibility", "visibility_team_id"},
 			Update: []string{"id", "object_type", "title", "visibility", "visibility_team_id"},
 		},
+		"chat.defaults": {
+			Table:  []string{"DELETE", "INSERT", "SELECT"},
+			Select: []string{"account_id", "model_id", "role", "route_id", "user_id"},
+			Insert: []string{"account_id", "model_id", "role", "route_id", "user_id"},
+			Update: []string{"account_id", "model_id", "route_id"},
+		},
 		"chat.deltas": {
 			Table:  []string{"DELETE", "INSERT", "SELECT"},
 			Select: []string{"at", "body", "chat_id", "id", "kind", "line_id", "seq"},

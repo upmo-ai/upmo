@@ -136,7 +136,7 @@ func TestResolveSettlesTheRouteAndTheModelEachOnItsOwn(t *testing.T) {
 		{"half an agent model is none", Picked{}, &Defaults{ModelProvider: "OpenAI"}, "chat", Resolved{Route: "chat", Default: true}},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			if got := Resolve(tc.picked, tc.agent, tc.install); got != tc.want {
+			if got := Resolve(tc.picked, tc.agent, nil, tc.install); got != tc.want {
 				t.Fatalf("Resolve = %+v, want %+v", got, tc.want)
 			}
 		})

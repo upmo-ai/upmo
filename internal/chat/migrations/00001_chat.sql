@@ -1116,6 +1116,40 @@ CREATE POLICY tool_allowances_delete ON chat.tool_allowances
 
 GRANT SELECT, INSERT, DELETE ON chat.tool_allowances TO upmo_app;
 
+-- A person's own saved default for one role: a route by id, or an account and
+-- a model. No row means the automatic order. Only the person reads or writes it.
+CREATE TABLE chat.defaults (
+  user_id uuid NOT NULL REFERENCES identity.users (id) ON DELETE CASCADE,
+  role text NOT NULL,
+  route_id uuid,
+  account_id uuid,
+  model_id text,
+  PRIMARY KEY (user_id, role),
+  CONSTRAINT defaults_role_check CHECK (role = 'chat'),
+  CONSTRAINT defaults_choice_check CHECK (
+    (route_id IS NOT NULL AND account_id IS NULL AND model_id IS NULL)
+    OR
+    (route_id IS NULL AND account_id IS NOT NULL AND model_id IS NOT NULL
+      AND char_length(model_id) BETWEEN 1 AND 120)
+  )
+);
+
+ALTER TABLE chat.defaults ENABLE ROW LEVEL SECURITY;
+ALTER TABLE chat.defaults FORCE ROW LEVEL SECURITY;
+
+CREATE POLICY defaults_select ON chat.defaults FOR SELECT TO upmo_app
+  USING (user_id = NULLIF(current_setting('upmo.user_id', true), '')::uuid);
+CREATE POLICY defaults_insert ON chat.defaults FOR INSERT TO upmo_app
+  WITH CHECK (user_id = NULLIF(current_setting('upmo.user_id', true), '')::uuid);
+CREATE POLICY defaults_update ON chat.defaults FOR UPDATE TO upmo_app
+  USING (user_id = NULLIF(current_setting('upmo.user_id', true), '')::uuid)
+  WITH CHECK (user_id = NULLIF(current_setting('upmo.user_id', true), '')::uuid);
+CREATE POLICY defaults_delete ON chat.defaults FOR DELETE TO upmo_app
+  USING (user_id = NULLIF(current_setting('upmo.user_id', true), '')::uuid);
+
+GRANT SELECT, INSERT, DELETE ON chat.defaults TO upmo_app;
+GRANT UPDATE (route_id, account_id, model_id) ON chat.defaults TO upmo_app;
+
 -- +goose StatementBegin
 CREATE FUNCTION chat.branch_chat(source_chat_id uuid, up_to_line_id uuid)
 RETURNS uuid
@@ -1230,6 +1264,7 @@ GRANT EXECUTE ON FUNCTION chat.branch_chat(uuid, uuid) TO upmo_app;
 -- +goose Down
 
 DROP FUNCTION IF EXISTS chat.branch_chat(uuid, uuid);
+DROP TABLE IF EXISTS chat.defaults;
 DROP TABLE IF EXISTS chat.tool_allowances;
 DROP FUNCTION IF EXISTS chat.hold_status(uuid, uuid);
 DROP TRIGGER IF EXISTS chat_holds_decide_once ON chat.holds;

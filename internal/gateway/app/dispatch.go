@@ -1102,7 +1102,36 @@ func (d Dispatch) ChatStreamDefault(ctx context.Context, routeName, credentialRe
 	return d.chatStream(ctx, routeName, credentialRef, who, in, pin, maxOutputTokens, sink, true)
 }
 
+// ErrStoredPins is a stored chat model on a dispatch with no pin account
+// store: the call fails closed rather than reading the model as stale.
+var ErrStoredPins = errors.New("gateway: stored chat model requires a pin account store")
+
+// ErrStoredAccounts is a stored chat choice that needs the person's implicit
+// chat route on a dispatch with no chat account store.
+var ErrStoredAccounts = errors.New("gateway: stored chat fallback requires a chat account store")
+
+// ChatStreamStored is ChatStreamDefault for a person's saved chat model. The
+// pin goes first; when the person can no longer use it, or it is gone, it is
+// skipped with a notice that names no model, and the call goes on as
+// ChatStreamDefault. The fallback is the full order of the route, never only
+// the person's own links.
+func (d Dispatch) ChatStreamStored(ctx context.Context, routeName string, who domain.Principal, in domain.Input, pin domain.Pin, maxOutputTokens int, sink StreamSink) error {
+	if pin.IsZero() || pin.Provider != "" {
+		return domain.Invalid("Use a valid stored chat choice.")
+	}
+	if d.Pins == nil {
+		return ErrStoredPins
+	}
+	return d.chatStreamWith(ctx, routeName, "", who, in, pin, maxOutputTokens, sink, true, true)
+}
+
 func (d Dispatch) chatStream(ctx context.Context, routeName, credentialRef string, who domain.Principal, in domain.Input, pin domain.Pin, maxOutputTokens int, sink StreamSink, defaultRoute bool) error {
+	return d.chatStreamWith(ctx, routeName, credentialRef, who, in, pin, maxOutputTokens, sink, defaultRoute, false)
+}
+
+// chatStreamWith walks the stream. stored says the pin is the person's saved
+// default: one they may not use, or that is gone, is skipped, not refused.
+func (d Dispatch) chatStreamWith(ctx context.Context, routeName, credentialRef string, who domain.Principal, in domain.Input, pin domain.Pin, maxOutputTokens int, sink StreamSink, defaultRoute, stored bool) error {
 	if err := pin.Check(); err != nil {
 		return err
 	}
@@ -1124,6 +1153,10 @@ func (d Dispatch) chatStream(ctx context.Context, routeName, credentialRef strin
 	// Whose account the pin names is settled first, so another person's
 	// account is refused whatever else is wrong with the call.
 	account, found, reach, via, err := d.pinAccount(ctx, who, teams, pin)
+	if stored && errors.Is(err, domain.ErrPinAccount) {
+		// A saved model the person may no longer use is stale: skip it.
+		account, found, reach, via, err = domain.Account{}, false, domain.ReachNone, "", nil
+	}
 	if err != nil {
 		return err
 	}
@@ -1148,6 +1181,9 @@ func (d Dispatch) chatStream(ctx context.Context, routeName, credentialRef strin
 	implicit := defaultRoute && who.Source == domain.SourceChat && who.User != "" && credentialRef == "" && errors.Is(err, domain.ErrNoRoute)
 	if implicit {
 		if d.Accounts == nil {
+			if stored {
+				return ErrStoredAccounts
+			}
 			return err
 		}
 		accounts, aerr := d.Accounts.ChatAccounts(ctx, who.User, teams)
@@ -1207,7 +1243,7 @@ func (d Dispatch) chatStream(ctx context.Context, routeName, credentialRef strin
 	}
 	if !pin.IsZero() {
 		pinned := d.pinLink(route, account, found, via, pin)
-		if reach == domain.ReachOwn {
+		if reach == domain.ReachOwn && !stored {
 			// A pin to the person's own account is paid by them alone: the
 			// fallback is their own links of the route, which may be none.
 			links, err = route.OwnLinks(who.User), nil
@@ -1226,10 +1262,15 @@ func (d Dispatch) chatStream(ctx context.Context, routeName, credentialRef strin
 				return ferr
 			}
 			next := nextAt(0)
-			if nerr := sink.Notice(StreamNotice{FailedModel: pin.Model, Class: domain.ClassModelAccess, NextModel: next}); nerr != nil {
+			failed := pin.Model
+			if stored {
+				// A stale saved model may be another person's: name none.
+				failed = ""
+			}
+			if nerr := sink.Notice(StreamNotice{FailedModel: failed, Class: domain.ClassModelAccess, NextModel: next}); nerr != nil {
 				return nerr
 			}
-			last, lastModel, lastClass = fmt.Errorf("gateway: the pinned model cannot be used"), pin.Model, domain.ClassModelAccess
+			last, lastModel, lastClass = fmt.Errorf("gateway: the pinned model cannot be used"), failed, domain.ClassModelAccess
 		}
 	}
 	if err != nil {

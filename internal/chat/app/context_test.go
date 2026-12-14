@@ -46,7 +46,7 @@ func TestBreakSystemIncludesWorkspaceAgentInlineLessonsAndCapped24Cards(t *testi
 		WorkspaceTimeZone: "Europe/Berlin",
 	}
 	oversizedProfile := strings.Repeat("word ", 300) // 1,500 bytes > 1,200-byte cap
-	_, sys := w.route(ReplyJobArgs{UserID: "u1", ChatID: "c1", LineID: "line-1", ReplyID: "r1", Round: 1}, agent, claim, oversizedProfile)
+	_, sys := w.route(ReplyJobArgs{UserID: "u1", ChatID: "c1", LineID: "line-1", ReplyID: "r1", Round: 1}, agent, nil, claim, oversizedProfile)
 
 	for _, want := range []string{
 		StandingRules,
@@ -102,7 +102,7 @@ func TestBreakSystemByteIdenticalAcrossTurns(t *testing.T) {
 		WorkspaceTimeZone: "Europe/Berlin",
 		Lines:             []Line{{ID: "line-1", Role: "user", Body: "first question"}},
 	}
-	_, sys1 := w.route(ReplyJobArgs{UserID: "u1", ChatID: "c1", LineID: "line-1", ReplyID: "r1", Round: 1}, agent, claim1, profile)
+	_, sys1 := w.route(ReplyJobArgs{UserID: "u1", ChatID: "c1", LineID: "line-1", ReplyID: "r1", Round: 1}, agent, nil, claim1, profile)
 	req1 := agentloop.BuildPromptRequest(
 		&agentloop.RunState{UserID: "u1", AgentID: "a1", RunID: "r1"},
 		sys1,
@@ -117,7 +117,7 @@ func TestBreakSystemByteIdenticalAcrossTurns(t *testing.T) {
 		WorkspaceTimeZone: "Europe/Berlin",
 		Lines:             []Line{{ID: "line-2", Role: "user", Body: "second question"}},
 	}
-	_, sys2 := w.route(ReplyJobArgs{UserID: "u1", ChatID: "c1", LineID: "line-2", ReplyID: "r2", Round: 2}, agent, claim2, profile)
+	_, sys2 := w.route(ReplyJobArgs{UserID: "u1", ChatID: "c1", LineID: "line-2", ReplyID: "r2", Round: 2}, agent, nil, claim2, profile)
 	req2 := agentloop.BuildPromptRequest(
 		&agentloop.RunState{UserID: "u1", AgentID: "a1", RunID: "r2"},
 		sys2,
