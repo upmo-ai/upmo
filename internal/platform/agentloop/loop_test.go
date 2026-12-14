@@ -1963,6 +1963,8 @@ func TestCheckCallsRejectsNulArgsAndBadIDs(t *testing.T) {
 		{ID: "  ", Name: "a"},
 		{ID: "x\x00", Name: "a"},
 		{ID: "not json", Name: "a", Arguments: json.RawMessage(`{"q":`)},
+		{ID: "unclosed", Name: "a", Arguments: json.RawMessage(`{"goal":"a\u0000b"`)},
+		{ID: "two values", Name: "a", Arguments: json.RawMessage(`{"goal":"a\u0000b"}{}`)},
 	}
 	orig := slices.Clone(in)
 	calls, rejects := checkCalls(7, in)
@@ -1986,6 +1988,8 @@ func TestCheckCallsRejectsNulArgsAndBadIDs(t *testing.T) {
 		{"rejected_7_7", ``, missing},
 		{"rejected_7_8", ``, missing},
 		{"not json", `{"q":`, callReject{}},
+		{"unclosed", `{"goal":"a\u0000b"`, callReject{}},
+		{"two values", `{"goal":"a\u0000b"}{}`, callReject{}},
 	}
 	for i, w := range want {
 		if calls[i].ID != w.id || string(calls[i].Arguments) != w.args || rejects[i] != w.rej {

@@ -610,6 +610,8 @@ func checkCalls(seq int, in []ToolCall) ([]ToolCall, []callReject) {
 			taken[newID] = true
 			calls[i].ID = newID
 		}
+		// An id reject wins the tool message and blocked event, but NUL args
+		// are still cleared to {} so the Postgres jsonb write never fails.
 		if hasNUL(calls[i].Arguments) {
 			calls[i].Arguments = json.RawMessage(`{}`)
 			if rejects[i].Text == "" {
@@ -625,6 +627,10 @@ func checkCalls(seq int, in []ToolCall) ([]ToolCall, []callReject) {
 func hasNUL(args json.RawMessage) bool {
 	if bytes.IndexByte(args, 0) >= 0 {
 		return true
+	}
+	// Unclosed or multi-value args keep today's path; the decoder would read past them.
+	if !json.Valid(args) {
+		return false
 	}
 	dec := json.NewDecoder(bytes.NewReader(args))
 	dec.UseNumber()
