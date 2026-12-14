@@ -239,19 +239,25 @@ func TestOnlyTheAuthorOfALineGetsItsAccountAndAgentBack(t *testing.T) {
 		return lines
 	}
 
-	for name, lines := range map[string][]app.Line{
-		"owner read": read(ownerAccess).Lines, "owner stream": streamed(ownerAccess),
-	} {
-		check(name, lines[0], false, false, "theirs-m")
-		check(name, lines[1], true, true, "gpt-x")
+	owned := read(ownerAccess).Lines
+	check("owner read", owned[0], false, false, "theirs-m")
+	check("owner read", owned[1], true, true, "gpt-x")
+	edited := read(editor).Lines
+	check("editor read", edited[0], true, true, "theirs-m")
+	check("editor read", edited[1], false, false, "gpt-x")
+	if edited[1].Route == nil || *edited[1].Route != "fast" {
+		t.Fatalf("editor read lost the route: %+v", edited[1])
 	}
+	// Tail is one read for every viewer of the chat, so it returns the raw
+	// stored picks whoever reads; each stream masks them for its viewer.
 	for name, lines := range map[string][]app.Line{
-		"editor read": read(editor).Lines, "editor stream": streamed(editor),
+		"owner tail": streamed(ownerAccess), "editor tail": streamed(editor),
 	} {
 		check(name, lines[0], true, true, "theirs-m")
-		check(name, lines[1], false, false, "gpt-x")
-		if lines[1].Route == nil || *lines[1].Route != "fast" {
-			t.Fatalf("%s lost the route: %+v", name, lines[1])
+		check(name, lines[1], true, true, "gpt-x")
+		if *lines[0].PinAccount != pickAccount2 || *lines[0].AgentID != pickAgent ||
+			*lines[1].PinAccount != pickAccount || *lines[1].AgentID != pickAgent {
+			t.Fatalf("%s picks = %v %v / %v %v", name, *lines[0].PinAccount, *lines[0].AgentID, *lines[1].PinAccount, *lines[1].AgentID)
 		}
 	}
 

@@ -10,6 +10,7 @@ import (
 	"io"
 	"net/http"
 	"net/http/httptest"
+	"reflect"
 	"strings"
 	"sync"
 	"testing"
@@ -35,8 +36,19 @@ type streamRig struct {
 
 func newStreamRig(t *testing.T, cfg chat.StreamConfig, reply app.ReplyConfig) *streamRig {
 	t.Helper()
+	return newStreamRigRows(t, cfg, reply, nil)
+}
+
+// newStreamRigRows is newStreamRig with a hub that reads through wrap of the
+// rig's store and hears of no notifications. A nil wrap is newStreamRig.
+func newStreamRigRows(t *testing.T, cfg chat.StreamConfig, reply app.ReplyConfig, wrap func(app.StreamRows) app.StreamRows) *streamRig {
+	t.Helper()
 	r := &streamRig{rig: newRig(t, reply), metrics: metrics.NewRegistry(), gone: map[string]bool{}}
-	r.hub = chat.NewStreamHub(r.pool, r.owner.Config().ConnConfig, nil, cfg)
+	if wrap == nil {
+		r.hub = chat.NewStreamHub(r.pool, r.owner.Config().ConnConfig, nil, cfg)
+	} else {
+		r.hub = app.NewStreamHub(wrap(r.store), nil, nil, cfg)
+	}
 	r.hub.Start(context.Background())
 
 	mux := http.NewServeMux()
@@ -454,5 +466,202 @@ func TestStreamMetricsGauge(t *testing.T) {
 			t.Fatalf("expected active chat stream = 0 after close:\n%s", scrape())
 		}
 		time.Sleep(20 * time.Millisecond)
+	}
+}
+
+// pausedRows reads through the store, and holds the next Tail once armed until
+// it is released or its context ends, noting whose access it read with.
+type pausedRows struct {
+	app.StreamRows
+	mu      sync.Mutex
+	armed   bool
+	reader  string
+	entered chan struct{}
+	release chan struct{}
+}
+
+// arm holds the next Tail. entered closes when it starts; closing release lets
+// it read.
+func (p *pausedRows) arm() (entered, release chan struct{}) {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	p.armed, p.reader = true, ""
+	p.entered, p.release = make(chan struct{}), make(chan struct{})
+	return p.entered, p.release
+}
+
+func (p *pausedRows) held() string {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	return p.reader
+}
+
+func (p *pausedRows) Tail(ctx context.Context, access app.Access, chatID, after string, limit int) (app.Tail, error) {
+	p.mu.Lock()
+	armed := p.armed
+	p.armed = false
+	entered, release := p.entered, p.release
+	if armed {
+		p.reader = access.UserID
+	}
+	p.mu.Unlock()
+	if armed {
+		close(entered)
+		select {
+		case <-release:
+		case <-ctx.Done():
+			return app.Tail{}, ctx.Err()
+		}
+	}
+	return p.StreamRows.Tail(ctx, access, chatID, after, limit)
+}
+
+const (
+	ownerPinAccount = "018f3b2c-7a10-7c4a-8e11-bbbbbbbbbb01"
+	otherPinAccount = "018f3b2c-7a10-7c4a-8e11-bbbbbbbbbb02"
+	ownerAgentID    = "018f3b2c-7a10-7c4a-8e11-bbbbbbbbbb03"
+	otherAgentID    = "018f3b2c-7a10-7c4a-8e11-bbbbbbbbbb04"
+	failedReplyID   = "018f3b2c-7a10-7c4a-8e11-bbbbbbbbbb11"
+	stoppedReplyID  = "018f3b2c-7a10-7c4a-8e11-bbbbbbbbbb12"
+	doneReplyID     = "018f3b2c-7a10-7c4a-8e11-bbbbbbbbbb13"
+	zeroCursor      = "?after=00000000-0000-0000-0000-000000000000"
+)
+
+func TestStreamMasksPicksPerViewerInBothReaderOrders(t *testing.T) {
+	rows := &pausedRows{}
+	r := newStreamRigRows(t, quiet(), app.ReplyConfig{}, func(store app.StreamRows) app.StreamRows {
+		rows.StreamRows = store
+		return rows
+	})
+	ctx := context.Background()
+	chatID := r.open()
+	other := otherAccess
+	other.SharedView, other.SharedEdit = "{"+chatID+"}", "{"+chatID+"}"
+	r.setAccess(otherUser, other)
+	say := func(access app.Access, body string, picks app.Picks) {
+		t.Helper()
+		if err := app.Say(ctx, r.store, access, chatID, body, picks); err != nil {
+			t.Fatal(err)
+		}
+		r.settle(chatID)
+	}
+	say(ownerAccess, "pinned", app.Picks{Route: "fast", PinAccount: ownerPinAccount, PinModel: "gpt-x", AgentID: ownerAgentID})
+	say(other, "theirs", app.Picks{PinAccount: otherPinAccount, PinModel: "theirs-m", AgentID: otherAgentID})
+	say(ownerAccess, "unpinned", app.Picks{AgentID: ownerAgentID})
+	stored := r.lines(chatID)
+	l1, l2, l3 := stored[0].ID, stored[1].ID, stored[2].ID
+	// A failed, a stopped and a later done reply to line 1: the first two are
+	// replaced, so GET hides them while the stream still replays them.
+	for _, reply := range []struct{ id, status, body, attempts string }{
+		{failedReplyID, "failed", "", "'[]'::jsonb"},
+		{stoppedReplyID, "stopped", "", "NULL"},
+		{doneReplyID, "done", "ok", "NULL"},
+	} {
+		if _, err := r.owner.Exec(ctx, `
+			INSERT INTO chat.lines (id, chat_id, seq, role, body, model, status, reply_to, attempts)
+			SELECT $1::uuid, $2::uuid, MAX(seq) + 1, 'assistant', $3, 'm1', $4, $5::uuid, `+reply.attempts+`
+			FROM chat.lines WHERE chat_id = $2::uuid`, reply.id, chatID, reply.body, reply.status, l1); err != nil {
+			t.Fatal(err)
+		}
+	}
+	r.settle(chatID)
+
+	// want is the exact route, pin and agent_id each viewer gets on each user line.
+	type wire struct {
+		route, pin, agent any
+	}
+	want := map[string]map[string]wire{
+		"owner": {
+			l1: {"fast", map[string]any{"account_id": ownerPinAccount, "model": "gpt-x"}, ownerAgentID},
+			l2: {nil, map[string]any{"model": "theirs-m"}, nil},
+			l3: {nil, nil, ownerAgentID},
+		},
+		"other": {
+			l1: {"fast", map[string]any{"model": "gpt-x"}, nil},
+			l2: {nil, map[string]any{"account_id": otherPinAccount, "model": "theirs-m"}, otherAgentID},
+			l3: {nil, nil, nil},
+		},
+	}
+	thread := func(user string) map[string]any {
+		t.Helper()
+		resp, cancel := r.get(user, "/api/chats/"+chatID, nil)
+		defer cancel()
+		defer func() { _ = resp.Body.Close() }()
+		var body struct {
+			Lines []map[string]any `json:"lines"`
+		}
+		if resp.StatusCode != http.StatusOK || json.NewDecoder(resp.Body).Decode(&body) != nil {
+			t.Fatalf("GET chat as %s = %d", user, resp.StatusCode)
+		}
+		byID := map[string]any{}
+		ids := make([]any, 0, len(body.Lines))
+		for _, line := range body.Lines {
+			byID[line["id"].(string)] = line
+			ids = append(ids, line["id"])
+		}
+		if !reflect.DeepEqual(ids, []any{l1, l2, l3, doneReplyID}) {
+			t.Fatalf("GET chat as %s lines = %v", user, ids)
+		}
+		return byID
+	}
+	check := func(user string, s *sse) {
+		t.Helper()
+		got := map[string]map[string]any{}
+		for _, id := range []string{l1, l2, l3, failedReplyID, stoppedReplyID, doneReplyID} {
+			_, line := s.expectLine(id)
+			got[id] = line
+		}
+		for id, p := range want[user] {
+			line := got[id]
+			for key, value := range map[string]any{"route": p.route, "pin": p.pin, "agent_id": p.agent} {
+				v, ok := line[key]
+				if !ok || !reflect.DeepEqual(v, value) {
+					t.Fatalf("%s: line %s %s = %v (present %v), want %v", user, id, key, v, ok, value)
+				}
+			}
+		}
+		for id, status := range map[string]string{failedReplyID: "failed", stoppedReplyID: "stopped", doneReplyID: "done"} {
+			if got[id]["status"] != status {
+				t.Fatalf("%s: reply %s status = %v, want %s", user, id, got[id]["status"], status)
+			}
+		}
+		for id, line := range thread(user) {
+			if !reflect.DeepEqual(got[id], line) {
+				t.Fatalf("%s: stream line %s = %v, GET = %v", user, id, got[id], line)
+			}
+		}
+		s.expectQuiet(100 * time.Millisecond)
+	}
+
+	for _, order := range [][2]string{{"owner", "other"}, {"other", "owner"}} {
+		reader, attacher := order[0], order[1]
+		entered, release := rows.arm()
+		first := r.stream(reader, chatID, nil, zeroCursor)
+		select {
+		case <-entered:
+		case <-time.After(wait):
+			t.Fatalf("%s: the hub never read", reader)
+		}
+		if got := rows.held(); got != names[reader] {
+			t.Fatalf("Tail read as %q, want %s", got, reader)
+		}
+		// The second stream joins the chat while the one read is held, so the
+		// read made with the first viewer's access fans out to both.
+		second := r.stream(attacher, chatID, nil, zeroCursor)
+		close(release)
+		check(reader, first)
+		check(attacher, second)
+
+		for _, s := range []*sse{first, second} {
+			s.cancel()
+			_ = s.resp.Body.Close()
+		}
+		deadline := time.Now().Add(wait)
+		for r.hub.Open() != 0 {
+			if time.Now().After(deadline) {
+				t.Fatalf("%d streams still open", r.hub.Open())
+			}
+			time.Sleep(10 * time.Millisecond)
+		}
 	}
 }
