@@ -1950,3 +1950,46 @@ func TestFeature_UPM310a_ToolCallCapZeroRunsEverything(t *testing.T) {
 		t.Fatalf("status = %s", out.Status)
 	}
 }
+
+func TestCheckCallsRejectsNulArgsAndBadIDs(t *testing.T) {
+	in := []ToolCall{
+		{ID: "c1", Name: "a", Arguments: json.RawMessage(`{"k\u0000":1}`)},
+		{ID: "c2", Name: "a", Arguments: json.RawMessage(`{"o":{"l":["x","y\u0000z"]}}`)},
+		{ID: "c3", Name: "a", Arguments: json.RawMessage("not json \x00")},
+		{ID: "c4", Name: "a", Arguments: json.RawMessage(`{"goal":"a\\u0000b"}`)},
+		{ID: "c5", Name: "a", Arguments: json.RawMessage(`{"g":"a\u0000","g":"b"}`)},
+		{ID: "rejected_7_6", Name: "a", Arguments: json.RawMessage(`{}`)},
+		{ID: " c1 ", Name: "a", Arguments: json.RawMessage(`{"q":"a\u0000"}`)},
+		{ID: "  ", Name: "a"},
+		{ID: "x\x00", Name: "a"},
+		{ID: "not json", Name: "a", Arguments: json.RawMessage(`{"q":`)},
+	}
+	orig := slices.Clone(in)
+	calls, rejects := checkCalls(7, in)
+	if !reflect.DeepEqual(in, orig) {
+		t.Fatalf("input changed: %+v", in)
+	}
+	nul := callReject{Text: "invalid arguments: NUL character"}
+	dup := callReject{Reason: "duplicate_call_id", Text: "blocked: duplicate_call_id"}
+	missing := callReject{Reason: "missing_call_id", Text: "blocked: missing_call_id"}
+	want := []struct {
+		id, args string
+		rej      callReject
+	}{
+		{"c1", `{}`, nul},
+		{"c2", `{}`, nul},
+		{"c3", `{}`, nul},
+		{"c4", `{"goal":"a\\u0000b"}`, callReject{}},
+		{"c5", `{}`, nul},
+		{"rejected_7_6", `{}`, callReject{}},
+		{"rejected_7_6_", `{}`, dup},
+		{"rejected_7_7", ``, missing},
+		{"rejected_7_8", ``, missing},
+		{"not json", `{"q":`, callReject{}},
+	}
+	for i, w := range want {
+		if calls[i].ID != w.id || string(calls[i].Arguments) != w.args || rejects[i] != w.rej {
+			t.Fatalf("call %d = %q %s %+v, want %q %s %+v", i, calls[i].ID, calls[i].Arguments, rejects[i], w.id, w.args, w.rej)
+		}
+	}
+}

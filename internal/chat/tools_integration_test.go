@@ -2000,3 +2000,134 @@ func TestRunRecoveringHidesOtherChatsAppRole(t *testing.T) {
 		t.Fatal("run_recovering for a caller without chat access = true, want false")
 	}
 }
+
+// A NUL in a call's arguments is answered, stored as {}, never run or held;
+// the escaped text \\u0000 is not a NUL and is held unchanged.
+func TestNulToolArgumentsAnsweredNotStored(t *testing.T) {
+	r, _ := newToolsRig(t)
+	seedToolsIdentity(t, r)
+	ctx := context.Background()
+	ownerFull := chat.Access{UserID: ownerUser, Allow: "chat:create,chat:view,chat:edit,task:create,task:view,task:edit", Teams: "{" + toolsTeamA + "}"}
+	r.setAccess(ownerUser, ownerFull)
+	chatID := r.open()
+	if err := app.Say(ctx, r.store, ownerFull, chatID, "open tasks", app.Picks{}); err != nil {
+		t.Fatal(err)
+	}
+	r.stub.reply(func(call int, s *frames) {
+		s.doneCalls("m1", 1, 1, nil,
+			stubTool{ID: "n1", Name: "open_task", Args: `{"goal":"a\u0000b"}`},
+			stubTool{ID: "n2", Name: "start_task", Args: `{"goal":"a\u0000b"}`},
+			stubTool{ID: "lit", Name: "open_task", Args: `{"goal":"a\\u0000b"}`},
+		)
+	})
+	job := r.lastJob()
+	if err := r.run(job, 1); err != nil {
+		t.Fatal(err)
+	}
+	var raw []byte
+	if err := r.owner.QueryRow(ctx, `SELECT tool_calls FROM chat.turns WHERE line_id = $1::uuid AND role = 'assistant' ORDER BY seq LIMIT 1`, job.Args.ReplyID).Scan(&raw); err != nil {
+		t.Fatal(err)
+	}
+	var stored []agentloop.ToolCall
+	if err := json.Unmarshal(raw, &stored); err != nil {
+		t.Fatal(err)
+	}
+	if len(stored) != 3 || string(stored[0].Arguments) != `{}` || string(stored[1].Arguments) != `{}` || stored[2].ID != "lit" {
+		t.Fatalf("stored calls = %s", raw)
+	}
+	var litGoal string
+	if err := json.Unmarshal(stored[2].Arguments, &struct{ Goal *string }{&litGoal}); err != nil || litGoal != `a\u0000b` {
+		t.Fatalf("stored literal goal = %q: %v", litGoal, err)
+	}
+	for _, id := range []string{"n1", "n2"} {
+		var body string
+		var isError bool
+		if err := r.owner.QueryRow(ctx, `SELECT body, is_error FROM chat.turns WHERE line_id = $1::uuid AND role = 'tool' AND tool_id = $2`, job.Args.ReplyID, id).Scan(&body, &isError); err != nil || body != "invalid arguments: NUL character" || !isError {
+			t.Fatalf("%s tool message = %q error=%v: %v", id, body, isError, err)
+		}
+	}
+	var calls int
+	var heldID, heldGoal string
+	if err := r.owner.QueryRow(ctx, `SELECT cardinality(calls), calls[1]->>'call_id', calls[1]->'arguments'->>'goal' FROM chat.holds WHERE chat_id = $1::uuid AND state = 'pending'`, chatID).Scan(&calls, &heldID, &heldGoal); err != nil || calls != 1 || heldID != "lit" || heldGoal != `a\u0000b` {
+		t.Fatalf("hold = %d calls %q %q: %v, want 1 lit", calls, heldID, heldGoal, err)
+	}
+	var tasks int
+	if err := r.owner.QueryRow(ctx, `SELECT count(*) FROM tasks.tasks`).Scan(&tasks); err != nil || tasks != 0 {
+		t.Fatalf("tasks = %d: %v, want 0", tasks, err)
+	}
+}
+
+// Missing and duplicate call ids are rewritten and blocked; the first id keeps
+// its call and the next prompt matches each tool message to one distinct id.
+func TestHeldCallIdsDistinctAndPresent(t *testing.T) {
+	r, _ := newToolsRig(t)
+	seedToolsIdentity(t, r)
+	ctx := context.Background()
+	ownerFull := chat.Access{UserID: ownerUser, Allow: "chat:create,chat:view,chat:edit,task:create,task:view,task:edit", Teams: "{" + toolsTeamA + "}"}
+	r.setAccess(ownerUser, ownerFull)
+	chatID := r.open()
+	if err := app.Say(ctx, r.store, ownerFull, chatID, "open twins", app.Picks{}); err != nil {
+		t.Fatal(err)
+	}
+	start := len(r.stub.seen())
+	r.stub.reply(func(call int, s *frames) {
+		if call == start+1 {
+			s.doneCalls("m1", 1, 1, nil,
+				stubTool{ID: "c1", Name: "open_task", Args: `{"goal":"Twin goal"}`},
+				stubTool{ID: "c1", Name: "open_task", Args: `{"goal":"Second twin"}`},
+				stubTool{ID: "", Name: "open_task", Args: `{"goal":"No id"}`},
+			)
+			return
+		}
+		s.delta("done")
+		s.done("m1", 1, 1, nil)
+	})
+	if err := r.run(r.lastJob(), 1); err != nil {
+		t.Fatal(err)
+	}
+	var holdID, heldID string
+	var calls, seq int
+	if err := r.owner.QueryRow(ctx, `SELECT id::text, hold_turn_seq, cardinality(calls), calls[1]->>'call_id' FROM chat.holds WHERE chat_id = $1::uuid AND state = 'pending'`, chatID).Scan(&holdID, &seq, &calls, &heldID); err != nil || calls != 1 || heldID != "c1" {
+		t.Fatalf("hold = %d calls %q: %v, want 1 c1", calls, heldID, err)
+	}
+	if err := r.store.ApproveHold(ctx, ownerFull, chatID, holdID, false); err != nil {
+		t.Fatal(err)
+	}
+	if err := r.run(r.lastJob(), 1); err != nil {
+		t.Fatal(err)
+	}
+	seen := r.stub.seen()
+	if len(seen) != start+2 {
+		t.Fatalf("model calls = %d, want %d", len(seen), start+2)
+	}
+	var ids []string
+	tools := map[string]string{}
+	for _, m := range seen[start+1].Messages {
+		if m.Role == "assistant" && len(m.ToolCalls) > 0 {
+			for _, c := range m.ToolCalls {
+				ids = append(ids, c.ID)
+			}
+		}
+		if m.Role == "tool" {
+			if _, dup := tools[m.ToolID]; dup {
+				t.Fatalf("two tool messages for %q", m.ToolID)
+			}
+			tools[m.ToolID] = m.Text
+		}
+	}
+	// The hold's seq is the round's first row, one past the run's seq.
+	missing, dup := fmt.Sprintf("rejected_%d_2", seq-1), fmt.Sprintf("rejected_%d_1", seq-1)
+	if want := []string{"c1", dup, missing}; !slices.Equal(ids, want) || len(tools) != 3 {
+		t.Fatalf("prompt call ids = %q tool messages = %q, want %q", ids, tools, want)
+	}
+	if !strings.HasPrefix(tools["c1"], `{"id":"`) || tools[dup] != "blocked: duplicate_call_id" || tools[missing] != "blocked: missing_call_id" {
+		t.Fatalf("tool messages = %q", tools)
+	}
+	var twins, blocked int
+	if err := r.owner.QueryRow(ctx, `SELECT count(*) FILTER (WHERE goal = 'Twin goal'), count(*) FROM tasks.tasks`).Scan(&twins, &calls); err != nil || twins != 1 || calls != 1 {
+		t.Fatalf("tasks = %d twin of %d: %v, want 1 of 1", twins, calls, err)
+	}
+	if err := r.owner.QueryRow(ctx, `SELECT count(*) FROM chat.turns WHERE chat_id = $1::uuid AND role = 'blocked' AND body IN ('duplicate_call_id', 'missing_call_id')`, chatID).Scan(&blocked); err != nil || blocked != 2 {
+		t.Fatalf("blocked events = %d: %v, want 2", blocked, err)
+	}
+}
