@@ -3,19 +3,32 @@
 package brain
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
+	"fmt"
 	"io"
 	"log/slog"
 	"net/http"
 	"net/http/httptest"
+	"slices"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
+	"github.com/jackc/pgx/v5"
+	"github.com/jackc/pgx/v5/pgconn"
 	"github.com/jackc/pgx/v5/pgxpool"
+	"github.com/riverqueue/river"
 
-	"github.com/upmo-ai/upmo/internal/gateway"
+	"github.com/upmo-ai/upmo/internal/chat"
+	"github.com/upmo-ai/upmo/internal/gateway/adapters/fake"
+	httpapi "github.com/upmo-ai/upmo/internal/gateway/adapters/http"
+	gatewaypg "github.com/upmo-ai/upmo/internal/gateway/adapters/postgres"
+	gatewayapp "github.com/upmo-ai/upmo/internal/gateway/app"
+	"github.com/upmo-ai/upmo/internal/gateway/domain"
 	"github.com/upmo-ai/upmo/internal/identity"
 	"github.com/upmo-ai/upmo/internal/platform/brainops"
 	"github.com/upmo-ai/upmo/internal/platform/svcsig"
@@ -24,19 +37,27 @@ import (
 
 // The fixture ids of the saved default tests.
 const (
-	defMember    = "00000000-0000-4000-8000-000000000001"
-	defOwn       = "00000000-0000-4000-8000-000000000011"
-	defWorkspace = "00000000-0000-4000-8000-000000000013"
+	defMember       = "00000000-0000-4000-8000-000000000001"
+	defManager      = "00000000-0000-4000-8000-000000000002"
+	defAdmin        = "00000000-0000-4000-8000-000000000003"
+	defInstaller    = "00000000-0000-4000-8000-000000000004"
+	defOwn          = "00000000-0000-4000-8000-000000000011"
+	defTeam         = "00000000-0000-4000-8000-000000000012"
+	defWorkspace    = "00000000-0000-4000-8000-000000000013"
+	defOther        = "00000000-0000-4000-8000-000000000015"
+	defManaged      = "00000000-0000-4000-8000-000000000016"
+	defOffline      = "00000000-0000-4000-8000-000000000017"
+	defMissing      = "00000000-0000-4000-8000-000000000019"
+	defInstall      = "00000000-0000-4000-8000-000000000020"
+	defRoute        = "00000000-0000-4000-8000-000000000021"
+	defTheirsRoute  = "00000000-0000-4000-8000-000000000023"
+	defManagedRoute = "00000000-0000-4000-8000-000000000024"
+	defStreamRoute  = "00000000-0000-4000-8000-000000000026"
+	defDeadRoute    = "00000000-0000-4000-8000-000000000027"
+	defMissingRoute = "00000000-0000-4000-8000-000000000029"
+	defTeamID       = "00000000-0000-4000-8000-000000000031"
+	defOtherTeam    = "00000000-0000-4000-8000-000000000032"
 )
-
-// defaultsEnv is a full brain whose chat replies cross the real signed
-// gateway on the same Postgres, with fake provider adapters.
-type defaultsEnv struct {
-	ctx    context.Context
-	owner  *pgxpool.Pool
-	brain  *App
-	cookie *http.Cookie
-}
 
 // gatewaySecrets hands the gateway the key behind a credential ref.
 type gatewaySecrets map[string]string
@@ -48,9 +69,106 @@ func (s gatewaySecrets) Get(ref string) (string, error) {
 	return "", io.EOF
 }
 
-// newDefaultsEnv seeds a member with an own account (own-1) and the
-// installed chat route, whose one hop is the workspace account
-// (workspace-1), and signs the member in.
+// defaultsAdapter is the provider behind every account of the saved default
+// tests: it answers "from <model>" unless the model is in fail, and records
+// each call as key/model.
+type defaultsAdapter struct {
+	mu    sync.Mutex
+	calls []string
+	fail  map[string]domain.FailureClass
+}
+
+func (a *defaultsAdapter) ChatStream(_ context.Context, attempt gatewayapp.Attempt, _ domain.Request, emit func(string) error) (domain.Usage, domain.FailureClass, error) {
+	a.mu.Lock()
+	a.calls = append(a.calls, attempt.Secret+"/"+attempt.Model)
+	class, bad := a.fail[attempt.Model]
+	a.mu.Unlock()
+	if bad {
+		return domain.Usage{}, class, fmt.Errorf("defaults test: %s", class)
+	}
+	if err := emit("from " + attempt.Model); err != nil {
+		return domain.Usage{}, domain.ClassCanceled, err
+	}
+	return domain.Usage{Arrived: true, Input: 1, Output: 1}, domain.ClassOK, nil
+}
+
+func (a *defaultsAdapter) take() []string {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	out := a.calls
+	a.calls = nil
+	return out
+}
+
+func (a *defaultsAdapter) script(fail map[string]domain.FailureClass) {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	a.fail = fail
+}
+
+// streamTap counts the chat streams the gateway serves and keeps their bodies.
+type streamTap struct {
+	mu     sync.Mutex
+	bodies []string
+}
+
+type tapWriter struct {
+	http.ResponseWriter
+	buf bytes.Buffer
+}
+
+func (w *tapWriter) Write(p []byte) (int, error) {
+	_, _ = w.buf.Write(p)
+	return w.ResponseWriter.Write(p)
+}
+
+func (w *tapWriter) Unwrap() http.ResponseWriter { return w.ResponseWriter }
+
+func (s *streamTap) wrap(next http.Handler) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path != httpapi.PathChatStream {
+			next.ServeHTTP(w, r)
+			return
+		}
+		tw := &tapWriter{ResponseWriter: w}
+		next.ServeHTTP(tw, r)
+		s.mu.Lock()
+		s.bodies = append(s.bodies, tw.buf.String())
+		s.mu.Unlock()
+	})
+}
+
+func (s *streamTap) take() []string {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	out := s.bodies
+	s.bodies = nil
+	return out
+}
+
+// defaultsEnv is a full brain whose chat replies cross a real signed gateway
+// on the same Postgres, with the recording provider behind every account.
+type defaultsEnv struct {
+	ctx     context.Context
+	owner   *pgxpool.Pool
+	brain   *App
+	cookie  *http.Cookie
+	cookies map[string]*http.Cookie
+	adapter *defaultsAdapter
+	tap     *streamTap
+}
+
+// newDefaultsEnv seeds a member (01) on a team, a manager (02) with
+// settings:manage, an admin (03) and the install owner (04). The accounts are
+// the member's own (11: own-1, the embedding model embed-1, the retired
+// own-old), the team's (12: team-1), the workspace's (13: workspace-1),
+// the manager's private one (15: other-1), one shared only with a team
+// nobody here is on (16: managed-1) and the member's offline one (17:
+// offline-1). The routes are the installed chat route (20: workspace-1),
+// the member's own (21: own-1), the manager's private one (23), one for
+// the other team (24: workspace-1), the member's stream route (26: own-1),
+// the member's route with no usable hop (27: other-1) and the shared "alt"
+// route (team-1). Everyone is signed in.
 func newDefaultsEnv(t *testing.T) *defaultsEnv {
 	t.Helper()
 	ctx := context.Background()
@@ -58,38 +176,100 @@ func newDefaultsEnv(t *testing.T) *defaultsEnv {
 	if err := brainops.MigrateAll(ctx, owner); err != nil {
 		t.Fatal(err)
 	}
-	for _, stmt := range []struct {
-		sql  string
-		args []any
-	}{
-		{`INSERT INTO identity.users (email, email_hash, email_hash_key_id, name, role_id, joined_at)
-		  VALUES ('def-owner@example.test', sha256('def-owner@example.test'::bytea), 'test', 'Install Owner',
-		          (SELECT id FROM identity.roles WHERE key = 'owner'), now())`, nil},
-		{`INSERT INTO identity.users (id, email, email_hash, email_hash_key_id, name, role_id, joined_at)
-		  VALUES ($1::uuid, 'def-member@example.test', sha256('def-member@example.test'::bytea), 'test', 'Member',
-		          (SELECT id FROM identity.roles WHERE key = 'member'), now())`, []any{defMember}},
-		{`INSERT INTO gateway.provider_accounts (id, owner_user_id, visibility, team_ids, name, provider, adapter, credential_ref, plan_kind, house, status)
-		  VALUES ($1::uuid, $2::uuid, 'private', '{}'::uuid[], 'own', 'openai', 'fake', 'ref_own', 'subscription', false, 'Connected')`, []any{defOwn, defMember}},
-		{`INSERT INTO gateway.provider_models (account_id, model, position) VALUES ($1::uuid, 'own-1', 1)`, []any{defOwn}},
-		{`INSERT INTO gateway.provider_accounts (id, owner_user_id, visibility, team_ids, name, provider, adapter, credential_ref, plan_kind, house, status)
-		  VALUES ($1::uuid, (SELECT id FROM identity.users WHERE email = 'def-owner@example.test'), 'everyone', '{}'::uuid[], 'workspace', 'openai', 'fake', 'ref_ws', 'subscription', false, 'Connected')`, []any{defWorkspace}},
-		{`INSERT INTO gateway.provider_models (account_id, model, position) VALUES ($1::uuid, 'workspace-1', 1)`, []any{defWorkspace}},
-		{`WITH r AS (INSERT INTO gateway.routes (name, capability, installed) VALUES ('chat', 'chat', true) RETURNING id)
-		  INSERT INTO gateway.route_links (route_id, position, provider_account_id, model) SELECT id, 1, $1::uuid, 'workspace-1' FROM r`, []any{defWorkspace}},
+	var managerRole string
+	if err := owner.QueryRow(ctx, `
+		INSERT INTO identity.roles (name, permissions)
+		VALUES ('Manager', ARRAY['chat:create', 'chat:view', 'chat:edit', 'agent:view', 'settings:manage'])
+		RETURNING id::text`).Scan(&managerRole); err != nil {
+		t.Fatal(err)
+	}
+	for _, u := range []struct{ id, email, role string }{
+		{defInstaller, "def-owner@example.test", "owner"},
+		{defMember, "def-member@example.test", "member"},
+		{defManager, "def-manager@example.test", ""},
+		{defAdmin, "def-admin@example.test", "admin"},
 	} {
-		if _, err := owner.Exec(ctx, stmt.sql, stmt.args...); err != nil {
-			t.Fatalf("%s: %v", stmt.sql, err)
+		if _, err := owner.Exec(ctx, `
+			INSERT INTO identity.users (id, email, email_hash, email_hash_key_id, name, role_id, joined_at)
+			VALUES ($1::uuid, $2, sha256(convert_to($2, 'UTF8')), 'test', $2,
+			        COALESCE((SELECT id FROM identity.roles WHERE key = $3), $4::uuid), now())`, u.id, u.email, u.role, managerRole); err != nil {
+			t.Fatal(err)
 		}
 	}
+	exec := func(sql string, args ...any) {
+		t.Helper()
+		if _, err := owner.Exec(ctx, sql, args...); err != nil {
+			t.Fatalf("%s: %v", sql, err)
+		}
+	}
+	exec(`INSERT INTO identity.teams (id, name) VALUES ($1::uuid, 'Chat team'), ($2::uuid, 'Other team')`, defTeamID, defOtherTeam)
+	exec(`INSERT INTO identity.team_members (team_id, user_id) VALUES ($1::uuid, $2::uuid)`, defTeamID, defMember)
+	for _, a := range []struct {
+		id, owner, visibility, teams, name, status string
+		models                                     []string
+	}{
+		{defOwn, defMember, "private", "{}", "own", "Connected", []string{"own-1", "embed-1"}},
+		{defTeam, defInstaller, "team", "{" + defTeamID + "}", "team", "Connected", []string{"team-1"}},
+		{defWorkspace, defInstaller, "everyone", "{}", "workspace", "Connected", []string{"workspace-1"}},
+		{defOther, defManager, "private", "{}", "other", "Connected", []string{"other-1"}},
+		{defManaged, defInstaller, "team", "{" + defOtherTeam + "}", "managed", "Connected", []string{"managed-1"}},
+		{defOffline, defMember, "private", "{}", "offline", "Offline", []string{"offline-1"}},
+	} {
+		exec(`
+			INSERT INTO gateway.provider_accounts (id, owner_user_id, visibility, team_ids, name, provider, adapter, credential_ref, plan_kind, house, status)
+			VALUES ($1::uuid, $2::uuid, $3, $4::uuid[], $5, 'openai', 'fake', $6, 'subscription', false, $7)`,
+			a.id, a.owner, a.visibility, a.teams, a.name, "r"+a.id[len(a.id)-2:], a.status)
+		for i, model := range a.models {
+			exec(`INSERT INTO gateway.provider_models (account_id, model, position) VALUES ($1::uuid, $2, $3)`, a.id, model, i+1)
+		}
+	}
+	exec(`INSERT INTO gateway.provider_models (account_id, model, position, retired) VALUES ($1::uuid, 'own-old', 3, true)`, defOwn)
+	exec(`INSERT INTO gateway.prices (vendor, model, version, kind) VALUES ('', 'embed-1', 'test', 'embedding')`)
+	for _, r := range []struct {
+		id, owner, visibility, teams, name, capability, account, model string
+	}{
+		{defInstall, "", "everyone", "{}", "chat", "chat", defWorkspace, "workspace-1"},
+		{defRoute, defMember, "private", "{}", "mine", "chat", defOwn, "own-1"},
+		{defTheirsRoute, defManager, "private", "{}", "theirs", "chat", defWorkspace, "workspace-1"},
+		{defManagedRoute, defInstaller, "team", "{" + defOtherTeam + "}", "managed", "chat", defWorkspace, "workspace-1"},
+		{defStreamRoute, defMember, "private", "{}", "mine-stream", "stream", defOwn, "own-1"},
+		{defDeadRoute, defMember, "private", "{}", "mine-dead", "chat", defOther, "other-1"},
+		{"", defInstaller, "everyone", "{}", "alt", "chat", defTeam, "team-1"},
+	} {
+		exec(`
+			WITH r AS (
+				INSERT INTO gateway.routes (id, owner_user_id, visibility, team_ids, installed, name, capability)
+				VALUES (COALESCE(NULLIF($1, '')::uuid, uuidv7()), NULLIF($2, '')::uuid, $3, $4::uuid[], $2 = '', $5, $6)
+				RETURNING id)
+			INSERT INTO gateway.route_links (route_id, position, provider_account_id, model, retry_budget)
+			SELECT id, 1, $7::uuid, $8, 0 FROM r`, r.id, r.owner, r.visibility, r.teams, r.name, r.capability, r.account, r.model)
+	}
 
+	adapter := &defaultsAdapter{}
+	gwPool := pgtest.Login(t, owner, "upmo_gateway")
+	store := gatewaypg.Store{Pool: gwPool}
 	mux := http.NewServeMux()
-	gateway.Mount(mux, pgtest.Login(t, owner, "upmo_gateway"), gatewaySecrets{"ref_own": "k", "ref_ws": "k"}, nil)
+	httpapi.Handler{Dispatch: gatewayapp.Dispatch{
+		Routes:   store,
+		Pins:     store,
+		Accounts: store,
+		Teams:    store,
+		Secrets:  gatewaySecrets{"r11": "k11", "r12": "k12", "r13": "k13", "r15": "k15", "r16": "k16", "r17": "k17"},
+		Prices:   store,
+		Ledger:   store,
+		Limits:   store,
+		Bundles:  store,
+		Decide:   map[string]gatewayapp.Decider{domain.AdapterFake: fake.Adapter{YesNo: true, Reply: "ok"}},
+		Chat:     map[string]gatewayapp.Chatter{domain.AdapterFake: fake.Adapter{YesNo: true, Reply: "ok"}},
+		Stream:   map[string]gatewayapp.StreamChatter{domain.AdapterFake: adapter},
+	}}.Mount(mux)
+	tap := &streamTap{}
 	secret := serviceKey(t, 'd')
 	derived, err := svcsig.ParseAudienceKey(secret, svcsig.AudienceGateway)
 	if err != nil {
 		t.Fatal(err)
 	}
-	signed, err := svcsig.Handler([][]byte{derived}, svcsig.AudienceGateway, 1<<20, mux)
+	signed, err := svcsig.Handler([][]byte{derived}, svcsig.AudienceGateway, 1<<20, tap.wrap(mux))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -107,39 +287,143 @@ func newDefaultsEnv(t *testing.T) *defaultsEnv {
 		t.Fatal(err)
 	}
 	t.Cleanup(brain.Close)
-	uid, err := identity.ParseUserID(defMember)
-	if err != nil {
-		t.Fatal(err)
+	cookies := map[string]*http.Cookie{}
+	for _, id := range []string{defMember, defManager, defAdmin} {
+		uid, err := identity.ParseUserID(id)
+		if err != nil {
+			t.Fatal(err)
+		}
+		token, _, err := identity.Sessions(brain.deps.App, cfg.SessionIdle, cfg.SessionMaxAge).Start(ctx, uid, "passkey", "")
+		if err != nil {
+			t.Fatal(err)
+		}
+		cookies[id] = &http.Cookie{Name: "__Host-upmo_session", Value: token, Path: "/", Secure: true, HttpOnly: true}
 	}
-	token, _, err := identity.Sessions(brain.deps.App, cfg.SessionIdle, cfg.SessionMaxAge).Start(ctx, uid, "passkey", "")
-	if err != nil {
-		t.Fatal(err)
-	}
-	return &defaultsEnv{
-		ctx: ctx, owner: owner, brain: brain,
-		cookie: &http.Cookie{Name: "__Host-upmo_session", Value: token, Path: "/", Secure: true, HttpOnly: true},
+	return &defaultsEnv{ctx: ctx, owner: owner, brain: brain, cookie: cookies[defMember], cookies: cookies, adapter: adapter, tap: tap}
+}
+
+func (e *defaultsEnv) exec(t *testing.T, sql string, args ...any) {
+	t.Helper()
+	if _, err := e.owner.Exec(e.ctx, sql, args...); err != nil {
+		t.Fatalf("%s: %v", sql, err)
 	}
 }
 
 func (e *defaultsEnv) do(t *testing.T, method, path, body string) *httptest.ResponseRecorder {
 	t.Helper()
+	return e.send(t, method, path, body, e.cookie, "")
+}
+
+// send serves one request with the cookie and the bearer token given, each
+// left off when nil or empty.
+func (e *defaultsEnv) send(t *testing.T, method, path, body string, cookie *http.Cookie, bearer string) *httptest.ResponseRecorder {
+	t.Helper()
 	req := httptest.NewRequest(method, path, strings.NewReader(body))
-	req.AddCookie(e.cookie)
+	if cookie != nil {
+		req.AddCookie(cookie)
+	}
+	if bearer != "" {
+		req.Header.Set("Authorization", "Bearer "+bearer)
+	}
 	rec := httptest.NewRecorder()
 	e.brain.Handler().ServeHTTP(rec, req)
 	return rec
 }
 
+// requireAnswer checks one answer's status and exact body.
+func requireAnswer(t *testing.T, name string, rec *httptest.ResponseRecorder, status int, body string) {
+	t.Helper()
+	if rec.Code != status || strings.TrimSpace(rec.Body.String()) != body {
+		t.Fatalf("%s = %d %q, want %d %q", name, rec.Code, rec.Body.String(), status, body)
+	}
+}
+
+// saved reads the person's chat default as the table owner: "none", or
+// "route <id>", or "model <account>/<model>".
+func (e *defaultsEnv) saved(t *testing.T, user string) string {
+	t.Helper()
+	var routeID, accountID, modelID *string
+	err := e.owner.QueryRow(e.ctx, `SELECT route_id::text, account_id::text, model_id FROM chat.defaults WHERE user_id = $1::uuid AND role = 'chat'`, user).Scan(&routeID, &accountID, &modelID)
+	return savedText(t, err, routeID, accountID, modelID)
+}
+
+func savedText(t *testing.T, err error, routeID, accountID, modelID *string) string {
+	t.Helper()
+	switch {
+	case errors.Is(err, pgx.ErrNoRows):
+		return "none"
+	case err != nil:
+		t.Fatal(err)
+	case routeID != nil && accountID == nil && modelID == nil:
+		return "route " + *routeID
+	case routeID == nil && accountID != nil && modelID != nil:
+		return "model " + *accountID + "/" + *modelID
+	}
+	return fmt.Sprintf("malformed %v %v %v", routeID, accountID, modelID)
+}
+
+// read is the person's chat default as the reply worker reads it.
+func (e *defaultsEnv) read(t *testing.T, user string) string {
+	t.Helper()
+	got, err := chat.NewStore(e.brain.deps.App, nil).ChatDefault(e.ctx, chat.Access{UserID: user})
+	if err != nil {
+		t.Fatal(err)
+	}
+	switch {
+	case got == nil:
+		return "none"
+	case got.RouteID != "":
+		return "route " + got.RouteID
+	default:
+		return "model " + got.AccountID + "/" + got.ModelID
+	}
+}
+
+// asApp runs sql as upmo_app in one transaction. user, when set, is the
+// caller identity the policies read.
+func (e *defaultsEnv) asApp(t *testing.T, user, sql string, args ...any) (int64, error) {
+	t.Helper()
+	tx, err := e.brain.deps.App.Begin(e.ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = tx.Rollback(e.ctx) }()
+	if user != "" {
+		if _, err := tx.Exec(e.ctx, `SELECT set_config('upmo.user_id', $1, true)`, user); err != nil {
+			t.Fatal(err)
+		}
+	}
+	tag, err := tx.Exec(e.ctx, sql, args...)
+	if err != nil {
+		return 0, err
+	}
+	return tag.RowsAffected(), tx.Commit(e.ctx)
+}
+
+func sqlState(err error) string {
+	var pgErr *pgconn.PgError
+	if errors.As(err, &pgErr) {
+		return pgErr.Code
+	}
+	return ""
+}
+
 // served is one chat reply as the gateway ledger and the chat store saw it.
 type served struct {
-	state, model                 string
-	rows, position               int
+	state, model                    string
+	rows, position                  int
 	account, user, class, lineModel string
 }
 
 // reply opens a chat, says one line with no picks, waits for the reply to
 // end and reads what served it.
 func (e *defaultsEnv) reply(t *testing.T) served {
+	t.Helper()
+	return e.replyWith(t, `{"body":"hi"}`)
+}
+
+// say opens a chat and says one line with body, which may carry picks.
+func (e *defaultsEnv) say(t *testing.T, body string) string {
 	t.Helper()
 	opened := e.do(t, http.MethodPost, "/api/chats", "")
 	if opened.Code != http.StatusCreated {
@@ -151,29 +435,43 @@ func (e *defaultsEnv) reply(t *testing.T) served {
 	if err := json.Unmarshal(opened.Body.Bytes(), &chat); err != nil {
 		t.Fatal(err)
 	}
-	if rec := e.do(t, http.MethodPost, "/api/chats/"+chat.ID, `{"body":"hi"}`); rec.Code != http.StatusAccepted {
+	if rec := e.do(t, http.MethodPost, "/api/chats/"+chat.ID, body); rec.Code != http.StatusAccepted {
 		t.Fatalf("say = %d %s", rec.Code, rec.Body.String())
 	}
-	var out served
+	return chat.ID
+}
+
+// ended waits for the last run of the chat to end and returns its state.
+func (e *defaultsEnv) ended(t *testing.T, chatID string) string {
+	t.Helper()
+	var state string
 	deadline := time.Now().Add(15 * time.Second)
 	for {
-		err := e.owner.QueryRow(e.ctx, `SELECT state FROM chat.runs WHERE chat_id = $1::uuid ORDER BY created_at DESC LIMIT 1`, chat.ID).Scan(&out.state)
-		if err == nil && out.state != "running" && out.state != "waiting" {
-			break
+		err := e.owner.QueryRow(e.ctx, `SELECT state FROM chat.runs WHERE chat_id = $1::uuid ORDER BY created_at DESC LIMIT 1`, chatID).Scan(&state)
+		if err == nil && state != "running" && state != "waiting" {
+			return state
 		}
 		if time.Now().After(deadline) {
-			t.Fatalf("the reply in chat %s did not end (state %q, err %v)", chat.ID, out.state, err)
+			t.Fatalf("the reply in chat %s did not end (state %q, err %v)", chatID, state, err)
 		}
 		time.Sleep(25 * time.Millisecond)
 	}
+}
+
+func (e *defaultsEnv) replyWith(t *testing.T, body string) served {
+	t.Helper()
+	chatID := e.say(t, body)
+	out := served{state: e.ended(t, chatID)}
 	if err := e.owner.QueryRow(e.ctx, `
 		SELECT count(*) OVER (), link_position, COALESCE(provider_account_id::text, ''), model, COALESCE(user_id::text, ''), failure_class
 		FROM gateway.ledger WHERE source = 'chat' AND source_id = $1::uuid
-		ORDER BY at LIMIT 1`, chat.ID).Scan(&out.rows, &out.position, &out.account, &out.model, &out.user, &out.class); err != nil {
+		ORDER BY at LIMIT 1`, chatID).Scan(&out.rows, &out.position, &out.account, &out.model, &out.user, &out.class); err != nil && !errors.Is(err, pgx.ErrNoRows) {
 		t.Fatal(err)
 	}
+	// No ledger row or no reply line leaves those fields empty, so the caller's
+	// comparison says what is missing.
 	if err := e.owner.QueryRow(e.ctx, `
-		SELECT COALESCE(model, '') FROM chat.lines WHERE chat_id = $1::uuid AND role = 'assistant'`, chat.ID).Scan(&out.lineModel); err != nil {
+		SELECT COALESCE(model, '') FROM chat.lines WHERE chat_id = $1::uuid AND role = 'assistant'`, chatID).Scan(&out.lineModel); err != nil && !errors.Is(err, pgx.ErrNoRows) {
 		t.Fatal(err)
 	}
 	return out
@@ -200,12 +498,8 @@ func TestSavedChatModelGoesFirstThroughTheRealBrainAndGateway(t *testing.T) {
 	if got, want := strings.TrimSpace(put.Body.String()), `{"role":"chat","account_id":"`+defOwn+`","model_id":"own-1"}`; got != want {
 		t.Fatalf("PUT body = %s, want %s", got, want)
 	}
-	var routeID, accountID, modelID *string
-	if err := e.owner.QueryRow(e.ctx, `SELECT route_id::text, account_id::text, model_id FROM chat.defaults WHERE user_id = $1::uuid AND role = 'chat'`, defMember).Scan(&routeID, &accountID, &modelID); err != nil {
-		t.Fatal(err)
-	}
-	if routeID != nil || accountID == nil || *accountID != defOwn || modelID == nil || *modelID != "own-1" {
-		t.Fatalf("stored row = %v %v %v", routeID, accountID, modelID)
+	if got := e.saved(t, defMember); got != "model "+defOwn+"/own-1" {
+		t.Fatalf("stored row = %s", got)
 	}
 	var audited int
 	if err := e.owner.QueryRow(e.ctx, `
@@ -221,5 +515,568 @@ func TestSavedChatModelGoesFirstThroughTheRealBrainAndGateway(t *testing.T) {
 	after := e.reply(t)
 	if want := (served{state: "done", model: "own-1", rows: 1, position: 0, account: defOwn, user: defMember, class: "", lineModel: "own-1"}); after != want {
 		t.Fatalf("after the save = %+v, want %+v", after, want)
+	}
+}
+
+// TestChatDefaultIsSelfOnly: each person, whatever their role, saves and
+// clears only their own default, and the reader returns only their own. As
+// upmo_app nobody sees, changes or forges another person's row, and with no
+// identity nobody sees any. A bad session is 401, a Bearer token 403 with
+// or without a cookie, and a user_id in the body or the query 400.
+func TestChatDefaultIsSelfOnly(t *testing.T) {
+	e := newDefaultsEnv(t)
+	choices := []struct{ user, body, answer, saved string }{
+		{defMember, `{"account_id":"` + defOwn + `","model_id":"own-1"}`, `{"role":"chat","account_id":"` + defOwn + `","model_id":"own-1"}`, "model " + defOwn + "/own-1"},
+		{defManager, `{"account_id":"` + defWorkspace + `","model_id":"workspace-1"}`, `{"role":"chat","account_id":"` + defWorkspace + `","model_id":"workspace-1"}`, "model " + defWorkspace + "/workspace-1"},
+		{defAdmin, `{"route_id":"` + defInstall + `"}`, `{"role":"chat","route_id":"` + defInstall + `"}`, "route " + defInstall},
+	}
+	for _, c := range choices {
+		requireAnswer(t, "PUT as "+c.user, e.send(t, http.MethodPut, "/api/chat/default", c.body, e.cookies[c.user], ""), http.StatusOK, c.answer)
+	}
+	for _, c := range choices {
+		if got := e.read(t, c.user); got != c.saved {
+			t.Fatalf("reader for %s = %s, want %s", c.user, got, c.saved)
+		}
+	}
+
+	var seen int
+	if err := func() error {
+		tx, err := e.brain.deps.App.Begin(e.ctx)
+		if err != nil {
+			return err
+		}
+		defer func() { _ = tx.Rollback(e.ctx) }()
+		if _, err := tx.Exec(e.ctx, `SELECT set_config('upmo.user_id', $1, true)`, defMember); err != nil {
+			return err
+		}
+		return tx.QueryRow(e.ctx, `SELECT count(*) FROM chat.defaults WHERE user_id <> $1::uuid`, defMember).Scan(&seen)
+	}(); err != nil || seen != 0 {
+		t.Fatalf("member sees %d rows of others: %v", seen, err)
+	}
+	if n, err := e.asApp(t, defMember, `UPDATE chat.defaults SET model_id = 'own-1', account_id = $2::uuid WHERE user_id = $1::uuid`, defManager, defOwn); err != nil || n != 0 {
+		t.Fatalf("member UPDATE of the manager's row = %d, %v", n, err)
+	}
+	if n, err := e.asApp(t, defMember, `DELETE FROM chat.defaults WHERE user_id = $1::uuid`, defManager); err != nil || n != 0 {
+		t.Fatalf("member DELETE of the manager's row = %d, %v", n, err)
+	}
+	if _, err := e.asApp(t, defMember, `INSERT INTO chat.defaults (user_id, role, route_id) VALUES ($1::uuid, 'chat', $2::uuid)`, defInstaller, defInstall); sqlState(err) != "42501" {
+		t.Fatalf("forged INSERT = %v, want 42501", err)
+	}
+	if err := func() error {
+		tx, err := e.brain.deps.App.Begin(e.ctx)
+		if err != nil {
+			return err
+		}
+		defer func() { _ = tx.Rollback(e.ctx) }()
+		return tx.QueryRow(e.ctx, `SELECT count(*) FROM chat.defaults`).Scan(&seen)
+	}(); err != nil || seen != 0 {
+		t.Fatalf("no identity sees %d rows: %v", seen, err)
+	}
+
+	bad := &http.Cookie{Name: "__Host-upmo_session", Value: "not-a-session", Path: "/", Secure: true, HttpOnly: true}
+	requireAnswer(t, "PUT with a bad session", e.send(t, http.MethodPut, "/api/chat/default", choices[0].body, bad, ""), http.StatusUnauthorized, `{"error":"unauthorized"}`)
+	requireAnswer(t, "DELETE with a bad session", e.send(t, http.MethodDelete, "/api/chat/default", "", bad, ""), http.StatusUnauthorized, `{"error":"unauthorized"}`)
+	for _, cookie := range []*http.Cookie{nil, e.cookie} {
+		requireAnswer(t, "Bearer PUT", e.send(t, http.MethodPut, "/api/chat/default", choices[0].body, cookie, "upmo_pat_x"), http.StatusForbidden, `{"error":"needs a signed-in person"}`)
+		requireAnswer(t, "Bearer DELETE", e.send(t, http.MethodDelete, "/api/chat/default", "", cookie, "upmo_pat_x"), http.StatusForbidden, `{"error":"needs a signed-in person"}`)
+	}
+	requireAnswer(t, "PUT with a user_id", e.do(t, http.MethodPut, "/api/chat/default", `{"user_id":"`+defManager+`","route_id":"`+defInstall+`"}`), http.StatusBadRequest, `{"error":"Choose one route or one account and model."}`)
+	requireAnswer(t, "PUT with a user_id query", e.do(t, http.MethodPut, "/api/chat/default?user_id="+defManager, `{"route_id":"`+defInstall+`"}`), http.StatusBadRequest, `{"error":"Choose one route or one account and model."}`)
+	requireAnswer(t, "DELETE with a user_id query", e.do(t, http.MethodDelete, "/api/chat/default?user_id="+defManager, ""), http.StatusBadRequest, `{"error":"Send an empty request to clear the chat default."}`)
+	requireAnswer(t, "DELETE with a user_id", e.do(t, http.MethodDelete, "/api/chat/default", `{"user_id":"`+defManager+`"}`), http.StatusBadRequest, `{"error":"Send an empty request to clear the chat default."}`)
+	for _, c := range choices {
+		if got := e.saved(t, c.user); got != c.saved {
+			t.Fatalf("row of %s after the refusals = %s, want %s", c.user, got, c.saved)
+		}
+	}
+
+	for _, c := range choices {
+		rec := e.send(t, http.MethodDelete, "/api/chat/default", "", e.cookies[c.user], "")
+		if rec.Code != http.StatusNoContent || rec.Body.Len() != 0 {
+			t.Fatalf("DELETE as %s = %d %q", c.user, rec.Code, rec.Body.String())
+		}
+		if got := e.read(t, c.user); got != "none" {
+			t.Fatalf("reader for %s after clear = %s", c.user, got)
+		}
+		for _, other := range choices {
+			if other.user > c.user && e.saved(t, other.user) != other.saved {
+				t.Fatalf("clear as %s changed the row of %s", c.user, other.user)
+			}
+		}
+	}
+	if rec := e.do(t, http.MethodDelete, "/api/chat/default", ""); rec.Code != http.StatusNoContent || rec.Body.Len() != 0 {
+		t.Fatalf("DELETE with no row = %d %q", rec.Code, rec.Body.String())
+	}
+}
+
+// TestChatDefaultChoiceShape: a route and a model replace the same one row,
+// with the other side NULL. Every half, mixed, null, empty, malformed or
+// trailing body is 400 and changes nothing; a 120-rune cataloged model is
+// saved and a 121-rune one is not. The table refuses mixed, partial and
+// summarize rows and a second row for the same person and role.
+func TestChatDefaultChoiceShape(t *testing.T) {
+	e := newDefaultsEnv(t)
+	long := strings.Repeat("ü", 120)
+	e.exec(t, `INSERT INTO gateway.provider_models (account_id, model, position) VALUES ($1::uuid, $2, 9)`, defOwn, long)
+
+	requireAnswer(t, "PUT route", e.do(t, http.MethodPut, "/api/chat/default", `{"route_id":"`+defRoute+`"}`), http.StatusOK, `{"role":"chat","route_id":"`+defRoute+`"}`)
+	if got := e.saved(t, defMember); got != "route "+defRoute {
+		t.Fatalf("after the route = %s", got)
+	}
+	requireAnswer(t, "PUT model", e.do(t, http.MethodPut, "/api/chat/default", `{"account_id":"`+defOwn+`","model_id":"own-1"}`), http.StatusOK, `{"role":"chat","account_id":"`+defOwn+`","model_id":"own-1"}`)
+	var rows int
+	if err := e.owner.QueryRow(e.ctx, `SELECT count(*) FROM chat.defaults WHERE user_id = $1::uuid`, defMember).Scan(&rows); err != nil || rows != 1 {
+		t.Fatalf("member rows = %d, %v", rows, err)
+	}
+	if got := e.saved(t, defMember); got != "model "+defOwn+"/own-1" {
+		t.Fatalf("after the model = %s", got)
+	}
+
+	const shape = `{"error":"Choose one route or one account and model."}`
+	for _, body := range []string{
+		``,
+		`null`,
+		`{}`,
+		`[]`,
+		`{"route_id":null}`,
+		`{"route_id":""}`,
+		`{"route_id":"  "}`,
+		`{"route_id":21}`,
+		`{"route_id":"not-a-uuid"}`,
+		`{"route_id":"` + strings.ReplaceAll(defRoute, "-", "") + `"}`,
+		`{"route_id":"` + defRoute + `"} {}`,
+		`{"route_id":"` + defRoute + `","account_id":"` + defOwn + `","model_id":"own-1"}`,
+		`{"route_id":"` + defRoute + `","model_id":"own-1"}`,
+		`{"account_id":"` + defOwn + `"}`,
+		`{"model_id":"own-1"}`,
+		`{"account_id":null,"model_id":"own-1"}`,
+		`{"account_id":"` + defOwn + `","model_id":null}`,
+		`{"account_id":"` + defOwn + `","model_id":""}`,
+		`{"account_id":"","model_id":"own-1"}`,
+		`{"role":"chat","route_id":"` + defRoute + `"}`,
+		`{"role":"summarize","route_id":"` + defRoute + `"}`,
+		`{"account_id":"` + defOwn + `","model_id":"own\u0007"}`,
+		`{"account_id":"` + defOwn + `","model_id":"` + long + `ü"}`,
+	} {
+		requireAnswer(t, "PUT "+body, e.do(t, http.MethodPut, "/api/chat/default", body), http.StatusBadRequest, shape)
+		if got := e.saved(t, defMember); got != "model "+defOwn+"/own-1" {
+			t.Fatalf("after PUT %s the row = %s", body, got)
+		}
+	}
+	requireAnswer(t, "PUT 120 runes", e.do(t, http.MethodPut, "/api/chat/default", `{"account_id":"`+defOwn+`","model_id":"`+long+`"}`), http.StatusOK, `{"role":"chat","account_id":"`+defOwn+`","model_id":"`+long+`"}`)
+
+	// The table refuses what the API refuses, as the person themself.
+	for _, tc := range []struct {
+		name, sql string
+		args      []any
+		state     string
+	}{
+		{"mixed", `INSERT INTO chat.defaults (user_id, role, route_id, account_id, model_id) VALUES ($1::uuid, 'chat', $2::uuid, $3::uuid, 'own-1')`, []any{defAdmin, defInstall, defWorkspace}, "23514"},
+		{"route and model", `INSERT INTO chat.defaults (user_id, role, route_id, model_id) VALUES ($1::uuid, 'chat', $2::uuid, 'own-1')`, []any{defAdmin, defInstall}, "23514"},
+		{"account only", `INSERT INTO chat.defaults (user_id, role, account_id) VALUES ($1::uuid, 'chat', $2::uuid)`, []any{defAdmin, defWorkspace}, "23514"},
+		{"model only", `INSERT INTO chat.defaults (user_id, role, model_id) VALUES ($1::uuid, 'chat', 'own-1')`, []any{defAdmin}, "23514"},
+		{"empty model", `INSERT INTO chat.defaults (user_id, role, account_id, model_id) VALUES ($1::uuid, 'chat', $2::uuid, '')`, []any{defAdmin, defWorkspace}, "23514"},
+		{"121-rune model", `INSERT INTO chat.defaults (user_id, role, account_id, model_id) VALUES ($1::uuid, 'chat', $2::uuid, $3)`, []any{defAdmin, defWorkspace, long + "ü"}, "23514"},
+		{"nothing", `INSERT INTO chat.defaults (user_id, role) VALUES ($1::uuid, 'chat')`, []any{defAdmin}, "23514"},
+		{"summarize", `INSERT INTO chat.defaults (user_id, role, route_id) VALUES ($1::uuid, 'summarize', $2::uuid)`, []any{defAdmin, defInstall}, "23514"},
+		{"second chat row", `INSERT INTO chat.defaults (user_id, role, route_id) VALUES ($1::uuid, 'chat', $2::uuid)`, []any{defMember, defRoute}, "23505"},
+	} {
+		user := tc.args[0].(string)
+		if _, err := e.asApp(t, user, tc.sql, tc.args...); sqlState(err) != tc.state {
+			t.Fatalf("%s = %v, want %s", tc.name, err, tc.state)
+		}
+	}
+	if got := e.saved(t, defAdmin); got != "none" {
+		t.Fatalf("admin row after the refused inserts = %s", got)
+	}
+
+	if rec := e.do(t, http.MethodDelete, "/api/chat/default", ""); rec.Code != http.StatusNoContent {
+		t.Fatalf("DELETE = %d %s", rec.Code, rec.Body.String())
+	}
+	if err := e.owner.QueryRow(e.ctx, `SELECT count(*) FROM chat.defaults`).Scan(&rows); err != nil || rows != 0 {
+		t.Fatalf("rows after the clear = %d, %v", rows, err)
+	}
+}
+
+// TestChatDefaultRequiresUsableChoice: only a model or a route the person can
+// use for chat now is saved. Another person's account, a missing one, a
+// model that is not chat, retired or on an offline account, a missing,
+// stream or hop-less route, and for a manager and an admin an account or a
+// route they manage but may not use, are each refused before any write.
+func TestChatDefaultRequiresUsableChoice(t *testing.T) {
+	e := newDefaultsEnv(t)
+	const (
+		model = `{"error":"You cannot use that model for chat."}`
+		route = `{"error":"You cannot use that route for chat."}`
+	)
+	requireAnswer(t, "own model", e.do(t, http.MethodPut, "/api/chat/default", `{"account_id":"`+defOwn+`","model_id":"own-1"}`), http.StatusOK, `{"role":"chat","account_id":"`+defOwn+`","model_id":"own-1"}`)
+	requireAnswer(t, "own route", e.do(t, http.MethodPut, "/api/chat/default", `{"route_id":"`+defRoute+`"}`), http.StatusOK, `{"role":"chat","route_id":"`+defRoute+`"}`)
+	for _, tc := range []struct{ name, body, want string }{
+		{"another person's account", `{"account_id":"` + defOther + `","model_id":"other-1"}`, model},
+		{"a missing account", `{"account_id":"` + defMissing + `","model_id":"own-1"}`, model},
+		{"a model the account does not list", `{"account_id":"` + defOwn + `","model_id":"team-1"}`, model},
+		{"an embedding model", `{"account_id":"` + defOwn + `","model_id":"embed-1"}`, model},
+		{"a retired model", `{"account_id":"` + defOwn + `","model_id":"own-old"}`, model},
+		{"an offline account", `{"account_id":"` + defOffline + `","model_id":"offline-1"}`, model},
+		{"a missing route", `{"route_id":"` + defMissingRoute + `"}`, route},
+		{"another person's route", `{"route_id":"` + defTheirsRoute + `"}`, route},
+		{"a stream route", `{"route_id":"` + defStreamRoute + `"}`, route},
+		{"a route with no usable hop", `{"route_id":"` + defDeadRoute + `"}`, route},
+	} {
+		requireAnswer(t, tc.name, e.do(t, http.MethodPut, "/api/chat/default", tc.body), http.StatusBadRequest, tc.want)
+		if got := e.saved(t, defMember); got != "route "+defRoute {
+			t.Fatalf("after %s the row = %s", tc.name, got)
+		}
+	}
+	for _, user := range []string{defManager, defAdmin} {
+		cookie := e.cookies[user]
+		requireAnswer(t, "workspace model as "+user, e.send(t, http.MethodPut, "/api/chat/default", `{"account_id":"`+defWorkspace+`","model_id":"workspace-1"}`, cookie, ""), http.StatusOK, `{"role":"chat","account_id":"`+defWorkspace+`","model_id":"workspace-1"}`)
+		requireAnswer(t, "managed account as "+user, e.send(t, http.MethodPut, "/api/chat/default", `{"account_id":"`+defManaged+`","model_id":"managed-1"}`, cookie, ""), http.StatusBadRequest, model)
+		requireAnswer(t, "managed route as "+user, e.send(t, http.MethodPut, "/api/chat/default", `{"route_id":"`+defManagedRoute+`"}`, cookie, ""), http.StatusBadRequest, route)
+		if got := e.saved(t, user); got != "model "+defWorkspace+"/workspace-1" {
+			t.Fatalf("row of %s after the managed refusals = %s", user, got)
+		}
+	}
+}
+
+// TestStoredRouteExhaustionFailsReply: a saved route whose one hop fails
+// before any output fails the reply after that one call. The installed
+// route's account would answer but is never called or billed.
+func TestStoredRouteExhaustionFailsReply(t *testing.T) {
+	e := newDefaultsEnv(t)
+	e.exec(t, `UPDATE gateway.route_links SET provider_account_id = $1::uuid, model = 'team-1' WHERE route_id = $2::uuid`, defTeam, defInstall)
+	requireAnswer(t, "PUT route", e.do(t, http.MethodPut, "/api/chat/default", `{"route_id":"`+defRoute+`"}`), http.StatusOK, `{"role":"chat","route_id":"`+defRoute+`"}`)
+	e.adapter.script(map[string]domain.FailureClass{"own-1": domain.ClassOverloaded})
+	chatID := e.say(t, `{"body":"hi"}`)
+	if state := e.ended(t, chatID); state != "failed" {
+		t.Fatalf("run state = %s, want failed", state)
+	}
+	var status string
+	if err := e.owner.QueryRow(e.ctx, `SELECT status FROM chat.lines WHERE chat_id = $1::uuid AND role = 'assistant'`, chatID).Scan(&status); err != nil || status != "failed" {
+		t.Fatalf("assistant line status = %q, %v", status, err)
+	}
+	bodies := e.tap.take()
+	if len(bodies) != 1 {
+		t.Fatalf("gateway streams = %d %q, want 1", len(bodies), bodies)
+	}
+	var frames []string
+	for _, line := range strings.Split(strings.TrimSpace(bodies[0]), "\n") {
+		var f map[string]json.RawMessage
+		if err := json.Unmarshal([]byte(line), &f); err != nil {
+			t.Fatalf("frame %q: %v", line, err)
+		}
+		for k, v := range f {
+			frames = append(frames, k+" "+string(v))
+		}
+	}
+	want := []string{
+		`attempt {"failed_model":"own-1","failure_class":"overloaded","next_model":""}`,
+		`error {"failure_class":"overloaded","model":"own-1","message":"the provider was overloaded"}`,
+	}
+	if !slices.Equal(frames, want) {
+		t.Fatalf("frames = %q, want %q", frames, want)
+	}
+	if calls := e.adapter.take(); !slices.Equal(calls, []string{"k11/own-1"}) {
+		t.Fatalf("provider calls = %q, want [k11/own-1]", calls)
+	}
+	var ledger []string
+	rows, err := e.owner.Query(e.ctx, `
+		SELECT route || ' ' || provider_account_id::text || '/' || model || '@' || link_position || ' ' || failure_class
+		FROM gateway.ledger WHERE source = 'chat' AND source_id = $1::uuid ORDER BY at, id`, chatID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer rows.Close()
+	for rows.Next() {
+		var row string
+		if err := rows.Scan(&row); err != nil {
+			t.Fatal(err)
+		}
+		ledger = append(ledger, row)
+	}
+	if err := rows.Err(); err != nil {
+		t.Fatal(err)
+	}
+	if want := []string{"mine " + defOwn + "/own-1@1 overloaded"}; !slices.Equal(ledger, want) {
+		t.Fatalf("ledger = %q, want %q", ledger, want)
+	}
+	var elsewhere int
+	if err := e.owner.QueryRow(e.ctx, `SELECT count(*) FROM gateway.ledger WHERE provider_account_id <> $1::uuid`, defOwn).Scan(&elsewhere); err != nil || elsewhere != 0 {
+		t.Fatalf("ledger rows on other accounts = %d, %v", elsewhere, err)
+	}
+}
+
+// TestStaleStoredChoiceFallsBack: a saved model on an account switched off
+// after the save is skipped with a notice that names no model, the
+// installed route serves the reply, and the saved row stays for its owner.
+func TestStaleStoredChoiceFallsBack(t *testing.T) {
+	e := newDefaultsEnv(t)
+	requireAnswer(t, "PUT model", e.do(t, http.MethodPut, "/api/chat/default", `{"account_id":"`+defOwn+`","model_id":"own-1"}`), http.StatusOK, `{"role":"chat","account_id":"`+defOwn+`","model_id":"own-1"}`)
+	e.exec(t, `UPDATE gateway.provider_accounts SET enabled = false WHERE id = $1::uuid`, defOwn)
+	got := e.reply(t)
+	if want := (served{state: "done", model: "workspace-1", rows: 1, position: 1, account: defWorkspace, user: defMember, class: "", lineModel: "workspace-1"}); got != want {
+		t.Fatalf("stale reply = %+v, want %+v", got, want)
+	}
+	if calls := e.adapter.take(); !slices.Equal(calls, []string{"k13/workspace-1"}) {
+		t.Fatalf("provider calls = %q", calls)
+	}
+	bodies := e.tap.take()
+	if len(bodies) != 1 || !strings.HasPrefix(bodies[0], `{"attempt":{"failed_model":"","failure_class":"model_access","next_model":"workspace-1"}}`+"\n") {
+		t.Fatalf("streams = %q", bodies)
+	}
+	if got := e.saved(t, defMember); got != "model "+defOwn+"/own-1" {
+		t.Fatalf("saved row after the stale reply = %s", got)
+	}
+}
+
+// TestPersonalChoiceAppliesOnlyToEmptyPicks: the saved model serves only a
+// reply with no picks. A composer route or pin, an agent route or model,
+// and the composer route with an agent model each keep their own target.
+// After the clear, a reply with no picks is automatic again.
+func TestPersonalChoiceAppliesOnlyToEmptyPicks(t *testing.T) {
+	e := newDefaultsEnv(t)
+	agents := map[string]string{}
+	for _, a := range []struct{ name, route, model string }{
+		{"Route agent", "alt", ""},
+		{"Team model agent", "", "team-1"},
+		{"Workspace model agent", "", "workspace-1"},
+	} {
+		var id string
+		if err := e.owner.QueryRow(e.ctx, `
+			INSERT INTO agents.agents (owner_user_id, visibility, team_ids, name, slug, default_route, default_model_provider, default_model_id)
+			VALUES ($1::uuid, 'private', '{}'::uuid[], $2, lower(replace($2, ' ', '-')), NULLIF($3, ''), CASE WHEN $4 = '' THEN NULL ELSE 'openai' END, NULLIF($4, ''))
+			RETURNING id::text`, defMember, a.name, a.route, a.model).Scan(&id); err != nil {
+			t.Fatal(err)
+		}
+		agents[a.name] = id
+	}
+	requireAnswer(t, "PUT model", e.do(t, http.MethodPut, "/api/chat/default", `{"account_id":"`+defOwn+`","model_id":"own-1"}`), http.StatusOK, `{"role":"chat","account_id":"`+defOwn+`","model_id":"own-1"}`)
+	for _, tc := range []struct {
+		name, body string
+		want       served
+	}{
+		{"no picks", `{"body":"hi"}`, served{state: "done", model: "own-1", rows: 1, position: 0, account: defOwn, user: defMember, lineModel: "own-1"}},
+		{"composer route", `{"body":"hi","route":"alt"}`, served{state: "done", model: "team-1", rows: 1, position: 1, account: defTeam, user: defMember, lineModel: "team-1"}},
+		{"composer pin", `{"body":"hi","pin":{"account_id":"` + defWorkspace + `","model":"workspace-1"}}`, served{state: "done", model: "workspace-1", rows: 1, position: 0, account: defWorkspace, user: defMember, lineModel: "workspace-1"}},
+		{"agent route", `{"body":"hi","agent_id":"` + agents["Route agent"] + `"}`, served{state: "done", model: "team-1", rows: 1, position: 1, account: defTeam, user: defMember, lineModel: "team-1"}},
+		{"agent model", `{"body":"hi","agent_id":"` + agents["Team model agent"] + `"}`, served{state: "done", model: "team-1", rows: 1, position: 0, account: defTeam, user: defMember, lineModel: "team-1"}},
+		{"composer route and agent model", `{"body":"hi","route":"alt","agent_id":"` + agents["Workspace model agent"] + `"}`, served{state: "done", model: "workspace-1", rows: 1, position: 0, account: defWorkspace, user: defMember, lineModel: "workspace-1"}},
+	} {
+		if got := e.replyWith(t, tc.body); got != tc.want {
+			t.Fatalf("%s = %+v, want %+v", tc.name, got, tc.want)
+		}
+	}
+	if rec := e.do(t, http.MethodDelete, "/api/chat/default", ""); rec.Code != http.StatusNoContent {
+		t.Fatalf("DELETE = %d %s", rec.Code, rec.Body.String())
+	}
+	if got, want := e.reply(t), (served{state: "done", model: "workspace-1", rows: 1, position: 1, account: defWorkspace, user: defMember, lineModel: "workspace-1"}); got != want {
+		t.Fatalf("after the clear = %+v, want %+v", got, want)
+	}
+}
+
+// noAgents finds no agent.
+type noAgents struct{}
+
+func (noAgents) Agent(context.Context, chat.Access, string) (chat.Agent, error) {
+	return chat.Agent{}, chat.ErrAgentNotFound
+}
+
+// TestDefaultLookupFailsClosed: when the saved default cannot be read, an
+// eligible reply's job returns the error for River to retry, the reply stays
+// unfinished, and the gateway is never called. With the read back, a
+// person with no row gets the automatic target. A reply worker cannot be
+// built without the reader.
+func TestDefaultLookupFailsClosed(t *testing.T) {
+	e := newDefaultsEnv(t)
+	e.exec(t, `REVOKE SELECT ON chat.defaults FROM upmo_app`)
+	chatID := e.say(t, `{"body":"hi"}`)
+	var (
+		attempts int
+		lastErr  string
+	)
+	deadline := time.Now().Add(15 * time.Second)
+	for {
+		var finished bool
+		if err := e.owner.QueryRow(e.ctx, `
+			SELECT COALESCE(array_length(j.errors, 1), 0), COALESCE(j.errors[array_length(j.errors, 1)]->>'error', ''),
+			       EXISTS (SELECT 1 FROM chat.runs WHERE chat_id = $1::uuid AND finished_at IS NOT NULL)
+			FROM platform.river_job AS j
+			WHERE j.kind = 'chat_reply' AND j.args->>'chat_id' = $2`, chatID, chatID).Scan(&attempts, &lastErr, &finished); err != nil && !errors.Is(err, pgx.ErrNoRows) {
+			t.Fatal(err)
+		}
+		if attempts > 0 || finished {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatal("the reply job never ran")
+		}
+		time.Sleep(25 * time.Millisecond)
+	}
+	if attempts < 1 || !strings.Contains(lastErr, "permission denied for table defaults") {
+		t.Fatalf("job errors = %d, last %q, want the lookup error", attempts, lastErr)
+	}
+	var open, assistant, ledger int
+	if err := e.owner.QueryRow(e.ctx, `
+		SELECT (SELECT count(*) FROM chat.runs WHERE chat_id = $1::uuid AND finished_at IS NULL),
+		       (SELECT count(*) FROM chat.lines WHERE chat_id = $1::uuid AND role = 'assistant'),
+		       (SELECT count(*) FROM gateway.ledger)`, chatID).Scan(&open, &assistant, &ledger); err != nil {
+		t.Fatal(err)
+	}
+	if open != 1 || assistant != 0 || ledger != 0 {
+		t.Fatalf("open runs = %d, assistant lines = %d, ledger rows = %d, want 1, 0, 0", open, assistant, ledger)
+	}
+	if bodies := e.tap.take(); len(bodies) != 0 {
+		t.Fatalf("gateway streams = %q, want none", bodies)
+	}
+	if calls := e.adapter.take(); len(calls) != 0 {
+		t.Fatalf("provider calls = %q, want none", calls)
+	}
+
+	e.exec(t, `GRANT SELECT ON chat.defaults TO upmo_app`)
+	got := e.reply(t)
+	if want := (served{state: "done", model: "workspace-1", rows: 1, position: 1, account: defWorkspace, user: defMember, lineModel: "workspace-1"}); got != want {
+		t.Fatalf("with no row = %+v, want %+v", got, want)
+	}
+
+	if err := chat.AddReplyWorker(river.NewWorkers(), chat.ReplyDeps{Agents: noAgents{}}); err == nil || err.Error() != "chat: reply worker needs a default reader" {
+		t.Fatalf("worker without a default reader = %v", err)
+	}
+}
+
+// committed lists the committed chat default events of the person as
+// action:changes, oldest first.
+func (e *defaultsEnv) committed(t *testing.T, user string) []string {
+	t.Helper()
+	rows, err := e.owner.Query(e.ctx, `
+		SELECT action || ' ' || target_type || '/' || target_id || ' ' || changes::text
+		FROM (
+			SELECT id, occurred_at, action, outcome, target_type, target_id, changes FROM audit.pending
+			UNION
+			SELECT id, occurred_at, action, outcome, target_type, target_id, changes FROM audit.events
+		) AS e
+		WHERE action LIKE 'chat.default%' AND outcome = 'success' AND target_id = $1
+		ORDER BY occurred_at, id`, user)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer rows.Close()
+	var out []string
+	for rows.Next() {
+		var row string
+		if err := rows.Scan(&row); err != nil {
+			t.Fatal(err)
+		}
+		out = append(out, row)
+	}
+	if err := rows.Err(); err != nil {
+		t.Fatal(err)
+	}
+	return out
+}
+
+func actionsOf(events []string) []string {
+	out := make([]string, len(events))
+	for i, ev := range events {
+		out[i], _, _ = strings.Cut(ev, " ")
+	}
+	return out
+}
+
+// TestChatDefaultAuditIsAtomic: a change and its audit event commit together.
+// Saving the same value again and clearing with no row record nothing. When
+// the audit write fails the change rolls back. Two identical saves at once
+// leave one row and one event; a save and a clear at once end in the state
+// their committed events say.
+func TestChatDefaultAuditIsAtomic(t *testing.T) {
+	e := newDefaultsEnv(t)
+	put := func(body string) int {
+		return e.do(t, http.MethodPut, "/api/chat/default", body).Code
+	}
+	own := `{"account_id":"` + defOwn + `","model_id":"own-1"}`
+	mine := `{"route_id":"` + defRoute + `"}`
+	if put(own) != http.StatusOK || put(own) != http.StatusOK || put(mine) != http.StatusOK {
+		t.Fatal("set, duplicate or replace was not 200")
+	}
+
+	e.exec(t, `
+		CREATE FUNCTION public.refuse_default_audit() RETURNS trigger LANGUAGE plpgsql AS $$
+		BEGIN
+			IF NEW.action LIKE 'chat.default%' AND NEW.outcome = 'success' THEN
+				RAISE EXCEPTION 'audit refused';
+			END IF;
+			RETURN NEW;
+		END $$`)
+	e.exec(t, `CREATE TRIGGER refuse_default_audit BEFORE INSERT ON audit.pending FOR EACH ROW EXECUTE FUNCTION public.refuse_default_audit()`)
+	requireAnswer(t, "PUT with the audit refused", e.do(t, http.MethodPut, "/api/chat/default", own), http.StatusInternalServerError, `{"error":"Could not save your chat default."}`)
+	requireAnswer(t, "DELETE with the audit refused", e.do(t, http.MethodDelete, "/api/chat/default", ""), http.StatusInternalServerError, `{"error":"Could not clear your chat default."}`)
+	if got := e.saved(t, defMember); got != "route "+defRoute {
+		t.Fatalf("row after the refused audit = %s", got)
+	}
+	e.exec(t, `DROP TRIGGER refuse_default_audit ON audit.pending`)
+
+	if rec := e.do(t, http.MethodDelete, "/api/chat/default", ""); rec.Code != http.StatusNoContent {
+		t.Fatalf("clear = %d", rec.Code)
+	}
+	if rec := e.do(t, http.MethodDelete, "/api/chat/default", ""); rec.Code != http.StatusNoContent {
+		t.Fatalf("clear with no row = %d", rec.Code)
+	}
+	events := e.committed(t, defMember)
+	if got, want := actionsOf(events), []string{"chat.default_set", "chat.default_set", "chat.default_clear"}; !slices.Equal(got, want) {
+		t.Fatalf("committed = %q, want %q", events, want)
+	}
+	for _, ev := range events {
+		if !strings.Contains(ev, " chat_default/"+defMember+" ") {
+			t.Fatalf("event target = %q", ev)
+		}
+	}
+
+	race := func(reqs ...func() int) []int {
+		codes := make([]int, len(reqs))
+		var wg sync.WaitGroup
+		for i, req := range reqs {
+			wg.Add(1)
+			go func() {
+				defer wg.Done()
+				codes[i] = req()
+			}()
+		}
+		wg.Wait()
+		return codes
+	}
+	drop := func() int {
+		req := httptest.NewRequest(http.MethodDelete, "/api/chat/default", nil)
+		req.AddCookie(e.cookie)
+		rec := httptest.NewRecorder()
+		e.brain.Handler().ServeHTTP(rec, req)
+		return rec.Code
+	}
+	save := func(body string) func() int {
+		return func() int {
+			req := httptest.NewRequest(http.MethodPut, "/api/chat/default", strings.NewReader(body))
+			req.AddCookie(e.cookie)
+			rec := httptest.NewRecorder()
+			e.brain.Handler().ServeHTTP(rec, req)
+			return rec.Code
+		}
+	}
+	if codes := race(save(own), save(own)); !slices.Equal(codes, []int{http.StatusOK, http.StatusOK}) {
+		t.Fatalf("identical saves = %v", codes)
+	}
+	if got := e.saved(t, defMember); got != "model "+defOwn+"/own-1" {
+		t.Fatalf("row after identical saves = %s", got)
+	}
+	if got := actionsOf(e.committed(t, defMember))[3:]; !slices.Equal(got, []string{"chat.default_set"}) {
+		t.Fatalf("events of identical saves = %q", got)
+	}
+
+	if codes := race(save(mine), drop); !slices.Equal(codes, []int{http.StatusOK, http.StatusNoContent}) {
+		t.Fatalf("save and clear = %v", codes)
+	}
+	last := actionsOf(e.committed(t, defMember))[4:]
+	switch got := e.saved(t, defMember); {
+	case slices.Equal(last, []string{"chat.default_set", "chat.default_clear"}) && got == "none":
+	case slices.Equal(last, []string{"chat.default_clear", "chat.default_set"}) && got == "route "+defRoute:
+	default:
+		t.Fatalf("save and clear left %s with events %q", got, last)
 	}
 }

@@ -25,6 +25,7 @@ type Store struct {
 var (
 	_ app.Teams        = Store{}
 	_ app.UserRoutes   = Store{}
+	_ app.IDRoutes     = Store{}
 	_ app.ChatAccounts = Store{}
 )
 
@@ -101,23 +102,9 @@ func (s Store) ByNameFor(ctx context.Context, name string, who domain.Principal)
 			ORDER BY installed DESC, id
 			LIMIT 1`, name).Scan(&routeID, &r.Name, &cap, &decision)
 	} else {
-		teams := who.TeamIDs
-		if teams == nil {
-			var terr error
-			teams, terr = s.TeamsOf(ctx, who.User)
-			if terr != nil {
-				return domain.Route{}, terr
-			}
-		}
-		if who.TeamID != "" {
-			if slices.Contains(teams, who.TeamID) {
-				teams = []string{who.TeamID}
-			} else {
-				teams = []string{}
-			}
-		}
-		if teams == nil {
-			teams = []string{}
+		teams, terr := s.routeTeams(ctx, who)
+		if terr != nil {
+			return domain.Route{}, terr
 		}
 		err = s.Pool.QueryRow(ctx, `
 			SELECT id::text, name, capability, decision
@@ -136,6 +123,71 @@ func (s Store) ByNameFor(ctx context.Context, name string, who domain.Principal)
 	r.Capability = domain.Capability(cap)
 	r.Decision = domain.Decision(decision)
 	return s.loadRouteLinks(ctx, routeID, r, who)
+}
+
+// ByIDFor loads one route by id for a person, who must be a UUID: an
+// installed route, or one they can use through identity.can_use, narrowed to
+// who.TeamID when set, as ByNameFor does. A missing route and one they may not
+// use are both ErrNoRoute; a route with no hop they may use, or none at all,
+// is ErrNoLink.
+func (s Store) ByIDFor(ctx context.Context, id string, who domain.Principal) (domain.Route, error) {
+	missing := domain.WithRouteError(domain.ErrNoRoute, fmt.Sprintf("gateway: no route %q", id))
+	if _, err := uuid.Parse(who.User); err != nil {
+		return domain.Route{}, missing
+	}
+	if _, err := uuid.Parse(id); err != nil {
+		return domain.Route{}, missing
+	}
+	teams, err := s.routeTeams(ctx, who)
+	if err != nil {
+		return domain.Route{}, err
+	}
+	var routeID, cap, decision string
+	var hasLinks bool
+	var r domain.Route
+	err = s.Pool.QueryRow(ctx, `
+		SELECT id::text, name, capability, decision,
+			EXISTS (SELECT 1 FROM gateway.route_links AS link WHERE link.route_id = r.id)
+		FROM gateway.routes AS r
+		WHERE id = $1::uuid
+		  AND (installed OR identity.can_use($2::uuid, COALESCE($3::uuid[], '{}'), owner_user_id, visibility, team_ids))`,
+		id, who.User, teams).Scan(&routeID, &r.Name, &cap, &decision, &hasLinks)
+	if errors.Is(err, pgx.ErrNoRows) {
+		return domain.Route{}, missing
+	}
+	if err != nil {
+		return domain.Route{}, err
+	}
+	if !hasLinks {
+		return domain.Route{}, domain.WithRouteError(domain.ErrNoLink, fmt.Sprintf("gateway: route %q has no links", r.Name))
+	}
+	r.Capability = domain.Capability(cap)
+	r.Decision = domain.Decision(decision)
+	return s.loadRouteLinks(ctx, routeID, r, who)
+}
+
+// routeTeams is the teams a person's route lookup may use: who.TeamIDs, else
+// the teams they are on, narrowed to who.TeamID when they are on it and to
+// none when they are not.
+func (s Store) routeTeams(ctx context.Context, who domain.Principal) ([]string, error) {
+	teams := who.TeamIDs
+	if teams == nil {
+		var err error
+		if teams, err = s.TeamsOf(ctx, who.User); err != nil {
+			return nil, err
+		}
+	}
+	if who.TeamID != "" {
+		if slices.Contains(teams, who.TeamID) {
+			teams = []string{who.TeamID}
+		} else {
+			teams = []string{}
+		}
+	}
+	if teams == nil {
+		teams = []string{}
+	}
+	return teams, nil
 }
 
 func (s Store) loadRouteLinks(ctx context.Context, routeID string, r domain.Route, who domain.Principal) (domain.Route, error) {

@@ -4,6 +4,7 @@ package postgres_test
 
 import (
 	"context"
+	"fmt"
 	"strings"
 	"testing"
 
@@ -80,6 +81,41 @@ func TestKeepChatTriggerAndRevokeProtectRollingSummaryMonotonicity(t *testing.T)
 	}
 }
 
+// defaultsShape is the saved chat default table as the catalog has it: row
+// security, its policies, and what upmo_app may do. It is "" when the table
+// is gone.
+func defaultsShape(t *testing.T, pool *pgxpool.Pool) string {
+	t.Helper()
+	ctx := context.Background()
+	var table *string
+	if err := pool.QueryRow(ctx, `SELECT to_regclass('chat.defaults')::text`).Scan(&table); err != nil {
+		t.Fatal(err)
+	}
+	if table == nil {
+		return ""
+	}
+	var rls, force bool
+	var policies, grants, columns string
+	if err := pool.QueryRow(ctx, `
+		SELECT c.relrowsecurity, c.relforcerowsecurity,
+		       (SELECT string_agg(policyname || ':' || cmd || ':' || array_to_string(roles, '+'), ',' ORDER BY policyname)
+		        FROM pg_policies WHERE schemaname = 'chat' AND tablename = 'defaults'),
+		       (SELECT string_agg(privilege_type, ',' ORDER BY privilege_type)
+		        FROM information_schema.role_table_grants
+		        WHERE table_schema = 'chat' AND table_name = 'defaults' AND grantee = 'upmo_app'),
+		       (SELECT string_agg(column_name, ',' ORDER BY column_name)
+		        FROM information_schema.column_privileges
+		        WHERE table_schema = 'chat' AND table_name = 'defaults' AND grantee = 'upmo_app' AND privilege_type = 'UPDATE')
+		FROM pg_class AS c WHERE c.oid = 'chat.defaults'::regclass`).Scan(&rls, &force, &policies, &grants, &columns); err != nil {
+		t.Fatal(err)
+	}
+	return fmt.Sprintf("rls=%t force=%t policies=%s grants=%s update=%s", rls, force, policies, grants, columns)
+}
+
+const wantDefaultsShape = "rls=true force=true" +
+	" policies=defaults_delete:DELETE:upmo_app,defaults_insert:INSERT:upmo_app,defaults_select:SELECT:upmo_app,defaults_update:UPDATE:upmo_app" +
+	" grants=DELETE,INSERT,SELECT update=account_id,model_id,route_id"
+
 func TestStreamMigrationGoesDownAndUpAgain(t *testing.T) {
 	pool := pgtest.New(t)
 	ctx := context.Background()
@@ -99,6 +135,9 @@ func TestStreamMigrationGoesDownAndUpAgain(t *testing.T) {
 	if got := triggerCount(t, pool); got != 2 {
 		t.Fatalf("triggers after up = %d", got)
 	}
+	if got := defaultsShape(t, pool); got != wantDefaultsShape {
+		t.Fatalf("chat.defaults after up = %q, want %q", got, wantDefaultsShape)
+	}
 	if err := migrate.Down(ctx, pool, chat.Schema, chat.Migrations()); err != nil {
 		t.Fatal(err)
 	}
@@ -112,11 +151,17 @@ func TestStreamMigrationGoesDownAndUpAgain(t *testing.T) {
 	if got := triggerCount(t, pool); got != 0 {
 		t.Fatalf("triggers after down = %d, want 0", got)
 	}
+	if got := defaultsShape(t, pool); got != "" {
+		t.Fatalf("chat.defaults after down = %q, want gone", got)
+	}
 	if err := migrate.Up(ctx, pool, chat.Schema, chat.Migrations()); err != nil {
 		t.Fatal(err)
 	}
 	if got := triggerCount(t, pool); got != 2 {
 		t.Fatalf("triggers after up again = %d", got)
+	}
+	if got := defaultsShape(t, pool); got != wantDefaultsShape {
+		t.Fatalf("chat.defaults after up again = %q, want %q", got, wantDefaultsShape)
 	}
 	var version int
 	if err := pool.QueryRow(ctx, `SELECT max(version_id) FROM chat.goose_db_version WHERE is_applied`).Scan(&version); err != nil {

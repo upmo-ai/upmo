@@ -16,15 +16,23 @@ import (
 	"slices"
 	"strings"
 	"testing"
+	"time"
+
+	"github.com/jackc/pgx/v5/pgxpool"
 
 	chatgateway "github.com/upmo-ai/upmo/internal/chat/adapters/gateway"
 	chatapp "github.com/upmo-ai/upmo/internal/chat/app"
+	"github.com/upmo-ai/upmo/internal/gateway"
 	httpapi "github.com/upmo-ai/upmo/internal/gateway/adapters/http"
 	openaiadapter "github.com/upmo-ai/upmo/internal/gateway/adapters/openai"
+	"github.com/upmo-ai/upmo/internal/gateway/adapters/postgres"
 	"github.com/upmo-ai/upmo/internal/gateway/app"
 	"github.com/upmo-ai/upmo/internal/gateway/domain"
 	"github.com/upmo-ai/upmo/internal/kernel"
 	"github.com/upmo-ai/upmo/internal/platform/agentloop"
+	"github.com/upmo-ai/upmo/internal/platform/migrate"
+	"github.com/upmo-ai/upmo/internal/platform/svcsig"
+	"github.com/upmo-ai/upmo/internal/testutil/pgtest"
 )
 
 // toolStreamAdapter records the request it got and streams text, then
@@ -271,4 +279,436 @@ func TestFeature_UPM414_CoreToolsSendRetrieveOutputPagingSchemaToProvider(t *tes
 	if params.Type != "object" || !reflect.DeepEqual(params.Required, []string{"id"}) || !reflect.DeepEqual(params.Properties, wantProps) {
 		t.Fatalf("retrieve_output parameters = %s", gotRetrieve.Parameters)
 	}
+}
+
+// The fixture ids of the saved chat default cases.
+const (
+	stMember    = "00000000-0000-4000-8000-000000000001"
+	stManager   = "00000000-0000-4000-8000-000000000002"
+	stAdmin     = "00000000-0000-4000-8000-000000000003"
+	stOwn       = "00000000-0000-4000-8000-000000000011"
+	stTeam      = "00000000-0000-4000-8000-000000000012"
+	stWorkspace = "00000000-0000-4000-8000-000000000013"
+	stHouse     = "00000000-0000-4000-8000-000000000014"
+	stOther     = "00000000-0000-4000-8000-000000000015"
+	stGone      = "00000000-0000-4000-8000-000000000016"
+	stRoute     = "00000000-0000-4000-8000-000000000021"
+	stReplace   = "00000000-0000-4000-8000-000000000022"
+	stTheirs    = "00000000-0000-4000-8000-000000000023"
+	stStream    = "00000000-0000-4000-8000-000000000024"
+	stRevoked   = "00000000-0000-4000-8000-000000000025"
+	stNoRoute   = "00000000-0000-4000-8000-000000000029"
+	stTeamID    = "00000000-0000-4000-8000-000000000031"
+)
+
+// storedWorld is a real gateway database with the member (01) on a team, an
+// account at every reach the member has (own 11, team 12, workspace 13,
+// house 14), another person's account 15 shared with everyone, the
+// installed chat route (team-1, then workspace-1) and the member's saved
+// route 21 (own-1). The signed gateway handler serves it with the recording
+// adapter.
+type storedWorld struct {
+	pool    *pgxpool.Pool
+	store   postgres.Store
+	disp    app.Dispatch
+	adapter *pinAdapter
+	sent    int
+}
+
+func newStoredWorld(t *testing.T) *storedWorld {
+	t.Helper()
+	ctx := context.Background()
+	pool := pgtest.New(t)
+	if err := migrate.Up(ctx, pool, gateway.Schema, gateway.Migrations()); err != nil {
+		t.Fatal(err)
+	}
+	w := &storedWorld{pool: pool, store: postgres.Store{Pool: pool}, adapter: &pinAdapter{}}
+	for _, u := range []struct{ id, role string }{{stAdmin, "owner"}, {stMember, "member"}, {stManager, "admin"}} {
+		w.exec(t, `
+			INSERT INTO identity.users (id, email, email_hash, email_hash_key_id, name, role_id, joined_at)
+			VALUES ($1::uuid, $3, sha256(convert_to($3, 'UTF8')), 'k1', $2, (SELECT id FROM identity.roles WHERE key = $2), now())`, u.id, u.role, u.role+"@example.com")
+	}
+	w.exec(t, `INSERT INTO identity.teams (id, name) VALUES ($1::uuid, 'Chat team')`, stTeamID)
+	w.exec(t, `INSERT INTO identity.team_members (team_id, user_id) VALUES ($1::uuid, $2::uuid)`, stTeamID, stMember)
+	for _, a := range []struct{ id, owner, visibility, teams, name, model string }{
+		{stOwn, stMember, "private", "{}", "own", "own-1"},
+		{stTeam, stManager, "team", "{" + stTeamID + "}", "team", "team-1"},
+		{stWorkspace, stAdmin, "everyone", "{}", "workspace", "workspace-1"},
+		{stHouse, "", "everyone", "{}", "house", "house-1"},
+		{stOther, stManager, "everyone", "{}", "other", "other-1"},
+	} {
+		w.exec(t, `
+			INSERT INTO gateway.provider_accounts (id, owner_user_id, visibility, team_ids, name, provider, adapter, credential_ref, plan_kind, house, status)
+			VALUES ($1::uuid, NULLIF($2, '')::uuid, $3, $4::uuid[], $5, 'openai', 'fake', $6, 'subscription', $2 = '', 'Connected')`,
+			a.id, a.owner, a.visibility, a.teams, a.name, "r"+a.id[len(a.id)-2:])
+		w.exec(t, `INSERT INTO gateway.provider_models (account_id, model, position) VALUES ($1::uuid, $2, 1)`, a.id, a.model)
+	}
+	w.route(t, "", "", "everyone", "chat", "chat", [][2]string{{stTeam, "team-1"}, {stWorkspace, "workspace-1"}})
+	w.route(t, stRoute, stMember, "private", "mine", "chat", [][2]string{{stOwn, "own-1"}})
+	w.disp = app.Dispatch{
+		Routes:   w.store,
+		Pins:     w.store,
+		Accounts: w.store,
+		Teams:    w.store,
+		Ledger:   w.store,
+		Limits:   w.store,
+		Secrets:  pinSecrets{"r11": "k11", "r12": "k12", "r13": "k13", "r14": "k14", "r15": "k15"},
+		Chat:     map[string]app.Chatter{domain.AdapterFake: w.adapter},
+		Stream:   map[string]app.StreamChatter{domain.AdapterFake: w.adapter},
+	}
+	return w
+}
+
+func (w *storedWorld) exec(t *testing.T, sql string, args ...any) {
+	t.Helper()
+	if _, err := w.pool.Exec(context.Background(), sql, args...); err != nil {
+		t.Fatalf("%s: %v", sql, err)
+	}
+}
+
+// route adds a chat route with its hops, each with no retry. An empty id is
+// a new one; an empty owner is an installed route.
+func (w *storedWorld) route(t *testing.T, id, owner, visibility, name, capability string, hops [][2]string) {
+	t.Helper()
+	var routeID string
+	if err := w.pool.QueryRow(context.Background(), `
+		INSERT INTO gateway.routes (id, owner_user_id, visibility, installed, name, capability)
+		VALUES (COALESCE(NULLIF($1, '')::uuid, uuidv7()), NULLIF($2, '')::uuid, $3, $2 = '', $4, $5)
+		RETURNING id::text`, id, owner, visibility, name, capability).Scan(&routeID); err != nil {
+		t.Fatal(err)
+	}
+	for i, hop := range hops {
+		w.exec(t, `
+			INSERT INTO gateway.route_links (route_id, position, provider_account_id, model, retry_budget)
+			VALUES ($1::uuid, $2, $3::uuid, $4, 0)`, routeID, i+1, hop[0], hop[1])
+	}
+}
+
+// storedCall is what one signed stream call did: its status and frames, the
+// provider calls it made, and the ledger rows it wrote.
+type storedCall struct {
+	status int
+	frames string
+	calls  string
+	ledger []string
+}
+
+// send posts body, with a fresh source id, to path on the signed gateway and
+// reads what the call did.
+func (w *storedWorld) send(t *testing.T, path, body string) storedCall {
+	t.Helper()
+	mux := http.NewServeMux()
+	httpapi.Handler{Dispatch: w.disp}.Mount(mux)
+	derived, err := svcsig.ParseAudienceKey(svcsig.KeyPrefix+"gateway_"+base64.RawStdEncoding.EncodeToString(bytes.Repeat([]byte{7}, 32)), svcsig.AudienceGateway)
+	if err != nil {
+		t.Fatal(err)
+	}
+	signed, err := svcsig.Handler([][]byte{derived}, svcsig.AudienceGateway, 1<<20, mux)
+	if err != nil {
+		t.Fatal(err)
+	}
+	srv := httptest.NewServer(signed)
+	defer srv.Close()
+	transport, err := svcsig.Transport(http.DefaultTransport, derived, svcsig.AudienceGateway)
+	if err != nil {
+		t.Fatal(err)
+	}
+	w.sent++
+	source := fmt.Sprintf("00000000-0000-4000-8000-0000000009%02d", w.sent)
+	body = strings.Replace(body, "{", `{"source_id":"`+source+`",`, 1)
+	w.adapter.calls = nil
+	resp, err := (&http.Client{Transport: transport}).Post(srv.URL+path, "application/json", strings.NewReader(body))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = resp.Body.Close() }()
+	raw, err := io.ReadAll(resp.Body)
+	if err != nil {
+		t.Fatal(err)
+	}
+	out := storedCall{status: resp.StatusCode}
+	if resp.Header.Get("Content-Type") == "application/x-ndjson" {
+		out.frames = streamFrames(t, raw)
+	} else {
+		out.frames = string(raw)
+	}
+	var calls []string
+	for _, c := range w.adapter.calls {
+		calls = append(calls, c.Key+"/"+c.Model)
+	}
+	out.calls = strings.Join(calls, ",")
+	rows, err := w.pool.Query(context.Background(), `
+		SELECT route, right(provider_account_id::text, 2), model, link_position, right(COALESCE(user_id::text, ''), 2), failure_class
+		FROM gateway.ledger WHERE source_id = $1::uuid ORDER BY at, id`, source)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer rows.Close()
+	for rows.Next() {
+		var route, account, model, user, class string
+		var position int
+		if err := rows.Scan(&route, &account, &model, &position, &user, &class); err != nil {
+			t.Fatal(err)
+		}
+		out.ledger = append(out.ledger, fmt.Sprintf("%s %s/%s@%d user %s %s", route, account, model, position, user, class))
+	}
+	if err := rows.Err(); err != nil {
+		t.Fatal(err)
+	}
+	return out
+}
+
+// streamFrames writes each frame of a chat stream on one line of its own.
+func streamFrames(t *testing.T, raw []byte) string {
+	t.Helper()
+	var out []string
+	for _, line := range strings.Split(strings.TrimSpace(string(raw)), "\n") {
+		var f struct {
+			Delta   *string `json:"delta"`
+			Attempt *struct {
+				FailedModel  string `json:"failed_model"`
+				FailureClass string `json:"failure_class"`
+				NextModel    string `json:"next_model"`
+			} `json:"attempt"`
+			Done *struct {
+				Model string `json:"model"`
+			} `json:"done"`
+			Error *struct {
+				FailureClass string `json:"failure_class"`
+				Model        string `json:"model"`
+			} `json:"error"`
+		}
+		if err := json.Unmarshal([]byte(line), &f); err != nil {
+			t.Fatalf("frame %q: %v", line, err)
+		}
+		switch {
+		case f.Delta != nil:
+			out = append(out, "delta "+*f.Delta)
+		case f.Attempt != nil:
+			out = append(out, fmt.Sprintf("attempt %s/%s/%s", f.Attempt.FailedModel, f.Attempt.FailureClass, f.Attempt.NextModel))
+		case f.Done != nil:
+			out = append(out, "done "+f.Done.Model)
+		case f.Error != nil:
+			out = append(out, fmt.Sprintf("error %s %s", f.Error.FailureClass, f.Error.Model))
+		default:
+			out = append(out, "unknown "+line)
+		}
+	}
+	return strings.Join(out, "; ")
+}
+
+func storedModelBody(account, model string) string {
+	return fmt.Sprintf(`{"route":"chat","prompt":"hi","source":"chat","user_id":%q,"default_route":true,"stored":true,"pin":{"account_id":%q,"model":%q}}`, stMember, account, model)
+}
+
+func storedRouteBody(id string) string {
+	return fmt.Sprintf(`{"route":"chat","prompt":"hi","source":"chat","user_id":%q,"default_route":true,"stored":true,"route_id":%q}`, stMember, id)
+}
+
+func requireStored(t *testing.T, name string, got, want storedCall) {
+	t.Helper()
+	if got.status != want.status || got.frames != want.frames || got.calls != want.calls || !slices.Equal(got.ledger, want.ledger) {
+		t.Fatalf("%s:\n got  %d %q calls %q ledger %q\n want %d %q calls %q ledger %q",
+			name, got.status, got.frames, got.calls, got.ledger, want.status, want.frames, want.calls, want.ledger)
+	}
+}
+
+// staleToInstall is a stale saved choice: skipped with a notice that names
+// no model, then served by the installed chat route's first hop.
+var staleToInstall = storedCall{
+	status: http.StatusOK,
+	frames: "attempt /model_access/team-1; delta from team-1; done team-1",
+	calls:  "k12/team-1",
+	ledger: []string{"chat 12/team-1@1 user 01 "},
+}
+
+// TestStoredRouteUsesID: a saved route is found by its id. After a rename,
+// and with a shared route published under the old name, only the saved
+// route's own hop is called and billed. A saved route that is gone, that the
+// member may not use, that is not a chat route or whose every hop's account
+// was revoked is skipped, and the installed route serves the call; the
+// replacement on account 15 is never called. Stored choices outside the
+// accepted shapes are refused with 400 before any call.
+func TestStoredRouteUsesID(t *testing.T) {
+	w := newStoredWorld(t)
+	w.exec(t, `UPDATE gateway.routes SET name = 'mine-renamed' WHERE id = $1::uuid`, stRoute)
+	w.route(t, stReplace, stManager, "everyone", "mine", "chat", [][2]string{{stOther, "other-1"}})
+
+	requireStored(t, "renamed saved route", w.send(t, httpapi.PathChatStream, storedRouteBody(stRoute)), storedCall{
+		status: http.StatusOK,
+		frames: "delta from own-1; done own-1",
+		calls:  "k11/own-1",
+		ledger: []string{"mine-renamed 11/own-1@1 user 01 "},
+	})
+
+	w.route(t, stTheirs, stManager, "private", "theirs", "chat", [][2]string{{stHouse, "house-1"}})
+	w.route(t, stStream, stMember, "private", "mine-stream", "stream", [][2]string{{stOwn, "own-1"}})
+	w.route(t, stRevoked, stMember, "private", "mine-other", "chat", [][2]string{{stOther, "other-1"}})
+	w.exec(t, `UPDATE gateway.provider_accounts SET visibility = 'private' WHERE id = $1::uuid`, stOther)
+	w.exec(t, `DELETE FROM gateway.routes WHERE id = $1::uuid`, stRoute)
+	for _, tc := range []struct{ name, id string }{
+		{"deleted", stRoute},
+		{"another person's", stTheirs},
+		{"not a chat route", stStream},
+		{"every hop's account revoked", stRevoked},
+		{"never saved", stNoRoute},
+	} {
+		requireStored(t, tc.name, w.send(t, httpapi.PathChatStream, storedRouteBody(tc.id)), staleToInstall)
+	}
+
+	const refused = "Use a valid stored chat choice.\n"
+	who := fmt.Sprintf(`"prompt":"hi","user_id":%q`, stMember)
+	for _, tc := range []struct{ name, path, body, want string }{
+		{"route and pin", httpapi.PathChatStream, `{"route":"chat",` + who + `,"source":"chat","default_route":true,"stored":true,"route_id":"` + stOwn + `","pin":{"account_id":"` + stOwn + `","model":"own-1"}}`, refused},
+		{"route id without stored", httpapi.PathChatStream, `{"route":"chat",` + who + `,"source":"chat","default_route":true,"route_id":"` + stOwn + `"}`, refused},
+		{"route id with stored false", httpapi.PathChatStream, `{"route":"chat",` + who + `,"source":"chat","default_route":true,"stored":false,"route_id":"` + stOwn + `"}`, refused},
+		{"stored null", httpapi.PathChatStream, `{"route":"chat",` + who + `,"source":"chat","default_route":true,"stored":null,"route_id":"` + stOwn + `"}`, refused},
+		{"route id null", httpapi.PathChatStream, `{"route":"chat",` + who + `,"source":"chat","default_route":true,"stored":true,"route_id":null}`, refused},
+		{"empty route id", httpapi.PathChatStream, `{"route":"chat",` + who + `,"source":"chat","default_route":true,"stored":true,"route_id":""}`, refused},
+		{"route id not a uuid", httpapi.PathChatStream, `{"route":"chat",` + who + `,"source":"chat","default_route":true,"stored":true,"route_id":"route-21"}`, refused},
+		{"no choice", httpapi.PathChatStream, `{"route":"chat",` + who + `,"source":"chat","default_route":true,"stored":true}`, refused},
+		{"provider pin", httpapi.PathChatStream, `{"route":"chat",` + who + `,"source":"chat","default_route":true,"stored":true,"pin":{"provider":"openai","model":"own-1"}}`, refused},
+		{"not the default route", httpapi.PathChatStream, `{"route":"chat",` + who + `,"source":"chat","stored":true,"route_id":"` + stOwn + `"}`, refused},
+		{"a task", httpapi.PathChatStream, `{"route":"chat",` + who + `,"source":"task","default_route":true,"stored":true,"route_id":"` + stOwn + `"}`, refused},
+		{"a credential ref", httpapi.PathChatStream, `{"route":"chat",` + who + `,"source":"chat","credential_ref":"r11","default_route":true,"stored":true,"route_id":"` + stOwn + `"}`, refused},
+		{"unary chat", httpapi.PathChat, `{"route":"chat",` + who + `,"source":"chat","default_route":true,"stored":true,"route_id":"` + stOwn + `"}`, refused},
+		{"route id a number", httpapi.PathChatStream, `{"route":"chat",` + who + `,"source":"chat","default_route":true,"stored":true,"route_id":21}`, "bad request\n"},
+		{"stored a string", httpapi.PathChatStream, `{"route":"chat",` + who + `,"source":"chat","default_route":true,"stored":"yes","route_id":"` + stOwn + `"}`, "bad request\n"},
+	} {
+		requireStored(t, tc.name, w.send(t, tc.path, tc.body), storedCall{status: http.StatusBadRequest, frames: tc.want})
+	}
+}
+
+// TestStaleStoredChoiceFallsBack: a saved model on an account revoked after
+// the save, on an account that is gone or on a retired model, and a saved
+// route that does not exist, are each skipped with one model_access notice
+// that names no model, then the installed route serves the call. Account 15
+// is never called or billed. The same account pinned by the composer is
+// still refused, a provider pin that no account of the member lists is still
+// skipped by name, and with nothing to fall back on the call is no_model.
+func TestStaleStoredChoiceFallsBack(t *testing.T) {
+	w := newStoredWorld(t)
+	w.exec(t, `INSERT INTO gateway.provider_models (account_id, model, position, retired) VALUES ($1::uuid, 'own-old', 2, true)`, stOwn)
+	w.exec(t, `UPDATE gateway.provider_accounts SET visibility = 'private' WHERE id = $1::uuid`, stOther)
+	for _, tc := range []struct{ name, body string }{
+		{"revoked account", storedModelBody(stOther, "other-1")},
+		{"deleted account", storedModelBody(stGone, "other-1")},
+		{"retired model", storedModelBody(stOwn, "own-old")},
+		{"missing route", storedRouteBody(stNoRoute)},
+	} {
+		requireStored(t, tc.name, w.send(t, httpapi.PathChatStream, tc.body), staleToInstall)
+	}
+
+	composer := fmt.Sprintf(`{"route":"chat","prompt":"hi","source":"chat","user_id":%q,"default_route":true,"pin":{"account_id":%q,"model":"other-1"}}`, stMember, stOther)
+	requireStored(t, "composer pin", w.send(t, httpapi.PathChatStream, composer), storedCall{
+		status: http.StatusBadRequest,
+		frames: "gateway: the pinned account is not available\n",
+	})
+	agent := fmt.Sprintf(`{"route":"chat","prompt":"hi","source":"chat","user_id":%q,"default_route":true,"pin":{"provider":"openai","model":"other-1"}}`, stMember)
+	requireStored(t, "agent pin", w.send(t, httpapi.PathChatStream, agent), storedCall{
+		status: http.StatusOK,
+		frames: "attempt other-1/model_access/team-1; delta from team-1; done team-1",
+		calls:  "k12/team-1",
+		ledger: []string{"chat 12/team-1@1 user 01 "},
+	})
+
+	w.exec(t, `DELETE FROM gateway.routes WHERE name = 'chat'`)
+	w.exec(t, `UPDATE gateway.provider_accounts SET enabled = false WHERE id <> $1::uuid`, stOther)
+	requireStored(t, "nothing to fall back on", w.send(t, httpapi.PathChatStream, storedModelBody(stOther, "other-1")), storedCall{
+		status: http.StatusOK,
+		frames: "error no_model ",
+	})
+}
+
+// TestStoredOwnModelKeepsFullFallback: with no configured chat route, a saved
+// own model goes first at position 0 and the fallback is the member's whole
+// order, own then team then workspace then house, all billed to the member.
+// A cooled saved model is skipped with no charge and the team model serves.
+// An ordinary pin to the member's own account still falls back only to
+// their own links.
+func TestStoredOwnModelKeepsFullFallback(t *testing.T) {
+	w := newStoredWorld(t)
+	w.exec(t, `DELETE FROM gateway.routes WHERE name = 'chat'`)
+	w.exec(t, `UPDATE gateway.provider_accounts SET visibility = 'private' WHERE id = $1::uuid`, stOther)
+
+	w.adapter.fail = map[string]domain.FailureClass{"own-1": domain.ClassOverloaded, "team-1": domain.ClassOverloaded, "workspace-1": domain.ClassOverloaded}
+	requireStored(t, "full order", w.send(t, httpapi.PathChatStream, storedModelBody(stOwn, "own-1")), storedCall{
+		status: http.StatusOK,
+		frames: "attempt own-1/overloaded/team-1; attempt team-1/overloaded/workspace-1; attempt workspace-1/overloaded/house-1; delta from house-1; done house-1",
+		calls:  "k11/own-1,k12/team-1,k13/workspace-1,k14/house-1",
+		ledger: []string{
+			"chat 11/own-1@0 user 01 overloaded",
+			"chat 12/team-1@2 user 01 overloaded",
+			"chat 13/workspace-1@3 user 01 overloaded",
+			"chat 14/house-1@4 user 01 ",
+		},
+	})
+
+	ordinary := fmt.Sprintf(`{"route":"chat","prompt":"hi","source":"chat","user_id":%q,"default_route":true,"pin":{"account_id":%q,"model":"own-1"}}`, stMember, stOwn)
+	requireStored(t, "ordinary own pin", w.send(t, httpapi.PathChatStream, ordinary), storedCall{
+		status: http.StatusOK,
+		frames: "attempt own-1/overloaded/; error overloaded own-1",
+		calls:  "k11/own-1",
+		ledger: []string{"chat 11/own-1@0 user 01 overloaded"},
+	})
+
+	w.adapter.fail = nil
+	w.disp.Gates = app.NewGates()
+	w.disp.Gates.Observe("r11", domain.ClassRateLimit, time.Minute)
+	requireStored(t, "cooled saved model", w.send(t, httpapi.PathChatStream, storedModelBody(stOwn, "own-1")), storedCall{
+		status: http.StatusOK,
+		frames: "attempt own-1/model_access/team-1; delta from team-1; done team-1",
+		calls:  "k12/team-1",
+		ledger: []string{"chat 12/team-1@2 user 01 "},
+	})
+}
+
+// nameRoutes is a route store that loads routes by name only.
+type nameRoutes struct{ store postgres.Store }
+
+func (r nameRoutes) ByName(ctx context.Context, name string) (domain.Route, error) {
+	return r.store.ByName(ctx, name)
+}
+
+func (r nameRoutes) ByNameFor(ctx context.Context, name string, who domain.Principal) (domain.Route, error) {
+	return r.store.ByNameFor(ctx, name, who)
+}
+
+// TestStoredChoiceRequiresGatewayDependencies: a stored call on a gateway
+// missing what its path needs ends with the exact plain error before any
+// frame, provider call or ledger row, though an automatic target is there.
+func TestStoredChoiceRequiresGatewayDependencies(t *testing.T) {
+	w := newStoredWorld(t)
+	full := w.disp
+
+	w.disp.Pins = nil
+	requireStored(t, "no pin store", w.send(t, httpapi.PathChatStream, storedModelBody(stOwn, "own-1")), storedCall{
+		status: http.StatusBadRequest,
+		frames: "gateway: stored chat model requires a pin account store\n",
+	})
+
+	w.disp = full
+	w.disp.Routes = nameRoutes{store: w.store}
+	requireStored(t, "no ByIDFor", w.send(t, httpapi.PathChatStream, storedRouteBody(stRoute)), storedCall{
+		status: http.StatusBadRequest,
+		frames: "gateway: stored chat route requires a route store with ByIDFor\n",
+	})
+
+	w.disp = full
+	w.disp.Accounts = nil
+	w.exec(t, `DELETE FROM gateway.routes WHERE name = 'chat'`)
+	w.exec(t, `UPDATE gateway.provider_accounts SET visibility = 'private' WHERE id = $1::uuid`, stOther)
+	requireStored(t, "no account store", w.send(t, httpapi.PathChatStream, storedModelBody(stOther, "other-1")), storedCall{
+		status: http.StatusBadRequest,
+		frames: "gateway: stored chat fallback requires a chat account store\n",
+	})
+
+	// With every dependency there, the same calls reach a provider.
+	w.disp = full
+	requireStored(t, "all there", w.send(t, httpapi.PathChatStream, storedModelBody(stOther, "other-1")), storedCall{
+		status: http.StatusOK,
+		frames: "attempt /model_access/own-1; delta from own-1; done own-1",
+		calls:  "k11/own-1",
+		ledger: []string{"chat 11/own-1@1 user 01 "},
+	})
 }

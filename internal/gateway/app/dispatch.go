@@ -170,6 +170,12 @@ type UserRoutes interface {
 	ByNameFor(ctx context.Context, name string, who domain.Principal) (domain.Route, error)
 }
 
+// IDRoutes is an optional extension of Routes that loads a route by id for
+// the caller, as UserRoutes does by name. A saved chat route needs it.
+type IDRoutes interface {
+	ByIDFor(ctx context.Context, id string, who domain.Principal) (domain.Route, error)
+}
+
 // Teams lists the teams a person is on, by id. The accounts shared with those
 // teams are among the ones the person may use.
 type Teams interface {
@@ -1122,16 +1128,78 @@ func (d Dispatch) ChatStreamStored(ctx context.Context, routeName string, who do
 	if d.Pins == nil {
 		return ErrStoredPins
 	}
-	return d.chatStreamWith(ctx, routeName, "", who, in, pin, maxOutputTokens, sink, true, true)
+	return d.chatStreamWith(ctx, routeName, "", who, in, pin, maxOutputTokens, sink, streamMode{defaultRoute: true, stored: true})
+}
+
+// ErrStoredRoutes is a stored chat route on a dispatch whose route store
+// cannot load a route by id.
+var ErrStoredRoutes = errors.New("gateway: stored chat route requires a route store with ByIDFor")
+
+// ChatStreamStoredRoute serves a reply on a person's saved chat route, found
+// by its id whatever it is named now. A usable saved route runs its own hops
+// and nothing else: when they all fail the reply fails. A saved route that is
+// gone, that the person may no longer use, that is not a chat route or that
+// has no hop they may use is stale: it is skipped with a notice that names no
+// model, and the call goes on as ChatStreamDefault on routeName.
+func (d Dispatch) ChatStreamStoredRoute(ctx context.Context, routeName, routeID string, who domain.Principal, in domain.Input, maxOutputTokens int, sink StreamSink) error {
+	ids, ok := d.Routes.(IDRoutes)
+	if !ok {
+		return ErrStoredRoutes
+	}
+	if _, err := domain.CleanRouteName(routeName); err != nil {
+		return err
+	}
+	teams, err := d.teamsOf(ctx, "", who)
+	if err != nil {
+		return err
+	}
+	saved, err := ids.ByIDFor(ctx, routeID, who)
+	stale := errors.Is(err, domain.ErrNoRoute) || errors.Is(err, domain.ErrNoLink)
+	if err != nil && !stale {
+		return err
+	}
+	if !stale {
+		stale = saved.Capability != domain.CapChat || !d.hasStreamLink(saved, who, teams)
+	}
+	if stale {
+		return d.chatStreamWith(ctx, routeName, "", who, in, domain.Pin{}, maxOutputTokens, sink, streamMode{defaultRoute: true, stored: true, stale: true})
+	}
+	return d.chatStreamWith(ctx, saved.Name, "", who, in, domain.Pin{}, maxOutputTokens, sink, streamMode{saved: &saved})
+}
+
+// hasStreamLink says whether the person, who is on teams, may use a hop of
+// route that has a stream adapter.
+func (d Dispatch) hasStreamLink(route domain.Route, who domain.Principal, teams []string) bool {
+	links, err := route.LinksForUser(who.User, teams)
+	if err != nil {
+		return false
+	}
+	for _, link := range links {
+		if d.Stream[link.Account.Adapter] != nil {
+			return true
+		}
+	}
+	return false
 }
 
 func (d Dispatch) chatStream(ctx context.Context, routeName, credentialRef string, who domain.Principal, in domain.Input, pin domain.Pin, maxOutputTokens int, sink StreamSink, defaultRoute bool) error {
-	return d.chatStreamWith(ctx, routeName, credentialRef, who, in, pin, maxOutputTokens, sink, defaultRoute, false)
+	return d.chatStreamWith(ctx, routeName, credentialRef, who, in, pin, maxOutputTokens, sink, streamMode{defaultRoute: defaultRoute})
 }
 
-// chatStreamWith walks the stream. stored says the pin is the person's saved
+// streamMode says how a chat stream was asked for. defaultRoute says the
+// route is the install's default. stored says the pin is the person's saved
 // default: one they may not use, or that is gone, is skipped, not refused.
-func (d Dispatch) chatStreamWith(ctx context.Context, routeName, credentialRef string, who domain.Principal, in domain.Input, pin domain.Pin, maxOutputTokens int, sink StreamSink, defaultRoute, stored bool) error {
+// stale says the person's saved route was skipped before the walk, so the
+// walk starts with the notice. saved is the person's saved route, already
+// loaded, which the walk runs alone.
+type streamMode struct {
+	defaultRoute, stored, stale bool
+	saved                       *domain.Route
+}
+
+// chatStreamWith walks the stream as mode says.
+func (d Dispatch) chatStreamWith(ctx context.Context, routeName, credentialRef string, who domain.Principal, in domain.Input, pin domain.Pin, maxOutputTokens int, sink StreamSink, mode streamMode) error {
+	defaultRoute, stored := mode.defaultRoute, mode.stored
 	if err := pin.Check(); err != nil {
 		return err
 	}
@@ -1177,7 +1245,12 @@ func (d Dispatch) chatStreamWith(ctx context.Context, routeName, credentialRef s
 	inputBytes := requestInputBytes(built)
 	// ByName checks the route, and a route with no hops is a config error that
 	// a pin does not bypass.
-	route, err := d.routeByName(ctx, routeName, who)
+	var route domain.Route
+	if mode.saved != nil {
+		route = *mode.saved
+	} else {
+		route, err = d.routeByName(ctx, routeName, who)
+	}
 	implicit := defaultRoute && who.Source == domain.SourceChat && who.User != "" && credentialRef == "" && errors.Is(err, domain.ErrNoRoute)
 	if implicit {
 		if d.Accounts == nil {
@@ -1241,7 +1314,7 @@ func (d Dispatch) chatStreamWith(ctx context.Context, routeName, credentialRef s
 		}
 		return ""
 	}
-	if !pin.IsZero() {
+	if !pin.IsZero() || mode.stale {
 		pinned := d.pinLink(route, account, found, via, pin)
 		if reach == domain.ReachOwn && !stored {
 			// A pin to the person's own account is paid by them alone: the
@@ -1276,7 +1349,7 @@ func (d Dispatch) chatStreamWith(ctx context.Context, routeName, credentialRef s
 	if err != nil {
 		return err
 	}
-	if pin.IsZero() || pinFirst {
+	if (pin.IsZero() && !mode.stale) || pinFirst {
 		if links, err = d.filterSupportedInputs(ctx, links, built.RequiredInputs(), pinFirst); err != nil {
 			return err
 		}

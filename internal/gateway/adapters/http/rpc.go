@@ -405,8 +405,7 @@ func (h Handler) streamReply(ctx context.Context, w http.ResponseWriter, body ch
 	}()
 	if stored, routeID, _ := body.storedChoice(true); stored {
 		if routeID != "" {
-			// shortcut: saved routes are not dispatched yet, so the call fails closed; UPM-476 run 2 adds ByIDFor.
-			return errStoredChoice
+			return h.Dispatch.ChatStreamStoredRoute(ctx, body.Route, routeID, body.principal(), in, body.MaxOutputTokens, out)
 		}
 		return h.Dispatch.ChatStreamStored(ctx, body.Route, body.principal(), in, body.pin(), body.MaxOutputTokens, out)
 	}
