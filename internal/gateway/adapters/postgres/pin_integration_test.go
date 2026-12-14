@@ -62,6 +62,11 @@ func (s pinSecrets) Get(ref string) (string, error) {
 	return "", errors.New("missing")
 }
 
+func (s pinSecrets) Read(_ context.Context, req app.KeyRequest) (app.Key, error) {
+	v, err := s.Get(req.Link.Account.CredentialRef)
+	return app.Key{Secret: v, ViaTeam: req.Link.ViaTeam}, err
+}
+
 // pinCall is one provider call: the model asked for and the key spent.
 type pinCall struct{ Model, Key string }
 

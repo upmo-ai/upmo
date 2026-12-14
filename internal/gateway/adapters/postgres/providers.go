@@ -1043,20 +1043,6 @@ func mapWrite(err error) error {
 	return err
 }
 
-// SealedCredential returns the stored payload for ref without a person in
-// the request, and not its wrap. It is for the gateway process, which reads
-// it as upmo_gateway under the dispatch policy; a person's request never
-// reaches it.
-func (s Store) SealedCredential(ctx context.Context, ref string) (domain.Sealed, error) {
-	var out domain.Sealed
-	err := s.Pool.QueryRow(ctx, `SELECT ciphertext, nonce, key_id FROM gateway.credentials WHERE ref = $1`, ref).
-		Scan(&out.Ciphertext, &out.Nonce, &out.KeyID)
-	if err != nil {
-		return domain.Sealed{}, err
-	}
-	return out, nil
-}
-
 // WrappedCredential returns the stored payload for ref and its wrapped data
 // key. Only the worker reads the wrap, as the owner.
 func (s Store) WrappedCredential(ctx context.Context, ref string) (domain.Sealed, error) {

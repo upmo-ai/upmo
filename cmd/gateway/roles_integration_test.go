@@ -50,7 +50,8 @@ func sqlState(err error) string {
 }
 
 // TestGatewayRoleGrants: with no upmo_ settings at all, upmo_gateway reads the
-// house credential, account and model, records a ledger row and a status,
+// house credential through gateway.credential_for_dispatch, the account and
+// model, records a ledger row and a status,
 // and may change nothing else. upmo_app still may not write the ledger.
 func TestGatewayRoleGrants(t *testing.T) {
 	owner := pgtest.New(t)
@@ -77,9 +78,11 @@ func TestGatewayRoleGrants(t *testing.T) {
 	gw := dispatchPool(t, owner)
 	store := postgres.Store{Pool: gw}
 
-	got, err := store.SealedCredential(ctx, "house")
-	if err != nil || !bytes.Equal(got.Ciphertext, sealed) || got.KeyID != "k1" {
-		t.Fatalf("SealedCredential(house) = %+v %v", got, err)
+	var gotSealed []byte
+	if err := gw.QueryRow(ctx, `
+		SELECT ciphertext FROM gateway.credential_for_dispatch($1::uuid, 'house', 'fake', '', 'local', 'house', NULL, NULL)`, accountID).
+		Scan(&gotSealed); err != nil || !bytes.Equal(gotSealed, sealed) {
+		t.Fatalf("credential_for_dispatch(house) = %q %v", gotSealed, err)
 	}
 	if err := store.Record(ctx, domain.Entry{
 		Route: "draft", LinkPosition: 1, AccountID: accountID, Model: "stub", PlanKind: "local",
@@ -173,15 +176,11 @@ func TestGatewayRoleGrants(t *testing.T) {
 		serving || !dispatching || bypass || create {
 		t.Fatalf("serving=%t dispatching=%t bypassrls=%t create=%t %v", serving, dispatching, bypass, create, err)
 	}
-	// Gateway reads a credential's payload, never its wrapped data key: only
-	// the worker unwraps.
-	var ref string
-	var ciphertext, nonce []byte
-	var keyID string
-	if err := gw.QueryRow(ctx, `SELECT ref, ciphertext, nonce, key_id FROM gateway.credentials`).Scan(&ref, &ciphertext, &nonce, &keyID); err != nil || ref != "house" {
-		t.Fatalf("upmo_gateway SELECT ref, ciphertext, nonce, key_id = %q %v", ref, err)
-	}
+	// Gateway reads no column of gateway.credentials: the payload comes only
+	// through credential_for_dispatch, and only the worker unwraps.
 	for _, stmt := range []string{
+		`SELECT ref FROM gateway.credentials`,
+		`SELECT ciphertext FROM gateway.credentials`,
 		`SELECT wrapped_key FROM gateway.credentials`,
 		`SELECT wrap_nonce FROM gateway.credentials`,
 		`UPDATE gateway.credentials SET key_id = 'k2'`,
@@ -191,6 +190,16 @@ func TestGatewayRoleGrants(t *testing.T) {
 		if _, err := gw.Exec(ctx, stmt); sqlState(err) != "42501" {
 			t.Errorf("upmo_gateway %q = %v, want 42501", stmt, err)
 		}
+	}
+	// Only upmo_gateway may execute the dispatch read.
+	const dispatchFn = `gateway.credential_for_dispatch(uuid, text, text, text, text, text, uuid, uuid)`
+	var appExec, publicExec, gwExec bool
+	if err := owner.QueryRow(ctx, `
+		SELECT has_function_privilege('upmo_app', $1, 'EXECUTE'),
+		       has_function_privilege('public', $1, 'EXECUTE'),
+		       has_function_privilege('upmo_gateway', $1, 'EXECUTE')`, dispatchFn).Scan(&appExec, &publicExec, &gwExec); err != nil ||
+		appExec || publicExec || !gwExec {
+		t.Fatalf("EXECUTE on %s: upmo_app=%t public=%t upmo_gateway=%t %v", dispatchFn, appExec, publicExec, gwExec, err)
 	}
 	app := pgtest.AppLogin(t, owner)
 	if _, err := app.Exec(ctx, `

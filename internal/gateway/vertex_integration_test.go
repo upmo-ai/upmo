@@ -284,7 +284,7 @@ func TestFeature_UPM401_VertexDispatchPricingCapabilitiesAndNoEmbed(t *testing.T
 	disp := app.Dispatch{
 		Routes:  store,
 		Pins:    store,
-		Secrets: DBSecrets{Pool: r.owner, Keys: r.keys},
+		Secrets: chainKeys{DBSecrets{Pool: r.owner, Keys: r.keys}},
 		Prices:  store,
 		Ledger:  store,
 		Limits:  store,

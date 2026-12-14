@@ -780,6 +780,11 @@ func (s coolingSecrets) Get(ref string) (string, error) {
 	return v, nil
 }
 
+func (s coolingSecrets) Read(_ context.Context, req gatewayapp.KeyRequest) (gatewayapp.Key, error) {
+	v, err := s.Get(req.Link.Account.CredentialRef)
+	return gatewayapp.Key{Secret: v, ViaTeam: req.Link.ViaTeam}, err
+}
+
 type coolingNoopStream struct{}
 
 func (coolingNoopStream) ChatStream(context.Context, gatewayapp.Attempt, gatewaydomain.Request, func(string) error) (gatewaydomain.Usage, gatewaydomain.FailureClass, error) {

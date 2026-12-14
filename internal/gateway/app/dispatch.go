@@ -200,6 +200,48 @@ type Secrets interface {
 	Get(ref string) (string, error)
 }
 
+// KeyMode says which access rule a dispatch key read checks: the person's
+// own reach, a caller-named BYO ref, or a house account.
+type KeyMode string
+
+const (
+	KeyPerson KeyMode = "person"
+	KeyBYO    KeyMode = "byo"
+	KeyHouse  KeyMode = "house"
+)
+
+// KeyRequest is one key read before one completion request. Link carries
+// the account id, ref, adapter, base URL and plan kind the attempt will use.
+// Person and TeamID are set in person mode only.
+type KeyRequest struct {
+	Mode   KeyMode
+	Link   domain.Link
+	Person string
+	TeamID string
+}
+
+// Key is the secret for one completion request and the team that
+// authorized it ("" for none).
+type Key struct {
+	Secret  string
+	ViaTeam string
+}
+
+// KeyReader re-checks access and returns the key for one completion
+// request. A refusal is ErrKeyRefused; anything else that yields no key is
+// a credential failure. Implementations must not log the value.
+type KeyReader interface {
+	Read(ctx context.Context, req KeyRequest) (Key, error)
+}
+
+// ErrKeyRefused is a key read refused because the caller may no longer use
+// the account, or the account no longer holds the ref or endpoint.
+var ErrKeyRefused = errors.New("gateway: provider account access refused")
+
+// ErrStaleToken is a provider call refused for a cached token; dispatch
+// retries it once with a fresh read.
+var ErrStaleToken = errors.New("gateway: cached provider token rejected")
+
 // Caps reports the capabilities one model offers. ok is false when the model
 // is absent from the catalog.
 type Caps func(model string) (have []string, ok bool)
@@ -215,7 +257,7 @@ type Dispatch struct {
 	// Accounts builds a person's chat route when the default one does not
 	// exist. Nil keeps the missing route an ErrNoRoute.
 	Accounts ChatAccounts
-	Secrets  Secrets
+	Secrets  KeyReader
 	Prices   Prices
 	Ledger   Ledger
 	Limits   Limits
@@ -369,14 +411,14 @@ func (d Dispatch) withReservation(ctx context.Context, link domain.Link, who dom
 	return err
 }
 
-func (d Dispatch) recordAttempt(ctx context.Context, route string, link domain.Link, who domain.Principal, class domain.FailureClass, usage domain.Usage, inputBytes, outputBytes int, started time.Time, reached, producedOutput bool, res Reservation) (*float64, *int64, int, error) {
+func (d Dispatch) recordAttempt(ctx context.Context, route string, link domain.Link, ownerTeam string, who domain.Principal, class domain.FailureClass, usage domain.Usage, inputBytes, outputBytes int, started time.Time, reached, producedOutput bool, res Reservation) (*float64, *int64, int, error) {
 	baseCtx := context.WithoutCancel(ctx)
 	var latencyMS *int
 	if reached {
 		ms := int(time.Since(started).Milliseconds())
 		latencyMS = &ms
 	}
-	cost, micro, ctxWindow, err := d.writeCost(baseCtx, route, link, who, class, usage, inputBytes, outputBytes, latencyMS, reached, producedOutput, res)
+	cost, micro, ctxWindow, err := d.writeCost(baseCtx, route, link, ownerTeam, who, class, usage, inputBytes, outputBytes, latencyMS, reached, producedOutput, res)
 	if err != nil {
 		return nil, nil, 0, err
 	}
@@ -420,9 +462,9 @@ func (d Dispatch) recordMetrics(link domain.Link, class domain.FailureClass, usa
 
 // writeCost prices one attempt, records its ledger row and returns the cost
 // it priced and the model's context window, so a caller can report the same
-// numbers the row holds. The row keeps the team the link was reached through
-// (link.ViaTeam), as it was now.
-func (d Dispatch) writeCost(baseCtx context.Context, route string, link domain.Link, who domain.Principal, class domain.FailureClass, usage domain.Usage, inputBytes, outputBytes int, latencyMS *int, reached, producedOutput bool, res Reservation) (*float64, *int64, int, error) {
+// numbers the row holds. The row keeps ownerTeam, the team that authorized
+// the request when its key was read.
+func (d Dispatch) writeCost(baseCtx context.Context, route string, link domain.Link, ownerTeam string, who domain.Principal, class domain.FailureClass, usage domain.Usage, inputBytes, outputBytes int, latencyMS *int, reached, producedOutput bool, res Reservation) (*float64, *int64, int, error) {
 	knownZero := class != domain.ClassOK && !usage.Arrived && !producedOutput
 	pctx, pcancel := context.WithTimeout(baseCtx, priceLookupTimeout)
 	priced, err := d.priceCost(pctx, link, usage, inputBytes, outputBytes, knownZero, res)
@@ -453,7 +495,7 @@ func (d Dispatch) writeCost(baseCtx context.Context, route string, link domain.L
 		ChargedToLimit:   charged,
 		PriceSource:      priced.priceSource,
 		PriceVersion:     priced.version,
-		OwnerTeamID:      link.ViaTeam,
+		OwnerTeamID:      ownerTeam,
 	}
 	if res.Amount > 0 && d.Limits != nil {
 		settleOnce := func() error {
@@ -744,21 +786,30 @@ func (d Dispatch) DecideCall(ctx context.Context, routeName, credentialRef strin
 			last = err
 			continue
 		}
-		started := time.Now()
-		secret, err := d.Secrets.Get(link.Account.CredentialRef)
-		if err != nil {
-			if _, _, _, werr := d.recordAttempt(ctx, routeName, link, who, domain.ClassCredential, domain.Usage{}, inputBytes, 0, started, false, false, Reservation{}); werr != nil {
-				return domain.DecideResult{}, werr
-			}
-			if domain.NextAction(domain.ClassCredential, 0) == domain.ActionNext {
-				last = err
-				continue
-			}
-			return domain.DecideResult{}, err
-		}
-		attempt := Attempt{Adapter: link.Account.Adapter, BaseURL: link.Account.BaseURL, Model: link.Model, Secret: secret, PlanKind: link.Account.PlanKind}
+		attempt := Attempt{Adapter: link.Account.Adapter, BaseURL: link.Account.BaseURL, Model: link.Model, PlanKind: link.Account.PlanKind}
 		retries := link.RetryBudget
 		for {
+			// The key is read, and access re-checked, before every request.
+			started := time.Now()
+			key, kerr := d.Secrets.Read(ctx, keyRequest(link, credentialRef, who, false))
+			if errors.Is(kerr, ErrKeyRefused) {
+				if werr := d.refused(ctx, routeName, link, who, inputBytes); werr != nil {
+					return domain.DecideResult{}, werr
+				}
+				last = kerr
+				break
+			}
+			if kerr != nil {
+				if _, _, _, werr := d.recordAttempt(ctx, routeName, link, link.ViaTeam, who, domain.ClassCredential, domain.Usage{}, inputBytes, 0, started, false, false, Reservation{}); werr != nil {
+					return domain.DecideResult{}, werr
+				}
+				if domain.NextAction(domain.ClassCredential, 0) == domain.ActionNext {
+					last = kerr
+					break
+				}
+				return domain.DecideResult{}, kerr
+			}
+			attempt.Secret = key.Secret
 			var (
 				result    domain.DecideResult
 				usage     domain.Usage
@@ -772,7 +823,7 @@ func (d Dispatch) DecideCall(ctx context.Context, routeName, credentialRef strin
 				started := time.Now()
 				result, usage, class, err = decider.Decide(ctx, attempt, req)
 				var rerr error
-				cost, micro, ctxWindow, rerr = d.recordAttempt(ctx, routeName, link, who, class, usage, inputBytes, 0, started, true, usage.Output > 0, res)
+				cost, micro, ctxWindow, rerr = d.recordAttempt(ctx, routeName, link, key.ViaTeam, who, class, usage, inputBytes, 0, started, true, usage.Output > 0, res)
 				return rerr == nil, rerr
 			}); werr != nil {
 				return domain.DecideResult{}, werr
@@ -876,18 +927,27 @@ func (d Dispatch) ChatCall(ctx context.Context, routeName, credentialRef string,
 			last = err
 			continue
 		}
-		started := time.Now()
-		secret, err := d.Secrets.Get(link.Account.CredentialRef)
-		if err != nil {
-			if _, _, _, werr := d.recordAttempt(ctx, routeName, link, who, domain.ClassCredential, domain.Usage{}, inputBytes, 0, started, false, false, Reservation{}); werr != nil {
-				return domain.ChatResult{}, werr
-			}
-			last = err
-			continue
-		}
-		attempt := Attempt{Adapter: link.Account.Adapter, BaseURL: link.Account.BaseURL, Model: link.Model, Secret: secret, PlanKind: link.Account.PlanKind}
+		attempt := Attempt{Adapter: link.Account.Adapter, BaseURL: link.Account.BaseURL, Model: link.Model, PlanKind: link.Account.PlanKind}
 		retries := link.RetryBudget
 		for {
+			// The key is read, and access re-checked, before every request.
+			started := time.Now()
+			key, kerr := d.Secrets.Read(ctx, keyRequest(link, credentialRef, who, true))
+			if errors.Is(kerr, ErrKeyRefused) {
+				if werr := d.refused(ctx, routeName, link, who, inputBytes); werr != nil {
+					return domain.ChatResult{}, werr
+				}
+				last = kerr
+				break
+			}
+			if kerr != nil {
+				if _, _, _, werr := d.recordAttempt(ctx, routeName, link, link.ViaTeam, who, domain.ClassCredential, domain.Usage{}, inputBytes, 0, started, false, false, Reservation{}); werr != nil {
+					return domain.ChatResult{}, werr
+				}
+				last = kerr
+				break
+			}
+			attempt.Secret = key.Secret
 			var (
 				res       domain.ChatResult
 				class     domain.FailureClass
@@ -900,7 +960,7 @@ func (d Dispatch) ChatCall(ctx context.Context, routeName, credentialRef string,
 				started := time.Now()
 				res, class, err = chatter.Chat(ctx, attempt, built)
 				var rerr error
-				cost, micro, ctxWindow, rerr = d.recordAttempt(ctx, routeName, link, who, class, res.Usage, inputBytes, 0, started, true, res.Usage.Output > 0, reservation)
+				cost, micro, ctxWindow, rerr = d.recordAttempt(ctx, routeName, link, key.ViaTeam, who, class, res.Usage, inputBytes, 0, started, true, res.Usage.Output > 0, reservation)
 				return rerr == nil, rerr
 			}); werr != nil {
 				return domain.ChatResult{}, werr
@@ -1178,22 +1238,33 @@ func (d Dispatch) chatStream(ctx context.Context, routeName, credentialRef strin
 			}
 			used++
 		}
-		started := time.Now()
-		secret, err := d.Secrets.Get(link.Account.CredentialRef)
-		if err != nil {
-			if _, _, _, werr := d.recordAttempt(ctx, routeName, link, who, domain.ClassCredential, domain.Usage{}, inputBytes, 0, started, false, false, Reservation{}); werr != nil {
-				return werr
-			}
-			last, lastModel, lastClass = err, link.Model, domain.ClassCredential
-			next := nextAt(i + 1)
-			if nerr := sink.Notice(StreamNotice{FailedModel: link.Model, Class: domain.ClassCredential, NextModel: next}); nerr != nil {
-				return nerr
-			}
-			continue
-		}
-		attempt := Attempt{Adapter: link.Account.Adapter, BaseURL: link.Account.BaseURL, Model: link.Model, Secret: secret, PlanKind: link.Account.PlanKind}
+		attempt := Attempt{Adapter: link.Account.Adapter, BaseURL: link.Account.BaseURL, Model: link.Model, PlanKind: link.Account.PlanKind}
 		retries := link.RetryBudget
 		for {
+			// The key is read, and access re-checked, before every request.
+			started := time.Now()
+			key, kerr := d.Secrets.Read(ctx, keyRequest(link, credentialRef, who, true))
+			if errors.Is(kerr, ErrKeyRefused) {
+				if werr := d.refused(ctx, routeName, link, who, inputBytes); werr != nil {
+					return werr
+				}
+				last, lastModel, lastClass = kerr, link.Model, domain.ClassModelAccess
+				if nerr := sink.Notice(StreamNotice{FailedModel: link.Model, Class: domain.ClassModelAccess, NextModel: nextAt(i + 1)}); nerr != nil {
+					return nerr
+				}
+				break
+			}
+			if kerr != nil {
+				if _, _, _, werr := d.recordAttempt(ctx, routeName, link, link.ViaTeam, who, domain.ClassCredential, domain.Usage{}, inputBytes, 0, started, false, false, Reservation{}); werr != nil {
+					return werr
+				}
+				last, lastModel, lastClass = kerr, link.Model, domain.ClassCredential
+				if nerr := sink.Notice(StreamNotice{FailedModel: link.Model, Class: domain.ClassCredential, NextModel: nextAt(i + 1)}); nerr != nil {
+					return nerr
+				}
+				break
+			}
+			attempt.Secret = key.Secret
 			var (
 				emitted   bool
 				res       domain.ChatResult
@@ -1229,7 +1300,7 @@ func (d Dispatch) chatStream(ctx context.Context, routeName, credentialRef strin
 					ToolCall: toolEmit,
 				})
 				var rerr error
-				cost, micro, ctxWindow, rerr = d.recordAttempt(ctx, routeName, link, who, class, res.Usage, inputBytes, outputBytes, started, true, emitted || res.Usage.Output > 0, reservation)
+				cost, micro, ctxWindow, rerr = d.recordAttempt(ctx, routeName, link, key.ViaTeam, who, class, res.Usage, inputBytes, outputBytes, started, true, emitted || res.Usage.Output > 0, reservation)
 				return rerr == nil, rerr
 			}); werr != nil {
 				return werr
@@ -1359,18 +1430,27 @@ func (d Dispatch) EmbedCall(ctx context.Context, routeName, credentialRef string
 			last = domain.ErrCapability
 			continue
 		}
-		started := time.Now()
-		secret, err := d.Secrets.Get(link.Account.CredentialRef)
-		if err != nil {
-			if _, _, _, werr := d.recordAttempt(ctx, routeName, link, who, domain.ClassCredential, domain.Usage{}, inputBytes, 0, started, false, false, Reservation{}); werr != nil {
-				return "", nil, werr
-			}
-			last = err
-			continue
-		}
-		attempt := Attempt{Adapter: link.Account.Adapter, BaseURL: link.Account.BaseURL, Model: link.Model, Secret: secret, PlanKind: link.Account.PlanKind}
+		attempt := Attempt{Adapter: link.Account.Adapter, BaseURL: link.Account.BaseURL, Model: link.Model, PlanKind: link.Account.PlanKind}
 		retries := link.RetryBudget
 		for {
+			// The key is read, and access re-checked, before every request.
+			started := time.Now()
+			key, kerr := d.Secrets.Read(ctx, keyRequest(link, credentialRef, who, false))
+			if errors.Is(kerr, ErrKeyRefused) {
+				if werr := d.refused(ctx, routeName, link, who, inputBytes); werr != nil {
+					return "", nil, werr
+				}
+				last = kerr
+				break
+			}
+			if kerr != nil {
+				if _, _, _, werr := d.recordAttempt(ctx, routeName, link, link.ViaTeam, who, domain.ClassCredential, domain.Usage{}, inputBytes, 0, started, false, false, Reservation{}); werr != nil {
+					return "", nil, werr
+				}
+				last = kerr
+				break
+			}
+			attempt.Secret = key.Secret
 			var (
 				vectors [][]float32
 				usage   domain.Usage
@@ -1387,7 +1467,7 @@ func (d Dispatch) EmbedCall(ctx context.Context, routeName, credentialRef string
 						vectors = nil
 					}
 				}
-				_, _, _, rerr := d.recordAttempt(ctx, routeName, link, who, class, usage, inputBytes, 0, started, true, usage.Output > 0, res)
+				_, _, _, rerr := d.recordAttempt(ctx, routeName, link, key.ViaTeam, who, class, usage, inputBytes, 0, started, true, usage.Output > 0, res)
 				return rerr == nil, rerr
 			}); werr != nil {
 				return "", nil, werr
@@ -1502,6 +1582,27 @@ func (d Dispatch) skip(link domain.Link) (bool, error) {
 		return true, domain.ErrCapability
 	}
 	return false, nil
+}
+
+// keyRequest builds the key read for one request on link. person is true for
+// the calls a person pays for (ChatCall and chatStream); a ref is BYO, and
+// anything else reads a house account.
+func keyRequest(link domain.Link, credentialRef string, who domain.Principal, person bool) KeyRequest {
+	switch {
+	case credentialRef != "":
+		return KeyRequest{Mode: KeyBYO, Link: link}
+	case person && who.User != "":
+		return KeyRequest{Mode: KeyPerson, Link: link, Person: who.User, TeamID: who.TeamID}
+	}
+	return KeyRequest{Mode: KeyHouse, Link: link}
+}
+
+// refused books a key read that was refused: one model_access row with no
+// latency, usage, hold or team. It does not call seen, so the account is
+// neither cooled nor marked for one person's lost access.
+func (d Dispatch) refused(ctx context.Context, route string, link domain.Link, who domain.Principal, inputBytes int) error {
+	_, _, _, err := d.writeCost(context.WithoutCancel(ctx), route, link, "", who, domain.ClassModelAccess, domain.Usage{}, inputBytes, 0, nil, false, false, Reservation{})
+	return err
 }
 
 func (d Dispatch) seen(ref string, class domain.FailureClass, started time.Time) {
