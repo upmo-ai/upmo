@@ -15,6 +15,8 @@ type Turns struct {
 	TeamID    string
 	ModelMeta ModelMeta
 	LastCost  *int64
+	// ClaimToken is the live runner claim, sent so the ledger row names it.
+	ClaimToken string
 }
 
 type ModelMeta struct {
@@ -30,7 +32,7 @@ func (m turnModel) Complete(ctx context.Context, req agentloop.PromptRequest) (a
 	tools := make([]agentloop.ToolDef, len(req.Tools))
 	copy(tools, req.Tools)
 	done, err := m.turns.Client.Complete(ctx, Request{
-		TaskID: m.turns.TaskID, RunID: req.RunID, AgentID: m.turns.AgentID,
+		TaskID: m.turns.TaskID, ClaimToken: m.turns.ClaimToken, RunID: req.RunID, AgentID: m.turns.AgentID,
 		UserID: req.UserID, TeamID: m.turns.TeamID, Route: m.turns.ModelMeta.Route,
 		PinProvider: m.turns.ModelMeta.PinProvider, PinModel: m.turns.ModelMeta.PinModel,
 		System: req.System, Tools: tools, Messages: req.Messages,

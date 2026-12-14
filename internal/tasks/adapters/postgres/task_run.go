@@ -184,7 +184,7 @@ func (w TaskRunWorker) RunTaskTurn(ctx context.Context, job *river.Job[app.RunJo
 		}
 	}
 	var paidCost int64
-	model := taskgateway.Turns{Client: w.Gateway, TaskID: args.TaskID, AgentID: agent.ID, TeamID: snapshot.TeamID, LastCost: &paidCost}
+	model := taskgateway.Turns{Client: w.Gateway, TaskID: args.TaskID, ClaimToken: claim.Token, AgentID: agent.ID, TeamID: snapshot.TeamID, LastCost: &paidCost}
 	model.ModelMeta.Route = meta.Route
 	model.ModelMeta.PinProvider = meta.PinProvider
 	model.ModelMeta.PinModel = meta.PinModel

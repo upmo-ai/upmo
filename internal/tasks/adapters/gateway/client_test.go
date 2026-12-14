@@ -22,6 +22,8 @@ import (
 	"testing"
 	"time"
 
+	"github.com/google/uuid"
+
 	"github.com/upmo-ai/upmo/internal/platform/agentloop"
 	"github.com/upmo-ai/upmo/internal/platform/svcsig"
 	"github.com/upmo-ai/upmo/internal/testutil/servicetls"
@@ -41,11 +43,11 @@ func TestClientUsesTaskSourceAndRejectsInvalidIdentity(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	request := Request{TaskID: "018f3b2c-7a10-7c4a-8e11-aaaaaaaaaa01", RunID: "018f3b2c-7a10-7c4a-8e11-aaaaaaaaaa02", AgentID: "018f3b2c-7a10-7c4a-8e11-aaaaaaaaaa03", UserID: "018f3b2c-7a10-7c4a-8e11-aaaaaaaaaa04", TeamID: "018f3b2c-7a10-7c4a-8e11-aaaaaaaaaa05", Route: "work", PinProvider: "fake", PinModel: "model", Messages: []agentloop.Message{{Role: agentloop.RoleUser, Text: "hello"}}}
+	request := Request{TaskID: "018f3b2c-7a10-7c4a-8e11-aaaaaaaaaa01", ClaimToken: uuid.NewString(), RunID: "018f3b2c-7a10-7c4a-8e11-aaaaaaaaaa02", AgentID: "018f3b2c-7a10-7c4a-8e11-aaaaaaaaaa03", UserID: "018f3b2c-7a10-7c4a-8e11-aaaaaaaaaa04", TeamID: "018f3b2c-7a10-7c4a-8e11-aaaaaaaaaa05", Route: "work", PinProvider: "fake", PinModel: "model", Messages: []agentloop.Message{{Role: agentloop.RoleUser, Text: "hello"}}}
 	if _, err := client.Complete(t.Context(), request); err != nil {
 		t.Fatal(err)
 	}
-	if received["source"] != "task" || received["source_id"] != request.TaskID || received["run_id"] != request.RunID || received["agent_id"] != request.AgentID || received["user_id"] != request.UserID || received["team_id"] != request.TeamID {
+	if received["source"] != "task" || received["source_id"] != request.TaskID || received["run_id"] != request.RunID || received["agent_id"] != request.AgentID || received["user_id"] != request.UserID || received["team_id"] != request.TeamID || received["claim_token"] != request.ClaimToken {
 		t.Fatalf("task gateway identity = %#v", received)
 	}
 	if _, ok := received["chat_id"]; ok {
@@ -53,6 +55,14 @@ func TestClientUsesTaskSourceAndRejectsInvalidIdentity(t *testing.T) {
 	}
 	if received["route"] != request.Route || received["pin"] == nil {
 		t.Fatalf("route/pin missing: %#v", received)
+	}
+	for _, token := range []string{"", "not-a-uuid"} {
+		bad := request
+		bad.ClaimToken = token
+		received = nil
+		if _, err := client.Complete(t.Context(), bad); err == nil || received != nil {
+			t.Fatalf("claim token %q: err = %v, request sent = %t", token, err, received != nil)
+		}
 	}
 	request.AgentID = "not-a-uuid"
 	if _, err := client.Complete(t.Context(), request); err == nil {
@@ -71,12 +81,13 @@ func TestClientWrapsTransportError(t *testing.T) {
 	server.Close()
 
 	request := Request{
-		TaskID:   "018f3b2c-7a10-7c4a-8e11-aaaaaaaaaa01",
-		RunID:    "018f3b2c-7a10-7c4a-8e11-aaaaaaaaaa02",
-		AgentID:  "018f3b2c-7a10-7c4a-8e11-aaaaaaaaaa03",
-		UserID:   "018f3b2c-7a10-7c4a-8e11-aaaaaaaaaa04",
-		Route:    "work",
-		Messages: []agentloop.Message{{Role: agentloop.RoleUser, Text: "hello"}},
+		TaskID:     "018f3b2c-7a10-7c4a-8e11-aaaaaaaaaa01",
+		ClaimToken: uuid.NewString(),
+		RunID:      "018f3b2c-7a10-7c4a-8e11-aaaaaaaaaa02",
+		AgentID:    "018f3b2c-7a10-7c4a-8e11-aaaaaaaaaa03",
+		UserID:     "018f3b2c-7a10-7c4a-8e11-aaaaaaaaaa04",
+		Route:      "work",
+		Messages:   []agentloop.Message{{Role: agentloop.RoleUser, Text: "hello"}},
 	}
 	_, err = client.Complete(t.Context(), request)
 	if !errors.Is(err, ErrTransport) {
@@ -91,7 +102,7 @@ func TestTasksGatewayServiceTLS(t *testing.T) {
 	otherCA := writeGatewayCertificate(t, ca2Cert, ca2Key, "localhost")
 	wrongName := writeGatewayCertificate(t, ca1Cert, ca1Key, "other")
 	secret := svcsig.KeyPrefix + "gateway_" + base64.RawStdEncoding.EncodeToString([]byte(strings.Repeat("k", 32)))
-	request := Request{TaskID: "018f3b2c-7a10-7c4a-8e11-aaaaaaaaaa01", RunID: "018f3b2c-7a10-7c4a-8e11-aaaaaaaaaa02", AgentID: "018f3b2c-7a10-7c4a-8e11-aaaaaaaaaa03", UserID: "018f3b2c-7a10-7c4a-8e11-aaaaaaaaaa04", Route: "work", Messages: []agentloop.Message{{Role: agentloop.RoleUser, Text: "hello"}}}
+	request := Request{TaskID: "018f3b2c-7a10-7c4a-8e11-aaaaaaaaaa01", ClaimToken: uuid.NewString(), RunID: "018f3b2c-7a10-7c4a-8e11-aaaaaaaaaa02", AgentID: "018f3b2c-7a10-7c4a-8e11-aaaaaaaaaa03", UserID: "018f3b2c-7a10-7c4a-8e11-aaaaaaaaaa04", Route: "work", Messages: []agentloop.Message{{Role: agentloop.RoleUser, Text: "hello"}}}
 	for _, tc := range []struct {
 		name    string
 		caFile  string

@@ -55,14 +55,16 @@ func (s Store) ClaimRun(ctx context.Context, access app.Access, taskID, runID st
 
 	var ownerID, status, claimToken string
 	var runnerOwned, paused, tainted, privateRead, leaseLive bool
+	var budget, held, spent int64
 	err = tx.QueryRow(ctx, `
 		SELECT owner_user_id::text, runner_owned, status, paused, tainted, private_read,
-		       COALESCE(claim_token::text, ''), COALESCE(lease_until >= now(), false)
+		       COALESCE(claim_token::text, ''), COALESCE(lease_until >= now(), false),
+		       budget, held, spent
 		FROM tasks.tasks
 		WHERE id = $1::uuid
 		FOR UPDATE`, taskID).Scan(
 		&ownerID, &runnerOwned, &status, &paused, &tainted, &privateRead,
-		&claimToken, &leaseLive,
+		&claimToken, &leaseLive, &budget, &held, &spent,
 	)
 	if errors.Is(err, pgx.ErrNoRows) {
 		return ClaimState{}, app.ErrGone
@@ -117,6 +119,20 @@ func (s Store) ClaimRun(ctx context.Context, access app.Access, taskID, runID st
 	}
 
 	if turn != turnSeq+1 {
+		return ClaimState{}, app.ErrNotRunnable
+	}
+
+	// Charge what earlier claims spent at the gateway before a new claim runs.
+	nowPaused, err := reconcileLocked(audit.WithRunner(ctx, audit.CredentialRun), tx, taskID, lockedTask{
+		budget: budget, held: held, spent: spent, paused: paused, claimToken: claimToken, leaseLive: leaseLive,
+	})
+	if err != nil {
+		return ClaimState{}, err
+	}
+	if nowPaused {
+		if err := tx.Commit(ctx); err != nil {
+			return ClaimState{}, err
+		}
 		return ClaimState{}, app.ErrNotRunnable
 	}
 
