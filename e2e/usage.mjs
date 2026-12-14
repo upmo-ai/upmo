@@ -13,7 +13,7 @@ if (!url) {
 
 // The page reads the gateway's ledger through GET /api/usage, so this check
 // sends one real chat reply and finds its tokens on the page. The route
-// e2e-main and the model fake-ok are the ones e2e/seed-tasks.sql gives the
+// e2e-main and the model fake-ok are the ones e2e/seed-gateway.sql gives the
 // composer check. The fake adapter answers "fake-ok says: <12 words>" and
 // counts 1 input token and one output token for each word it sent: 14.
 const replyInput = 1;
