@@ -272,4 +272,27 @@ func TestOnlyTheAuthorOfALineGetsItsAccountAndAgentBack(t *testing.T) {
 	if job.Route != "fast" || job.PinAccount != "" || job.PinModel != "" || job.AgentID != "" {
 		t.Fatalf("editor retry of the owner's line = %+v", job)
 	}
+
+	// The round-one transcript sent to the model carries nobody's account or
+	// agent, the editor's own line included.
+	claim, err := store.Claim(ctx, editor, job, "018f3b2c-7a10-7c4a-8e11-aaaaaaaaaa21")
+	if err != nil || claim.State != app.ClaimGo {
+		t.Fatalf("claim = %+v %v", claim.State, err)
+	}
+	found := map[string]bool{}
+	for _, line := range claim.Lines {
+		if line.ID != chat.Lines[0].ID && line.ID != chat.Lines[1].ID {
+			continue
+		}
+		found[line.ID] = true
+		if line.PinAccount != nil || line.AgentID != nil {
+			t.Fatalf("history line %s carries account %v agent %v", line.ID, line.PinAccount, line.AgentID)
+		}
+		if line.PinModel == nil {
+			t.Fatalf("history line %s lost its model", line.ID)
+		}
+	}
+	if len(found) != 2 {
+		t.Fatalf("history lines = %+v", claim.Lines)
+	}
 }
