@@ -24,9 +24,11 @@ import (
 
 	"github.com/upmo-ai/upmo/internal/gateway"
 	"github.com/upmo-ai/upmo/internal/gateway/adapters/postgres"
+	gatewayapp "github.com/upmo-ai/upmo/internal/gateway/app"
 	"github.com/upmo-ai/upmo/internal/gateway/domain"
 	"github.com/upmo-ai/upmo/internal/platform/migrate"
 	"github.com/upmo-ai/upmo/internal/platform/notices"
+	"github.com/upmo-ai/upmo/internal/platform/secretchain"
 	"github.com/upmo-ai/upmo/internal/platform/svcsig"
 	"github.com/upmo-ai/upmo/internal/testutil/pgtest"
 	"github.com/upmo-ai/upmo/internal/testutil/workerkeys"
@@ -206,6 +208,90 @@ func TestGatewayRoleGrants(t *testing.T) {
 		INSERT INTO gateway.ledger (route, link_position, model, plan_kind, failure_class, source)
 		VALUES ('draft', 1, 'stub', 'local', 'ok', 'system')`); sqlState(err) != "42501" {
 		t.Fatalf("ledger insert as upmo_app = %v, want 42501", err)
+	}
+}
+
+// Invariant 5: the key read fails closed, and only the function's own
+// marked refusal is a refusal; any other error is a missing key.
+func TestGatewayDispatchKeyRefusalsAreMarked(t *testing.T) {
+	t.Setenv("UPMO_CREDENTIAL_t5_house", "sk-t5-house")
+	owner := pgtest.New(t)
+	ctx := t.Context()
+	if err := migrate.Up(ctx, owner, gateway.Schema, gateway.Migrations()); err != nil {
+		t.Fatal(err)
+	}
+	var id string
+	if err := owner.QueryRow(ctx, `
+		INSERT INTO gateway.provider_accounts (name, adapter, credential_ref, plan_kind, house, visibility)
+		VALUES ('t5', 'fake', 't5_house', 'local', true, 'everyone') RETURNING id::text`).Scan(&id); err != nil {
+		t.Fatal(err)
+	}
+	reader := gateway.DispatchKeys{Pool: dispatchPool(t, owner), Env: secretchain.EnvSecrets{}}
+	link := domain.Link{Account: domain.Account{ID: id, CredentialRef: "t5_house", Adapter: "fake", PlanKind: "local"}}
+	read := func(k gateway.DispatchKeys, link domain.Link) (gatewayapp.Key, error) {
+		return k.Read(ctx, gatewayapp.KeyRequest{Mode: gatewayapp.KeyHouse, Link: link})
+	}
+
+	if got, err := read(reader, link); err != nil || got.Secret != "sk-t5-house" || got.ViaTeam != "" {
+		t.Fatalf("allowed read = %+v %v", got, err)
+	}
+	wrongRef := link
+	wrongRef.Account.CredentialRef = "t5_other"
+	if _, err := read(reader, wrongRef); !errors.Is(err, gatewayapp.ErrKeyRefused) {
+		t.Fatalf("wrong ref = %v, want ErrKeyRefused", err)
+	}
+	// The id check runs before the pool check: no pool, still a refusal.
+	badID := link
+	badID.Account.ID = "not-a-uuid"
+	if _, err := read(gateway.DispatchKeys{}, badID); !errors.Is(err, gatewayapp.ErrKeyRefused) {
+		t.Fatalf("account not-a-uuid with no pool = %v, want ErrKeyRefused", err)
+	}
+	const call = `SELECT * FROM gateway.credential_for_dispatch($1::uuid, 't5_house', 'fake', '', 'local', 'house', NULL, NULL)`
+	var pgErr *pgconn.PgError
+	if _, err := owner.Exec(ctx, call, id); !errors.As(err, &pgErr) || pgErr.Code != "42501" || pgErr.ConstraintName != "credential_for_dispatch" {
+		t.Fatalf("owner call = %v, want 42501 marked credential_for_dispatch", err)
+	}
+	pgErr = nil
+	if _, err := pgtest.AppLogin(t, owner).Exec(ctx, call, id); !errors.As(err, &pgErr) || pgErr.Code != "42501" || pgErr.ConstraintName != "" {
+		t.Fatalf("upmo_app call = %v, want an unmarked 42501", err)
+	}
+	if _, err := owner.Exec(ctx, `REVOKE EXECUTE ON FUNCTION gateway.credential_for_dispatch(uuid, text, text, text, text, text, uuid, uuid) FROM upmo_gateway`); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := read(reader, link); !errors.Is(err, gateway.ErrMissing) || errors.Is(err, gatewayapp.ErrKeyRefused) {
+		t.Fatalf("read with EXECUTE revoked = %v, want ErrMissing", err)
+	}
+}
+
+// Invariant 11: the gateway refuses to start on a schema that still lets it
+// read credentials or does not let it run the dispatch read.
+func TestGatewayRefusesToStartOnAStaleSchema(t *testing.T) {
+	owner := pgtest.New(t)
+	ctx := t.Context()
+	if err := migrate.Up(ctx, owner, gateway.Schema, gateway.Migrations()); err != nil {
+		t.Fatal(err)
+	}
+	gw := dispatchPool(t, owner)
+	if err := gateway.CheckDispatchKeys(ctx, gw); err != nil {
+		t.Fatalf("fresh schema = %v, want nil", err)
+	}
+	if err := gateway.CheckDispatchKeys(ctx, nil); err == nil {
+		t.Fatal("no pool = nil, want an error")
+	}
+	exec := func(stmt string) {
+		t.Helper()
+		if _, err := owner.Exec(ctx, stmt); err != nil {
+			t.Fatal(err)
+		}
+	}
+	exec(`GRANT SELECT (ref) ON gateway.credentials TO upmo_gateway`)
+	if err := gateway.CheckDispatchKeys(ctx, gw); err == nil {
+		t.Fatal("credentials SELECT granted = nil, want an error")
+	}
+	exec(`REVOKE SELECT (ref) ON gateway.credentials FROM upmo_gateway`)
+	exec(`REVOKE EXECUTE ON FUNCTION gateway.credential_for_dispatch(uuid, text, text, text, text, text, uuid, uuid) FROM upmo_gateway`)
+	if err := gateway.CheckDispatchKeys(ctx, gw); err == nil || err.Error() != "gateway: the database schema is older than this gateway; rebuild the database" {
+		t.Fatalf("EXECUTE revoked = %v, want the stale-schema error", err)
 	}
 }
 

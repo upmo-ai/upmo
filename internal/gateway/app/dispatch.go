@@ -411,7 +411,7 @@ func (d Dispatch) withReservation(ctx context.Context, link domain.Link, who dom
 	return err
 }
 
-func (d Dispatch) recordAttempt(ctx context.Context, route string, link domain.Link, ownerTeam string, who domain.Principal, class domain.FailureClass, usage domain.Usage, inputBytes, outputBytes int, started time.Time, reached, producedOutput bool, res Reservation) (*float64, *int64, int, error) {
+func (d Dispatch) recordAttempt(ctx context.Context, route string, link domain.Link, ownerTeam string, who domain.Principal, class domain.FailureClass, usage domain.Usage, inputBytes, outputBytes int, started time.Time, reached, producedOutput bool, res Reservation, observe bool) (*float64, *int64, int, error) {
 	baseCtx := context.WithoutCancel(ctx)
 	var latencyMS *int
 	if reached {
@@ -422,7 +422,9 @@ func (d Dispatch) recordAttempt(ctx context.Context, route string, link domain.L
 	if err != nil {
 		return nil, nil, 0, err
 	}
-	d.seen(link.Account.CredentialRef, class, started)
+	if observe {
+		d.seen(link.Account.CredentialRef, class, started)
+	}
 	d.recordMetrics(link, class, usage, micro, started)
 	return cost, micro, ctxWindow, nil
 }
@@ -788,6 +790,7 @@ func (d Dispatch) DecideCall(ctx context.Context, routeName, credentialRef strin
 		}
 		attempt := Attempt{Adapter: link.Account.Adapter, BaseURL: link.Account.BaseURL, Model: link.Model, PlanKind: link.Account.PlanKind}
 		retries := link.RetryBudget
+		staleRetried := false
 		for {
 			// The key is read, and access re-checked, before every request.
 			started := time.Now()
@@ -800,7 +803,7 @@ func (d Dispatch) DecideCall(ctx context.Context, routeName, credentialRef strin
 				break
 			}
 			if kerr != nil {
-				if _, _, _, werr := d.recordAttempt(ctx, routeName, link, link.ViaTeam, who, domain.ClassCredential, domain.Usage{}, inputBytes, 0, started, false, false, Reservation{}); werr != nil {
+				if _, _, _, werr := d.recordAttempt(ctx, routeName, link, link.ViaTeam, who, domain.ClassCredential, domain.Usage{}, inputBytes, 0, started, false, false, Reservation{}, true); werr != nil {
 					return domain.DecideResult{}, werr
 				}
 				if domain.NextAction(domain.ClassCredential, 0) == domain.ActionNext {
@@ -811,6 +814,7 @@ func (d Dispatch) DecideCall(ctx context.Context, routeName, credentialRef strin
 			}
 			attempt.Secret = key.Secret
 			var (
+				stale     bool
 				result    domain.DecideResult
 				usage     domain.Usage
 				class     domain.FailureClass
@@ -822,8 +826,9 @@ func (d Dispatch) DecideCall(ctx context.Context, routeName, credentialRef strin
 			if werr := d.withReservation(ctx, link, who, inputBytes, 0, func(res Reservation) (bool, error) {
 				started := time.Now()
 				result, usage, class, err = decider.Decide(ctx, attempt, req)
+				stale = staleToken(class, err)
 				var rerr error
-				cost, micro, ctxWindow, rerr = d.recordAttempt(ctx, routeName, link, key.ViaTeam, who, class, usage, inputBytes, 0, started, true, usage.Output > 0, res)
+				cost, micro, ctxWindow, rerr = d.recordAttempt(ctx, routeName, link, key.ViaTeam, who, class, usage, inputBytes, 0, started, true, usage.Output > 0, res, !stale)
 				return rerr == nil, rerr
 			}); werr != nil {
 				return domain.DecideResult{}, werr
@@ -839,6 +844,12 @@ func (d Dispatch) DecideCall(ctx context.Context, routeName, credentialRef strin
 			last = err
 			if last == nil {
 				last = fmt.Errorf("gateway: %s", class)
+			}
+			if stale && !staleRetried {
+				// A cached token was rejected: read again and resend once,
+				// as its own request, outside the retry budget.
+				staleRetried = true
+				continue
 			}
 			switch domain.NextAction(class, retries) {
 			case domain.ActionRetry:
@@ -929,6 +940,7 @@ func (d Dispatch) ChatCall(ctx context.Context, routeName, credentialRef string,
 		}
 		attempt := Attempt{Adapter: link.Account.Adapter, BaseURL: link.Account.BaseURL, Model: link.Model, PlanKind: link.Account.PlanKind}
 		retries := link.RetryBudget
+		staleRetried := false
 		for {
 			// The key is read, and access re-checked, before every request.
 			started := time.Now()
@@ -941,7 +953,7 @@ func (d Dispatch) ChatCall(ctx context.Context, routeName, credentialRef string,
 				break
 			}
 			if kerr != nil {
-				if _, _, _, werr := d.recordAttempt(ctx, routeName, link, link.ViaTeam, who, domain.ClassCredential, domain.Usage{}, inputBytes, 0, started, false, false, Reservation{}); werr != nil {
+				if _, _, _, werr := d.recordAttempt(ctx, routeName, link, link.ViaTeam, who, domain.ClassCredential, domain.Usage{}, inputBytes, 0, started, false, false, Reservation{}, true); werr != nil {
 					return domain.ChatResult{}, werr
 				}
 				last = kerr
@@ -949,6 +961,7 @@ func (d Dispatch) ChatCall(ctx context.Context, routeName, credentialRef string,
 			}
 			attempt.Secret = key.Secret
 			var (
+				stale     bool
 				res       domain.ChatResult
 				class     domain.FailureClass
 				cost      *float64
@@ -959,8 +972,9 @@ func (d Dispatch) ChatCall(ctx context.Context, routeName, credentialRef string,
 			if werr := d.withReservation(ctx, link, who, inputBytes, built.MaxOutputTokens, func(reservation Reservation) (bool, error) {
 				started := time.Now()
 				res, class, err = chatter.Chat(ctx, attempt, built)
+				stale = staleToken(class, err)
 				var rerr error
-				cost, micro, ctxWindow, rerr = d.recordAttempt(ctx, routeName, link, key.ViaTeam, who, class, res.Usage, inputBytes, 0, started, true, res.Usage.Output > 0, reservation)
+				cost, micro, ctxWindow, rerr = d.recordAttempt(ctx, routeName, link, key.ViaTeam, who, class, res.Usage, inputBytes, 0, started, true, res.Usage.Output > 0, reservation, !stale)
 				return rerr == nil, rerr
 			}); werr != nil {
 				return domain.ChatResult{}, werr
@@ -975,6 +989,12 @@ func (d Dispatch) ChatCall(ctx context.Context, routeName, credentialRef string,
 			last = err
 			if last == nil {
 				last = fmt.Errorf("gateway: %s", class)
+			}
+			if stale && !staleRetried {
+				// A cached token was rejected: read again and resend once,
+				// as its own request, outside the retry budget.
+				staleRetried = true
+				continue
 			}
 			switch domain.NextAction(class, retries) {
 			case domain.ActionRetry:
@@ -1146,9 +1166,15 @@ func (d Dispatch) chatStream(ctx context.Context, routeName, credentialRef strin
 		lastClass domain.FailureClass
 		pinFirst  bool
 	)
-	used := 0 // implicit links the walk has tried, the pin aside
+	used := 0     // implicit links the walk has tried, the pin aside
+	requests := 0 // completion requests of the turn, the pin's included
+	// capped is the only check of the implicit turn's request cap.
+	capped := func() bool { return implicit && requests >= domain.MaxTurnRequests }
 	// nextAt names the model the walk will call next from the given index.
 	nextAt := func(from int) string {
+		if capped() {
+			return ""
+		}
 		for j := from; j < len(links); j++ {
 			if !implicit {
 				return links[j].Model
@@ -1213,7 +1239,11 @@ func (d Dispatch) chatStream(ctx context.Context, routeName, credentialRef strin
 		return sink.Notice(StreamNotice{FailedModel: link.Model, Class: domain.ClassModelAccess, NextModel: next})
 	}
 	allCooling := len(links) > 0
+links:
 	for i, link := range links {
+		if capped() {
+			break
+		}
 		streamer := d.Stream[link.Account.Adapter]
 		if streamer == nil {
 			allCooling = false
@@ -1240,7 +1270,11 @@ func (d Dispatch) chatStream(ctx context.Context, routeName, credentialRef strin
 		}
 		attempt := Attempt{Adapter: link.Account.Adapter, BaseURL: link.Account.BaseURL, Model: link.Model, PlanKind: link.Account.PlanKind}
 		retries := link.RetryBudget
+		staleRetried := false
 		for {
+			if capped() {
+				break links
+			}
 			// The key is read, and access re-checked, before every request.
 			started := time.Now()
 			key, kerr := d.Secrets.Read(ctx, keyRequest(link, credentialRef, who, true))
@@ -1255,7 +1289,7 @@ func (d Dispatch) chatStream(ctx context.Context, routeName, credentialRef strin
 				break
 			}
 			if kerr != nil {
-				if _, _, _, werr := d.recordAttempt(ctx, routeName, link, link.ViaTeam, who, domain.ClassCredential, domain.Usage{}, inputBytes, 0, started, false, false, Reservation{}); werr != nil {
+				if _, _, _, werr := d.recordAttempt(ctx, routeName, link, link.ViaTeam, who, domain.ClassCredential, domain.Usage{}, inputBytes, 0, started, false, false, Reservation{}, true); werr != nil {
 					return werr
 				}
 				last, lastModel, lastClass = kerr, link.Model, domain.ClassCredential
@@ -1265,7 +1299,9 @@ func (d Dispatch) chatStream(ctx context.Context, routeName, credentialRef strin
 				break
 			}
 			attempt.Secret = key.Secret
+			requests++
 			var (
+				stale     bool
 				emitted   bool
 				res       domain.ChatResult
 				class     domain.FailureClass
@@ -1299,8 +1335,9 @@ func (d Dispatch) chatStream(ctx context.Context, routeName, credentialRef strin
 					},
 					ToolCall: toolEmit,
 				})
+				stale = staleToken(class, err)
 				var rerr error
-				cost, micro, ctxWindow, rerr = d.recordAttempt(ctx, routeName, link, key.ViaTeam, who, class, res.Usage, inputBytes, outputBytes, started, true, emitted || res.Usage.Output > 0, reservation)
+				cost, micro, ctxWindow, rerr = d.recordAttempt(ctx, routeName, link, key.ViaTeam, who, class, res.Usage, inputBytes, outputBytes, started, true, emitted || res.Usage.Output > 0, reservation, !stale)
 				return rerr == nil, rerr
 			}); werr != nil {
 				return werr
@@ -1325,6 +1362,12 @@ func (d Dispatch) chatStream(ctx context.Context, routeName, credentialRef strin
 				// The caller has partial output; a failure now ends the call.
 				sink.Fail(StreamFail{Model: link.Model, Class: class, Err: err})
 				return nil
+			}
+			if stale && !staleRetried && !capped() {
+				// A cached token was rejected: read again and resend once,
+				// as its own request, outside the retry budget and with no notice.
+				staleRetried = true
+				continue
 			}
 			switch domain.NextAction(class, retries) {
 			case domain.ActionRetry:
@@ -1444,7 +1487,7 @@ func (d Dispatch) EmbedCall(ctx context.Context, routeName, credentialRef string
 				break
 			}
 			if kerr != nil {
-				if _, _, _, werr := d.recordAttempt(ctx, routeName, link, link.ViaTeam, who, domain.ClassCredential, domain.Usage{}, inputBytes, 0, started, false, false, Reservation{}); werr != nil {
+				if _, _, _, werr := d.recordAttempt(ctx, routeName, link, link.ViaTeam, who, domain.ClassCredential, domain.Usage{}, inputBytes, 0, started, false, false, Reservation{}, true); werr != nil {
 					return "", nil, werr
 				}
 				last = kerr
@@ -1467,7 +1510,7 @@ func (d Dispatch) EmbedCall(ctx context.Context, routeName, credentialRef string
 						vectors = nil
 					}
 				}
-				_, _, _, rerr := d.recordAttempt(ctx, routeName, link, key.ViaTeam, who, class, usage, inputBytes, 0, started, true, usage.Output > 0, res)
+				_, _, _, rerr := d.recordAttempt(ctx, routeName, link, key.ViaTeam, who, class, usage, inputBytes, 0, started, true, usage.Output > 0, res, true)
 				return rerr == nil, rerr
 			}); werr != nil {
 				return "", nil, werr
@@ -1595,6 +1638,12 @@ func keyRequest(link domain.Link, credentialRef string, who domain.Principal, pe
 		return KeyRequest{Mode: KeyPerson, Link: link, Person: who.User, TeamID: who.TeamID}
 	}
 	return KeyRequest{Mode: KeyHouse, Link: link}
+}
+
+// staleToken is a result refused for a cached token. It is booked without
+// seen, so the account is neither cooled nor marked for it.
+func staleToken(class domain.FailureClass, err error) bool {
+	return class == domain.ClassCredential && errors.Is(err, ErrStaleToken)
 }
 
 // refused books a key read that was refused: one model_access row with no

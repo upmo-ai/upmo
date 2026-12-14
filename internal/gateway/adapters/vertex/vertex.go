@@ -153,12 +153,7 @@ func (a *Adapter) Decide(ctx context.Context, attempt app.Attempt, req domain.De
 	res, usage, class, err := a.openAIAdapter().Decide(ctx, call, req)
 	if err != nil && class == domain.ClassCredential && fromCache {
 		a.evictGen(key, gen)
-		tok, _, _, class, err = a.token(ctx, attempt.PlanKind, attempt.Secret, key)
-		if err != nil {
-			return domain.DecideResult{}, domain.Usage{}, class, err
-		}
-		call.Secret = tok
-		return a.openAIAdapter().Decide(ctx, call, req)
+		return res, usage, class, stale(err)
 	}
 	return res, usage, class, err
 }
@@ -175,12 +170,7 @@ func (a *Adapter) Chat(ctx context.Context, attempt app.Attempt, req domain.Requ
 	res, class, err := a.openAIAdapter().Chat(ctx, call, req)
 	if err != nil && class == domain.ClassCredential && fromCache {
 		a.evictGen(key, gen)
-		tok, _, _, class, err = a.token(ctx, attempt.PlanKind, attempt.Secret, key)
-		if err != nil {
-			return domain.ChatResult{}, class, err
-		}
-		call.Secret = tok
-		return a.openAIAdapter().Chat(ctx, call, req)
+		return res, class, stale(err)
 	}
 	return res, class, err
 }
@@ -192,8 +182,9 @@ func (a *Adapter) ChatStream(ctx context.Context, attempt app.Attempt, req domai
 }
 
 // ChatStreamTools streams text and tool-call deltas from Vertex's
-// OpenAI-compatible API. A 401/403 from a cached token evicts that generation
-// and retries once before any stream event is emitted.
+// OpenAI-compatible API. A 401/403 from a cached token before any stream event
+// evicts that generation and returns the stale result to dispatch, which reads
+// the key again and sends a new request.
 func (a *Adapter) ChatStreamTools(ctx context.Context, attempt app.Attempt, req domain.Request, events app.StreamEvents) (domain.ChatResult, domain.FailureClass, error) {
 	key := sha256.Sum256([]byte(attempt.Secret))
 	tok, gen, fromCache, class, err := a.token(ctx, attempt.PlanKind, attempt.Secret, key)
@@ -222,14 +213,15 @@ func (a *Adapter) ChatStreamTools(ctx context.Context, attempt app.Attempt, req 
 	res, class, err := a.openAIAdapter().ChatStreamTools(ctx, call, req, wrapped)
 	if err != nil && class == domain.ClassCredential && fromCache && !emitted {
 		a.evictGen(key, gen)
-		tok, _, _, class, err = a.token(ctx, attempt.PlanKind, attempt.Secret, key)
-		if err != nil {
-			return domain.ChatResult{}, class, err
-		}
-		call.Secret = tok
-		return a.openAIAdapter().ChatStreamTools(ctx, call, req, events)
+		return res, class, stale(err)
 	}
 	return res, class, err
+}
+
+// stale marks a cached token's 401/403 so dispatch retries it as its own
+// request after the token is minted again.
+func stale(err error) error {
+	return fmt.Errorf("%w: %w", app.ErrStaleToken, err)
 }
 
 func (a *Adapter) token(ctx context.Context, plan, secret string, key [32]byte) (tok string, gen uint64, fromCache bool, class domain.FailureClass, err error) {

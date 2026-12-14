@@ -13,9 +13,12 @@ import (
 	"io"
 	"net/http"
 	"net/http/httptest"
+	"slices"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"testing"
+	"time"
 
 	"github.com/jackc/pgx/v5"
 
@@ -24,6 +27,8 @@ import (
 	"github.com/upmo-ai/upmo/internal/gateway/app"
 	"github.com/upmo-ai/upmo/internal/gateway/domain"
 	"github.com/upmo-ai/upmo/internal/gateway/snapshot"
+	"github.com/upmo-ai/upmo/internal/platform/svcsig"
+	"github.com/upmo-ai/upmo/internal/testutil/pgtest"
 )
 
 func vertexTestKey(t *testing.T, email, keyID string) string {
@@ -480,7 +485,7 @@ func TestFeature_UPM401_VertexDispatchPricingCapabilitiesAndNoEmbed(t *testing.T
 		t.Fatalf("proxy pricing_provider=vertex ledger = cost:%v src:%q est:%t, want 1500000 override false", cost, src, est)
 	}
 
-	// 7. Streamed chat with tool-call deltas + cached-token 401 recovery + exact new ledger row.
+	// 7. Streamed chat with tool-call deltas + cached-token 401 recovery + exact new ledger rows.
 	var beforeStreamRows int
 	if err := r.owner.QueryRow(ctx, `
 		SELECT count(*) FROM gateway.ledger
@@ -513,8 +518,9 @@ func TestFeature_UPM401_VertexDispatchPricingCapabilitiesAndNoEmbed(t *testing.T
 		WHERE provider_account_id = $1::uuid AND model = 'google/gemini-tier-test'`, acct.ID).Scan(&afterStreamRows); err != nil {
 		t.Fatal(err)
 	}
-	if afterStreamRows != beforeStreamRows+1 {
-		t.Fatalf("streamed ledger rows = %d, want %d", afterStreamRows, beforeStreamRows+1)
+	// The cached token's 401 is its own request and row; the retry is the next.
+	if afterStreamRows != beforeStreamRows+2 {
+		t.Fatalf("streamed ledger rows = %d, want %d", afterStreamRows, beforeStreamRows+2)
 	}
 	if err := r.owner.QueryRow(ctx, `
 		SELECT input_tokens, output_tokens, cost_micro_usd, price_source, estimated
@@ -614,5 +620,369 @@ func TestFeature_UPM401_VertexDailyCheckPreservesModelsAndCatchesRevokedKey(t *t
 	}
 	if status != domain.StatusKeyRejected || len(notified) != 1 || !strings.Contains(notified[0], "API key was rejected") {
 		t.Fatalf("after revoke: status=%q notified=%v", status, notified)
+	}
+}
+
+// vertexStaleRig is app.Dispatch wired as Mount wires it, on the
+// upmo_gateway login with the real DispatchKeys and a worker, and one
+// Vertex adapter whose token and API servers the test controls. Every
+// account is a metered house account on the global Vertex URL.
+type vertexStaleRig struct {
+	r       *rig
+	disp    app.Dispatch
+	adapter *vertex.Adapter
+
+	mu        sync.Mutex
+	tokenHits int
+	apiHits   int
+	minted    string
+	seeded    map[string]bool
+	uses      map[string]int
+	// answer is the status for one completion request with token, its use
+	// n (1 for the first); 0 is a reply.
+	answer func(token string, seeded bool, n int) int
+}
+
+const vertexGlobalURL = "https://aiplatform.googleapis.com/v1/projects/demo-proj/locations/global/endpoints/openapi"
+
+func newVertexStaleRig(t *testing.T) *vertexStaleRig {
+	t.Helper()
+	v := &vertexStaleRig{r: newRig(t, masterKeys(t, 13)), seeded: map[string]bool{}, uses: map[string]int{}}
+	tokenSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		v.mu.Lock()
+		v.tokenHits++
+		v.minted = fmt.Sprintf("tok-%d", v.tokenHits)
+		tok := v.minted
+		v.mu.Unlock()
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = fmt.Fprintf(w, `{"access_token":%q,"expires_in":3600}`, tok)
+	}))
+	t.Cleanup(tokenSrv.Close)
+	apiSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, req *http.Request) {
+		tok := strings.TrimPrefix(req.Header.Get("Authorization"), "Bearer ")
+		v.mu.Lock()
+		v.apiHits++
+		v.uses[tok]++
+		seeded, n, answer := v.seeded[tok], v.uses[tok], v.answer
+		v.mu.Unlock()
+		if status := answer(tok, seeded, n); status != 0 {
+			w.WriteHeader(status)
+			return
+		}
+		body, _ := io.ReadAll(req.Body)
+		if strings.Contains(string(body), `"stream":true`) {
+			w.Header().Set("Content-Type", "text/event-stream")
+			_, _ = fmt.Fprint(w, "data: {\"choices\":[{\"delta\":{\"content\":\"streamed\"}}]}\n\ndata: [DONE]\n\n")
+			return
+		}
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = fmt.Fprint(w, `{"choices":[{"finish_reason":"stop","message":{"content":"yes"}}],"usage":{"prompt_tokens":3,"completion_tokens":1}}`)
+	}))
+	t.Cleanup(apiSrv.Close)
+	v.adapter = vertex.NewAdapter()
+	v.adapter.Client = &http.Client{Transport: vertexRoundTrip(func(req *http.Request) (*http.Response, error) {
+		moved := req.Clone(req.Context())
+		moved.URL.Scheme = "http"
+		if req.URL.Hostname() == "oauth2.googleapis.com" {
+			moved.URL.Host = strings.TrimPrefix(tokenSrv.URL, "http://")
+		} else {
+			moved.URL.Host = strings.TrimPrefix(apiSrv.URL, "http://")
+		}
+		moved.Host = ""
+		return http.DefaultTransport.RoundTrip(moved)
+	})}
+	gw := pgtest.Login(t, v.r.owner, "upmo_gateway")
+	store := postgres.Store{Pool: gw}
+	status := app.NewStatusRecorder(store.RecordStatus)
+	t.Cleanup(status.Stop)
+	v.disp = app.Dispatch{
+		Routes:   store,
+		Pins:     store,
+		Accounts: store,
+		Secrets:  DispatchKeys{Pool: gw, Env: EnvSecrets{}, Unwrap: v.r.worker.client(t, svcsig.AudienceWorkerGateway)},
+		Prices:   store,
+		Ledger:   store,
+		Limits:   store,
+		Teams:    store,
+		Decide:   map[string]app.Decider{domain.AdapterVertex: v.adapter},
+		Chat:     map[string]app.Chatter{domain.AdapterVertex: v.adapter},
+		Stream:   map[string]app.StreamChatter{domain.AdapterVertex: v.adapter},
+		Gates:    app.NewGates(),
+		Status:   status,
+	}
+	return v
+}
+
+// account adds a house Vertex account with its own sealed service account
+// key, seeds the adapter's token cache for it, and returns its id.
+func (v *vertexStaleRig) account(t *testing.T, name, status, model string) string {
+	t.Helper()
+	ctx := t.Context()
+	sa := vertexTestKey(t, name+"@demo-proj.iam.gserviceaccount.com", "keyid"+name)
+	sealed, err := v.r.keys.SealCredential(ctx, name, sa)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := v.r.owner.Exec(ctx, `
+		INSERT INTO gateway.credentials (ref, ciphertext, nonce, key_id, wrapped_key, wrap_nonce) VALUES ($1, $2, $3, $4, $5, $6)`,
+		name, sealed.Ciphertext, sealed.Nonce, sealed.KeyID, sealed.WrappedKey, sealed.WrapNonce); err != nil {
+		t.Fatal(err)
+	}
+	var id string
+	if err := v.r.owner.QueryRow(ctx, `
+		INSERT INTO gateway.provider_accounts (name, adapter, credential_ref, plan_kind, house, visibility, base_url, status)
+		VALUES ($1, 'vertex', $1, 'metered', true, 'everyone', $2, $3) RETURNING id::text`, name, vertexGlobalURL, status).Scan(&id); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := v.r.owner.Exec(ctx, `INSERT INTO gateway.provider_models (account_id, model, position) VALUES ($1::uuid, $2, 1)`, id, model); err != nil {
+		t.Fatal(err)
+	}
+	if _, class, err := v.adapter.Probe(ctx, app.Attempt{Adapter: domain.AdapterVertex, BaseURL: vertexGlobalURL, PlanKind: domain.PlanMetered, Secret: sa}); err != nil || class != domain.ClassOK {
+		t.Fatalf("seed %s: %s %v", name, class, err)
+	}
+	v.mu.Lock()
+	v.seeded[v.minted] = true
+	v.mu.Unlock()
+	return id
+}
+
+func (v *vertexStaleRig) route(t *testing.T, name, capability, decision string, retries int, accounts map[string]string) {
+	t.Helper()
+	ctx := t.Context()
+	var route string
+	if err := v.r.owner.QueryRow(ctx, `INSERT INTO gateway.routes (name, capability, decision, installed) VALUES ($1, $2, $3, true) RETURNING id::text`,
+		name, capability, decision).Scan(&route); err != nil {
+		t.Fatal(err)
+	}
+	for id, model := range accounts {
+		if _, err := v.r.owner.Exec(ctx, `
+			INSERT INTO gateway.route_links (route_id, position, provider_account_id, model, retry_budget)
+			VALUES ($1::uuid, 1, $2::uuid, $3, $4)`, route, id, model, retries); err != nil {
+			t.Fatal(err)
+		}
+	}
+}
+
+func (v *vertexStaleRig) hits() (api, tokens int) {
+	v.mu.Lock()
+	defer v.mu.Unlock()
+	return v.apiHits, v.tokenHits
+}
+
+// ledger returns the rows of account in id order as "<class> latency=<bool>".
+func (v *vertexStaleRig) ledger(t *testing.T, account string) []string {
+	t.Helper()
+	rows, err := v.r.owner.Query(t.Context(), `
+		SELECT failure_class, latency_ms IS NOT NULL FROM gateway.ledger
+		WHERE provider_account_id = $1::uuid ORDER BY id`, account)
+	if err != nil {
+		t.Fatal(err)
+	}
+	out, err := pgx.CollectRows(rows, func(row pgx.CollectableRow) (string, error) {
+		var class string
+		var latency bool
+		err := row.Scan(&class, &latency)
+		return fmt.Sprintf("%s latency=%t", class, latency), err
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	return out
+}
+
+// connected waits for the status recorder to mark account Connected and
+// fails at once if it marks it Key rejected.
+func (v *vertexStaleRig) connected(t *testing.T, account string) {
+	t.Helper()
+	deadline := time.Now().Add(5 * time.Second)
+	for {
+		var status string
+		if err := v.r.owner.QueryRow(t.Context(), `SELECT status FROM gateway.provider_accounts WHERE id = $1::uuid`, account).Scan(&status); err != nil {
+			t.Fatal(err)
+		}
+		if status == domain.StatusKeyRejected {
+			t.Fatal("a stale token marked the account Key rejected")
+		}
+		if status == domain.StatusConnected {
+			return
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("account status = %q, want Connected", status)
+		}
+		time.Sleep(20 * time.Millisecond)
+	}
+}
+
+// noticeSink records a stream's notices as well as its end.
+type noticeSink struct {
+	vertexStreamSink
+	notices []app.StreamNotice
+}
+
+func (s *noticeSink) Notice(n app.StreamNotice) error { s.notices = append(s.notices, n); return nil }
+
+// Invariants 12 and 13: a cached token's 401 is one adapter call and one
+// ledger row; dispatch reads the key again and sends a new request, with no
+// cooling, no Key rejected and no notice.
+func TestFeature_UPM484_VertexStaleTokenRetryIsItsOwnRequest(t *testing.T) {
+	v := newVertexStaleRig(t)
+	ctx := t.Context()
+	house := domain.Principal{Source: domain.SourceSystem}
+	input := domain.Input{Messages: []domain.Message{{Role: domain.RoleUser, Text: "hi"}}}
+	v.answer = func(_ string, seeded bool, _ int) int {
+		if seeded {
+			return http.StatusUnauthorized
+		}
+		return 0
+	}
+	stale := []string{"credential latency=true", " latency=true"}
+
+	calls := []struct {
+		name string
+		call func(route string) error
+	}{
+		{"decide", func(route string) error {
+			_, err := v.disp.DecideCall(ctx, route, "", house, domain.DecideRequest{Kind: domain.DecisionYesNo, Prompt: "ok?"})
+			return err
+		}},
+		{"chat", func(route string) error {
+			_, err := v.disp.ChatCall(ctx, route, "", house, input)
+			return err
+		}},
+		{"stream", func(route string) error {
+			sink := &noticeSink{}
+			if err := v.disp.ChatStreamCall(ctx, route, "", house, input, 0, sink); err != nil {
+				return err
+			}
+			if sink.done == nil || sink.fail != nil || len(sink.notices) != 0 {
+				return fmt.Errorf("stream done=%+v fail=%+v notices=%+v, want done and no notice", sink.done, sink.fail, sink.notices)
+			}
+			return nil
+		}},
+	}
+	for _, c := range calls {
+		capability := "chat"
+		decision := ""
+		if c.name == "decide" {
+			capability, decision = "decide", string(domain.DecisionYesNo)
+		}
+		// Not connected until the recorder hears the reply.
+		id := v.account(t, "v"+c.name, domain.StatusNotConnected, "google/gemini-2.5-flash")
+		v.route(t, "r-"+c.name, capability, decision, 0, map[string]string{id: "google/gemini-2.5-flash"})
+		api, tokens := v.hits()
+		if err := c.call("r-" + c.name); err != nil {
+			t.Fatalf("%s: %v", c.name, err)
+		}
+		if a, tk := v.hits(); a-api != 2 || tk-tokens != 1 {
+			t.Fatalf("%s: completion hits %d, token hits %d, want 2 and 1", c.name, a-api, tk-tokens)
+		}
+		if got := v.ledger(t, id); !slices.Equal(got, stale) {
+			t.Fatalf("%s ledger = %q, want %q", c.name, got, stale)
+		}
+		v.connected(t, id)
+		if c.name == "chat" {
+			// No cooling gate: the next call goes straight to the provider.
+			api, _ := v.hits()
+			if err := c.call("r-chat"); err != nil {
+				t.Fatalf("second chat: %v", err)
+			}
+			if a, _ := v.hits(); a-api != 1 {
+				t.Fatalf("second chat completion hits = %d, want 1", a-api)
+			}
+		}
+	}
+
+	// A second 401 on the retry is a plain credential failure: the turn
+	// moves on, with no third request on the link.
+	v.answer = func(string, bool, int) int { return http.StatusUnauthorized }
+	twice := v.account(t, "vtwice", domain.StatusConnected, "google/gemini-2.5-flash")
+	v.route(t, "r-twice", "chat", "", 0, map[string]string{twice: "google/gemini-2.5-flash"})
+	api, _ := v.hits()
+	if _, err := v.disp.ChatCall(ctx, "r-twice", "", house, input); err == nil {
+		t.Fatal("chat with every token rejected = nil, want an error")
+	}
+	if a, _ := v.hits(); a-api != 2 {
+		t.Fatalf("completion hits = %d, want 2", a-api)
+	}
+	if got := v.ledger(t, twice); !slices.Equal(got, []string{"credential latency=true", "credential latency=true"}) {
+		t.Fatalf("ledger = %q, want two credential rows", got)
+	}
+
+	// Stale, then 500 on the fresh token: the turn fails as transient, and
+	// the stale result opened no cooling gate for the next call.
+	v.answer = func(_ string, seeded bool, n int) int {
+		switch {
+		case seeded:
+			return http.StatusUnauthorized
+		case n == 1:
+			return http.StatusInternalServerError
+		}
+		return 0
+	}
+	then500 := v.account(t, "vthen500", domain.StatusNotConnected, "google/gemini-2.5-flash")
+	v.route(t, "r-then500", "chat", "", 0, map[string]string{then500: "google/gemini-2.5-flash"})
+	api, _ = v.hits()
+	if _, err := v.disp.ChatCall(ctx, "r-then500", "", house, input); err == nil {
+		t.Fatal("stale then 500 = nil, want an error")
+	}
+	if got := v.ledger(t, then500); !slices.Equal(got, []string{"credential latency=true", "transient latency=true"}) {
+		t.Fatalf("ledger = %q, want credential then transient", got)
+	}
+	if _, err := v.disp.ChatCall(ctx, "r-then500", "", house, input); err != nil {
+		t.Fatalf("chat after stale then 500: %v", err)
+	}
+	if a, _ := v.hits(); a-api != 3 {
+		t.Fatalf("completion hits = %d, want 3", a-api)
+	}
+	v.connected(t, then500)
+}
+
+// Invariant 14: an implicit turn sends at most 12 completion requests, a
+// stale retry included; token exchanges are not counted.
+func TestFeature_UPM484_ImplicitTurnSendsAtMostTwelveVertexCompletions(t *testing.T) {
+	v := newVertexStaleRig(t)
+	ctx := t.Context()
+	v.r.session(ada) // ada is a person
+	// A seeded token is rejected, a fresh one fails with 500 on its first use
+	// and is rejected on its second.
+	v.answer = func(_ string, seeded bool, n int) int {
+		if !seeded && n == 1 {
+			return http.StatusInternalServerError
+		}
+		return http.StatusUnauthorized
+	}
+	// The pin's account is Not connected, so the pin keeps the default budget.
+	pin := v.account(t, "vpin", domain.StatusNotConnected, "p-model")
+	for i := 1; i <= 10; i++ {
+		v.account(t, fmt.Sprintf("v%02d", i), domain.StatusConnected, fmt.Sprintf("m%d", i))
+	}
+	api, tokens := v.hits()
+	sink := &noticeSink{}
+	who := domain.Principal{User: ada, Source: domain.SourceChat}
+	if err := v.disp.ChatStreamDefault(ctx, "chat", "", who, domain.Input{Messages: []domain.Message{{Role: domain.RoleUser, Text: "hi"}}},
+		domain.Pin{AccountID: pin, Model: "p-model"}, 0, sink); err != nil {
+		t.Fatal(err)
+	}
+	a, tk := v.hits()
+	if a-api != 12 || tk-tokens == 0 {
+		t.Fatalf("completion hits = %d, token hits = %d, want 12 and some", a-api, tk-tokens)
+	}
+	var classes []string
+	rows, err := v.r.owner.Query(ctx, `SELECT failure_class FROM gateway.ledger ORDER BY id`)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if classes, err = pgx.CollectRows(rows, pgx.RowTo[string]); err != nil {
+		t.Fatal(err)
+	}
+	if len(classes) != 12 || classes[11] != string(domain.ClassCredential) {
+		t.Fatalf("ledger classes = %q, want 12 ending in credential", classes)
+	}
+	n := len(sink.notices)
+	if n == 0 || sink.notices[n-1] != (app.StreamNotice{FailedModel: "m5", Class: domain.ClassCredential, NextModel: ""}) {
+		t.Fatalf("notices = %+v, want the last {m5 credential \"\"}", sink.notices)
+	}
+	if sink.fail == nil || sink.fail.Class != domain.ClassCredential || sink.fail.Model != "m5" || sink.done != nil {
+		t.Fatalf("fail = %+v done = %+v, want Fail {credential m5}", sink.fail, sink.done)
 	}
 }
