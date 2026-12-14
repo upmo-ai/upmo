@@ -475,8 +475,23 @@ func (h Handler) failDispatch(w http.ResponseWriter, who domain.Principal, err e
 		logLimitReached(h.Log, who, limitErr)
 		httpserver.Fail(w, nil, limitErr.Error(), http.StatusTooManyRequests, err)
 	default:
+		logRefused(h.Log, who, http.StatusBadRequest, err)
 		httpserver.Fail(w, nil, err.Error(), http.StatusBadRequest, err)
 	}
+}
+
+func logRefused(log *slog.Logger, who domain.Principal, status int, err error) {
+	if log == nil {
+		return
+	}
+	cause := "other"
+	switch {
+	case errors.Is(err, domain.ErrNoRoute):
+		cause = "no_route"
+	case errors.Is(err, domain.ErrNoLink):
+		cause = "no_link"
+	}
+	log.Warn("gateway call refused", "source", who.Source, "status", status, "cause", cause)
 }
 
 func logLimitReached(log *slog.Logger, who domain.Principal, err domain.LimitReached) {

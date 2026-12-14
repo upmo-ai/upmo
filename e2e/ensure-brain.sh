@@ -2,8 +2,8 @@
 # Start Postgres, the worker, gateway and brain for this checkout's e2e project, and print one
 # sign-in link. A second run recovers instead of bootstrapping again. In an
 # e2e project (upmo-e2e-*) every run also resets the e2e person and empties the
-# identity throttle with e2e/reset.sql, and replaces their tasks with the fixed
-# set in e2e/seed-tasks.sql, so it starts from the same state. The default
+# identity throttle with e2e/reset.sql, then seeds the tasks, gateway and chats
+# so it starts from the same state. The default
 # project is a dev database and is never reset or seeded.
 set -eu
 
@@ -74,8 +74,10 @@ case $project in
   upmo-e2e-*)
     say "resetting the e2e person and the throttle"
     dc exec -T postgres psql -U upmo -d upmo -q -v ON_ERROR_STOP=1 -f - <e2e/reset.sql >&2
-    say "seeding the e2e tasks"
+    say "seeding the e2e tasks, gateway and chats"
     dc exec -T postgres psql -U upmo -d upmo -q -v ON_ERROR_STOP=1 -f - <e2e/seed-tasks.sql >&2
+    dc exec -T postgres psql -U upmo -d upmo -q -v ON_ERROR_STOP=1 -f - <e2e/seed-gateway.sql >&2
+    dc exec -T postgres psql -U upmo -d upmo -q -v ON_ERROR_STOP=1 -f - <e2e/seed-chats.sql >&2
     ;;
 esac
 printf '%s\n' "$link"
