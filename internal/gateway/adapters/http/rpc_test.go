@@ -1,8 +1,12 @@
 package httpapi
 
 import (
+	"bytes"
 	"context"
+	"encoding/json"
+	"errors"
 	"fmt"
+	"log/slog"
 	"net/http"
 	"net/http/httptest"
 	"strings"
@@ -72,6 +76,48 @@ func TestChatStreamMissingSetupIsAFrameForChatOnly(t *testing.T) {
 				if strings.Contains(rec.Body.String(), "ghost") || strings.Contains(rec.Body.String(), account) {
 					t.Fatalf("frame exposes lookup details: %s", rec.Body.String())
 				}
+			}
+		})
+	}
+}
+
+func TestFailDispatchLogsOnlySourceStatusAndCause(t *testing.T) {
+	const secret = "sk-test-123"
+	for _, tc := range []struct {
+		name  string
+		err   error
+		cause string
+	}{
+		{"provider error", errors.New("provider said " + secret), "other"},
+		{"no route", fmt.Errorf("route lookup: %w", domain.ErrNoRoute), "no_route"},
+		{"no link", fmt.Errorf("link lookup: %w", domain.ErrNoLink), "no_link"},
+		{"nil logger", errors.New("provider said " + secret), ""},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var logs bytes.Buffer
+			h := Handler{Dispatch: app.Dispatch{Routes: missingChatRoute{tc.err}}}
+			if tc.cause != "" {
+				h.Log = slog.New(slog.NewJSONHandler(&logs, nil))
+			}
+			mux := http.NewServeMux()
+			h.Mount(mux)
+			const body = `{"route":"ghost","prompt":"hi","source":"task","user_id":"018f3b2c-7a10-7c4a-8e11-0000000000a1"}`
+			rec := httptest.NewRecorder()
+			mux.ServeHTTP(rec, httptest.NewRequest(http.MethodPost, PathChatStream, strings.NewReader(body)))
+			if rec.Code != http.StatusBadRequest {
+				t.Fatalf("status = %d, want 400", rec.Code)
+			}
+			if tc.cause == "" {
+				return
+			}
+			var record map[string]any
+			if err := json.Unmarshal(logs.Bytes(), &record); err != nil {
+				t.Fatalf("expected one JSON log record, got %q: %v", logs.String(), err)
+			}
+			if len(record) != 6 || record["time"] == nil || record["level"] != "WARN" ||
+				record["msg"] != "gateway call refused" || record["source"] != "task" ||
+				record["status"] != float64(400) || record["cause"] != tc.cause || strings.Contains(logs.String(), secret) {
+				t.Fatalf("refusal log = %s", logs.String())
 			}
 		})
 	}

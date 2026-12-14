@@ -7,6 +7,7 @@ sh /src/e2e/install.sh
 # Passkeys first: it consumes the bootstrap link and sets the password the
 # other checks sign in with.
 node /src/e2e/passkeys.mjs
+node /src/e2e/firstchat.mjs
 node /src/e2e/theme.mjs
 node /src/e2e/brand.mjs
 node /src/e2e/shell.mjs
