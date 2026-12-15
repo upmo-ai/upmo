@@ -129,7 +129,7 @@ func TestBrainSavesAKeyThroughTheWorkerAndGatewayOpensIt(t *testing.T) {
 
 	linkRoute(t, r, "draft", made.ID)
 	mux := http.NewServeMux()
-	Mount(mux, r.owner, Chain{EnvSecrets{}, DBSecrets{Pool: pgtest.Login(t, r.owner, "upmo_gateway"), Unwrap: worker.client(t, svcsig.AudienceWorkerGateway)}}, nil)
+	Mount(mux, r.owner, DispatchKeys{Pool: pgtest.Login(t, r.owner, "upmo_gateway"), Env: EnvSecrets{}, Unwrap: worker.client(t, svcsig.AudienceWorkerGateway)}, nil)
 	code, out := chatVia(t, mux, "draft", ref)
 	if code != http.StatusOK || !strings.Contains(out, "hello from provider") || prov.lastAuth() != "Bearer "+newKey {
 		t.Fatalf("chat = %d %s, provider saw %q", code, out, prov.lastAuth())

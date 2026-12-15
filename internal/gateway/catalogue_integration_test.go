@@ -45,6 +45,11 @@ func (s staticSecrets) Get(ref string) (string, error) {
 	return v, nil
 }
 
+func (s staticSecrets) Read(_ context.Context, req app.KeyRequest) (app.Key, error) {
+	v, err := s.Get(req.Link.Account.CredentialRef)
+	return app.Key{Secret: v, ViaTeam: req.Link.ViaTeam}, err
+}
+
 func loadFixtureCatalog(t *testing.T, ctx context.Context, store postgres.Store, version string) {
 	t.Helper()
 	rows, err := domain.ParseCatalog(bytes.NewReader(testModelsDevFixture), version)

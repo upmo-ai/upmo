@@ -993,12 +993,11 @@ AS $$
 $$;
 -- +goose StatementEnd
 
--- The gateway process dispatches as upmo_gateway: it reads routes, prices
--- and every sealed credential, and writes the ledger, spend and holds. The
+-- The gateway process dispatches as upmo_gateway: it reads routes and
+-- prices, and writes the ledger, spend and holds. The
 -- column lists limit what it reads and writes; each policy lets the granted
 -- command see every row, because a dispatch has no person's settings.
 GRANT USAGE ON SCHEMA gateway TO upmo_gateway;
-GRANT SELECT (ref, ciphertext, nonce, key_id) ON gateway.credentials TO upmo_gateway;
 GRANT SELECT ON gateway.provider_accounts TO upmo_gateway;
 GRANT UPDATE (status, checked_at, status_started_at) ON gateway.provider_accounts TO upmo_gateway;
 GRANT SELECT ON gateway.provider_models TO upmo_gateway;
@@ -1017,7 +1016,6 @@ GRANT SELECT, INSERT, UPDATE ON gateway.usage_spend TO upmo_gateway;
 GRANT SELECT, INSERT, DELETE ON gateway.usage_holds TO upmo_gateway;
 GRANT EXECUTE ON FUNCTION gateway.serving() TO upmo_gateway;
 
-CREATE POLICY credentials_dispatch ON gateway.credentials FOR SELECT TO upmo_gateway USING (true);
 CREATE POLICY provider_accounts_dispatch ON gateway.provider_accounts FOR SELECT TO upmo_gateway USING (true);
 CREATE POLICY provider_accounts_dispatch_status ON gateway.provider_accounts FOR UPDATE TO upmo_gateway USING (true) WITH CHECK (true);
 CREATE POLICY provider_models_dispatch ON gateway.provider_models FOR SELECT TO upmo_gateway USING (true);
@@ -1254,7 +1252,81 @@ $$;
 REVOKE ALL ON FUNCTION gateway.credential_for_sandbox(text, text, bytea) FROM PUBLIC;
 GRANT EXECUTE ON FUNCTION gateway.credential_for_sandbox(text, text, bytea) TO upmo_sandbox;
 
+-- The one credential read the gateway has: before every completion request,
+-- one statement checks that the caller may still use the account, that the
+-- account still holds the ref and the endpoint the attempt will use, and
+-- returns the account's visibility, which the attempt is billed by, with the
+-- sealed payload (NULL when the key lives in env or Vault). That snapshot is
+-- the authorization point. Every refusal is the same marked
+-- 42501, so the gateway tells it apart from a missing grant.
+-- Inside a definer current_user is the owner, so the caller is checked by
+-- its login: the gateway logs in as upmo_gateway.
+-- +goose StatementBegin
+CREATE FUNCTION gateway.credential_for_dispatch(
+  account uuid, ref text, adapter text, base_url text, plan_kind text,
+  mode text, person uuid, team uuid)
+RETURNS TABLE (via_team uuid, visibility text, ciphertext bytea, nonce bytea)
+LANGUAGE plpgsql
+STABLE
+SECURITY DEFINER
+SET search_path = pg_catalog, pg_temp
+AS $$
+BEGIN
+  IF session_user <> 'upmo_gateway'
+     OR credential_for_dispatch.account IS NULL
+     OR credential_for_dispatch.adapter IS NULL
+     OR credential_for_dispatch.base_url IS NULL
+     OR credential_for_dispatch.plan_kind IS NULL
+     OR credential_for_dispatch.mode IS NULL
+     OR credential_for_dispatch.ref IS NULL
+     OR credential_for_dispatch.ref !~ '^[A-Za-z0-9_]+$'
+     OR credential_for_dispatch.mode NOT IN ('person', 'byo', 'house')
+     OR (credential_for_dispatch.mode = 'person' AND credential_for_dispatch.person IS NULL) THEN
+    RAISE EXCEPTION 'gateway: dispatch credential refused' USING ERRCODE = '42501', CONSTRAINT = 'credential_for_dispatch';
+  END IF;
+  RETURN QUERY
+    WITH t AS (
+      SELECT CASE
+        WHEN credential_for_dispatch.mode <> 'person' THEN '{}'::uuid[]
+        WHEN credential_for_dispatch.team IS NULL THEN identity.teams_of(credential_for_dispatch.person)
+        WHEN credential_for_dispatch.team = ANY (identity.teams_of(credential_for_dispatch.person)) THEN ARRAY[credential_for_dispatch.team]
+        ELSE '{}'::uuid[]
+      END AS teams
+    )
+    SELECT
+      CASE WHEN credential_for_dispatch.mode = 'person' AND a.visibility = 'team' THEN
+        (SELECT x FROM unnest(a.team_ids) AS x WHERE x = ANY (t.teams) ORDER BY x LIMIT 1)
+      END,
+      a.visibility,
+      c.ciphertext,
+      c.nonce
+    FROM t, gateway.provider_accounts AS a
+    LEFT JOIN gateway.credentials AS c ON c.ref = a.credential_ref
+    WHERE a.id = credential_for_dispatch.account
+      AND a.credential_ref = credential_for_dispatch.ref
+      AND a.enabled
+      AND a.adapter = credential_for_dispatch.adapter
+      AND a.base_url = credential_for_dispatch.base_url
+      AND a.plan_kind = credential_for_dispatch.plan_kind
+      AND CASE credential_for_dispatch.mode
+        WHEN 'house' THEN a.house
+        WHEN 'byo' THEN NOT a.house
+        ELSE identity.can_use(credential_for_dispatch.person, t.teams, a.owner_user_id, a.visibility, a.team_ids)
+          AND (a.visibility <> 'private' OR identity.member_providers_allowed_for(credential_for_dispatch.person))
+      END;
+  IF NOT FOUND THEN
+    RAISE EXCEPTION 'gateway: dispatch credential refused' USING ERRCODE = '42501', CONSTRAINT = 'credential_for_dispatch';
+  END IF;
+END;
+$$;
+-- +goose StatementEnd
+
+REVOKE ALL ON FUNCTION gateway.credential_for_dispatch(uuid, text, text, text, text, text, uuid, uuid) FROM PUBLIC;
+GRANT EXECUTE ON FUNCTION gateway.credential_for_dispatch(uuid, text, text, text, text, text, uuid, uuid) TO upmo_gateway;
+
 -- +goose Down
+
+DROP FUNCTION IF EXISTS gateway.credential_for_dispatch(uuid, text, text, text, text, text, uuid, uuid);
 
 DROP FUNCTION IF EXISTS gateway.credential_for_sandbox(text, text, bytea);
 DROP FUNCTION IF EXISTS gateway.bind_sandbox_credential(text, text, bytea);

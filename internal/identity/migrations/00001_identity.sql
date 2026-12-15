@@ -2014,8 +2014,10 @@ GRANT EXECUTE ON FUNCTION identity.role_delete(bytea, uuid) TO upmo_app;
 -- This policy helper is the one rule for whether a caller's private provider
 -- account is available. Settings managers remain able to use theirs while the
 -- member switch is off.
+-- The same rule for a named person. Only owner-run definers call it, such as
+-- gateway.credential_for_dispatch, which has no session settings.
 -- +goose StatementBegin
-CREATE FUNCTION identity.member_providers_allowed()
+CREATE FUNCTION identity.member_providers_allowed_for(person uuid)
 RETURNS boolean
 LANGUAGE sql
 STABLE
@@ -2027,11 +2029,25 @@ AS $$
       SELECT 1
       FROM identity.users AS u
       JOIN identity.roles AS r ON r.id = u.role_id
-      WHERE u.id = NULLIF(current_setting('upmo.user_id', true), '')::uuid
+      WHERE u.id = member_providers_allowed_for.person
         AND u.joined_at IS NOT NULL
         AND u.disabled_at IS NULL
         AND 'settings:manage' = ANY (identity.role_permissions(r.key, r.permissions))
     );
+$$;
+-- +goose StatementEnd
+
+REVOKE ALL ON FUNCTION identity.member_providers_allowed_for(uuid) FROM PUBLIC;
+
+-- +goose StatementBegin
+CREATE FUNCTION identity.member_providers_allowed()
+RETURNS boolean
+LANGUAGE sql
+STABLE
+SECURITY DEFINER
+SET search_path = pg_catalog, pg_temp
+AS $$
+  SELECT identity.member_providers_allowed_for(NULLIF(current_setting('upmo.user_id', true), '')::uuid);
 $$;
 -- +goose StatementEnd
 
@@ -2286,6 +2302,7 @@ DROP POLICY IF EXISTS workspace_owner ON identity.workspace;
 DROP FUNCTION IF EXISTS identity.workspace_owner();
 DROP FUNCTION IF EXISTS identity.may_manage_provider(uuid, text);
 DROP FUNCTION IF EXISTS identity.member_providers_allowed();
+DROP FUNCTION IF EXISTS identity.member_providers_allowed_for(uuid);
 DROP FUNCTION IF EXISTS identity.role_delete(bytea, uuid);
 DROP FUNCTION IF EXISTS identity.role_change(bytea, uuid, text, text[]);
 DROP FUNCTION IF EXISTS identity.role_create(bytea, text, text[]);

@@ -1305,7 +1305,7 @@ func TestProvisionedKeyOpensForDispatchAndTheChecker(t *testing.T) {
 	worker := workerkeys.Start(t, env.owner, env.keyring)
 	gatewayPool := pgtest.Login(t, env.owner, "upmo_gateway")
 	mux := http.NewServeMux()
-	gateway.Mount(mux, gatewayPool, gateway.Chain{gateway.DBSecrets{Pool: gatewayPool, Unwrap: worker.Client(t, svcsig.AudienceWorkerGateway)}}, nil)
+	gateway.Mount(mux, gatewayPool, gateway.DispatchKeys{Pool: gatewayPool, Unwrap: worker.Client(t, svcsig.AudienceWorkerGateway)}, nil)
 	// A house account serves a call that names no key of its own.
 	raw, _ := json.Marshal(map[string]any{"route": "provisioned", "prompt": "hi", "source": "system"})
 	rec := httptest.NewRecorder()

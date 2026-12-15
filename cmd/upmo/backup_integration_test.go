@@ -31,6 +31,8 @@ import (
 	"github.com/upmo-ai/upmo/internal/agents"
 	"github.com/upmo-ai/upmo/internal/artifacts"
 	"github.com/upmo-ai/upmo/internal/gateway"
+	gatewayapp "github.com/upmo-ai/upmo/internal/gateway/app"
+	gatewaydomain "github.com/upmo-ai/upmo/internal/gateway/domain"
 	"github.com/upmo-ai/upmo/internal/identity"
 	"github.com/upmo-ai/upmo/internal/knowledge"
 	"github.com/upmo-ai/upmo/internal/platform/audit"
@@ -596,9 +598,12 @@ func TestBackupRestoreFullRoundTrip(t *testing.T) {
 		t.Fatalf("restored wrap columns: wrapped %d bytes nonce %d bytes err=%v", len(restoredWrap), len(restoredWrapNonce), err)
 	}
 	restoredWorker := workerkeys.Start(t, freshOwner, ring1)
-	viaGateway, err := (gateway.DBSecrets{Pool: pgtest.Login(t, freshOwner, "upmo_gateway"), Unwrap: restoredWorker.Client(t, svcsig.AudienceWorkerGateway)}).Get(credRef)
-	if err != nil || viaGateway != apiKeyPlaintext {
-		t.Fatalf("gateway open after restore: got=%q err=%v", viaGateway, err)
+	viaGateway, err := (gateway.DispatchKeys{Pool: pgtest.Login(t, freshOwner, "upmo_gateway"), Unwrap: restoredWorker.Client(t, svcsig.AudienceWorkerGateway)}).Read(ctx, gatewayapp.KeyRequest{
+		Mode: gatewayapp.KeyBYO,
+		Link: gatewaydomain.Link{Account: gatewaydomain.Account{ID: accountID.String(), CredentialRef: credRef, Adapter: "openai", PlanKind: "metered"}},
+	})
+	if err != nil || viaGateway.Secret != apiKeyPlaintext {
+		t.Fatalf("gateway open after restore: got=%q err=%v", viaGateway.Secret, err)
 	}
 
 	gotArtBytes, err := os.ReadFile(filepath.Join(dstArtDir, filepath.FromSlash(artifactRel)))

@@ -4,12 +4,15 @@ import (
 	"context"
 	"encoding/base64"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"log/slog"
 	"net/http"
 	"strings"
 	"time"
 
+	"github.com/google/uuid"
+	"github.com/jackc/pgx/v5/pgconn"
 	"github.com/jackc/pgx/v5/pgxpool"
 
 	"github.com/upmo-ai/upmo/internal/gateway/adapters/keyservice"
@@ -105,58 +108,162 @@ type DataKeys interface {
 	UnwrapCredential(ctx context.Context, ref string) ([]byte, error)
 }
 
-// DBSecrets reads the keys people add from gateway.credentials. It is one
-// link of the secret chain. With Unwrap set (gateway) it reads the payload,
-// asks the worker for its data key and opens it here; with only Keys set
-// (the worker) it opens the row in process and Pool must be the owner,
-// since only the owner reads the wrap. A missing row, a ref it was not
-// sealed for, a key it cannot open, a worker that does not answer and a
-// database error are all ErrMissing; none returns partial plaintext or says
-// which it was. No data key outlives one Get.
+// DBSecrets reads the keys people add from gateway.credentials for the
+// owner paths (the worker): it opens the row in process with Keys, and Pool
+// must be the owner, since only the owner reads the wrap. A missing row, a
+// ref it was not sealed for, a key it cannot open and a database error are
+// all ErrMissing; none returns partial plaintext or says which it was.
 type DBSecrets struct {
-	Pool   *pgxpool.Pool
-	Keys   Keyring
-	Unwrap DataKeys
+	Pool *pgxpool.Pool
+	Keys Keyring
 }
 
 func (d DBSecrets) Get(ref string) (string, error) {
 	if !secretchain.ValidRef(ref) {
 		return "", fmt.Errorf("gateway: credential ref")
 	}
-	if d.Pool == nil || (d.Unwrap == nil && !d.Keys.Ready()) {
+	if d.Pool == nil || !d.Keys.Ready() {
 		return "", ErrMissing
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()
-	store := postgres.Store{Pool: d.Pool}
-	var plain string
-	if d.Unwrap != nil {
-		sealed, err := store.SealedCredential(ctx, ref)
-		if err != nil {
-			return "", ErrMissing
-		}
-		dataKey, err := d.Unwrap.UnwrapCredential(ctx, ref)
-		if err != nil {
-			return "", ErrMissing
-		}
-		plain, err = domain.OpenData(dataKey, ref, sealed.Ciphertext, sealed.Nonce)
-		clear(dataKey)
-		if err != nil {
-			return "", ErrMissing
-		}
-	} else {
-		sealed, err := store.WrappedCredential(ctx, ref)
-		if err != nil {
-			return "", ErrMissing
-		}
-		if plain, err = d.Keys.OpenCredential(ref, sealed); err != nil {
-			return "", ErrMissing
-		}
+	sealed, err := postgres.Store{Pool: d.Pool}.WrappedCredential(ctx, ref)
+	if err != nil {
+		return "", ErrMissing
 	}
-	if plain == "" {
+	plain, err := d.Keys.OpenCredential(ref, sealed)
+	if err != nil || plain == "" {
 		return "", ErrMissing
 	}
 	return plain, nil
+}
+
+// DispatchKeys is the gateway's key read before every completion request.
+// One call of gateway.credential_for_dispatch on the upmo_gateway pool
+// re-checks that the caller may still use the account and returns its
+// sealed payload; only then are the backends tried: the environment, the
+// sealed row opened with the worker's data key, then Vault. A refusal is
+// app.ErrKeyRefused; every other failure is ErrMissing. No data key
+// outlives one Read.
+type DispatchKeys struct {
+	Pool   *pgxpool.Pool // the upmo_gateway pool
+	Unwrap DataKeys      // nil when the gateway has no worker client
+	Env    app.Secrets   // secretchain.EnvSecrets
+	Vault  app.Secrets   // the rest of FromEnv; may be an empty Chain
+}
+
+// nilUUID stands in for a team id that is not a UUID: no person is on it,
+// so the function narrows to no team.
+const nilUUID = "00000000-0000-0000-0000-000000000000"
+
+func (d DispatchKeys) Read(ctx context.Context, req app.KeyRequest) (app.Key, error) {
+	ref := req.Link.Account.CredentialRef
+	account, err := uuid.Parse(req.Link.Account.ID)
+	if err != nil || !secretchain.ValidRef(ref) {
+		return app.Key{}, app.ErrKeyRefused
+	}
+	var person, team any
+	switch req.Mode {
+	case app.KeyPerson:
+		p, err := uuid.Parse(req.Person)
+		if err != nil {
+			return app.Key{}, app.ErrKeyRefused
+		}
+		person = p.String()
+		if req.TeamID != "" {
+			team = nilUUID
+			if t, err := uuid.Parse(req.TeamID); err == nil {
+				team = t.String()
+			}
+		}
+	case app.KeyBYO, app.KeyHouse:
+	default:
+		return app.Key{}, app.ErrKeyRefused
+	}
+	if d.Pool == nil {
+		return app.Key{}, ErrMissing
+	}
+	// A canceled caller must not book a credential failure, so the read has
+	// its own timeout.
+	qctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
+	defer cancel()
+	acct := req.Link.Account
+	args := []any{account.String(), ref, acct.Adapter, acct.BaseURL, acct.PlanKind, string(req.Mode), person, team}
+	key, ciphertext, nonce, err := d.authorize(qctx, args)
+	if err != nil {
+		return app.Key{}, err
+	}
+	if d.Env != nil {
+		if v, err := d.Env.Get(ref); err == nil && v != "" {
+			key.Secret = v
+			return key, nil
+		}
+	}
+	if ciphertext != nil && d.Unwrap != nil {
+		plain, mismatch := d.open(qctx, ref, ciphertext, nonce)
+		if mismatch {
+			// A rotation committed between the SQL read and the unwrap gives
+			// a data key newer than the ciphertext: read both again, once.
+			key, ciphertext, nonce, err = d.authorize(qctx, args)
+			if err != nil {
+				return app.Key{}, err
+			}
+			if ciphertext == nil {
+				return app.Key{}, ErrMissing
+			}
+			plain, _ = d.open(qctx, ref, ciphertext, nonce)
+		}
+		if plain == "" {
+			return app.Key{}, ErrMissing
+		}
+		key.Secret = plain
+		return key, nil
+	}
+	if d.Vault != nil {
+		if v, err := d.Vault.Get(ref); err == nil && v != "" {
+			key.Secret = v
+			return key, nil
+		}
+	}
+	return app.Key{}, ErrMissing
+}
+
+// authorize is the one gateway.credential_for_dispatch call: the key with
+// the authorizing team and visibility, and the sealed payload. A marked
+// 42501 is app.ErrKeyRefused; any other failure is ErrMissing.
+func (d DispatchKeys) authorize(ctx context.Context, args []any) (key app.Key, ciphertext, nonce []byte, err error) {
+	var viaTeam *string
+	err = d.Pool.QueryRow(ctx, `
+		SELECT via_team::text, visibility, ciphertext, nonce
+		FROM gateway.credential_for_dispatch($1, $2, $3, $4, $5, $6, $7, $8)`, args...).
+		Scan(&viaTeam, &key.Visibility, &ciphertext, &nonce)
+	if err != nil {
+		var pgErr *pgconn.PgError
+		if errors.As(err, &pgErr) && pgErr.Code == "42501" && pgErr.ConstraintName == "credential_for_dispatch" {
+			return app.Key{}, nil, nil, app.ErrKeyRefused
+		}
+		return app.Key{}, nil, nil, ErrMissing
+	}
+	if viaTeam != nil {
+		key.ViaTeam = *viaTeam
+	}
+	return key, ciphertext, nonce, nil
+}
+
+// open unwraps ref's data key through the worker and opens the payload with
+// it. mismatch is a payload the data key does not open; "" with no
+// mismatch is any other failure.
+func (d DispatchKeys) open(ctx context.Context, ref string, ciphertext, nonce []byte) (plain string, mismatch bool) {
+	dataKey, err := d.Unwrap.UnwrapCredential(ctx, ref)
+	if err != nil {
+		return "", false
+	}
+	defer clear(dataKey)
+	plain, err = domain.OpenData(dataKey, ref, ciphertext, nonce)
+	if err != nil {
+		return "", true
+	}
+	return plain, false
 }
 
 // WorkerSealer seals the keys a person adds for brain: the worker wraps a
