@@ -9,6 +9,7 @@ import (
 	"crypto/x509"
 	"encoding/json"
 	"encoding/pem"
+	"errors"
 	"fmt"
 	"io"
 	"net/http"
@@ -1020,5 +1021,147 @@ func TestFeature_UPM484_ImplicitTurnSendsAtMostTwelveVertexCompletions(t *testin
 	}
 	if sink.fail == nil || sink.fail.Class != domain.ClassCredential || sink.fail.Model != "m5" || sink.done != nil {
 		t.Fatalf("fail = %+v done = %+v, want Fail {credential m5}", sink.fail, sink.done)
+	}
+}
+
+type retryBillingChatter struct {
+	hits  int
+	onHit func(attempt app.Attempt, n int) (domain.ChatResult, domain.FailureClass, error)
+}
+
+func (c *retryBillingChatter) Chat(_ context.Context, attempt app.Attempt, _ domain.Request) (domain.ChatResult, domain.FailureClass, error) {
+	c.hits++
+	return c.onHit(attempt, c.hits)
+}
+
+// TestFeature_UPM484_RetryBilledByKeyReadVisibility proves a private metered
+// account shared mid-turn is reserved and booked by the visibility that
+// authorized the retry: under a spent limit the retry is refused, under room
+// it holds and is charged.
+func TestFeature_UPM484_RetryBilledByKeyReadVisibility(t *testing.T) {
+	ctx := t.Context()
+	r := newRig(t, masterKeys(t, 11))
+	r.person("founder", "owner")
+	person := r.person("alice", "member")
+
+	sealed, err := r.keys.SealCredential(ctx, "own_p", "sk-p")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := r.owner.Exec(ctx, `
+		INSERT INTO gateway.credentials (ref, ciphertext, nonce, key_id, wrapped_key, wrap_nonce)
+		VALUES ($1, $2, $3, $4, $5, $6)`,
+		"own_p", sealed.Ciphertext, sealed.Nonce, sealed.KeyID, sealed.WrappedKey, sealed.WrapNonce); err != nil {
+		t.Fatal(err)
+	}
+	var accountID string
+	if err := r.owner.QueryRow(ctx, `
+		INSERT INTO gateway.provider_accounts (owner_user_id, visibility, name, adapter, credential_ref, plan_kind, house, base_url, status)
+		VALUES ($1::uuid, 'private', 'own_p', 'openai_compat', 'own_p', 'metered', false, 'https://example.invalid/v1', 'Connected')
+		RETURNING id::text`, person).Scan(&accountID); err != nil {
+		t.Fatal(err)
+	}
+	var routeID string
+	if err := r.owner.QueryRow(ctx, `
+		INSERT INTO gateway.routes (name, capability, decision, installed)
+		VALUES ('mine', 'chat', '', true) RETURNING id::text`).Scan(&routeID); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := r.owner.Exec(ctx, `
+		INSERT INTO gateway.route_links (route_id, position, provider_account_id, model, retry_budget)
+		VALUES ($1::uuid, 1, $2::uuid, 'm-p', 1)`, routeID, accountID); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := r.owner.Exec(ctx, `
+		INSERT INTO gateway.usage_limits (kind, subject_id, amount_micro_usd)
+		VALUES ('person', $1::uuid, 0)`, person); err != nil {
+		t.Fatal(err)
+	}
+
+	chatter := &retryBillingChatter{}
+	gw := pgtest.Login(t, r.owner, "upmo_gateway")
+	store := postgres.Store{Pool: gw}
+	disp := app.Dispatch{
+		Routes:   store,
+		Pins:     store,
+		Accounts: store,
+		Secrets:  DispatchKeys{Pool: gw, Env: EnvSecrets{}, Unwrap: r.worker.client(t, svcsig.AudienceWorkerGateway)},
+		Prices:   store,
+		Ledger:   store,
+		Limits:   store,
+		Teams:    store,
+		Chat:     map[string]app.Chatter{domain.AdapterOpenAI: chatter},
+		Gates:    app.NewGates(),
+	}
+
+	chargedRows := func(t *testing.T) []string {
+		t.Helper()
+		rows, err := r.owner.Query(ctx, `
+			SELECT charged_to_limit, hold_id IS NOT NULL FROM gateway.ledger
+			WHERE provider_account_id = $1::uuid ORDER BY id`, accountID)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer rows.Close()
+		var out []string
+		for rows.Next() {
+			var charged, hold bool
+			if err := rows.Scan(&charged, &hold); err != nil {
+				t.Fatal(err)
+			}
+			out = append(out, fmt.Sprintf("charged=%t hold=%t", charged, hold))
+		}
+		if err := rows.Err(); err != nil {
+			t.Fatal(err)
+		}
+		return out
+	}
+
+	chatter.onHit = func(attempt app.Attempt, n int) (domain.ChatResult, domain.FailureClass, error) {
+		if n <= 2 {
+			if _, err := r.owner.Exec(ctx, `UPDATE gateway.provider_accounts SET visibility = 'everyone' WHERE id = $1::uuid`, accountID); err != nil {
+				return domain.ChatResult{}, "", err
+			}
+			return domain.ChatResult{}, domain.ClassTransient, fmt.Errorf("planned failure")
+		}
+		return domain.ChatResult{
+			Text:  "from " + attempt.Secret,
+			Model: attempt.Model,
+			Usage: domain.Usage{Arrived: true, Input: 10, Output: 5},
+		}, domain.ClassOK, nil
+	}
+
+	who := domain.Principal{User: person, Source: domain.SourceChat}
+	input := domain.Input{Messages: []domain.Message{{Role: domain.RoleUser, Text: "hello"}}}
+
+	_, err = disp.ChatCall(ctx, "mine", "", who, input)
+	var limitErr domain.LimitReached
+	if !errors.As(err, &limitErr) {
+		t.Fatalf("chat under a spent limit err = %v, want domain.LimitReached", err)
+	}
+	if chatter.hits != 1 {
+		t.Fatalf("hits = %d, want 1", chatter.hits)
+	}
+	if got, want := chargedRows(t), []string{"charged=false hold=false"}; !slices.Equal(got, want) {
+		t.Fatalf("rows = %q, want %q", got, want)
+	}
+
+	if _, err := r.owner.Exec(ctx, `UPDATE gateway.provider_accounts SET visibility = 'private' WHERE id = $1::uuid`, accountID); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := r.owner.Exec(ctx, `UPDATE gateway.usage_limits SET amount_micro_usd = 1000000000 WHERE kind = 'person' AND subject_id = $1::uuid`, person); err != nil {
+		t.Fatal(err)
+	}
+
+	res, err := disp.ChatCall(ctx, "mine", "", who, input)
+	if err != nil || res.Text != "from sk-p" {
+		t.Fatalf("chat with room = %+v %v, want from sk-p", res, err)
+	}
+	if chatter.hits != 3 {
+		t.Fatalf("hits = %d, want 3", chatter.hits)
+	}
+	want := []string{"charged=false hold=false", "charged=false hold=false", "charged=true hold=true"}
+	if got := chargedRows(t); !slices.Equal(got, want) {
+		t.Fatalf("rows = %q, want %q", got, want)
 	}
 }

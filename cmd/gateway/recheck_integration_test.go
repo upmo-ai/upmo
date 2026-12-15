@@ -683,10 +683,11 @@ func TestGatewayRechecksByoAndHouseAccounts(t *testing.T) {
 	if got, err := read(gatewayapp.KeyBYO, byo, "byo_p"); err != nil || got != "sk-p" {
 		t.Fatalf("BYO read of a person's account = %q %v", got, err)
 	}
-	// A ref longer than 64 characters is as valid here as in storage and
-	// the env and Vault backends.
+	// A ref longer than 64 characters is valid in dispatch just as in the
+	// env and Vault backends (the worker key service caps sealed refs at 64).
 	long := strings.Repeat("h", 65)
-	hl := r.add(t, recheckAccount{ref: long, sealed: "sk-long", url: url})
+	t.Setenv("UPMO_CREDENTIAL_"+long, "sk-long")
+	hl := r.add(t, recheckAccount{ref: long, url: url})
 	if got, err := read(gatewayapp.KeyHouse, hl, long); err != nil || got != "sk-long" {
 		t.Fatalf("house read with a 65-character ref = %q %v", got, err)
 	}
@@ -928,75 +929,6 @@ func TestGatewayImplicitTurnSendsAtMostTwelveCompletions(t *testing.T) {
 	}
 	if n := len(frames); n < 2 || frames[n-2] != "attempt m-10 transient " || frames[n-1] != "error transient m-10" {
 		t.Fatalf("frames = %q, want the last attempt to name no next model", frames)
-	}
-}
-
-// chargedRows returns account's ledger rows in id order as
-// "charged=<bool> hold=<bool>".
-func (r *recheckRig) chargedRows(t *testing.T, account string) []string {
-	t.Helper()
-	rows, err := r.owner.Query(t.Context(), `
-		SELECT charged_to_limit, hold_id IS NOT NULL FROM gateway.ledger
-		WHERE provider_account_id = $1::uuid ORDER BY id`, account)
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer rows.Close()
-	var out []string
-	for rows.Next() {
-		var charged, hold bool
-		if err := rows.Scan(&charged, &hold); err != nil {
-			t.Fatal(err)
-		}
-		out = append(out, fmt.Sprintf("charged=%t hold=%t", charged, hold))
-	}
-	if err := rows.Err(); err != nil {
-		t.Fatal(err)
-	}
-	return out
-}
-
-// A private metered account shared mid-turn is reserved and booked by the
-// visibility of the key read that authorized the retry: under a spent limit
-// the retry is refused, under room it holds and is charged.
-func TestGatewayBillsARetryByTheVisibilityItsKeyReadSaw(t *testing.T) {
-	r := newRecheckRig(t)
-	chatAccountsPerson(t, r.owner, "founder", "owner") // an install needs a joined owner
-	person := chatAccountsPerson(t, r.owner, "alice", "member")
-	url := r.provider(t)
-	p := r.add(t, recheckAccount{owner: person, visibility: "private", ref: "own_p", sealed: "sk-p", url: url, plan: "metered"})
-	r.route(t, "mine", recheckLink{p, "m-p", 1})
-	r.exec(t, `INSERT INTO gateway.usage_limits (kind, subject_id, amount_micro_usd) VALUES ('person', $1::uuid, 0)`, person)
-	r.onHit = func(key string, n int) int {
-		if key == "sk-p" && n <= 2 {
-			r.exec(t, `UPDATE gateway.provider_accounts SET visibility = 'everyone' WHERE id = $1::uuid`, p)
-			return http.StatusInternalServerError
-		}
-		return 0
-	}
-	body := map[string]any{"route": "mine", "prompt": "hello", "user_id": person, "source": "chat"}
-
-	if code, out := r.chat(t, body); code != http.StatusTooManyRequests {
-		t.Fatalf("chat under a spent limit = %d %s, want 429", code, out)
-	}
-	if r.hitsOf("sk-p") != 1 {
-		t.Fatalf("sk-p hits = %d, want 1", r.hitsOf("sk-p"))
-	}
-	if got, want := r.chargedRows(t, p), []string{"charged=false hold=false"}; !slices.Equal(got, want) {
-		t.Fatalf("rows = %q, want %q", got, want)
-	}
-
-	r.exec(t, `UPDATE gateway.provider_accounts SET visibility = 'private' WHERE id = $1::uuid`, p)
-	r.exec(t, `UPDATE gateway.usage_limits SET amount_micro_usd = 1000000000 WHERE kind = 'person' AND subject_id = $1::uuid`, person)
-	if code, out := r.chat(t, body); code != http.StatusOK || !strings.Contains(out, "from sk-p") {
-		t.Fatalf("chat with room = %d %s", code, out)
-	}
-	if r.hitsOf("sk-p") != 3 {
-		t.Fatalf("sk-p hits = %d, want 3", r.hitsOf("sk-p"))
-	}
-	want := []string{"charged=false hold=false", "charged=false hold=false", "charged=true hold=true"}
-	if got := r.chargedRows(t, p); !slices.Equal(got, want) {
-		t.Fatalf("rows = %q, want %q", got, want)
 	}
 }
 
