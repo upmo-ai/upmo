@@ -322,6 +322,22 @@ describe("UPM-483 Models settings", () => {
     expect(screen.queryByRole("button", { name: "Clear" })).toBeNull();
   });
 
+  it("UPM-483 keeps the routes and their hops under Advanced, after the models", async () => {
+    const { client } = settingsClient();
+    renderAt("/settings/models", client);
+    const advanced = await screen.findByRole("region", { name: "Advanced" });
+    const routes = await within(advanced).findByRole("table", { name: "Routes" });
+    expect(within(advanced).queryByRole("table", { name: "Models" })).toBeNull();
+    const models = await screen.findByRole("table", { name: "Models" });
+    expect(models.compareDocumentPosition(routes) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy();
+    act(() => {
+      fireEvent.click(within(routes).getByRole("button", { name: "Show 3 hops for chat" }));
+    });
+    const hops = within(advanced).getByRole("table", { name: "Hops for chat" });
+    expect(within(hops).getAllByRole("row")).toHaveLength(4);
+    expect(within(advanced).queryAllByRole("button", { name: /default/i })).toHaveLength(0);
+  });
+
   it("UPM-202 puts Models and routes in the navigation for an admin and opens the page", async () => {
     renderAt("/");
     await screen.findByRole("heading", { level: 1, name: "Home" });
