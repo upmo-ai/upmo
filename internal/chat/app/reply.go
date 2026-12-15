@@ -1141,6 +1141,9 @@ func (w *replyWorker) end(ctx, replyCtx context.Context, live *liveAccess, claim
 	} else {
 		failure = failureOf(replyCtx, err)
 	}
+	if failure != nil {
+		w.log.Warn("chat reply failed", "chat", args.ChatID, "line", args.ReplyID, "class", failure.Class)
+	}
 	all := append(append([]domain.Attempt{}, claim.Attempts...), attempts...)
 	// Without the gateway's word, the model is the one this round was last
 	// writing with; earlier rounds' notices never name it.

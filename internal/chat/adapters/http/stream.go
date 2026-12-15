@@ -126,7 +126,7 @@ func (h Handler) stream(w http.ResponseWriter, r *http.Request) {
 			}
 			return
 		case m := <-sub.Out():
-			err = writeEvent(out, m.Event)
+			err = writeEvent(out, access.UserID, m.Event)
 			sub.Taken()
 		}
 		if err != nil {
@@ -137,8 +137,9 @@ func (h Handler) stream(w http.ResponseWriter, r *http.Request) {
 }
 
 // writeEvent writes one delta, status or line. Its id is the row's, so a
-// client that reconnects resumes after it.
-func writeEvent(s stream.SSEWriter, e app.StreamEvent) error {
+// client that reconnects resumes after it. A line is masked for viewerID first.
+func writeEvent(s stream.SSEWriter, viewerID string, e app.StreamEvent) error {
+	e = app.MaskStreamEvent(e, viewerID)
 	switch e.Kind {
 	case app.EventDelta:
 		return s.Event("delta", e.ID, deltaJSON{LineID: e.LineID, Seq: e.Seq, Body: e.Body})

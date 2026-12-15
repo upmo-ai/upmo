@@ -61,10 +61,30 @@ type Tail struct {
 // Newest is the same check and the id of the newest line, for a stream that
 // opens; Tail is the one read per chat and notification. All answer ErrGone
 // for a chat the access cannot see.
+//
+// Tail returns the raw stored picks of every line (PinAccount and AgentID),
+// whoever reads, so one read fans out to every viewer of the chat. Each
+// viewer's stream must pass its events through MaskStreamEvent.
 type StreamRows interface {
 	Visible(ctx context.Context, access Access, chatID string) error
 	Newest(ctx context.Context, access Access, chatID string) (string, error)
 	Tail(ctx context.Context, access Access, chatID, after string, limit int) (Tail, error)
+}
+
+// MaskStreamEvent returns e as viewerID may see it: a line keeps its account
+// and agent picks only for its author. It fails closed on an empty viewer or
+// author. Only the copy's pointers are cleared, never what they point to, as
+// other viewers' events share those targets.
+func MaskStreamEvent(e StreamEvent, viewerID string) StreamEvent {
+	if e.Kind != EventLine {
+		return e
+	}
+	if viewerID != "" && e.Line.AuthorID != nil && *e.Line.AuthorID == viewerID {
+		return e
+	}
+	e.Line.PinAccount = nil
+	e.Line.AgentID = nil
+	return e
 }
 
 // StreamFeed announces that a chat has new rows. Listen blocks until ctx
