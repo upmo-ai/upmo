@@ -1255,8 +1255,9 @@ GRANT EXECUTE ON FUNCTION gateway.credential_for_sandbox(text, text, bytea) TO u
 -- The one credential read the gateway has: before every completion request,
 -- one statement checks that the caller may still use the account, that the
 -- account still holds the ref and the endpoint the attempt will use, and
--- returns the sealed payload (NULL when the key lives in env or Vault). That
--- snapshot is the authorization point. Every refusal is the same marked
+-- returns the account's visibility, which the attempt is billed by, with the
+-- sealed payload (NULL when the key lives in env or Vault). That snapshot is
+-- the authorization point. Every refusal is the same marked
 -- 42501, so the gateway tells it apart from a missing grant.
 -- Inside a definer current_user is the owner, so the caller is checked by
 -- its login: the gateway logs in as upmo_gateway.
@@ -1264,7 +1265,7 @@ GRANT EXECUTE ON FUNCTION gateway.credential_for_sandbox(text, text, bytea) TO u
 CREATE FUNCTION gateway.credential_for_dispatch(
   account uuid, ref text, adapter text, base_url text, plan_kind text,
   mode text, person uuid, team uuid)
-RETURNS TABLE (via_team uuid, ciphertext bytea, nonce bytea)
+RETURNS TABLE (via_team uuid, visibility text, ciphertext bytea, nonce bytea)
 LANGUAGE plpgsql
 STABLE
 SECURITY DEFINER
@@ -1278,7 +1279,7 @@ BEGIN
      OR credential_for_dispatch.plan_kind IS NULL
      OR credential_for_dispatch.mode IS NULL
      OR credential_for_dispatch.ref IS NULL
-     OR credential_for_dispatch.ref !~ '^[A-Za-z0-9_]{1,64}$'
+     OR credential_for_dispatch.ref !~ '^[A-Za-z0-9_]+$'
      OR credential_for_dispatch.mode NOT IN ('person', 'byo', 'house')
      OR (credential_for_dispatch.mode = 'person' AND credential_for_dispatch.person IS NULL) THEN
     RAISE EXCEPTION 'gateway: dispatch credential refused' USING ERRCODE = '42501', CONSTRAINT = 'credential_for_dispatch';
@@ -1296,6 +1297,7 @@ BEGIN
       CASE WHEN credential_for_dispatch.mode = 'person' AND a.visibility = 'team' THEN
         (SELECT x FROM unnest(a.team_ids) AS x WHERE x = ANY (t.teams) ORDER BY x LIMIT 1)
       END,
+      a.visibility,
       c.ciphertext,
       c.nonce
     FROM t, gateway.provider_accounts AS a

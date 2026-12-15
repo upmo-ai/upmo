@@ -187,26 +187,11 @@ func (d DispatchKeys) Read(ctx context.Context, req app.KeyRequest) (app.Key, er
 	// its own timeout.
 	qctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
 	defer cancel()
-	var (
-		viaTeam           *string
-		ciphertext, nonce []byte
-	)
 	acct := req.Link.Account
-	err = d.Pool.QueryRow(qctx, `
-		SELECT via_team::text, ciphertext, nonce
-		FROM gateway.credential_for_dispatch($1, $2, $3, $4, $5, $6, $7, $8)`,
-		account.String(), ref, acct.Adapter, acct.BaseURL, acct.PlanKind, string(req.Mode), person, team).
-		Scan(&viaTeam, &ciphertext, &nonce)
+	args := []any{account.String(), ref, acct.Adapter, acct.BaseURL, acct.PlanKind, string(req.Mode), person, team}
+	key, ciphertext, nonce, err := d.authorize(qctx, args)
 	if err != nil {
-		var pgErr *pgconn.PgError
-		if errors.As(err, &pgErr) && pgErr.Code == "42501" && pgErr.ConstraintName == "credential_for_dispatch" {
-			return app.Key{}, app.ErrKeyRefused
-		}
-		return app.Key{}, ErrMissing
-	}
-	key := app.Key{}
-	if viaTeam != nil {
-		key.ViaTeam = *viaTeam
+		return app.Key{}, err
 	}
 	if d.Env != nil {
 		if v, err := d.Env.Get(ref); err == nil && v != "" {
@@ -215,13 +200,20 @@ func (d DispatchKeys) Read(ctx context.Context, req app.KeyRequest) (app.Key, er
 		}
 	}
 	if ciphertext != nil && d.Unwrap != nil {
-		dataKey, err := d.Unwrap.UnwrapCredential(qctx, ref)
-		if err != nil {
-			return app.Key{}, ErrMissing
+		plain, mismatch := d.open(qctx, ref, ciphertext, nonce)
+		if mismatch {
+			// A rotation committed between the SQL read and the unwrap gives
+			// a data key newer than the ciphertext: read both again, once.
+			key, ciphertext, nonce, err = d.authorize(qctx, args)
+			if err != nil {
+				return app.Key{}, err
+			}
+			if ciphertext == nil {
+				return app.Key{}, ErrMissing
+			}
+			plain, _ = d.open(qctx, ref, ciphertext, nonce)
 		}
-		plain, err := domain.OpenData(dataKey, ref, ciphertext, nonce)
-		clear(dataKey)
-		if err != nil || plain == "" {
+		if plain == "" {
 			return app.Key{}, ErrMissing
 		}
 		key.Secret = plain
@@ -234,6 +226,44 @@ func (d DispatchKeys) Read(ctx context.Context, req app.KeyRequest) (app.Key, er
 		}
 	}
 	return app.Key{}, ErrMissing
+}
+
+// authorize is the one gateway.credential_for_dispatch call: the key with
+// the authorizing team and visibility, and the sealed payload. A marked
+// 42501 is app.ErrKeyRefused; any other failure is ErrMissing.
+func (d DispatchKeys) authorize(ctx context.Context, args []any) (key app.Key, ciphertext, nonce []byte, err error) {
+	var viaTeam *string
+	err = d.Pool.QueryRow(ctx, `
+		SELECT via_team::text, visibility, ciphertext, nonce
+		FROM gateway.credential_for_dispatch($1, $2, $3, $4, $5, $6, $7, $8)`, args...).
+		Scan(&viaTeam, &key.Visibility, &ciphertext, &nonce)
+	if err != nil {
+		var pgErr *pgconn.PgError
+		if errors.As(err, &pgErr) && pgErr.Code == "42501" && pgErr.ConstraintName == "credential_for_dispatch" {
+			return app.Key{}, nil, nil, app.ErrKeyRefused
+		}
+		return app.Key{}, nil, nil, ErrMissing
+	}
+	if viaTeam != nil {
+		key.ViaTeam = *viaTeam
+	}
+	return key, ciphertext, nonce, nil
+}
+
+// open unwraps ref's data key through the worker and opens the payload with
+// it. mismatch is a payload the data key does not open; "" with no
+// mismatch is any other failure.
+func (d DispatchKeys) open(ctx context.Context, ref string, ciphertext, nonce []byte) (plain string, mismatch bool) {
+	dataKey, err := d.Unwrap.UnwrapCredential(ctx, ref)
+	if err != nil {
+		return "", false
+	}
+	defer clear(dataKey)
+	plain, err = domain.OpenData(dataKey, ref, ciphertext, nonce)
+	if err != nil {
+		return "", true
+	}
+	return plain, false
 }
 
 // WorkerSealer seals the keys a person adds for brain: the worker wraps a

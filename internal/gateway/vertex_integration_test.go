@@ -908,6 +908,42 @@ func TestFeature_UPM484_VertexStaleTokenRetryIsItsOwnRequest(t *testing.T) {
 		t.Fatalf("ledger = %q, want two credential rows", got)
 	}
 
+	// The account is disabled before the cached token's 401 returns: the
+	// retry reads the key again and is refused, so no token is exchanged and
+	// no second completion is sent. Neither row opens a cooling gate.
+	var disabled string
+	v.answer = func(_ string, seeded bool, _ int) int {
+		if seeded {
+			if _, err := v.r.owner.Exec(context.Background(), `UPDATE gateway.provider_accounts SET enabled = false WHERE id = $1::uuid`, disabled); err != nil {
+				t.Error(err)
+			}
+			return http.StatusUnauthorized
+		}
+		return 0
+	}
+	disabled = v.account(t, "vdisabled", domain.StatusConnected, "google/gemini-2.5-flash")
+	v.route(t, "r-disabled", "chat", "", 0, map[string]string{disabled: "google/gemini-2.5-flash"})
+	api, tokens := v.hits()
+	if _, err := v.disp.ChatCall(ctx, "r-disabled", "", house, input); err == nil {
+		t.Fatal("chat with the account disabled mid-turn = nil, want an error")
+	}
+	if a, tk := v.hits(); a-api != 1 || tk-tokens != 0 {
+		t.Fatalf("disabled: completion hits %d, token hits %d, want 1 and 0", a-api, tk-tokens)
+	}
+	if got := v.ledger(t, disabled); !slices.Equal(got, []string{"credential latency=true", "model_access latency=false"}) {
+		t.Fatalf("disabled ledger = %q, want credential then model_access", got)
+	}
+	if _, err := v.r.owner.Exec(ctx, `UPDATE gateway.provider_accounts SET enabled = true WHERE id = $1::uuid`, disabled); err != nil {
+		t.Fatal(err)
+	}
+	api, _ = v.hits()
+	if _, err := v.disp.ChatCall(ctx, "r-disabled", "", house, input); err != nil {
+		t.Fatalf("chat after re-enable: %v", err)
+	}
+	if a, _ := v.hits(); a-api != 1 {
+		t.Fatalf("chat after re-enable completion hits = %d, want 1", a-api)
+	}
+
 	// Stale, then 500 on the fresh token: the turn fails as transient, and
 	// the stale result opened no cooling gate for the next call.
 	v.answer = func(_ string, seeded bool, n int) int {

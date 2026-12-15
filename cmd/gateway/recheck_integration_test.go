@@ -560,17 +560,27 @@ func (r *recheckRig) setMemberProviders(t *testing.T, allow bool) {
 
 // Invariant 3: the private-account rule is judged for the person the call
 // is for: a member loses their own account when member providers turn off,
-// a settings manager keeps theirs.
+// a settings manager keeps theirs, by the admin role or a custom role.
 func TestGatewayRefusesAPrivateAccountWhenMemberProvidersTurnOff(t *testing.T) {
 	r := newRecheckRig(t)
 	chatAccountsPerson(t, r.owner, "founder", "owner") // an install needs a joined owner
 	person := chatAccountsPerson(t, r.owner, "alice", "member")
 	manager := chatAccountsPerson(t, r.owner, "maria", "admin")
+	var custom string
+	if err := r.owner.QueryRow(t.Context(), `
+		WITH role AS (INSERT INTO identity.roles (name, permissions) VALUES ('Settings', ARRAY['settings:manage']) RETURNING id)
+		INSERT INTO identity.users (email, email_hash, email_hash_key_id, name, role_id, joined_at)
+		SELECT 'carla@example.com', sha256(convert_to('carla@example.com', 'UTF8')), 'k1', 'carla', id, now() FROM role
+		RETURNING id::text`).Scan(&custom); err != nil {
+		t.Fatal(err)
+	}
 	url := r.provider(t)
 	p := r.account(t, person, "private", nil, "own_p", "sk-p", url)
 	m := r.account(t, manager, "private", nil, "own_m", "sk-m", url)
+	c := r.account(t, custom, "private", nil, "own_c", "sk-c", url)
 	r.route(t, "mine-p", recheckLink{p, "m-p", 1})
 	r.route(t, "mine-m", recheckLink{m, "m-m", 1})
+	r.route(t, "mine-c", recheckLink{c, "m-c", 1})
 	r.onHit = func(key string, n int) int {
 		if n == 1 {
 			r.setMemberProviders(t, false)
@@ -585,14 +595,19 @@ func TestGatewayRefusesAPrivateAccountWhenMemberProvidersTurnOff(t *testing.T) {
 	if code, out := r.chat(t, map[string]any{"route": "mine-m", "prompt": "hello", "user_id": manager, "source": "chat"}); code != http.StatusOK || !strings.Contains(out, "from sk-m") {
 		t.Fatalf("manager chat = %d %s", code, out)
 	}
-	if r.hitsOf("sk-p") != 1 || r.hitsOf("sk-m") != 2 {
-		t.Fatalf("hits sk-p=%d sk-m=%d, want 1 and 2", r.hitsOf("sk-p"), r.hitsOf("sk-m"))
+	if code, out := r.chat(t, map[string]any{"route": "mine-c", "prompt": "hello", "user_id": custom, "source": "chat"}); code != http.StatusOK || !strings.Contains(out, "from sk-c") {
+		t.Fatalf("custom role chat = %d %s", code, out)
+	}
+	if r.hitsOf("sk-p") != 1 || r.hitsOf("sk-m") != 2 || r.hitsOf("sk-c") != 2 {
+		t.Fatalf("hits sk-p=%d sk-m=%d sk-c=%d, want 1, 2 and 2", r.hitsOf("sk-p"), r.hitsOf("sk-m"), r.hitsOf("sk-c"))
 	}
 	want := []string{
 		p + " transient latency=true team=",
 		p + " model_access latency=false team=",
 		m + " transient latency=true team=",
 		m + "  latency=true team=",
+		c + " transient latency=true team=",
+		c + "  latency=true team=",
 	}
 	if got := r.ledger(t); !slices.Equal(got, want) {
 		t.Fatalf("ledger = %q, want %q", got, want)
@@ -667,6 +682,13 @@ func TestGatewayRechecksByoAndHouseAccounts(t *testing.T) {
 	}
 	if got, err := read(gatewayapp.KeyBYO, byo, "byo_p"); err != nil || got != "sk-p" {
 		t.Fatalf("BYO read of a person's account = %q %v", got, err)
+	}
+	// A ref longer than 64 characters is as valid here as in storage and
+	// the env and Vault backends.
+	long := strings.Repeat("h", 65)
+	hl := r.add(t, recheckAccount{ref: long, sealed: "sk-long", url: url})
+	if got, err := read(gatewayapp.KeyHouse, hl, long); err != nil || got != "sk-long" {
+		t.Fatalf("house read with a 65-character ref = %q %v", got, err)
 	}
 }
 
@@ -906,5 +928,120 @@ func TestGatewayImplicitTurnSendsAtMostTwelveCompletions(t *testing.T) {
 	}
 	if n := len(frames); n < 2 || frames[n-2] != "attempt m-10 transient " || frames[n-1] != "error transient m-10" {
 		t.Fatalf("frames = %q, want the last attempt to name no next model", frames)
+	}
+}
+
+// chargedRows returns account's ledger rows in id order as
+// "charged=<bool> hold=<bool>".
+func (r *recheckRig) chargedRows(t *testing.T, account string) []string {
+	t.Helper()
+	rows, err := r.owner.Query(t.Context(), `
+		SELECT charged_to_limit, hold_id IS NOT NULL FROM gateway.ledger
+		WHERE provider_account_id = $1::uuid ORDER BY id`, account)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer rows.Close()
+	var out []string
+	for rows.Next() {
+		var charged, hold bool
+		if err := rows.Scan(&charged, &hold); err != nil {
+			t.Fatal(err)
+		}
+		out = append(out, fmt.Sprintf("charged=%t hold=%t", charged, hold))
+	}
+	if err := rows.Err(); err != nil {
+		t.Fatal(err)
+	}
+	return out
+}
+
+// A private metered account shared mid-turn is reserved and booked by the
+// visibility of the key read that authorized the retry: under a spent limit
+// the retry is refused, under room it holds and is charged.
+func TestGatewayBillsARetryByTheVisibilityItsKeyReadSaw(t *testing.T) {
+	r := newRecheckRig(t)
+	chatAccountsPerson(t, r.owner, "founder", "owner") // an install needs a joined owner
+	person := chatAccountsPerson(t, r.owner, "alice", "member")
+	url := r.provider(t)
+	p := r.add(t, recheckAccount{owner: person, visibility: "private", ref: "own_p", sealed: "sk-p", url: url, plan: "metered"})
+	r.route(t, "mine", recheckLink{p, "m-p", 1})
+	r.exec(t, `INSERT INTO gateway.usage_limits (kind, subject_id, amount_micro_usd) VALUES ('person', $1::uuid, 0)`, person)
+	r.onHit = func(key string, n int) int {
+		if key == "sk-p" && n <= 2 {
+			r.exec(t, `UPDATE gateway.provider_accounts SET visibility = 'everyone' WHERE id = $1::uuid`, p)
+			return http.StatusInternalServerError
+		}
+		return 0
+	}
+	body := map[string]any{"route": "mine", "prompt": "hello", "user_id": person, "source": "chat"}
+
+	if code, out := r.chat(t, body); code != http.StatusTooManyRequests {
+		t.Fatalf("chat under a spent limit = %d %s, want 429", code, out)
+	}
+	if r.hitsOf("sk-p") != 1 {
+		t.Fatalf("sk-p hits = %d, want 1", r.hitsOf("sk-p"))
+	}
+	if got, want := r.chargedRows(t, p), []string{"charged=false hold=false"}; !slices.Equal(got, want) {
+		t.Fatalf("rows = %q, want %q", got, want)
+	}
+
+	r.exec(t, `UPDATE gateway.provider_accounts SET visibility = 'private' WHERE id = $1::uuid`, p)
+	r.exec(t, `UPDATE gateway.usage_limits SET amount_micro_usd = 1000000000 WHERE kind = 'person' AND subject_id = $1::uuid`, person)
+	if code, out := r.chat(t, body); code != http.StatusOK || !strings.Contains(out, "from sk-p") {
+		t.Fatalf("chat with room = %d %s", code, out)
+	}
+	if r.hitsOf("sk-p") != 3 {
+		t.Fatalf("sk-p hits = %d, want 3", r.hitsOf("sk-p"))
+	}
+	want := []string{"charged=false hold=false", "charged=false hold=false", "charged=true hold=true"}
+	if got := r.chargedRows(t, p); !slices.Equal(got, want) {
+		t.Fatalf("rows = %q, want %q", got, want)
+	}
+}
+
+// rotatingKeys runs before ahead of the first unwrap, so a rotation commits
+// between the SQL read and the unwrap.
+type rotatingKeys struct {
+	gateway.DataKeys
+	before func()
+	calls  int
+}
+
+func (k *rotatingKeys) UnwrapCredential(ctx context.Context, ref string) ([]byte, error) {
+	k.calls++
+	if k.calls == 1 {
+		k.before()
+	}
+	return k.DataKeys.UnwrapCredential(ctx, ref)
+}
+
+// A payload that does not open with its data key is read again once, with
+// access checked again: a rotation in between serves the new key, a
+// revocation in between is a refusal.
+func TestGatewayRereadsAKeyRotatedBeforeItsUnwrap(t *testing.T) {
+	r := newRecheckRig(t)
+	chatAccountsPerson(t, r.owner, "founder", "owner") // an install needs a joined owner
+	person := chatAccountsPerson(t, r.owner, "alice", "member")
+	url := r.provider(t)
+	a := r.account(t, person, "private", nil, "own_a", "sk-old", url)
+	b := r.account(t, person, "private", nil, "own_b", "sk-b", url)
+	reader := r.dispatchKeys(t)
+	worker := reader.Unwrap
+
+	rotate := &rotatingKeys{DataKeys: worker, before: func() { r.reseal(t, "own_a", "sk-new") }}
+	reader.Unwrap = rotate
+	got, err := reader.Read(t.Context(), gatewayapp.KeyRequest{Mode: gatewayapp.KeyPerson, Link: keyLink(a, "own_a", url, ""), Person: person})
+	if err != nil || got.Secret != "sk-new" || got.Visibility != "private" || rotate.calls != 2 {
+		t.Fatalf("Read across a rotation = %+v %v, unwraps %d, want sk-new, private and 2", got, err, rotate.calls)
+	}
+
+	revoke := &rotatingKeys{DataKeys: worker, before: func() {
+		r.reseal(t, "own_b", "sk-b2")
+		r.exec(t, `UPDATE gateway.provider_accounts SET enabled = false WHERE id = $1::uuid`, b)
+	}}
+	reader.Unwrap = revoke
+	if _, err := reader.Read(t.Context(), gatewayapp.KeyRequest{Mode: gatewayapp.KeyPerson, Link: keyLink(b, "own_b", url, ""), Person: person}); !errors.Is(err, gatewayapp.ErrKeyRefused) || revoke.calls != 1 {
+		t.Fatalf("Read across a revocation = %v, unwraps %d, want ErrKeyRefused and 1", err, revoke.calls)
 	}
 }

@@ -220,11 +220,22 @@ type KeyRequest struct {
 	TeamID string
 }
 
-// Key is the secret for one completion request and the team that
-// authorized it ("" for none).
+// Key is the secret for one completion request, the team that authorized
+// it ("" for none) and the account's visibility in the same read.
 type Key struct {
-	Secret  string
-	ViaTeam string
+	Secret     string
+	ViaTeam    string
+	Visibility string
+}
+
+// billed is link as the key read saw it: the attempt reserves and books by
+// the visibility that authorized it, not the one the turn started with.
+// An empty Visibility keeps the link's.
+func (k Key) billed(link domain.Link) domain.Link {
+	if k.Visibility != "" {
+		link.Account.Visibility = k.Visibility
+	}
+	return link
 }
 
 // KeyReader re-checks access and returns the key for one completion
@@ -813,6 +824,7 @@ func (d Dispatch) DecideCall(ctx context.Context, routeName, credentialRef strin
 				return domain.DecideResult{}, kerr
 			}
 			attempt.Secret = key.Secret
+			billed := key.billed(link)
 			var (
 				stale     bool
 				result    domain.DecideResult
@@ -823,12 +835,12 @@ func (d Dispatch) DecideCall(ctx context.Context, routeName, credentialRef strin
 				ctxWindow int
 				err       error
 			)
-			if werr := d.withReservation(ctx, link, who, inputBytes, 0, func(res Reservation) (bool, error) {
+			if werr := d.withReservation(ctx, billed, who, inputBytes, 0, func(res Reservation) (bool, error) {
 				started := time.Now()
 				result, usage, class, err = decider.Decide(ctx, attempt, req)
 				stale = staleToken(class, err)
 				var rerr error
-				cost, micro, ctxWindow, rerr = d.recordAttempt(ctx, routeName, link, key.ViaTeam, who, class, usage, inputBytes, 0, started, true, usage.Output > 0, res, !stale)
+				cost, micro, ctxWindow, rerr = d.recordAttempt(ctx, routeName, billed, key.ViaTeam, who, class, usage, inputBytes, 0, started, true, usage.Output > 0, res, !stale)
 				return rerr == nil, rerr
 			}); werr != nil {
 				return domain.DecideResult{}, werr
@@ -960,6 +972,7 @@ func (d Dispatch) ChatCall(ctx context.Context, routeName, credentialRef string,
 				break
 			}
 			attempt.Secret = key.Secret
+			billed := key.billed(link)
 			var (
 				stale     bool
 				res       domain.ChatResult
@@ -969,12 +982,12 @@ func (d Dispatch) ChatCall(ctx context.Context, routeName, credentialRef string,
 				ctxWindow int
 				err       error
 			)
-			if werr := d.withReservation(ctx, link, who, inputBytes, built.MaxOutputTokens, func(reservation Reservation) (bool, error) {
+			if werr := d.withReservation(ctx, billed, who, inputBytes, built.MaxOutputTokens, func(reservation Reservation) (bool, error) {
 				started := time.Now()
 				res, class, err = chatter.Chat(ctx, attempt, built)
 				stale = staleToken(class, err)
 				var rerr error
-				cost, micro, ctxWindow, rerr = d.recordAttempt(ctx, routeName, link, key.ViaTeam, who, class, res.Usage, inputBytes, 0, started, true, res.Usage.Output > 0, reservation, !stale)
+				cost, micro, ctxWindow, rerr = d.recordAttempt(ctx, routeName, billed, key.ViaTeam, who, class, res.Usage, inputBytes, 0, started, true, res.Usage.Output > 0, reservation, !stale)
 				return rerr == nil, rerr
 			}); werr != nil {
 				return domain.ChatResult{}, werr
@@ -1299,6 +1312,7 @@ links:
 				break
 			}
 			attempt.Secret = key.Secret
+			billed := key.billed(link)
 			requests++
 			var (
 				stale     bool
@@ -1310,7 +1324,7 @@ links:
 				ctxWindow int
 				err       error
 			)
-			if werr := d.withReservation(ctx, link, who, inputBytes, built.MaxOutputTokens, func(reservation Reservation) (bool, error) {
+			if werr := d.withReservation(ctx, billed, who, inputBytes, built.MaxOutputTokens, func(reservation Reservation) (bool, error) {
 				started := time.Now()
 				outputBytes := 0
 				var toolEmit func(ToolCallDelta) error
@@ -1337,7 +1351,7 @@ links:
 				})
 				stale = staleToken(class, err)
 				var rerr error
-				cost, micro, ctxWindow, rerr = d.recordAttempt(ctx, routeName, link, key.ViaTeam, who, class, res.Usage, inputBytes, outputBytes, started, true, emitted || res.Usage.Output > 0, reservation, !stale)
+				cost, micro, ctxWindow, rerr = d.recordAttempt(ctx, routeName, billed, key.ViaTeam, who, class, res.Usage, inputBytes, outputBytes, started, true, emitted || res.Usage.Output > 0, reservation, !stale)
 				return rerr == nil, rerr
 			}); werr != nil {
 				return werr
@@ -1494,13 +1508,14 @@ func (d Dispatch) EmbedCall(ctx context.Context, routeName, credentialRef string
 				break
 			}
 			attempt.Secret = key.Secret
+			billed := key.billed(link)
 			var (
 				vectors [][]float32
 				usage   domain.Usage
 				class   domain.FailureClass
 				err     error
 			)
-			if werr := d.withReservation(ctx, link, who, inputBytes, 0, func(res Reservation) (bool, error) {
+			if werr := d.withReservation(ctx, billed, who, inputBytes, 0, func(res Reservation) (bool, error) {
 				started := time.Now()
 				vectors, usage, class, err = embedder.Embed(ctx, attempt, inputs)
 				if class == domain.ClassOK && err == nil {
@@ -1510,7 +1525,7 @@ func (d Dispatch) EmbedCall(ctx context.Context, routeName, credentialRef string
 						vectors = nil
 					}
 				}
-				_, _, _, rerr := d.recordAttempt(ctx, routeName, link, key.ViaTeam, who, class, usage, inputBytes, 0, started, true, usage.Output > 0, res, true)
+				_, _, _, rerr := d.recordAttempt(ctx, routeName, billed, key.ViaTeam, who, class, usage, inputBytes, 0, started, true, usage.Output > 0, res, true)
 				return rerr == nil, rerr
 			}); werr != nil {
 				return "", nil, werr
