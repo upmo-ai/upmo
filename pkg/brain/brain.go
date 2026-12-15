@@ -583,6 +583,7 @@ func New(ctx context.Context, cfg Config, opts ...Option) (*App, error) {
 		return nil, err
 	}
 	members := identity.WithAvatars(identity.Members(pool, emails, cfg.PublicURL, brainops.LinkMail(env, internal.SMTP), log), cfg.AvatarsDir)
+	members = identity.WithSweepEnqueuer(members, tasks.EnqueueSweepTx)
 	roles := identity.Roles(pool, log)
 	teams := identity.Teams(pool, log)
 	workspace := identity.Workspace(pool)
@@ -732,6 +733,9 @@ func New(ctx context.Context, cfg Config, opts ...Option) (*App, error) {
 	chat.AddSweepWorker(workers, chat.NewStore(pool, nil))
 	tasks.AddSettleWorker(workers, tasks.NewStore(pool, runner, lazy))
 	tasks.AddReconcileWorker(workers, tasks.NewStore(pool, runner, lazy))
+	sweepStore := tasks.NewStore(pool, runner, lazy)
+	sweepStore.RunnerReady = func() bool { return ideps.taskWorkerRegistered }
+	tasks.AddSweepWorker(workers, sweepStore)
 	if cfg.GatewayURL != "" && cfg.GatewayKey != "" {
 		embedRoute := cfg.EmbedRoute
 		if embedRoute == "" {
@@ -804,7 +808,6 @@ func New(ctx context.Context, cfg Config, opts ...Option) (*App, error) {
 			return nil, fmt.Errorf("brain: task gateway: %w", err)
 		}
 		tasks.AddRunWorker(workers, taskWorker)
-		tasks.AddSweepWorker(workers, tasks.NewStore(pool, runner, lazy))
 		ideps.taskWorkerRegistered = true
 	}
 	for _, fn := range o.extraWorkers {

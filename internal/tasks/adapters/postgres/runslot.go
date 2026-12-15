@@ -83,9 +83,15 @@ func finishReleasedRunsTx(ctx context.Context, tx pgx.Tx, taskID string, release
 	if err := tx.QueryRow(ctx, `SELECT owner_user_id::text FROM tasks.tasks WHERE id = $1::uuid`, taskID).Scan(&ownerID); err != nil {
 		return fmt.Errorf("tasks: read owner for sweep: %w", err)
 	}
+	return EnqueueSweepTx(ctx, tx, ownerID)
+}
+
+// EnqueueSweepTx enqueues one task_sweep job for userID inside tx and wakes the
+// task_run queue when tx commits.
+func EnqueueSweepTx(ctx context.Context, tx pgx.Tx, userID string) error {
 	encoded, err := json.Marshal(struct {
 		UserID string `json:"user_id"`
-	}{UserID: ownerID})
+	}{UserID: userID})
 	if err != nil {
 		return fmt.Errorf("tasks: encode sweep job: %w", err)
 	}

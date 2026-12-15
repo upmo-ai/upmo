@@ -280,6 +280,9 @@ func (p Passkeys) RemoveMember(ctx context.Context, actorTokenHash []byte, id do
 	}); err != nil {
 		return err
 	}
+	if err := p.enqueueSweep(ctx, tx, id.String()); err != nil {
+		return err
+	}
 	if err := tx.Commit(ctx); err != nil {
 		return mapLastOwner(err)
 	}

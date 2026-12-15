@@ -49,6 +49,18 @@ func WithAvatars(members app.Members, dir string) app.Members {
 	return members
 }
 
+// SweepEnqueuer enqueues a task sweep for a person inside the revoking transaction.
+type SweepEnqueuer = postgres.SweepEnqueuer
+
+// WithSweepEnqueuer makes member removal enqueue a task sweep through enqueue.
+func WithSweepEnqueuer(members app.Members, enqueue SweepEnqueuer) app.Members {
+	if store, ok := members.Store.(postgres.Passkeys); ok {
+		store.SweepEnqueuer = enqueue
+		members.Store = store
+	}
+	return members
+}
+
 // MountMembers registers the member routes.
 func MountMembers(mux *http.ServeMux, members app.Members, sessions app.Service) {
 	(httpapi.Members{Members: members, Sessions: sessions}).Mount(mux)
