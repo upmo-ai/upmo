@@ -118,7 +118,11 @@ func (s Store) Tail(ctx context.Context, access app.Access, chatID, after string
 			return app.Tail{}, fmt.Errorf("chat: tail deltas: %w", err)
 		}
 		event.Kind = app.EventDelta
-		if kind == "status" {
+		switch kind {
+		case "hold":
+			event.Kind = app.EventHold
+			event.Body = ""
+		case "status":
 			event.Kind = app.EventStatus
 			if err := json.Unmarshal([]byte(event.Body), &event.Notice); err != nil {
 				rows.Close()

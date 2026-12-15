@@ -765,6 +765,13 @@ export interface ApiClient {
     /** POST /api/chats/{id}/stop. Ends the reply that is streaming or waiting. */
     stop(id: string): Promise<void>;
     /**
+     * POST /api/chats/{id}/holds/{hold}/approve (202). Sends {allow_for_chat: true}
+     * only when allowForChat, else no body. May ask for a passkey first.
+     */
+    approveHold(id: string, holdId: string, allowForChat: boolean): Promise<void>;
+    /** POST /api/chats/{id}/holds/{hold}/deny with no body (202). */
+    denyHold(id: string, holdId: string): Promise<void>;
+    /**
      * POST /api/chats/{id}/branch. Copies the chat up to one line into a new
      * private chat. retry asks for a new reply on the cloned user line.
      */

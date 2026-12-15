@@ -9,6 +9,7 @@ import type { ComposerOption } from "@upmo-ai/components";
 
 import {
   agentsQueryKey,
+  BrainError,
   chatQueryKey,
   chatShareQueryKey,
   chatsQueryKey,
@@ -26,7 +27,8 @@ import {
 import { ShareDialog } from "../identity/share-dialog";
 import type { GatewayRoute } from "../models/types";
 import { ShellIcon } from "../../ui/icons";
-import { awaitingReply, formatCost, groupByDay, sendRefusal } from "./format";
+import { awaitingReply, formatCost, groupByDay, holdRefusal, sendRefusal } from "./format";
+import { HoldAnnouncer, HoldCard } from "./hold-card";
 import {
   AUTO,
   chatPicks,
@@ -269,6 +271,7 @@ export function ChatPage() {
   const lines = thread.data?.lines ?? noLines;
   const thinking = waiting(thread.data, retrying);
   const pending = lines.at(-1)?.status === "pending";
+  const hold = thread.data?.hold;
   const notices = (thread.data?.notices ?? []).filter(
     (notice) => !lines.some((line) => line.id === notice.line_id && line.status !== "pending"),
   );
@@ -384,6 +387,36 @@ export function ChatPage() {
     [chatQueryKey(activeId ?? "")],
     { shown: true, onError: (error) => setSendError(sendRefusal(error)) },
   );
+
+  // A decision clears only the hold it was made on, in the chat it was made
+  // in, then reads that chat. No keys: useWrite would read before the clear.
+  const decided = (input: { chatId: string; holdId: string }) => {
+    queryClient.setQueryData<Chat>(chatQueryKey(input.chatId), (c) =>
+      c?.hold?.id === input.holdId ? { ...c, hold: undefined } : c,
+    );
+    void queryClient.invalidateQueries({ queryKey: chatQueryKey(input.chatId) });
+  };
+  const refused = (error: Error, input: { chatId: string }) => {
+    setSendError(holdRefusal(error));
+    if (error instanceof BrainError && (error.status === 409 || error.status === 404)) {
+      void queryClient.invalidateQueries({ queryKey: chatQueryKey(input.chatId) });
+    }
+  };
+  const approve = useWrite(
+    (input: { chatId: string; holdId: string; allowForChat: boolean }) =>
+      api.chats.approveHold(input.chatId, input.holdId, input.allowForChat),
+    [],
+    { shown: true, onSuccess: (_, input) => decided(input), onError: refused },
+  );
+  const deny = useWrite(
+    (input: { chatId: string; holdId: string }) => api.chats.denyHold(input.chatId, input.holdId),
+    [],
+    { shown: true, onSuccess: (_, input) => decided(input), onError: refused },
+  );
+  const holdBusy =
+    hold !== undefined &&
+    ((approve.isPending && approve.variables?.holdId === hold.id) ||
+      (deny.isPending && deny.variables?.holdId === hold.id));
 
   const branch = useWrite(
     (input: { id: string; lineId: string; retry: boolean; picks: ChatPicks }) =>
@@ -737,6 +770,7 @@ export function ChatPage() {
             ) : null}
           </div>
 
+          <HoldAnnouncer hold={hold} />
           <ChatThread
             className="chat-messages"
             scrollKey={`${activeId ?? ""}:${sentCounts[activeId ?? ""] ?? 0}`}
@@ -807,7 +841,23 @@ export function ChatPage() {
                 </Fragment>
               );
             })}
-            {thinking && !pending ? (
+            {hold ? (
+              <HoldCard
+                key={hold.id}
+                hold={hold}
+                busy={holdBusy}
+                onApprove={(allowForChat) => {
+                  if (!activeId) return;
+                  setSendError(undefined);
+                  approve.mutate({ chatId: activeId, holdId: hold.id, allowForChat });
+                }}
+                onDeny={() => {
+                  if (!activeId) return;
+                  setSendError(undefined);
+                  deny.mutate({ chatId: activeId, holdId: hold.id });
+                }}
+              />
+            ) : thinking && !pending ? (
               <ChatMessage key="thinking" role="assistant" streaming copyable={false}>
                 <span className="chat-thinking">Thinking</span>
               </ChatMessage>
@@ -856,7 +906,7 @@ export function ChatPage() {
                 ))}
               </div>
             ) : null}
-            {thinking ? (
+            {thinking || hold !== undefined ? (
               <Button size="xs" variant="default" onClick={handleStop} disabled={stop.isPending}>
                 Stop
               </Button>
@@ -866,7 +916,8 @@ export function ChatPage() {
               onChange={handleDraftChange}
               onSend={() => void handleSendMessage()}
               disabled={(activeId === undefined && !chats.isSuccess) || create.isPending}
-              streaming={thinking || send.isPending}
+              streaming={thinking || send.isPending || hold !== undefined}
+              hint={hold ? "Approve or deny first" : undefined}
               config={{
                 label: "Agent, route and model",
                 groups: [

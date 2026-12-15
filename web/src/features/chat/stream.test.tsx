@@ -156,6 +156,7 @@ describe("chat stream rules", () => {
 });
 
 type Call = { method: string; path: string; body: unknown };
+type BrainChat = { id: string; at: number; lines: ChatLine[]; hold?: unknown };
 
 /**
  * A brain that keeps two chats in memory. The first has only the person's line,
@@ -165,7 +166,7 @@ function brain(
   options: { pendingMarker?: boolean; routesRefused?: boolean; listsRefused?: boolean; listsFail?: number; agents?: unknown[]; accounts?: unknown[] } = {},
 ) {
   const failedAt = Date.now() - 60_000;
-  const chats = [
+  const chats: BrainChat[] = [
     { id: askedId, at: Date.now() - 10 * 60_000, lines: [stored("u1", "user", "Plan the offsite", options.pendingMarker ? { pending: true } : {})] },
     {
       id: failedChatId,
@@ -217,14 +218,17 @@ function brain(
     }
     const match = /^\/api\/chats\/([^/]+)$/.exec(path);
     const chat = match ? chats.find((item) => item.id === match[1]) : undefined;
-    if (chat && method === "GET") return Response.json({ id: chat.id, lines: chat.lines });
+    if (chat && method === "GET") return Response.json({ id: chat.id, lines: chat.lines, hold: chat.hold ?? null });
     if (chat && method === "POST") return new Response(null, { status: 202 });
     if (/^\/api\/chats\/[^/]+\/lines\/[^/]+\/retry$/.test(path) && method === "POST") {
       return new Response(null, { status: 202 });
     }
+    if (/^\/api\/chats\/[^/]+\/holds\/[^/]+\/(approve|deny)$/.test(path) && method === "POST") {
+      return new Response(null, { status: 202 });
+    }
     return new Response(null, { status: 404 });
   });
-  return { fetcher, calls };
+  return { fetcher, calls, chats };
 }
 
 /** The EventSource the chat stream opens, with the events a test sends. */
@@ -911,5 +915,70 @@ describe("chat composer picks", () => {
     expect(await groupNames("Agent")).toEqual(["Auto"]);
     expect(await groupNames("Route")).toEqual(["Auto"]);
     expect(await groupNames("Model")).toEqual(["Auto"]);
+  });
+
+  it("a hold event reads the chat and shows the card under the partial reply, and Approve posts with no body", async () => {
+    const { fetcher, calls, chats } = brain();
+    vi.stubGlobal("fetch", fetcher);
+    renderChat();
+    const source = await openStream();
+    act(() => {
+      source.emit("delta", { line_id: "r1", seq: 1, body: "Checking first" }, "e1");
+    });
+    expect(await within(log()).findByText("Checking first")).toBeTruthy();
+    await pause(200);
+    const before = threadReads(calls, askedId);
+
+    const holdId = "01990000-0000-7000-8000-0000000000e1";
+    const lineId = "01990000-0000-7000-8000-0000000000f1";
+    const action = 'change open_task (goal="Plan the e2e hold")';
+    chats[0].hold = {
+      id: holdId,
+      line_id: lineId,
+      action,
+      reason: "tool",
+      can_allow_for_chat: true,
+      calls: [
+        {
+          call_id: "call_hold_1",
+          tool_name: "open_task",
+          op: "change",
+          action,
+          preview: 'change open_task(goal="Plan the e2e hold")',
+          untrusted_origin: false,
+        },
+      ],
+      preview: 'change open_task(goal="Plan the e2e hold")',
+    };
+    act(() => {
+      source.emit("hold", {}, "e2");
+    });
+
+    const card = await within(log()).findByRole("group", { name: action });
+    expect(threadReads(calls, askedId)).toBe(before + 1);
+    expect(within(log()).getByText("Checking first")).toBeTruthy();
+    expect(within(log()).queryByText("Thinking")).toBeNull();
+    const preview = card.querySelector(".chat-hold-preview");
+    expect(preview?.textContent).toBe('change open_task(goal="Plan the e2e hold")');
+    const box = within(card).getByRole("checkbox", { name: "Also allow these actions for this chat" }) as HTMLInputElement;
+    expect(box.checked).toBe(false);
+    const said = await screen.findByText(`Approval needed: ${action}`);
+    expect(said.closest('[aria-live="polite"]')).not.toBeNull();
+    expect(log().contains(said)).toBe(false);
+    expect(screen.getByText("Approve or deny first")).toBeTruthy();
+    fireEvent.change(screen.getByRole("textbox", { name: "Message" }), { target: { value: "And now?" } });
+    expect(screen.getByRole("button", { name: "Send" }).getAttribute("aria-disabled")).toBe("true");
+    expect(screen.getByRole("button", { name: "Stop" })).toBeTruthy();
+
+    chats[0].hold = null;
+    fireEvent.click(within(card).getByRole("button", { name: "Approve" }));
+    await waitFor(() => {
+      expect(within(log()).queryByRole("group", { name: action })).toBeNull();
+    });
+    const decisions = calls.filter((call) => call.path.includes("/holds/"));
+    expect(decisions).toEqual([
+      { method: "POST", path: `/api/chats/${askedId}/holds/${holdId}/approve`, body: undefined },
+    ]);
+    expect(screen.queryByText("Approve or deny first")).toBeNull();
   });
 });

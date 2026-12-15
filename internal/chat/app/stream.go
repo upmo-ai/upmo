@@ -31,6 +31,9 @@ const (
 	EventStatus = "status"
 	// EventLine is a stored line.
 	EventLine = "line"
+	// EventHold is a reply that waits for its author to approve or deny. It
+	// carries nothing: the author reads the hold from the chat.
+	EventHold = "hold"
 )
 
 // StreamEvent is one row of a chat's stream. ID is the cursor: a delta's id,

@@ -136,8 +136,9 @@ func (h Handler) stream(w http.ResponseWriter, r *http.Request) {
 	}
 }
 
-// writeEvent writes one delta, status or line. Its id is the row's, so a
+// writeEvent writes one delta, status, hold or line. Its id is the row's, so a
 // client that reconnects resumes after it. A line is masked for viewerID first.
+// A hold is empty for every viewer: the author reads the hold from the chat.
 func writeEvent(s stream.SSEWriter, viewerID string, e app.StreamEvent) error {
 	e = app.MaskStreamEvent(e, viewerID)
 	switch e.Kind {
@@ -150,6 +151,8 @@ func writeEvent(s stream.SSEWriter, viewerID string, e app.StreamEvent) error {
 			Reason:      domain.Reason(e.Notice.Class),
 			NextModel:   e.Notice.NextModel,
 		})
+	case app.EventHold:
+		return s.Event("hold", e.ID, struct{}{})
 	case app.EventLine:
 		return s.Event("line", e.ID, lineBody(e.Line))
 	default:
