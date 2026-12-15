@@ -124,14 +124,36 @@ type Resolved struct {
 	// Default says Route is the install's default, which the gateway may
 	// serve from the person's own accounts when no such route exists.
 	Default bool
+	// RouteID is the person's saved route, sent by id. Stored says the route
+	// id or the pin came from the person's saved default.
+	RouteID string
+	Stored  bool
+}
+
+// PersonalDefault is a person's saved chat default: a route id, or an account
+// and a model. nil means none is saved.
+type PersonalDefault struct {
+	RouteID   string
+	AccountID string
+	ModelID   string
 }
 
 // Resolve settles each axis on its own. The route is the composer's, else the
 // agent's, else the install's default. The model is the composer's pin, else
 // the agent's model, else none, which leaves the route's chain alone. agent
-// is nil for a reply with no agent.
-func Resolve(picked Picked, agent *Defaults, install string) Resolved {
+// is nil for a reply with no agent. personal is the person's saved default:
+// it applies whole, and only when the composer and the agent set nothing.
+func Resolve(picked Picked, agent *Defaults, personal *PersonalDefault, install string) Resolved {
 	var out Resolved
+	if personal != nil && Eligible(picked, agent) {
+		out.Route, out.Default, out.Stored = install, true, true
+		if personal.RouteID != "" {
+			out.RouteID = personal.RouteID
+		} else {
+			out.PinAccount, out.PinModel = personal.AccountID, personal.ModelID
+		}
+		return out
+	}
 	switch {
 	case picked.Route != "":
 		out.Route = picked.Route
@@ -147,4 +169,14 @@ func Resolve(picked Picked, agent *Defaults, install string) Resolved {
 		out.PinProvider, out.PinModel = agent.ModelProvider, agent.ModelID
 	}
 	return out
+}
+
+// Eligible says a reply may use the person's saved default: the composer
+// picked neither a route nor a model, and the agent, if any, sets none of
+// its route and model fields.
+func Eligible(picked Picked, agent *Defaults) bool {
+	if picked.Route != "" || picked.PinAccount != "" || picked.PinModel != "" {
+		return false
+	}
+	return agent == nil || (agent.Route == "" && agent.ModelProvider == "" && agent.ModelID == "")
 }

@@ -72,10 +72,13 @@ const ClassLimitReached = "limit_reached"
 // gateway tries before the route: on that provider account, or on the
 // person's own account of that provider and else a global one. AgentID and
 // RunID name the agent and the run on the gateway ledger; both are UUIDs
-// when set.
+// when set. Stored says the pin, or RouteID, is the person's saved default,
+// which the gateway skips when it went stale instead of refusing the call.
 type Request struct {
 	Route           string
 	DefaultRoute    bool
+	RouteID         string
+	Stored          bool
 	ChatID          string
 	CredentialRef   string
 	UserID          string
@@ -190,6 +193,8 @@ func (c Client) ChatStream(ctx context.Context, req Request, onDelta func(string
 	raw, err := json.Marshal(chatTurn{
 		Route:           req.Route,
 		DefaultRoute:    req.DefaultRoute,
+		RouteID:         req.RouteID,
+		Stored:          req.Stored,
 		CredentialRef:   req.CredentialRef,
 		Prompt:          req.Prompt,
 		System:          req.System,
@@ -248,6 +253,8 @@ func (c Client) ChatStream(ctx context.Context, req Request, onDelta func(string
 type chatTurn struct {
 	Route           string     `json:"route"`
 	DefaultRoute    bool       `json:"default_route,omitempty"`
+	RouteID         string     `json:"route_id,omitempty"`
+	Stored          bool       `json:"stored,omitempty"`
 	CredentialRef   string     `json:"credential_ref,omitempty"`
 	Prompt          string     `json:"prompt,omitempty"`
 	System          string     `json:"system,omitempty"`

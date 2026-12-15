@@ -48,6 +48,14 @@ type (
 	ShareGrant  = domain.ShareGrant
 )
 
+// PersonalDefault is a person's saved chat default: a route id, or an
+// account and a model.
+type PersonalDefault = domain.PersonalDefault
+
+// CheckPin checks an account and a model as a pin is checked. The account
+// comes back canonical and the model trimmed.
+func CheckPin(account, model string) (string, string, error) { return domain.Pin(account, model) }
+
 // Agent is the profile a reply runs as.
 type Agent = app.Agent
 

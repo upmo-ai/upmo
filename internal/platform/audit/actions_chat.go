@@ -20,6 +20,11 @@ const (
 	ChatHoldDeny    Action = "chat.hold_deny"
 	// ChatShare replaces one chat's share.
 	ChatShare Action = "chat.share"
+	// ChatDefaultSet saves the person's own chat default: a route id, or an
+	// account and a model.
+	ChatDefaultSet Action = "chat.default_set"
+	// ChatDefaultClear removes the person's own chat default.
+	ChatDefaultClear Action = "chat.default_clear"
 	// AgentCreate stores one agent profile.
 	AgentCreate Action = "agent.create"
 	// AgentUpdate changes one agent profile's fields. The prompt text is
@@ -43,6 +48,8 @@ func init() {
 	register(ChatHoldApprove, "hold", classAPIActivity, activityUnknown, "state", "allow_for_chat")
 	register(ChatHoldDeny, "hold", classAPIActivity, activityUnknown, "state")
 	register(ChatShare, "chat", classAPIActivity, activityUnknown, "grants", "visibility")
+	register(ChatDefaultSet, "chat_default", classAPIActivity, activityUnknown, "role", "route_id", "account_id", "model_id")
+	register(ChatDefaultClear, "chat_default", classAPIActivity, activityUnknown, "role")
 	register(AgentCreate, "agent", classAPIActivity, activityUnknown, "enabled", "route", "model_provider", "model_id", "visibility", "team_ids")
 	register(AgentUpdate, "agent", classAPIActivity, activityUnknown, "enabled", "route", "model_provider", "model_id", "visibility", "team_ids")
 	register(AgentShare, "agent", classAPIActivity, activityUnknown, "visibility", "team_ids")

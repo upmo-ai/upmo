@@ -408,6 +408,16 @@ type AgentLookup interface {
 	Agent(ctx context.Context, access Access, id string) (Agent, error)
 }
 
+// DefaultLookup reads the person's own saved chat default, as that person.
+// nil with no error means none is saved.
+type DefaultLookup interface {
+	ChatDefault(ctx context.Context, access Access) (*domain.PersonalDefault, error)
+}
+
+// ErrNoDefaults is returned when the reply worker is built without a default
+// lookup.
+var ErrNoDefaults = errors.New("chat: reply worker needs a default reader")
+
 // LessonLookup opens one house rule of the reply's agent, as the person who
 // wrote the line.
 type LessonLookup interface {
@@ -416,11 +426,12 @@ type LessonLookup interface {
 
 // ReplyDeps is what the reply worker needs. Access resolves the person who
 // wrote the line, as a request would; false means the person may no longer
-// use chats. Agents, Lessons and Turns are required: building the worker
-// without any of them is an error. Log may be nil.
+// use chats. Agents, Defaults, Lessons and Turns are required: building the
+// worker without any of them is an error. Log may be nil.
 type ReplyDeps struct {
 	Rows      ReplyRows
 	Agents    AgentLookup
+	Defaults  DefaultLookup
 	Lessons   LessonLookup
 	Turns     Turns
 	Profiles  ProfileLookup
@@ -455,6 +466,9 @@ func AddReplyWorker(workers *river.Workers, deps ReplyDeps) error {
 func NewReplyWorker(deps ReplyDeps) (river.Worker[ReplyJobArgs], error) {
 	if deps.Agents == nil {
 		return nil, ErrNoAgents
+	}
+	if deps.Defaults == nil {
+		return nil, ErrNoDefaults
 	}
 	if deps.Turns == nil {
 		return nil, errors.New("chat: reply worker needs a model")
@@ -633,6 +647,14 @@ func (w *replyWorker) round(ctx context.Context, access Access, claim Claim, rec
 		}
 		agent = &got
 	}
+	var personal *domain.PersonalDefault
+	if domain.Eligible(picksOf(args), agentDefaults(agent)) {
+		got, err := w.deps.Defaults.ChatDefault(replyCtx, access)
+		if err != nil {
+			return err // River retries; a failed read never falls through to automatic
+		}
+		personal = got
+	}
 	var profile string
 	if claim.Private && w.deps.Profiles != nil {
 		loaded, err := w.deps.Profiles.Profile(replyCtx, args.UserID)
@@ -692,7 +714,7 @@ func (w *replyWorker) round(ctx context.Context, access Access, claim Claim, rec
 		}
 		sink.notice(Notice(a))
 	}
-	turnRoute, system := w.route(args, agent, claim, profile)
+	turnRoute, system := w.route(args, agent, personal, claim, profile)
 	if claim.Private && strings.TrimSpace(trustfence.NeutralizeSlot(profile)) != "" {
 		claim.Exposure.Observe(false, true)
 	}
@@ -1076,20 +1098,16 @@ func (w *replyWorker) savedAccess(ctx context.Context, live *liveAccess, claim C
 // settled between the composer's picks and the agent's defaults, and the
 // cacheable standing rules, workspace header, agent instructions, and private
 // profile as the system text.
-func (w *replyWorker) route(args ReplyJobArgs, agent *Agent, claim Claim, profile string) (TurnRoute, string) {
-	picked := domain.Picked{PinAccount: args.PinAccount, PinModel: args.PinModel}
+func (w *replyWorker) route(args ReplyJobArgs, agent *Agent, personal *domain.PersonalDefault, claim Claim, profile string) (TurnRoute, string) {
+	picked := picksOf(args)
 	install := ""
-	if args.RoutePicked {
-		picked.Route = args.Route
-	} else {
+	if !args.RoutePicked {
 		install = args.Route
 	}
-	var defaults *domain.Defaults
+	defaults := agentDefaults(agent)
 	var agentName, agentOverlay string
 	var cards []agentloop.LessonCard
 	if agent != nil {
-		d := agent.Defaults()
-		defaults = &d
 		agentName = agent.Name
 		agentOverlay = agent.PromptOverlay
 		cards = agent.Cards
@@ -1099,16 +1117,36 @@ func (w *replyWorker) route(args ReplyJobArgs, agent *Agent, claim Claim, profil
 	if claim.Private && strings.TrimSpace(profile) != "" {
 		system = memory.SystemPrefix(system, profile)
 	}
-	resolved := domain.Resolve(picked, defaults, install)
+	resolved := domain.Resolve(picked, defaults, personal, install)
 	return TurnRoute{
 		Route:           resolved.Route,
 		DefaultRoute:    resolved.Default,
+		RouteID:         resolved.RouteID,
+		Stored:          resolved.Stored,
 		ChatID:          args.ChatID,
 		PinAccount:      resolved.PinAccount,
 		PinProvider:     resolved.PinProvider,
 		PinModel:        resolved.PinModel,
 		MaxOutputTokens: w.cfg.MaxOutputTokens,
 	}, system
+}
+
+// picksOf is what the composer picked for the reply's line.
+func picksOf(args ReplyJobArgs) domain.Picked {
+	picked := domain.Picked{PinAccount: args.PinAccount, PinModel: args.PinModel}
+	if args.RoutePicked {
+		picked.Route = args.Route
+	}
+	return picked
+}
+
+// agentDefaults is what the reply's agent sets, nil for no agent.
+func agentDefaults(agent *Agent) *domain.Defaults {
+	if agent == nil {
+		return nil
+	}
+	d := agent.Defaults()
+	return &d
 }
 
 // end stores what a round that did not commit leaves behind: the reply's text

@@ -6,10 +6,14 @@ import (
 
 // TurnRoute is where every round of one reply goes: the route, the chat it
 // is billed to, and the pin, as settled by the reply worker's request.
-// DefaultRoute says the route is the install's default.
+// DefaultRoute says the route is the install's default. RouteID and Stored
+// carry the person's saved default: Stored says the route id or the pin came
+// from it, so the gateway may skip it when it went stale.
 type TurnRoute struct {
 	Route            string
 	DefaultRoute     bool
+	RouteID          string
+	Stored           bool
 	ChatID           string
 	CredentialRef    string
 	PinAccount       string
