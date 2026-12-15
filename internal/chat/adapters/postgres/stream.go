@@ -83,7 +83,9 @@ func visible(ctx context.Context, tx pgx.Tx, chatID string) error {
 // Tail returns what a chat gained after the stream id after ("" for from the
 // start): its deltas and lines in id order, at most limit. It runs in one
 // transaction under row security. A line's id is its feed id, made when the
-// line was stored and so after every delta of that line.
+// line was stored and so after every delta of that line. Lines carry their raw
+// stored picks (account and agent) whoever reads, so one read serves every
+// viewer; each viewer's stream masks them with app.MaskStreamEvent.
 func (s Store) Tail(ctx context.Context, access app.Access, chatID, after string, limit int) (app.Tail, error) {
 	// One snapshot for both reads: a reply's deltas and its finished line are
 	// never in it together, since the line is stored as its deltas are deleted.
@@ -135,11 +137,11 @@ func (s Store) Tail(ctx context.Context, access app.Access, chatID, after string
 		s.betweenReads()
 	}
 	rows, err = tx.Query(ctx, `
-		SELECT line.feed_id::text, `+lineColumnsFor("$4::uuid")+`
+		SELECT line.feed_id::text, `+lineColumnsFor("line.author_id")+`
 		FROM chat.lines AS line
 		WHERE line.chat_id = $1::uuid AND ($2::text = '' OR line.feed_id > NULLIF($2::text, '')::uuid)
 		ORDER BY line.feed_id
-		LIMIT $3`, chatID, after, limit+1, access.UserID)
+		LIMIT $3`, chatID, after, limit+1)
 	if err != nil {
 		return app.Tail{}, fmt.Errorf("chat: tail lines: %w", err)
 	}

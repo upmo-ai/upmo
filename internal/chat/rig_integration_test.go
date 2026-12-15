@@ -3,10 +3,12 @@
 package chat_test
 
 import (
+	"bytes"
 	"context"
 	"encoding/base64"
 	"encoding/json"
 	"errors"
+	"log/slog"
 	"net/http"
 	"net/http/httptest"
 	"sync"
@@ -57,6 +59,7 @@ type rig struct {
 	stub   *stubGateway
 	worker river.Worker[app.ReplyJobArgs]
 	deps   app.ReplyDeps
+	logs   bytes.Buffer
 
 	agentLookup *agentLookup
 	mu          sync.Mutex
@@ -134,6 +137,7 @@ func newRig(t *testing.T, cfg app.ReplyConfig) *rig {
 			return access, ok, nil
 		},
 		Config: cfg,
+		Log:    slog.New(slog.NewJSONHandler(&r.logs, nil)),
 	}
 	// River only takes a job whose kind has a worker. The scout and the
 	// extract that Say also queues, and the first run start_task queues, get
