@@ -1,11 +1,15 @@
 package agentloop
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"maps"
+	"slices"
+	"strings"
 	"time"
 
 	"github.com/upmo-ai/upmo/internal/kernel"
@@ -126,16 +130,47 @@ func (e Engine) RunTurn(ctx context.Context, run *RunState, messages []Message, 
 		Paused:        run.Paused,
 	}
 
+	calls, rejects := checkCalls(run.Seq, resp.ToolCalls)
 	assistantMsg := Message{
 		Role:      RoleAssistant,
 		Text:      resp.Text,
-		ToolCalls: resp.ToolCalls,
+		ToolCalls: calls,
 	}
 	appended := []Message{assistantMsg}
 
 	approvedCalls := maps.Clone(run.ApprovedCalls)
 	var heldCalls []HeldCall
-	for i, call := range resp.ToolCalls {
+	for i, call := range calls {
+		if rej := rejects[i]; rej.Text != "" {
+			if rej.Reason != "" {
+				op := ToolOp("unknown")
+				if def, ok := run.Catalog.Get(call.Name); ok {
+					op = def.Op
+				}
+				action, preview := RenderCallPreview(call.Name, op, call.Arguments)
+				ev := TimelineEvent{
+					Kind:     EventBlocked,
+					CallID:   call.ID,
+					ToolName: call.Name,
+					Reason:   rej.Reason,
+					Action:   action,
+					Preview:  preview,
+					At:       nowFn(),
+				}
+				outcome.BlockedEvents = append(outcome.BlockedEvents, ev)
+				if err := e.emitAndAudit(ctx, run, ev); err != nil {
+					return TurnOutcome{}, err
+				}
+			}
+			appended = append(appended, Message{
+				Role:     RoleTool,
+				ToolName: call.Name,
+				ToolID:   call.ID,
+				Text:     rej.Text,
+				IsError:  true,
+			})
+			continue
+		}
 		if e.MaxToolCallsPerRound > 0 && i >= e.MaxToolCallsPerRound {
 			appended = append(appended, Message{
 				Role:     RoleTool,
@@ -537,6 +572,82 @@ func (e Engine) emitAndAudit(ctx context.Context, run *RunState, ev TimelineEven
 		}
 	}
 	return nil
+}
+
+// callReject is the answer a call gets instead of running. Reason is the
+// blocked event reason; it is empty for a call answered without an event.
+type callReject struct {
+	Reason, Text string
+}
+
+// checkCalls returns the round's calls with missing or duplicate ids
+// rewritten and NUL arguments cleared, so the stored assistant message and
+// the tool messages agree, and the answer for each rejected call.
+func checkCalls(seq int, in []ToolCall) ([]ToolCall, []callReject) {
+	calls := slices.Clone(in)
+	rejects := make([]callReject, len(calls))
+	taken := make(map[string]bool, len(calls))
+	for _, call := range calls {
+		taken[strings.TrimSpace(call.ID)] = true
+	}
+	seen := make(map[string]bool, len(calls))
+	for i := range calls {
+		id := strings.TrimSpace(calls[i].ID)
+		switch {
+		case id == "" || strings.ContainsRune(id, 0):
+			rejects[i].Reason = "missing_call_id"
+		case seen[ScopedCallID(seq, id)]:
+			rejects[i].Reason = "duplicate_call_id"
+		default:
+			seen[ScopedCallID(seq, id)] = true
+		}
+		if rejects[i].Reason != "" {
+			rejects[i].Text = "blocked: " + rejects[i].Reason
+			newID := fmt.Sprintf("rejected_%d_%d", seq, i)
+			for taken[newID] {
+				newID += "_"
+			}
+			taken[newID] = true
+			calls[i].ID = newID
+		}
+		// An id reject wins the tool message and blocked event, but NUL args
+		// are still cleared to {} so the Postgres jsonb write never fails.
+		if hasNUL(calls[i].Arguments) {
+			calls[i].Arguments = json.RawMessage(`{}`)
+			if rejects[i].Text == "" {
+				rejects[i].Text = "invalid arguments: NUL character"
+			}
+		}
+	}
+	return calls, rejects
+}
+
+// hasNUL reports a 0x00 byte in args, or a U+0000 in any decoded string or
+// key of args that parse; an escaped backslash before u0000 is not one.
+func hasNUL(args json.RawMessage) bool {
+	if bytes.IndexByte(args, 0) >= 0 {
+		return true
+	}
+	// Unclosed or multi-value args keep today's path; the decoder would read past them.
+	if !json.Valid(args) {
+		return false
+	}
+	dec := json.NewDecoder(bytes.NewReader(args))
+	dec.UseNumber()
+	found := false
+	for {
+		tok, err := dec.Token()
+		if errors.Is(err, io.EOF) {
+			return found
+		}
+		if err != nil {
+			return false
+		}
+		// Every token is seen, so a value a repeated key overwrites still counts.
+		if s, ok := tok.(string); ok && strings.ContainsRune(s, 0) {
+			found = true
+		}
+	}
 }
 
 func firstNonEmpty(a, b string) string {
