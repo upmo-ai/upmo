@@ -2009,4 +2009,17 @@ func TestDownDropsSlotReleaseObjects(t *testing.T) {
 	if err := migrate.Up(ctx, owner2, tasks.Schema, tasks.Migrations()); err != nil {
 		t.Fatalf("re-migrate Up after Down: %v", err)
 	}
+	// The gateway definer resolves tasks.tasks at call time, so it works again after the tasks cycle.
+	runnerTx, err := pgtest.Runner(t, owner2).Begin(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = runnerTx.Rollback(ctx) }()
+	if _, err := runnerTx.Exec(ctx, `SELECT set_config('upmo.user_id', $1, true)`, ownerUser); err != nil {
+		t.Fatal(err)
+	}
+	var totals int
+	if err := runnerTx.QueryRow(ctx, `SELECT count(*) FROM gateway.task_ledger_totals(NULL, NULL)`).Scan(&totals); err != nil || totals != 0 {
+		t.Fatalf("runner task_ledger_totals after tasks Down and Up = %d, %v, want 0 rows and no error", totals, err)
+	}
 }
