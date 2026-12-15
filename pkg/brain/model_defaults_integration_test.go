@@ -70,6 +70,11 @@ func (s gatewaySecrets) Get(ref string) (string, error) {
 	return "", io.EOF
 }
 
+func (s gatewaySecrets) Read(_ context.Context, req gatewayapp.KeyRequest) (gatewayapp.Key, error) {
+	v, err := s.Get(req.Link.Account.CredentialRef)
+	return gatewayapp.Key{Secret: v, ViaTeam: req.Link.ViaTeam}, err
+}
+
 // defaultsAdapter is the provider behind every account of the saved default
 // tests: it answers "from <model>" unless the model is in fail, and records
 // each call as key/model.
