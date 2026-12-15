@@ -111,6 +111,22 @@ describe("chat stream rules", () => {
     expect(withLine(undefined, user)).toBeUndefined();
   });
 
+  it("a stored line for the hold's line clears the hold", () => {
+    const hold = {
+      id: "01990000-0000-7000-8000-0000000000e1",
+      line_id: "r1",
+      action: "change open_task",
+      can_allow_for_chat: false,
+      calls: [{ call_id: "c1", tool_name: "open_task", action: "change open_task", preview: "open_task()", untrusted_origin: false }],
+    };
+    const held: Chat = { id: "c", lines: [user, pending], hold };
+    const cleared = withLine(held, storedReply("r1"));
+    expect(cleared?.lines).toEqual([user, storedReply("r1")]);
+    expect(cleared !== undefined && "hold" in cleared).toBe(false);
+    const other = withLine(held, stored("u9", "user", "And then?"));
+    expect(other?.hold).toBe(hold);
+  });
+
   it("adds a switch notice once", () => {
     const chat: Chat = { id: "c", lines: [user] };
     const once = withNotice(chat, notice);
@@ -163,7 +179,18 @@ type BrainChat = { id: string; at: number; lines: ChatLine[]; hold?: unknown };
  * its reply is written on the stream. The second ends in a failed reply.
  */
 function brain(
-  options: { pendingMarker?: boolean; routesRefused?: boolean; listsRefused?: boolean; listsFail?: number; agents?: unknown[]; accounts?: unknown[] } = {},
+  options: {
+    pendingMarker?: boolean;
+    routesRefused?: boolean;
+    listsRefused?: boolean;
+    listsFail?: number;
+    agents?: unknown[];
+    accounts?: unknown[];
+    // The answer to a hold decision; undefined answers 202.
+    decide?: (path: string) => Response | Promise<Response> | undefined;
+    // Awaited before a chat read answers, so a test can hold the read.
+    readGate?: () => Promise<void> | undefined;
+  } = {},
 ) {
   const failedAt = Date.now() - 60_000;
   const chats: BrainChat[] = [
@@ -186,11 +213,15 @@ function brain(
     },
   ];
   const calls: Call[] = [];
+  const headers: Array<{ path: string; headers: HeadersInit | undefined }> = [];
   const fetcher = vi.fn<typeof fetch>(async (input, init) => {
     const path = String(input);
     const method = init?.method ?? "GET";
     const body: unknown = typeof init?.body === "string" ? JSON.parse(init.body) : undefined;
     calls.push({ method, path, body });
+    headers.push({ path, headers: init?.headers });
+    if (path === "/api/passkeys/step-up/options" && method === "POST") return Response.json({ publicKey: { challenge: "c" } });
+    if (path === "/api/passkeys/step-up/finish" && method === "POST") return Response.json({});
     if (method === "GET" && (path === "/api/approvals" || path.startsWith("/api/notifications"))) {
       return Response.json([]);
     }
@@ -218,17 +249,21 @@ function brain(
     }
     const match = /^\/api\/chats\/([^/]+)$/.exec(path);
     const chat = match ? chats.find((item) => item.id === match[1]) : undefined;
-    if (chat && method === "GET") return Response.json({ id: chat.id, lines: chat.lines, hold: chat.hold ?? null });
+    if (chat && method === "GET") {
+      await options.readGate?.();
+      return Response.json({ id: chat.id, lines: chat.lines, hold: chat.hold ?? null });
+    }
     if (chat && method === "POST") return new Response(null, { status: 202 });
     if (/^\/api\/chats\/[^/]+\/lines\/[^/]+\/retry$/.test(path) && method === "POST") {
       return new Response(null, { status: 202 });
     }
     if (/^\/api\/chats\/[^/]+\/holds\/[^/]+\/(approve|deny)$/.test(path) && method === "POST") {
-      return new Response(null, { status: 202 });
+      return (await options.decide?.(path)) ?? new Response(null, { status: 202 });
     }
+    if (/^\/api\/chats\/[^/]+\/stop$/.test(path) && method === "POST") return new Response(null, { status: 202 });
     return new Response(null, { status: 404 });
   });
-  return { fetcher, calls, chats };
+  return { fetcher, calls, chats, headers };
 }
 
 /** The EventSource the chat stream opens, with the events a test sends. */
@@ -917,68 +952,304 @@ describe("chat composer picks", () => {
     expect(await groupNames("Model")).toEqual(["Auto"]);
   });
 
-  it("a hold event reads the chat and shows the card under the partial reply, and Approve posts with no body", async () => {
-    const { fetcher, calls, chats } = brain();
-    vi.stubGlobal("fetch", fetcher);
-    renderChat();
-    const source = await openStream();
-    act(() => {
-      source.emit("delta", { line_id: "r1", seq: 1, body: "Checking first" }, "e1");
+  describe("UPM-471 hold card", () => {
+    afterEach(() => {
+      Reflect.deleteProperty(navigator, "credentials");
     });
-    expect(await within(log()).findByText("Checking first")).toBeTruthy();
-    await pause(200);
-    const before = threadReads(calls, askedId);
 
-    const holdId = "01990000-0000-7000-8000-0000000000e1";
-    const lineId = "01990000-0000-7000-8000-0000000000f1";
-    const action = 'change open_task (goal="Plan the e2e hold")';
-    chats[0].hold = {
-      id: holdId,
-      line_id: lineId,
-      action,
-      reason: "tool",
-      can_allow_for_chat: true,
-      calls: [
-        {
-          call_id: "call_hold_1",
-          tool_name: "open_task",
-          op: "change",
-          action,
-          preview: 'change open_task(goal="Plan the e2e hold")',
-          untrusted_origin: false,
+    it("a hold event reads the chat and shows the card under the partial reply", async () => {
+      const { fetcher, calls, chats } = brain();
+      vi.stubGlobal("fetch", fetcher);
+      renderChat();
+      const source = await openStream();
+      act(() => {
+        source.emit("delta", { line_id: "r1", seq: 1, body: "Checking first" }, "e1");
+      });
+      expect(await within(log()).findByText("Checking first")).toBeTruthy();
+      await pause(200);
+      const before = threadReads(calls, askedId);
+
+      const card = await holdArrives(source, chats, wireHold(holdA));
+      expect(threadReads(calls, askedId)).toBe(before + 1);
+      expect(within(log()).getByText("Checking first")).toBeTruthy();
+      expect(within(log()).queryByText("Thinking")).toBeNull();
+      expect(card.querySelector(".chat-hold-preview")?.textContent).toBe(holdPreview);
+      expect(allowBox().checked).toBe(false);
+      const said = await screen.findByText(`Approval needed: ${holdAction}`);
+      expect(said.closest('[aria-live="polite"]')).not.toBeNull();
+      expect(log().contains(said)).toBe(false);
+      expect(screen.getByText("Approve or deny first")).toBeTruthy();
+      fireEvent.change(screen.getByRole("textbox", { name: "Message" }), { target: { value: "And now?" } });
+      expect(screen.getByRole("button", { name: "Send" }).getAttribute("aria-disabled")).toBe("true");
+      expect(screen.getByRole("button", { name: "Stop" })).toBeTruthy();
+    });
+
+    it("Stop shows for a held retried reply after a reload", async () => {
+      const { fetcher, calls, chats } = brain();
+      chats[0].lines = [
+        stored("u1", "user", "Plan the offsite"),
+        stored("a1", "assistant", "No model could answer.", { status: "failed", reply_to: "u1", model: null }),
+      ];
+      chats[0].hold = wireHold(holdA);
+      vi.stubGlobal("fetch", fetcher);
+      renderChat();
+      await openStream();
+      expect(await within(log()).findByRole("group", { name: holdAction })).toBeTruthy();
+      expect(within(log()).queryByText("Thinking")).toBeNull();
+      fireEvent.click(screen.getByRole("button", { name: "Stop" }));
+      await waitFor(() => {
+        expect(calls.filter((call) => call.method === "POST" && call.path === `/api/chats/${askedId}/stop`)).toHaveLength(1);
+      });
+    });
+
+    it("shows each held call's action and whole preview as text", async () => {
+      const { fetcher, chats } = brain();
+      vi.stubGlobal("fetch", fetcher);
+      renderChat();
+      const source = await openStream();
+      const multiline = 'Start a task that runs on its own after approval.\nAgent: "<b>Ada</b>"\nBudget: 2.00 USD';
+      const fetchPreview = 'read web_fetch(url="https://example.com/brief")';
+      const card = await holdArrives(
+        source,
+        chats,
+        wireHold(holdA, {
+          calls: [
+            { call_id: "c1", tool_name: "open_task", op: "change", action: "change open_task", preview: multiline, untrusted_origin: false },
+            { call_id: "c2", tool_name: "web_fetch", op: "read", action: "read web_fetch", preview: fetchPreview, untrusted_origin: true },
+          ],
+        }),
+      );
+      const rows = [...card.querySelectorAll(".chat-hold-call")];
+      expect(rows).toHaveLength(2);
+      expect(within(rows[0] as HTMLElement).getByText("change open_task")).toBeTruthy();
+      expect(within(rows[1] as HTMLElement).getByText("read web_fetch")).toBeTruthy();
+      expect([...card.querySelectorAll(".chat-hold-preview")].map((el) => el.textContent)).toEqual([multiline, fetchPreview]);
+      expect(card.querySelector("b")).toBeNull();
+      const warning = "This came from content the chat read. Check it before you approve.";
+      expect(within(card).getAllByText(warning)).toHaveLength(1);
+      expect(within(rows[1] as HTMLElement).getByText(warning)).toBeTruthy();
+    });
+
+    it("approve sends no body unless allow for this chat is ticked", async () => {
+      const { fetcher, calls, chats, headers } = brain();
+      vi.stubGlobal("fetch", fetcher);
+      renderChat();
+      const source = await openStream();
+
+      let card = await holdArrives(source, chats, wireHold(holdA));
+      chats[0].hold = null;
+      fireEvent.click(within(card).getByRole("button", { name: "Approve" }));
+      await waitFor(() => {
+        expect(within(log()).queryByRole("group", { name: holdAction })).toBeNull();
+      });
+
+      card = await holdArrives(source, chats, wireHold(holdB));
+      expect(allowBox().checked).toBe(false);
+      fireEvent.click(allowBox());
+      chats[0].hold = null;
+      fireEvent.click(within(card).getByRole("button", { name: "Approve" }));
+      await waitFor(() => {
+        expect(within(log()).queryByRole("group", { name: holdAction })).toBeNull();
+      });
+      expect(holdPosts(calls)).toEqual([
+        { method: "POST", path: holdPath(holdA, "approve"), body: undefined },
+        { method: "POST", path: holdPath(holdB, "approve"), body: { allow_for_chat: true } },
+      ]);
+      expect(headers.find((sent) => sent.path === holdPath(holdA, "approve"))?.headers).toBeUndefined();
+      expect(screen.queryByText("Approve or deny first")).toBeNull();
+
+      card = await holdArrives(source, chats, wireHold(holdC, { can_allow_for_chat: false }));
+      expect(within(card).queryByRole("checkbox")).toBeNull();
+    });
+
+    it("the passkey retry approves the hold that was clicked and leaves a newer hold alone", async () => {
+      let approves = 0;
+      let gate: Promise<void> | undefined;
+      let release = () => {};
+      const { fetcher, calls, chats } = brain({
+        decide: (path) => {
+          if (!path.endsWith("/approve")) return undefined;
+          approves += 1;
+          if (approves === 1) return Response.json({ error: "sign in again" }, { status: 403 });
+          // Hold the read that follows A's 202, so the page shows what the clear left.
+          gate = new Promise((resolve) => {
+            release = resolve;
+          });
+          return undefined;
         },
-      ],
-      preview: 'change open_task(goal="Plan the e2e hold")',
-    };
-    act(() => {
-      source.emit("hold", {}, "e2");
+        readGate: () => gate,
+      });
+      vi.stubGlobal("fetch", fetcher);
+      let answer: (credential: unknown) => void = () => {};
+      const get = stubPasskeyPrompt(
+        () =>
+          new Promise((resolve) => {
+            answer = resolve;
+          }),
+      );
+      renderChat();
+      const source = await openStream();
+
+      const card = await holdArrives(source, chats, wireHold(holdA));
+      fireEvent.click(allowBox());
+      fireEvent.click(within(card).getByRole("button", { name: "Approve" }));
+      await waitFor(() => {
+        expect(get).toHaveBeenCalledTimes(1);
+      });
+
+      chats[0].hold = wireHold(holdB);
+      act(() => {
+        source.emit("hold", {});
+      });
+      await waitFor(() => {
+        expect(allowBox().checked).toBe(false);
+      });
+      expect((within(log()).getByRole("button", { name: "Deny" }) as HTMLButtonElement).disabled).toBe(false);
+      fireEvent.click(allowBox());
+      expect(allowBox().checked).toBe(true);
+
+      const reads = threadReads(calls, askedId);
+      await act(async () => {
+        answer({ toJSON: () => ({ id: "cred-1" }) });
+      });
+      await waitFor(() => {
+        expect(holdPosts(calls)).toHaveLength(2);
+      });
+      await waitFor(() => {
+        expect(threadReads(calls, askedId)).toBeGreaterThan(reads);
+      });
+      await pause(100);
+      expect(within(log()).getByRole("group", { name: holdAction })).toBeTruthy();
+      expect(allowBox().checked).toBe(true);
+      await act(async () => {
+        release();
+      });
+      await pause(300);
+      expect(holdPosts(calls)).toEqual([
+        { method: "POST", path: holdPath(holdA, "approve"), body: { allow_for_chat: true } },
+        { method: "POST", path: holdPath(holdA, "approve"), body: { allow_for_chat: true } },
+      ]);
+      expect(calls.filter((call) => call.path.startsWith("/api/passkeys/step-up/")).map((call) => call.path)).toEqual([
+        "/api/passkeys/step-up/options",
+        "/api/passkeys/step-up/finish",
+      ]);
+      expect(within(log()).getByRole("group", { name: holdAction })).toBeTruthy();
+      expect(allowBox().checked).toBe(true);
+      expect(get).toHaveBeenCalledTimes(1);
     });
 
-    const card = await within(log()).findByRole("group", { name: action });
-    expect(threadReads(calls, askedId)).toBe(before + 1);
-    expect(within(log()).getByText("Checking first")).toBeTruthy();
-    expect(within(log()).queryByText("Thinking")).toBeNull();
-    const preview = card.querySelector(".chat-hold-preview");
-    expect(preview?.textContent).toBe('change open_task(goal="Plan the e2e hold")');
-    const box = within(card).getByRole("checkbox", { name: "Also allow these actions for this chat" }) as HTMLInputElement;
-    expect(box.checked).toBe(false);
-    const said = await screen.findByText(`Approval needed: ${action}`);
-    expect(said.closest('[aria-live="polite"]')).not.toBeNull();
-    expect(log().contains(said)).toBe(false);
-    expect(screen.getByText("Approve or deny first")).toBeTruthy();
-    fireEvent.change(screen.getByRole("textbox", { name: "Message" }), { target: { value: "And now?" } });
-    expect(screen.getByRole("button", { name: "Send" }).getAttribute("aria-disabled")).toBe("true");
-    expect(screen.getByRole("button", { name: "Stop" })).toBeTruthy();
-
-    chats[0].hold = null;
-    fireEvent.click(within(card).getByRole("button", { name: "Approve" }));
-    await waitFor(() => {
-      expect(within(log()).queryByRole("group", { name: action })).toBeNull();
+    it("a canceled passkey prompt shows Approval needs your passkey and sends one approve", async () => {
+      const { fetcher, calls, chats } = brain({
+        decide: () => Response.json({ error: "sign in again" }, { status: 403 }),
+      });
+      vi.stubGlobal("fetch", fetcher);
+      stubPasskeyPrompt(async () => {
+        throw new DOMException("The operation either timed out or was not allowed.", "NotAllowedError");
+      });
+      renderChat();
+      const source = await openStream();
+      const card = await holdArrives(source, chats, wireHold(holdA));
+      fireEvent.click(within(card).getByRole("button", { name: "Approve" }));
+      expect(await screen.findByText("Approval needs your passkey.")).toBeTruthy();
+      await pause(300);
+      expect(holdPosts(calls)).toEqual([{ method: "POST", path: holdPath(holdA, "approve"), body: undefined }]);
+      expect(within(log()).getByRole("group", { name: holdAction })).toBeTruthy();
     });
-    const decisions = calls.filter((call) => call.path.includes("/holds/"));
-    expect(decisions).toEqual([
-      { method: "POST", path: `/api/chats/${askedId}/holds/${holdId}/approve`, body: undefined },
-    ]);
-    expect(screen.queryByText("Approve or deny first")).toBeNull();
+
+    it("deny posts once with no body and no confirm", async () => {
+      const { fetcher, calls, chats, headers } = brain();
+      vi.stubGlobal("fetch", fetcher);
+      renderChat();
+      const source = await openStream();
+      const card = await holdArrives(source, chats, wireHold(holdA));
+      const reads = threadReads(calls, askedId);
+      chats[0].hold = null;
+      fireEvent.click(within(card).getByRole("button", { name: "Deny" }));
+      expect(screen.queryByRole("dialog")).toBeNull();
+      await waitFor(() => {
+        expect(threadReads(calls, askedId)).toBeGreaterThan(reads);
+      });
+      await waitFor(() => {
+        expect(within(log()).queryByRole("group", { name: holdAction })).toBeNull();
+      });
+      expect(holdPosts(calls)).toEqual([{ method: "POST", path: holdPath(holdA, "deny"), body: undefined }]);
+      expect(headers.find((sent) => sent.path === holdPath(holdA, "deny"))?.headers).toBeUndefined();
+      expect(screen.queryByRole("dialog")).toBeNull();
+    });
+
+    it.each([
+      ["approve", 409, "that hold was already decided"],
+      ["approve", 404, "no such hold"],
+      ["deny", 409, "that hold was already decided"],
+    ])("a stale hold shows the stale message and goes (%s %i)", async (button, status, error) => {
+      const { fetcher, calls, chats } = brain({
+        decide: () => {
+          chats[0].hold = null;
+          return Response.json({ error }, { status });
+        },
+      });
+      vi.stubGlobal("fetch", fetcher);
+      renderChat();
+      const source = await openStream();
+      const card = await holdArrives(source, chats, wireHold(holdA));
+      const reads = threadReads(calls, askedId);
+      fireEvent.click(within(card).getByRole("button", { name: button === "approve" ? "Approve" : "Deny" }));
+      expect(await screen.findByText("This approval was already decided or has expired.")).toBeTruthy();
+      await waitFor(() => {
+        expect(threadReads(calls, askedId)).toBeGreaterThan(reads);
+      });
+      await waitFor(() => {
+        expect(within(log()).queryByRole("group", { name: holdAction })).toBeNull();
+      });
+      expect(screen.getByText("This approval was already decided or has expired.")).toBeTruthy();
+    });
   });
 });
+
+const holdA = "01990000-0000-7000-8000-0000000000e1";
+const holdB = "01990000-0000-7000-8000-0000000000e2";
+const holdC = "01990000-0000-7000-8000-0000000000e3";
+const holdLine = "01990000-0000-7000-8000-0000000000f1";
+const holdAction = 'change open_task (goal="Plan the e2e hold")';
+const holdPreview = 'change open_task(goal="Plan the e2e hold")';
+
+/** A hold as GET /api/chats/{id} sends it. */
+function wireHold(id: string, extra: Record<string, unknown> = {}) {
+  return {
+    id,
+    line_id: holdLine,
+    reason: "ask",
+    action: holdAction,
+    preview: holdPreview,
+    untrusted_origin: false,
+    can_allow_for_chat: true,
+    calls: [
+      { call_id: "call_hold_1", tool_name: "open_task", op: "change", action: holdAction, preview: holdPreview, untrusted_origin: false },
+    ],
+    ...extra,
+  };
+}
+
+// The brain sends the hold from its next read on, and the stream says so.
+async function holdArrives(source: FakeEventSource, chats: BrainChat[], hold: unknown) {
+  chats[0].hold = hold;
+  act(() => {
+    source.emit("hold", {});
+  });
+  return within(log()).findByRole("group", { name: holdAction });
+}
+
+function allowBox() {
+  return within(log()).getByRole("checkbox", { name: "Also allow these actions for this chat" }) as HTMLInputElement;
+}
+
+const holdPath = (id: string, decision: "approve" | "deny") => `/api/chats/${askedId}/holds/${id}/${decision}`;
+const holdPosts = (calls: Call[]) => calls.filter((call) => call.path.includes("/holds/"));
+
+/** The browser's passkey prompt, answered by answer. */
+function stubPasskeyPrompt(answer: () => Promise<unknown>) {
+  const get = vi.fn<() => Promise<unknown>>(answer);
+  vi.stubGlobal("PublicKeyCredential", { parseRequestOptionsFromJSON: (value: unknown) => value });
+  Object.defineProperty(navigator, "credentials", { configurable: true, value: { get } });
+  return get;
+}

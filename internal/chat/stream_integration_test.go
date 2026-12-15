@@ -749,3 +749,60 @@ func TestStreamSendsAnEmptyHoldEventToEveryViewerOfAHeldReply(t *testing.T) {
 		})
 	}
 }
+
+func TestAHoldRoundThatRollsBackLeavesNoHoldEvent(t *testing.T) {
+	base, _ := newToolsRigWith(t, app.ReplyConfig{FlushBytes: 5})
+	seedToolsIdentity(t, base)
+	r := mountStream(t, base, quiet(), nil)
+	ctx := context.Background()
+	owner := chat.Access{UserID: ownerUser, Allow: "chat:create,chat:view,chat:edit,task:create,task:view,task:edit", Teams: "{" + toolsTeamA + "}"}
+	r.setAccess(ownerUser, owner)
+	chatID := r.open()
+	if err := app.Say(ctx, r.store, owner, chatID, "open a task", app.Picks{}); err != nil {
+		t.Fatal(err)
+	}
+	// A pending hold for another line makes the round's hold insert hit
+	// holds_one_pending, so the round's transaction rolls back.
+	if _, err := r.owner.Exec(ctx, `
+		INSERT INTO chat.holds (chat_id, line_id, user_id, reason, action, preview, state, hold_turn_seq, calls)
+		VALUES ($1::uuid, uuidv7(), $2::uuid, 'ask', 'open_task', 'preview', 'pending', 1, ARRAY['{}'::jsonb])`,
+		chatID, ownerUser); err != nil {
+		t.Fatal(err)
+	}
+	r.stub.reply(func(_ int, s *frames) {
+		s.delta("Checking first")
+		s.doneCalls("m1", 1, 1, nil, stubTool{ID: "c1", Name: "open_task", Args: `{"goal":"Prepare Q4 deck"}`})
+	})
+	s := r.stream("owner", chatID, nil, "")
+	job := r.lastJob()
+	_ = r.run(job, 1)
+	if row := r.runRow(job.Args.ReplyID); row.State == "waiting" {
+		t.Fatalf("run = %+v, want the round rolled back", row)
+	}
+	var pending int
+	if err := r.owner.QueryRow(ctx, `SELECT count(*) FROM chat.holds WHERE chat_id = $1::uuid AND state = 'pending'`, chatID).Scan(&pending); err != nil {
+		t.Fatal(err)
+	}
+	if pending != 1 {
+		t.Fatalf("pending holds = %d, want only the seeded one", pending)
+	}
+	for _, d := range r.deltas(chatID) {
+		if d.Kind == "hold" {
+			t.Fatalf("deltas has a hold row %+v", d)
+		}
+	}
+	deadline := time.After(time.Second)
+	for {
+		select {
+		case f, ok := <-s.frames:
+			if !ok {
+				t.Fatal("the stream ended")
+			}
+			if f.event == "hold" {
+				t.Fatalf("stream got %s after a rolled-back hold round", f)
+			}
+		case <-deadline:
+			return
+		}
+	}
+}

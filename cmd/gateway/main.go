@@ -152,6 +152,7 @@ func routes(pool *pgxpool.Pool, cfg config.Config, workerKeys *keys.Client, log 
 		gateway.WithSettingsManagers(func(ctx context.Context) ([]string, error) {
 			return identity.SettingsManagers(ctx, pool)
 		}),
+		gateway.WithFakeHoldScript(cfg.FakeHoldScript),
 	)
 	httpserver.Version(mux, schemaVersions)
 	signed, err := svcsig.Handler(keys, svcsig.AudienceGateway, maxBody, mux)
