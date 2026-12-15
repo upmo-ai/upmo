@@ -154,7 +154,12 @@ func TestClaimTokenBodyKey(t *testing.T) {
 func TestLedgerClaimTokenColumn(t *testing.T) {
 	ctx := context.Background()
 	w, _, mux := claimWorld(t)
-	stream := func(t *testing.T, taskID, token string) {
+	// Without a limits store dispatch takes no hold, so the row comes from Store.Record.
+	recordDisp := w.disp
+	recordDisp.Limits = nil
+	recordMux := http.NewServeMux()
+	httpapi.Handler{Dispatch: recordDisp}.Mount(recordMux)
+	stream := func(t *testing.T, mux *http.ServeMux, taskID, token string) {
 		t.Helper()
 		body := fmt.Sprintf(`{"route":"pin-house","prompt":"hi","user_id":%q,"source":"task","source_id":%q,"claim_token":%q}`, pinAuthor, taskID, token)
 		if status, text := postClaim(mux, httpapi.PathChatStream, body); status != http.StatusOK {
@@ -173,7 +178,7 @@ func TestLedgerClaimTokenColumn(t *testing.T) {
 
 	t.Run("record path", func(t *testing.T) {
 		taskID, token := uuid.NewString(), uuid.NewString()
-		stream(t, taskID, token)
+		stream(t, recordMux, taskID, token)
 		if rows, got, held := row(t, taskID); rows != 1 || got != token || held {
 			t.Fatalf("record rows = %d, token = %q, hold = %t, want 1, %q, false", rows, got, held, token)
 		}
@@ -183,7 +188,7 @@ func TestLedgerClaimTokenColumn(t *testing.T) {
 		setUsageLimit(t, w, domain.LimitWorkspace, "", 10_000_000)
 		setUsageLimit(t, w, domain.LimitPerson, pinAuthor, 10_000_000)
 		taskID, token := uuid.NewString(), uuid.NewString()
-		stream(t, taskID, token)
+		stream(t, mux, taskID, token)
 		if rows, got, held := row(t, taskID); rows != 1 || got != token || !held {
 			t.Fatalf("settle rows = %d, token = %q, hold = %t, want 1, %q, true", rows, got, held, token)
 		}
