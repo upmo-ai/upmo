@@ -52,7 +52,7 @@ func (h chatDefaults) mount(mux *http.ServeMux, session func(http.Handler) http.
 // without a cookie: only the person themself sets their default.
 func refuseBearer(next http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		if strings.HasPrefix(r.Header.Get("Authorization"), "Bearer ") {
+		if scheme, _, _ := strings.Cut(r.Header.Get("Authorization"), " "); strings.EqualFold(scheme, "Bearer") {
 			w.Header().Set("Cache-Control", "no-store")
 			httpserver.WriteJSON(w, http.StatusForbidden, map[string]string{"error": "needs a signed-in person"})
 			return
@@ -81,6 +81,7 @@ func (h chatDefaults) put(w http.ResponseWriter, r *http.Request) {
 		httpserver.WriteJSON(w, http.StatusUnauthorized, map[string]string{"error": "unauthorized"})
 		return
 	}
+	r.Body = http.MaxBytesReader(w, r.Body, 1<<12)
 	choice, ok := readChatDefault(r)
 	if !ok {
 		httpserver.WriteJSON(w, http.StatusBadRequest, map[string]string{"error": msgDefaultShape})
@@ -113,7 +114,8 @@ func (h chatDefaults) clear(w http.ResponseWriter, r *http.Request) {
 		httpserver.WriteJSON(w, http.StatusBadRequest, map[string]string{"error": msgDefaultClear})
 		return
 	}
-	if n, _ := io.ReadFull(r.Body, one[:]); n > 0 {
+	// Anything but a clean end of an empty body, a read error too, clears nothing.
+	if n, err := io.ReadFull(r.Body, one[:]); n > 0 || !errors.Is(err, io.EOF) {
 		httpserver.WriteJSON(w, http.StatusBadRequest, map[string]string{"error": msgDefaultClear})
 		return
 	}
@@ -132,14 +134,14 @@ func (h chatDefaults) fail(w http.ResponseWriter, msg string, err error) {
 }
 
 // readChatDefault decodes one whole choice: a route id alone, or an account
-// id and a model id. Nulls, empty values, unknown fields, trailing JSON and a
-// query string are all refused.
+// id and a model id. Nulls, empty values, unknown fields, trailing JSON, a
+// body over the limit the caller set and a query string are all refused.
 func readChatDefault(r *http.Request) (chat.PersonalDefault, bool) {
 	if r.URL.RawQuery != "" {
 		return chat.PersonalDefault{}, false
 	}
 	var body chatDefaultBody
-	dec := json.NewDecoder(io.LimitReader(r.Body, 1<<12))
+	dec := json.NewDecoder(r.Body)
 	dec.DisallowUnknownFields()
 	if dec.Decode(&body) != nil {
 		return chat.PersonalDefault{}, false

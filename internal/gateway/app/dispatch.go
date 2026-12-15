@@ -1265,6 +1265,12 @@ func (d Dispatch) chatStreamWith(ctx context.Context, routeName, credentialRef s
 		}
 		route, err = domain.ImplicitChatRoute(routeName, accounts), nil
 	}
+	// An install route with no hop left for the person is an empty fallback
+	// for a saved choice: a usable saved model still runs alone.
+	noLink := stored && errors.Is(err, domain.ErrNoLink)
+	if noLink {
+		route, err = domain.Route{Name: routeName, Capability: domain.CapChat}, nil
+	}
 	if err != nil {
 		return err
 	}
@@ -1279,7 +1285,13 @@ func (d Dispatch) chatStreamWith(ctx context.Context, routeName, credentialRef s
 	} else {
 		links, err = route.LinksFor(credentialRef)
 	}
-	if implicit && len(links) == 0 && d.pinLink(route, account, found, via, pin) == nil {
+	if (implicit || noLink) && len(links) == 0 && d.pinLink(route, account, found, via, pin) == nil {
+		if stored {
+			// The skipped saved choice is told before the reply ends no_model.
+			if nerr := sink.Notice(StreamNotice{Class: domain.ClassModelAccess}); nerr != nil {
+				return nerr
+			}
+		}
 		return domain.WithRouteError(domain.ErrNoLink, "gateway: no usable chat model for this person")
 	}
 	var (
@@ -1298,10 +1310,7 @@ func (d Dispatch) chatStreamWith(ctx context.Context, routeName, credentialRef s
 			return ""
 		}
 		for j := from; j < len(links); j++ {
-			if !implicit {
-				return links[j].Model
-			}
-			if used >= domain.MaxImplicitLinks {
+			if implicit && used >= domain.MaxImplicitLinks {
 				return ""
 			}
 			if d.Stream[links[j].Account.Adapter] == nil {

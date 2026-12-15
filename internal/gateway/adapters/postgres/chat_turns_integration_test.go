@@ -15,9 +15,11 @@ import (
 	"reflect"
 	"slices"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
+	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgxpool"
 
 	chatgateway "github.com/upmo-ai/upmo/internal/chat/adapters/gateway"
@@ -297,6 +299,7 @@ const (
 	stTheirs    = "00000000-0000-4000-8000-000000000023"
 	stStream    = "00000000-0000-4000-8000-000000000024"
 	stRevoked   = "00000000-0000-4000-8000-000000000025"
+	stUnlisted  = "00000000-0000-4000-8000-000000000026"
 	stNoRoute   = "00000000-0000-4000-8000-000000000029"
 	stTeamID    = "00000000-0000-4000-8000-000000000031"
 )
@@ -572,6 +575,7 @@ func TestStoredRouteUsesID(t *testing.T) {
 		{"a task", httpapi.PathChatStream, `{"route":"chat",` + who + `,"source":"task","default_route":true,"stored":true,"route_id":"` + stOwn + `"}`, refused},
 		{"a credential ref", httpapi.PathChatStream, `{"route":"chat",` + who + `,"source":"chat","credential_ref":"r11","default_route":true,"stored":true,"route_id":"` + stOwn + `"}`, refused},
 		{"unary chat", httpapi.PathChat, `{"route":"chat",` + who + `,"source":"chat","default_route":true,"stored":true,"route_id":"` + stOwn + `"}`, refused},
+		{"unary chat with stored false", httpapi.PathChat, `{"route":"chat",` + who + `,"source":"chat","default_route":true,"stored":false}`, refused},
 		{"route id a number", httpapi.PathChatStream, `{"route":"chat",` + who + `,"source":"chat","default_route":true,"stored":true,"route_id":21}`, "bad request\n"},
 		{"stored a string", httpapi.PathChatStream, `{"route":"chat",` + who + `,"source":"chat","default_route":true,"stored":"yes","route_id":"` + stOwn + `"}`, "bad request\n"},
 	} {
@@ -590,11 +594,13 @@ func TestStaleStoredChoiceFallsBack(t *testing.T) {
 	w := newStoredWorld(t)
 	w.exec(t, `INSERT INTO gateway.provider_models (account_id, model, position, retired) VALUES ($1::uuid, 'own-old', 2, true)`, stOwn)
 	w.exec(t, `UPDATE gateway.provider_accounts SET visibility = 'private' WHERE id = $1::uuid`, stOther)
+	w.route(t, stUnlisted, stMember, "private", "mine-unlisted", "chat", [][2]string{{stOwn, "own-gone"}})
 	for _, tc := range []struct{ name, body string }{
 		{"revoked account", storedModelBody(stOther, "other-1")},
 		{"deleted account", storedModelBody(stGone, "other-1")},
 		{"retired model", storedModelBody(stOwn, "own-old")},
 		{"missing route", storedRouteBody(stNoRoute)},
+		{"route whose only model the account no longer lists", storedRouteBody(stUnlisted)},
 	} {
 		requireStored(t, tc.name, w.send(t, httpapi.PathChatStream, tc.body), staleToInstall)
 	}
@@ -612,12 +618,118 @@ func TestStaleStoredChoiceFallsBack(t *testing.T) {
 		ledger: []string{"chat 12/team-1@1 user 01 "},
 	})
 
+	// The notice names the hop the walk calls next, past a cooling one.
+	w.disp.Gates = app.NewGates()
+	w.disp.Gates.Observe("r12", domain.ClassRateLimit, time.Minute)
+	requireStored(t, "first install hop cooling", w.send(t, httpapi.PathChatStream, storedModelBody(stOther, "other-1")), storedCall{
+		status: http.StatusOK,
+		frames: "attempt /model_access/workspace-1; delta from workspace-1; done workspace-1",
+		calls:  "k13/workspace-1",
+		ledger: []string{"chat 13/workspace-1@2 user 01 "},
+	})
+	w.disp.Gates = nil
+
 	w.exec(t, `DELETE FROM gateway.routes WHERE name = 'chat'`)
 	w.exec(t, `UPDATE gateway.provider_accounts SET enabled = false WHERE id <> $1::uuid`, stOther)
 	requireStored(t, "nothing to fall back on", w.send(t, httpapi.PathChatStream, storedModelBody(stOther, "other-1")), storedCall{
 		status: http.StatusOK,
-		frames: "error no_model ",
+		frames: "attempt /model_access/; error no_model ",
 	})
+}
+
+// TestStoredModelRunsWhenInstallRouteHasNoHop: with every hop of the
+// installed chat route retired, a usable saved model still runs alone at
+// position 0, and a stale saved model or route is told with a notice before
+// the reply ends no_model.
+func TestStoredModelRunsWhenInstallRouteHasNoHop(t *testing.T) {
+	w := newStoredWorld(t)
+	w.exec(t, `UPDATE gateway.provider_models SET retired = true WHERE model IN ('team-1', 'workspace-1')`)
+	requireStored(t, "saved own model", w.send(t, httpapi.PathChatStream, storedModelBody(stOwn, "own-1")), storedCall{
+		status: http.StatusOK,
+		frames: "delta from own-1; done own-1",
+		calls:  "k11/own-1",
+		ledger: []string{"chat 11/own-1@0 user 01 "},
+	})
+	w.adapter.fail = map[string]domain.FailureClass{"own-1": domain.ClassOverloaded}
+	requireStored(t, "saved own model fails", w.send(t, httpapi.PathChatStream, storedModelBody(stOwn, "own-1")), storedCall{
+		status: http.StatusOK,
+		frames: "attempt own-1/overloaded/; error overloaded own-1",
+		calls:  "k11/own-1",
+		ledger: []string{"chat 11/own-1@0 user 01 overloaded"},
+	})
+	w.adapter.fail = nil
+	w.exec(t, `UPDATE gateway.provider_accounts SET visibility = 'private' WHERE id = $1::uuid`, stOther)
+	for _, tc := range []struct{ name, body string }{
+		{"stale saved model", storedModelBody(stOther, "other-1")},
+		{"stale saved route", storedRouteBody(stNoRoute)},
+	} {
+		requireStored(t, tc.name, w.send(t, httpapi.PathChatStream, tc.body), storedCall{
+			status: http.StatusOK,
+			frames: "attempt /model_access/; error no_model ",
+		})
+	}
+}
+
+// snapshotEdit runs edit once, just before the first hop query of a route
+// load.
+type snapshotEdit struct {
+	once sync.Once
+	edit func(context.Context)
+}
+
+func (s *snapshotEdit) TraceQueryStart(ctx context.Context, _ *pgx.Conn, data pgx.TraceQueryStartData) context.Context {
+	if strings.Contains(data.SQL, "ORDER BY link.position") {
+		s.once.Do(func() { s.edit(ctx) })
+	}
+	return ctx
+}
+
+func (*snapshotEdit) TraceQueryEnd(context.Context, *pgx.Conn, pgx.TraceQueryEndData) {}
+
+// TestStoredRouteReadsOneSnapshot: a shared saved route that its owner makes
+// private and points at another account in one edit, committed between the
+// route read and the hop read, is served wholly as it was: the old hop on
+// account 13, never the new one on account 15.
+func TestStoredRouteReadsOneSnapshot(t *testing.T) {
+	w := newStoredWorld(t)
+	w.route(t, stReplace, stManager, "everyone", "shared", "chat", [][2]string{{stWorkspace, "workspace-1"}})
+	cfg := w.pool.Config()
+	cfg.ConnConfig.Tracer = &snapshotEdit{edit: func(ctx context.Context) {
+		tx, err := w.pool.Begin(ctx)
+		if err != nil {
+			t.Errorf("edit: %v", err)
+			return
+		}
+		defer func() { _ = tx.Rollback(ctx) }()
+		if _, err := tx.Exec(ctx, `UPDATE gateway.routes SET visibility = 'private' WHERE id = $1::uuid`, stReplace); err != nil {
+			t.Errorf("edit: %v", err)
+			return
+		}
+		if _, err := tx.Exec(ctx, `UPDATE gateway.route_links SET provider_account_id = $2::uuid, model = 'other-1' WHERE route_id = $1::uuid`, stReplace, stOther); err != nil {
+			t.Errorf("edit: %v", err)
+			return
+		}
+		if err := tx.Commit(ctx); err != nil {
+			t.Errorf("edit: %v", err)
+			return
+		}
+	}}
+	pool, err := pgxpool.NewWithConfig(t.Context(), cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(pool.Close)
+	w.disp.Routes = postgres.Store{Pool: pool}
+	requireStored(t, "edited between reads", w.send(t, httpapi.PathChatStream, storedRouteBody(stReplace)), storedCall{
+		status: http.StatusOK,
+		frames: "delta from workspace-1; done workspace-1",
+		calls:  "k13/workspace-1",
+		ledger: []string{"shared 13/workspace-1@1 user 01 "},
+	})
+	var visibility string
+	if err := w.pool.QueryRow(t.Context(), `SELECT visibility FROM gateway.routes WHERE id = $1::uuid`, stReplace).Scan(&visibility); err != nil || visibility != "private" {
+		t.Fatalf("route after the edit = %q, %v", visibility, err)
+	}
 }
 
 // TestStoredOwnModelKeepsFullFallback: with no configured chat route, a saved
@@ -630,26 +742,28 @@ func TestStoredOwnModelKeepsFullFallback(t *testing.T) {
 	w := newStoredWorld(t)
 	w.exec(t, `DELETE FROM gateway.routes WHERE name = 'chat'`)
 	w.exec(t, `UPDATE gateway.provider_accounts SET visibility = 'private' WHERE id = $1::uuid`, stOther)
+	w.exec(t, `INSERT INTO gateway.provider_models (account_id, model, position) VALUES ($1::uuid, 'own-2', 2)`, stOwn)
 
-	w.adapter.fail = map[string]domain.FailureClass{"own-1": domain.ClassOverloaded, "team-1": domain.ClassOverloaded, "workspace-1": domain.ClassOverloaded}
+	w.adapter.fail = map[string]domain.FailureClass{"own-1": domain.ClassOverloaded, "own-2": domain.ClassOverloaded, "team-1": domain.ClassOverloaded, "workspace-1": domain.ClassOverloaded}
 	requireStored(t, "full order", w.send(t, httpapi.PathChatStream, storedModelBody(stOwn, "own-1")), storedCall{
 		status: http.StatusOK,
-		frames: "attempt own-1/overloaded/team-1; attempt team-1/overloaded/workspace-1; attempt workspace-1/overloaded/house-1; delta from house-1; done house-1",
-		calls:  "k11/own-1,k12/team-1,k13/workspace-1,k14/house-1",
+		frames: "attempt own-1/overloaded/own-2; attempt own-2/overloaded/team-1; attempt team-1/overloaded/workspace-1; attempt workspace-1/overloaded/house-1; delta from house-1; done house-1",
+		calls:  "k11/own-1,k11/own-2,k12/team-1,k13/workspace-1,k14/house-1",
 		ledger: []string{
 			"chat 11/own-1@0 user 01 overloaded",
-			"chat 12/team-1@2 user 01 overloaded",
-			"chat 13/workspace-1@3 user 01 overloaded",
-			"chat 14/house-1@4 user 01 ",
+			"chat 11/own-2@2 user 01 overloaded",
+			"chat 12/team-1@3 user 01 overloaded",
+			"chat 13/workspace-1@4 user 01 overloaded",
+			"chat 14/house-1@5 user 01 ",
 		},
 	})
 
 	ordinary := fmt.Sprintf(`{"route":"chat","prompt":"hi","source":"chat","user_id":%q,"default_route":true,"pin":{"account_id":%q,"model":"own-1"}}`, stMember, stOwn)
 	requireStored(t, "ordinary own pin", w.send(t, httpapi.PathChatStream, ordinary), storedCall{
 		status: http.StatusOK,
-		frames: "attempt own-1/overloaded/; error overloaded own-1",
-		calls:  "k11/own-1",
-		ledger: []string{"chat 11/own-1@0 user 01 overloaded"},
+		frames: "attempt own-1/overloaded/own-2; attempt own-2/overloaded/; error overloaded own-2",
+		calls:  "k11/own-1,k11/own-2",
+		ledger: []string{"chat 11/own-1@0 user 01 overloaded", "chat 11/own-2@2 user 01 overloaded"},
 	})
 
 	w.adapter.fail = nil
@@ -659,7 +773,7 @@ func TestStoredOwnModelKeepsFullFallback(t *testing.T) {
 		status: http.StatusOK,
 		frames: "attempt own-1/model_access/team-1; delta from team-1; done team-1",
 		calls:  "k12/team-1",
-		ledger: []string{"chat 12/team-1@2 user 01 "},
+		ledger: []string{"chat 12/team-1@3 user 01 "},
 	})
 }
 

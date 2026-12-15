@@ -129,7 +129,9 @@ func (s Store) ByNameFor(ctx context.Context, name string, who domain.Principal)
 // installed route, or one they can use through identity.can_use, narrowed to
 // who.TeamID when set, as ByNameFor does. A missing route and one they may not
 // use are both ErrNoRoute; a route with no hop they may use, or none at all,
-// is ErrNoLink.
+// is ErrNoLink. A hop counts only while its account lists its model and the
+// model is not retired. The route and its hops are read from one snapshot,
+// so an edit that lands between the two reads is never half seen.
 func (s Store) ByIDFor(ctx context.Context, id string, who domain.Principal) (domain.Route, error) {
 	missing := domain.WithRouteError(domain.ErrNoRoute, fmt.Sprintf("gateway: no route %q", id))
 	if _, err := uuid.Parse(who.User); err != nil {
@@ -142,10 +144,15 @@ func (s Store) ByIDFor(ctx context.Context, id string, who domain.Principal) (do
 	if err != nil {
 		return domain.Route{}, err
 	}
+	tx, err := s.Pool.BeginTx(ctx, pgx.TxOptions{IsoLevel: pgx.RepeatableRead})
+	if err != nil {
+		return domain.Route{}, err
+	}
+	defer func() { _ = tx.Rollback(ctx) }()
 	var routeID, cap, decision string
 	var hasLinks bool
 	var r domain.Route
-	err = s.Pool.QueryRow(ctx, `
+	err = tx.QueryRow(ctx, `
 		SELECT id::text, name, capability, decision,
 			EXISTS (SELECT 1 FROM gateway.route_links AS link WHERE link.route_id = r.id)
 		FROM gateway.routes AS r
@@ -163,7 +170,13 @@ func (s Store) ByIDFor(ctx context.Context, id string, who domain.Principal) (do
 	}
 	r.Capability = domain.Capability(cap)
 	r.Decision = domain.Decision(decision)
-	return s.loadRouteLinks(ctx, routeID, r, who)
+	if r, err = s.routeLinksIn(ctx, tx, routeID, r, who, true); err != nil {
+		return domain.Route{}, err
+	}
+	if err := tx.Commit(ctx); err != nil {
+		return domain.Route{}, err
+	}
+	return r, nil
 }
 
 // routeTeams is the teams a person's route lookup may use: who.TeamIDs, else
@@ -196,6 +209,33 @@ func (s Store) loadRouteLinks(ctx context.Context, routeID string, r domain.Rout
 		return domain.Route{}, err
 	}
 	defer func() { _ = tx.Rollback(ctx) }()
+	if r, err = s.routeLinksIn(ctx, tx, routeID, r, who, false); err != nil {
+		return domain.Route{}, err
+	}
+	if err := tx.Commit(ctx); err != nil {
+		return domain.Route{}, err
+	}
+	return r, nil
+}
+
+// routeLinksIn loads the hops of route r in tx. A hop whose model its account
+// retired is left out; with listed, so is one whose account does not list
+// its model at all.
+func (s Store) routeLinksIn(ctx context.Context, tx pgx.Tx, routeID string, r domain.Route, who domain.Principal, listed bool) (domain.Route, error) {
+	model := `NOT EXISTS (
+			SELECT 1 FROM gateway.provider_models AS pm
+			WHERE pm.account_id = link.provider_account_id
+			  AND pm.model = link.model
+			  AND pm.retired
+		  )`
+	if listed {
+		model = `EXISTS (
+			SELECT 1 FROM gateway.provider_models AS pm
+			WHERE pm.account_id = link.provider_account_id
+			  AND pm.model = link.model
+			  AND NOT pm.retired
+		  )`
+	}
 	disabled := "NOT account.enabled"
 	args := []any{routeID}
 	if _, err := uuid.Parse(who.User); err == nil {
@@ -214,12 +254,7 @@ func (s Store) loadRouteLinks(ctx context.Context, routeID string, r domain.Rout
 		FROM gateway.route_links AS link
 		JOIN gateway.provider_accounts AS account ON account.id = link.provider_account_id
 		WHERE link.route_id = $1::uuid
-		  AND NOT EXISTS (
-			SELECT 1 FROM gateway.provider_models AS pm
-			WHERE pm.account_id = link.provider_account_id
-			  AND pm.model = link.model
-			  AND pm.retired
-		  )
+		  AND `+model+`
 		ORDER BY link.position`, args...)
 	if err != nil {
 		return domain.Route{}, err
@@ -256,9 +291,6 @@ func (s Store) loadRouteLinks(ctx context.Context, routeID string, r domain.Rout
 		}
 	}
 	if err := r.Check(); err != nil {
-		return domain.Route{}, err
-	}
-	if err := tx.Commit(ctx); err != nil {
 		return domain.Route{}, err
 	}
 	return r, nil

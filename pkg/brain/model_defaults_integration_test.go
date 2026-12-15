@@ -16,6 +16,7 @@ import (
 	"strings"
 	"sync"
 	"testing"
+	"testing/iotest"
 	"time"
 
 	"github.com/jackc/pgx/v5"
@@ -314,16 +315,16 @@ func (e *defaultsEnv) do(t *testing.T, method, path, body string) *httptest.Resp
 	return e.send(t, method, path, body, e.cookie, "")
 }
 
-// send serves one request with the cookie and the bearer token given, each
-// left off when nil or empty.
-func (e *defaultsEnv) send(t *testing.T, method, path, body string, cookie *http.Cookie, bearer string) *httptest.ResponseRecorder {
+// send serves one request with the cookie and the Authorization header
+// given, each left off when nil or empty.
+func (e *defaultsEnv) send(t *testing.T, method, path, body string, cookie *http.Cookie, authorization string) *httptest.ResponseRecorder {
 	t.Helper()
 	req := httptest.NewRequest(method, path, strings.NewReader(body))
 	if cookie != nil {
 		req.AddCookie(cookie)
 	}
-	if bearer != "" {
-		req.Header.Set("Authorization", "Bearer "+bearer)
+	if authorization != "" {
+		req.Header.Set("Authorization", authorization)
 	}
 	rec := httptest.NewRecorder()
 	e.brain.Handler().ServeHTTP(rec, req)
@@ -577,8 +578,10 @@ func TestChatDefaultIsSelfOnly(t *testing.T) {
 	requireAnswer(t, "PUT with a bad session", e.send(t, http.MethodPut, "/api/chat/default", choices[0].body, bad, ""), http.StatusUnauthorized, `{"error":"unauthorized"}`)
 	requireAnswer(t, "DELETE with a bad session", e.send(t, http.MethodDelete, "/api/chat/default", "", bad, ""), http.StatusUnauthorized, `{"error":"unauthorized"}`)
 	for _, cookie := range []*http.Cookie{nil, e.cookie} {
-		requireAnswer(t, "Bearer PUT", e.send(t, http.MethodPut, "/api/chat/default", choices[0].body, cookie, "upmo_pat_x"), http.StatusForbidden, `{"error":"needs a signed-in person"}`)
-		requireAnswer(t, "Bearer DELETE", e.send(t, http.MethodDelete, "/api/chat/default", "", cookie, "upmo_pat_x"), http.StatusForbidden, `{"error":"needs a signed-in person"}`)
+		for _, scheme := range []string{"Bearer", "bearer", "BEARER"} {
+			requireAnswer(t, scheme+" PUT", e.send(t, http.MethodPut, "/api/chat/default", `{"route_id":"`+defInstall+`"}`, cookie, scheme+" upmo_pat_x"), http.StatusForbidden, `{"error":"needs a signed-in person"}`)
+			requireAnswer(t, scheme+" DELETE", e.send(t, http.MethodDelete, "/api/chat/default", "", cookie, scheme+" upmo_pat_x"), http.StatusForbidden, `{"error":"needs a signed-in person"}`)
+		}
 	}
 	requireAnswer(t, "PUT with a user_id", e.do(t, http.MethodPut, "/api/chat/default", `{"user_id":"`+defManager+`","route_id":"`+defInstall+`"}`), http.StatusBadRequest, `{"error":"Choose one route or one account and model."}`)
 	requireAnswer(t, "PUT with a user_id query", e.do(t, http.MethodPut, "/api/chat/default?user_id="+defManager, `{"route_id":"`+defInstall+`"}`), http.StatusBadRequest, `{"error":"Choose one route or one account and model."}`)
@@ -645,6 +648,7 @@ func TestChatDefaultChoiceShape(t *testing.T) {
 		`{"route_id":"not-a-uuid"}`,
 		`{"route_id":"` + strings.ReplaceAll(defRoute, "-", "") + `"}`,
 		`{"route_id":"` + defRoute + `"} {}`,
+		`{"route_id":"` + defRoute + `"}` + strings.Repeat(" ", 1<<12) + `{}`,
 		`{"route_id":"` + defRoute + `","account_id":"` + defOwn + `","model_id":"own-1"}`,
 		`{"route_id":"` + defRoute + `","model_id":"own-1"}`,
 		`{"account_id":"` + defOwn + `"}`,
@@ -662,6 +666,15 @@ func TestChatDefaultChoiceShape(t *testing.T) {
 		if got := e.saved(t, defMember); got != "model "+defOwn+"/own-1" {
 			t.Fatalf("after PUT %s the row = %s", body, got)
 		}
+	}
+	// A DELETE whose body cannot be read clears nothing.
+	cut := httptest.NewRequest(http.MethodDelete, "/api/chat/default", iotest.ErrReader(errors.New("connection reset")))
+	cut.AddCookie(e.cookie)
+	cutRec := httptest.NewRecorder()
+	e.brain.Handler().ServeHTTP(cutRec, cut)
+	requireAnswer(t, "DELETE with an unreadable body", cutRec, http.StatusBadRequest, `{"error":"Send an empty request to clear the chat default."}`)
+	if got := e.saved(t, defMember); got != "model "+defOwn+"/own-1" {
+		t.Fatalf("after the unreadable DELETE the row = %s", got)
 	}
 	requireAnswer(t, "PUT 120 runes", e.do(t, http.MethodPut, "/api/chat/default", `{"account_id":"`+defOwn+`","model_id":"`+long+`"}`), http.StatusOK, `{"role":"chat","account_id":"`+defOwn+`","model_id":"`+long+`"}`)
 
@@ -807,7 +820,8 @@ func TestStoredRouteExhaustionFailsReply(t *testing.T) {
 }
 
 // TestStaleStoredChoiceFallsBack: a saved model on an account switched off
-// after the save is skipped with a notice that names no model, the
+// after the save, and another person's model saved while shared and then
+// made private, are each skipped with a notice that names no model, the
 // installed route serves the reply, and the saved row stays for its owner.
 func TestStaleStoredChoiceFallsBack(t *testing.T) {
 	e := newDefaultsEnv(t)
@@ -826,6 +840,32 @@ func TestStaleStoredChoiceFallsBack(t *testing.T) {
 	}
 	if got := e.saved(t, defMember); got != "model "+defOwn+"/own-1" {
 		t.Fatalf("saved row after the stale reply = %s", got)
+	}
+
+	// Another person's model saved while shared with everyone, then made
+	// private again: the installed route's team model serves, account 15 is
+	// never called or billed, and the saved row stays.
+	e.exec(t, `UPDATE gateway.route_links SET provider_account_id = $1::uuid, model = 'team-1' WHERE route_id = $2::uuid`, defTeam, defInstall)
+	e.exec(t, `UPDATE gateway.provider_accounts SET visibility = 'everyone' WHERE id = $1::uuid`, defOther)
+	requireAnswer(t, "PUT shared model", e.do(t, http.MethodPut, "/api/chat/default", `{"account_id":"`+defOther+`","model_id":"other-1"}`), http.StatusOK, `{"role":"chat","account_id":"`+defOther+`","model_id":"other-1"}`)
+	e.exec(t, `UPDATE gateway.provider_accounts SET visibility = 'private' WHERE id = $1::uuid`, defOther)
+	got = e.reply(t)
+	if want := (served{state: "done", model: "team-1", rows: 1, position: 1, account: defTeam, user: defMember, class: "", lineModel: "team-1"}); got != want {
+		t.Fatalf("revoked reply = %+v, want %+v", got, want)
+	}
+	if calls := e.adapter.take(); !slices.Equal(calls, []string{"k12/team-1"}) {
+		t.Fatalf("provider calls after the revoke = %q", calls)
+	}
+	bodies = e.tap.take()
+	if len(bodies) != 1 || !strings.HasPrefix(bodies[0], `{"attempt":{"failed_model":"","failure_class":"model_access","next_model":"team-1"}}`+"\n") {
+		t.Fatalf("streams after the revoke = %q", bodies)
+	}
+	var billed int
+	if err := e.owner.QueryRow(e.ctx, `SELECT count(*) FROM gateway.ledger WHERE provider_account_id = $1::uuid`, defOther).Scan(&billed); err != nil || billed != 0 {
+		t.Fatalf("ledger rows on account 15 = %d, %v", billed, err)
+	}
+	if got := e.saved(t, defMember); got != "model "+defOther+"/other-1" {
+		t.Fatalf("saved row after the revoked reply = %s", got)
 	}
 }
 

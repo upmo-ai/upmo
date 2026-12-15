@@ -139,6 +139,9 @@ func (b chatBody) storedChoice(stream bool) (stored bool, routeID string, err er
 	if b.Stored == nil && b.RouteID == nil {
 		return false, "", nil
 	}
+	if !stream {
+		return false, "", errStoredChoice
+	}
 	if isNull(b.Stored) || isNull(b.RouteID) {
 		return false, "", errStoredChoice
 	}
