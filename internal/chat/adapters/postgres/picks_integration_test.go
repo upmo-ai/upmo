@@ -239,19 +239,25 @@ func TestOnlyTheAuthorOfALineGetsItsAccountAndAgentBack(t *testing.T) {
 		return lines
 	}
 
-	for name, lines := range map[string][]app.Line{
-		"owner read": read(ownerAccess).Lines, "owner stream": streamed(ownerAccess),
-	} {
-		check(name, lines[0], false, false, "theirs-m")
-		check(name, lines[1], true, true, "gpt-x")
+	owned := read(ownerAccess).Lines
+	check("owner read", owned[0], false, false, "theirs-m")
+	check("owner read", owned[1], true, true, "gpt-x")
+	edited := read(editor).Lines
+	check("editor read", edited[0], true, true, "theirs-m")
+	check("editor read", edited[1], false, false, "gpt-x")
+	if edited[1].Route == nil || *edited[1].Route != "fast" {
+		t.Fatalf("editor read lost the route: %+v", edited[1])
 	}
+	// Tail is one read for every viewer of the chat, so it returns the raw
+	// stored picks whoever reads; each stream masks them for its viewer.
 	for name, lines := range map[string][]app.Line{
-		"editor read": read(editor).Lines, "editor stream": streamed(editor),
+		"owner tail": streamed(ownerAccess), "editor tail": streamed(editor),
 	} {
 		check(name, lines[0], true, true, "theirs-m")
-		check(name, lines[1], false, false, "gpt-x")
-		if lines[1].Route == nil || *lines[1].Route != "fast" {
-			t.Fatalf("%s lost the route: %+v", name, lines[1])
+		check(name, lines[1], true, true, "gpt-x")
+		if *lines[0].PinAccount != pickAccount2 || *lines[0].AgentID != pickAgent ||
+			*lines[1].PinAccount != pickAccount || *lines[1].AgentID != pickAgent {
+			t.Fatalf("%s picks = %v %v / %v %v", name, *lines[0].PinAccount, *lines[0].AgentID, *lines[1].PinAccount, *lines[1].AgentID)
 		}
 	}
 
@@ -265,5 +271,28 @@ func TestOnlyTheAuthorOfALineGetsItsAccountAndAgentBack(t *testing.T) {
 	job := queue.last(t)
 	if job.Route != "fast" || job.PinAccount != "" || job.PinModel != "" || job.AgentID != "" {
 		t.Fatalf("editor retry of the owner's line = %+v", job)
+	}
+
+	// The round-one transcript sent to the model carries nobody's account or
+	// agent, the editor's own line included.
+	claim, err := store.Claim(ctx, editor, job, "018f3b2c-7a10-7c4a-8e11-aaaaaaaaaa21")
+	if err != nil || claim.State != app.ClaimGo {
+		t.Fatalf("claim = %+v %v", claim.State, err)
+	}
+	found := map[string]bool{}
+	for _, line := range claim.Lines {
+		if line.ID != chat.Lines[0].ID && line.ID != chat.Lines[1].ID {
+			continue
+		}
+		found[line.ID] = true
+		if line.PinAccount != nil || line.AgentID != nil {
+			t.Fatalf("history line %s carries account %v agent %v", line.ID, line.PinAccount, line.AgentID)
+		}
+		if line.PinModel == nil {
+			t.Fatalf("history line %s lost its model", line.ID)
+		}
+	}
+	if len(found) != 2 {
+		t.Fatalf("history lines = %+v", claim.Lines)
 	}
 }

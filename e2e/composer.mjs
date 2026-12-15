@@ -15,7 +15,7 @@ if (!url) {
 // The dev database of the compose stack, reached on the compose network.
 const databaseUrl = "postgres://upmo:upmo@postgres:5432/upmo";
 
-// What e2e/seed-tasks.sql gives these flows: one workspace account that lists
+// What e2e/seed-gateway.sql gives these flows: one workspace account that lists
 // the models the fake adapter scripts, and the routes over it.
 //   e2e-main   plain-1, then fake-ok
 //   e2e-slow   fake-slow
