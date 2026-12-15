@@ -8,12 +8,14 @@ import (
 // is billed to, and the pin, as settled by the reply worker's request.
 // DefaultRoute says the route is the install's default. RouteID and Stored
 // carry the person's saved default: Stored says the route id or the pin came
-// from it, so the gateway may skip it when it went stale.
+// from it, so the gateway may skip it when it went stale. NoFallback, with
+// Stored, says a stale or used-up saved choice ends the call instead.
 type TurnRoute struct {
 	Route            string
 	DefaultRoute     bool
 	RouteID          string
 	Stored           bool
+	NoFallback       bool
 	ChatID           string
 	CredentialRef    string
 	PinAccount       string

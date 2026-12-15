@@ -1116,8 +1116,9 @@ CREATE POLICY tool_allowances_delete ON chat.tool_allowances
 
 GRANT SELECT, INSERT, DELETE ON chat.tool_allowances TO upmo_app;
 
--- A person's own saved default for one role: a route by id, or an account and
--- a model. No row means the automatic order. Only the person reads or writes it.
+-- A person's own saved default for one role (chat replies or chat summaries):
+-- a route by id, or an account and a model. No row means the automatic
+-- order. Only the person reads or writes it.
 CREATE TABLE chat.defaults (
   user_id uuid NOT NULL REFERENCES identity.users (id) ON DELETE CASCADE,
   role text NOT NULL,
@@ -1125,7 +1126,7 @@ CREATE TABLE chat.defaults (
   account_id uuid,
   model_id text,
   PRIMARY KEY (user_id, role),
-  CONSTRAINT defaults_role_check CHECK (role = 'chat'),
+  CONSTRAINT defaults_role_check CHECK (role IN ('chat', 'summarize')),
   CONSTRAINT defaults_choice_check CHECK (
     (route_id IS NOT NULL AND account_id IS NULL AND model_id IS NULL)
     OR

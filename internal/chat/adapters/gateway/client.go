@@ -74,11 +74,14 @@ const ClassLimitReached = "limit_reached"
 // RunID name the agent and the run on the gateway ledger; both are UUIDs
 // when set. Stored says the pin, or RouteID, is the person's saved default,
 // which the gateway skips when it went stale instead of refusing the call.
+// NoFallback, with Stored, ends the call when the saved choice is stale or
+// used up, with no other route or model.
 type Request struct {
 	Route           string
 	DefaultRoute    bool
 	RouteID         string
 	Stored          bool
+	NoFallback      bool
 	ChatID          string
 	CredentialRef   string
 	UserID          string
@@ -195,6 +198,7 @@ func (c Client) ChatStream(ctx context.Context, req Request, onDelta func(string
 		DefaultRoute:    req.DefaultRoute,
 		RouteID:         req.RouteID,
 		Stored:          req.Stored,
+		NoFallback:      req.NoFallback,
 		CredentialRef:   req.CredentialRef,
 		Prompt:          req.Prompt,
 		System:          req.System,
@@ -255,6 +259,7 @@ type chatTurn struct {
 	DefaultRoute    bool       `json:"default_route,omitempty"`
 	RouteID         string     `json:"route_id,omitempty"`
 	Stored          bool       `json:"stored,omitempty"`
+	NoFallback      bool       `json:"no_fallback,omitempty"`
 	CredentialRef   string     `json:"credential_ref,omitempty"`
 	Prompt          string     `json:"prompt,omitempty"`
 	System          string     `json:"system,omitempty"`

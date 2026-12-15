@@ -143,6 +143,9 @@ type chatBody struct {
 	// sets it. Both stay raw so an explicit null is told from an absent field.
 	Stored  json.RawMessage `json:"stored"`
 	RouteID json.RawMessage `json:"route_id"`
+	// NoFallback, on a stored chat stream, says a stale or used-up saved
+	// choice ends the call instead of falling back. Raw like Stored.
+	NoFallback json.RawMessage `json:"no_fallback"`
 	actorBody
 }
 
@@ -153,55 +156,60 @@ var errStoredChoice = domain.Invalid("Use a valid stored chat choice.")
 var errBadBody = errors.New("bad request")
 
 // storedChoice reads the stored choice of a chat body: whether it is stored,
-// and the saved route id. A field of the wrong JSON type is errBadBody; a
-// shape outside the stored rules, or any stored choice off a chat stream, is
-// errStoredChoice.
-func (b chatBody) storedChoice(stream bool) (stored bool, routeID string, err error) {
-	if b.Stored == nil && b.RouteID == nil {
-		return false, "", nil
+// the saved route id, and whether it may fall back. A field of the wrong JSON
+// type is errBadBody; a shape outside the stored rules, any stored choice off
+// a chat stream, and no_fallback without a stored choice are errStoredChoice.
+func (b chatBody) storedChoice(stream bool) (stored bool, routeID string, noFallback bool, err error) {
+	if b.Stored == nil && b.RouteID == nil && b.NoFallback == nil {
+		return false, "", false, nil
 	}
 	if !stream {
-		return false, "", errStoredChoice
+		return false, "", false, errStoredChoice
 	}
-	if isNull(b.Stored) || isNull(b.RouteID) {
-		return false, "", errStoredChoice
+	if isNull(b.Stored) || isNull(b.RouteID) || isNull(b.NoFallback) {
+		return false, "", false, errStoredChoice
 	}
 	if b.Stored != nil {
 		if json.Unmarshal(b.Stored, &stored) != nil {
-			return false, "", errBadBody
+			return false, "", false, errBadBody
 		}
 	}
 	if b.RouteID != nil {
 		if json.Unmarshal(b.RouteID, &routeID) != nil {
-			return false, "", errBadBody
+			return false, "", false, errBadBody
+		}
+	}
+	if b.NoFallback != nil {
+		if json.Unmarshal(b.NoFallback, &noFallback) != nil {
+			return false, "", false, errBadBody
 		}
 	}
 	if !stored {
-		if b.RouteID != nil {
-			return false, "", errStoredChoice
+		if b.RouteID != nil || b.NoFallback != nil {
+			return false, "", false, errStoredChoice
 		}
-		return false, "", nil
+		return false, "", false, nil
 	}
 	if !stream || b.Source != domain.SourceChat || !isUUID(b.UserID) || b.CredentialRef != "" || !b.DefaultRoute {
-		return false, "", errStoredChoice
+		return false, "", false, errStoredChoice
 	}
 	if _, err := domain.CleanRouteName(b.Route); err != nil {
-		return false, "", errStoredChoice
+		return false, "", false, errStoredChoice
 	}
 	pin := b.pin()
 	switch {
 	case b.RouteID != nil:
 		// A saved route is sent by id with no pin.
 		if !pin.IsZero() || b.Pin != nil || !isUUID(routeID) {
-			return false, "", errStoredChoice
+			return false, "", false, errStoredChoice
 		}
-		return true, canonicalUUID(routeID), nil
+		return true, canonicalUUID(routeID), noFallback, nil
 	default:
 		// A saved model is an account and a model, never a provider name.
 		if b.Pin == nil || pin.Provider != "" || pin.AccountID == "" || pin.Check() != nil {
-			return false, "", errStoredChoice
+			return false, "", false, errStoredChoice
 		}
-		return true, "", nil
+		return true, "", noFallback, nil
 	}
 }
 
@@ -333,7 +341,7 @@ func (h Handler) chat(w http.ResponseWriter, r *http.Request) {
 		httpserver.Fail(w, nil, err.Error(), http.StatusBadRequest, err)
 		return
 	}
-	if _, _, err := body.storedChoice(false); err != nil {
+	if _, _, _, err := body.storedChoice(false); err != nil {
 		failStored(w, err)
 		return
 	}
@@ -382,7 +390,7 @@ func (h Handler) chatStream(w http.ResponseWriter, r *http.Request) {
 		httpserver.Fail(w, nil, err.Error(), http.StatusBadRequest, err)
 		return
 	}
-	if _, _, err := body.storedChoice(true); err != nil {
+	if _, _, _, err := body.storedChoice(true); err != nil {
 		failStored(w, err)
 		return
 	}
@@ -427,11 +435,11 @@ func (h Handler) streamReply(ctx context.Context, w http.ResponseWriter, body ch
 			httpserver.Fail(w, h.Log, "internal", http.StatusInternalServerError, err)
 		}
 	}()
-	if stored, routeID, _ := body.storedChoice(true); stored {
+	if stored, routeID, noFallback, _ := body.storedChoice(true); stored {
 		if routeID != "" {
-			return h.Dispatch.ChatStreamStoredRoute(ctx, body.Route, routeID, body.principal(), in, body.MaxOutputTokens, out)
+			return h.Dispatch.ChatStreamStoredRoute(ctx, body.Route, routeID, body.principal(), in, body.MaxOutputTokens, noFallback, out)
 		}
-		return h.Dispatch.ChatStreamStored(ctx, body.Route, body.principal(), in, body.pin(), body.MaxOutputTokens, out)
+		return h.Dispatch.ChatStreamStored(ctx, body.Route, body.principal(), in, body.pin(), body.MaxOutputTokens, noFallback, out)
 	}
 	if body.DefaultRoute && body.Source == domain.SourceChat && body.CredentialRef == "" {
 		return h.Dispatch.ChatStreamDefault(ctx, body.Route, body.CredentialRef, body.principal(), in, body.pin(), body.MaxOutputTokens, out)

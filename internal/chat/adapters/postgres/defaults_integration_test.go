@@ -59,7 +59,7 @@ func readDefault(t *testing.T, store postgres.Store, user string) *domain.Person
 	if user == otherUser {
 		access = otherAccess
 	}
-	got, err := store.ChatDefault(context.Background(), access)
+	got, _, err := store.PersonalDefaults(context.Background(), access)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -76,9 +76,9 @@ func TestChatDefaultStoreKeepsOneChoicePerPerson(t *testing.T) {
 		t.Fatalf("nothing saved reads %+v", got)
 	}
 	for _, step := range []func() error{
-		func() error { return store.SetChatDefault(ctx, ownerAccess, savedRoute) },
-		func() error { return store.SetChatDefault(ctx, ownerAccess, savedRoute) },
-		func() error { return store.SetChatDefault(ctx, otherAccess, savedModel) },
+		func() error { return store.SetChatDefault(ctx, ownerAccess, "chat", savedRoute) },
+		func() error { return store.SetChatDefault(ctx, ownerAccess, "chat", savedRoute) },
+		func() error { return store.SetChatDefault(ctx, otherAccess, "chat", savedModel) },
 	} {
 		if err := step(); err != nil {
 			t.Fatal(err)
@@ -90,17 +90,17 @@ func TestChatDefaultStoreKeepsOneChoicePerPerson(t *testing.T) {
 	if got := readDefault(t, store, otherUser); got == nil || *got != savedModel {
 		t.Fatalf("other reads %+v, want %+v", got, savedModel)
 	}
-	if err := store.SetChatDefault(ctx, ownerAccess, savedModel); err != nil {
+	if err := store.SetChatDefault(ctx, ownerAccess, "chat", savedModel); err != nil {
 		t.Fatal(err)
 	}
 	var routeID *string
 	if err := owner.QueryRow(ctx, `SELECT route_id::text FROM chat.defaults WHERE user_id = $1::uuid`, ownerUser).Scan(&routeID); err != nil || routeID != nil {
 		t.Fatalf("route id after the model replaced it = %v, %v", routeID, err)
 	}
-	if err := store.ClearChatDefault(ctx, ownerAccess); err != nil {
+	if err := store.ClearChatDefault(ctx, ownerAccess, "chat"); err != nil {
 		t.Fatal(err)
 	}
-	if err := store.ClearChatDefault(ctx, ownerAccess); err != nil {
+	if err := store.ClearChatDefault(ctx, ownerAccess, "chat"); err != nil {
 		t.Fatal(err)
 	}
 	if got := readDefault(t, store, ownerUser); got != nil {
@@ -132,7 +132,7 @@ func TestChatDefaultStoreSerializesRaces(t *testing.T) {
 		wg.Add(1)
 		go func() {
 			defer wg.Done()
-			errs[i] = store.SetChatDefault(ctx, ownerAccess, savedRoute)
+			errs[i] = store.SetChatDefault(ctx, ownerAccess, "chat", savedRoute)
 		}()
 	}
 	wg.Wait()
@@ -151,8 +151,8 @@ func TestChatDefaultStoreSerializesRaces(t *testing.T) {
 
 	var setErr, clearErr error
 	wg.Add(2)
-	go func() { defer wg.Done(); setErr = store.SetChatDefault(ctx, ownerAccess, savedModel) }()
-	go func() { defer wg.Done(); clearErr = store.ClearChatDefault(ctx, ownerAccess) }()
+	go func() { defer wg.Done(); setErr = store.SetChatDefault(ctx, ownerAccess, "chat", savedModel) }()
+	go func() { defer wg.Done(); clearErr = store.ClearChatDefault(ctx, ownerAccess, "chat") }()
 	wg.Wait()
 	if setErr != nil || clearErr != nil {
 		t.Fatalf("save = %v, clear = %v", setErr, clearErr)

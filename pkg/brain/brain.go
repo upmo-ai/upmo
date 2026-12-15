@@ -793,7 +793,8 @@ func New(ctx context.Context, cfg Config, opts ...Option) (*App, error) {
 				}
 				return chatAccess(ctx, members, person)
 			},
-			Log: log,
+			Config: chat.ReplyConfig{InstallRoute: cfg.ChatRoute},
+			Log:    log,
 		}); err != nil {
 			cleanupPools()
 			return nil, fmt.Errorf("brain: chat reply worker: %w", err)

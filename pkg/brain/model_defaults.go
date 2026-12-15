@@ -17,36 +17,50 @@ import (
 	"github.com/upmo-ai/upmo/internal/platform/httpserver"
 )
 
-// The sentences the chat default endpoints answer with.
+// The sentences the default endpoints answer with. A summary is a chat call,
+// so both roles share the model and route sentences.
 const (
-	msgDefaultShape   = "Choose one route or one account and model."
-	msgDefaultClear   = "Send an empty request to clear the chat default."
-	msgDefaultModel   = "You cannot use that model for chat."
-	msgDefaultRoute   = "You cannot use that route for chat."
-	msgDefaultSaveErr = "Could not save your chat default."
-	msgDefaultClrErr  = "Could not clear your chat default."
+	msgDefaultShape = "Choose one route or one account and model."
+	msgDefaultModel = "You cannot use that model for chat."
+	msgDefaultRoute = "You cannot use that route for chat."
 )
 
-// chatDefaultStore keeps a person's own chat default.
+// chatDefaultStore keeps a person's own default for a role.
 type chatDefaultStore interface {
-	SetChatDefault(ctx context.Context, access chat.Access, choice chat.PersonalDefault) error
-	ClearChatDefault(ctx context.Context, access chat.Access) error
+	SetChatDefault(ctx context.Context, access chat.Access, role string, choice chat.PersonalDefault) error
+	ClearChatDefault(ctx context.Context, access chat.Access, role string) error
 }
 
-// chatDefaults serves PUT and DELETE /api/chat/default: a signed-in person
-// saves or clears their own chat default. The choice must be one they can use
+// chatDefaults serves PUT and DELETE /api/chat/default (role chat) and
+// /api/chat/default/summarize (role summarize): a signed-in person saves or
+// clears their own default for the role. The choice must be one they can use
 // now, read the way the providers and routes lists read it.
 type chatDefaults struct {
 	store     chatDefaultStore
 	providers gateway.Providers
 	routes    gateway.RouteService
 	log       *slog.Logger
+	role      string
 }
 
 func (h chatDefaults) mount(mux *http.ServeMux, session func(http.Handler) http.Handler) {
-	mux.Handle("PUT /api/chat/default", refuseBearer(session(http.HandlerFunc(h.put))))
-	mux.Handle("DELETE /api/chat/default", refuseBearer(session(http.HandlerFunc(h.clear))))
+	chatRole := h
+	chatRole.role = "chat"
+	summarize := h
+	summarize.role = "summarize"
+	mux.Handle("PUT /api/chat/default", refuseBearer(session(http.HandlerFunc(chatRole.put))))
+	mux.Handle("DELETE /api/chat/default", refuseBearer(session(http.HandlerFunc(chatRole.clear))))
+	mux.Handle("PUT /api/chat/default/summarize", refuseBearer(session(http.HandlerFunc(summarize.put))))
+	mux.Handle("DELETE /api/chat/default/summarize", refuseBearer(session(http.HandlerFunc(summarize.clear))))
 }
+
+func (h chatDefaults) msgClear() string {
+	return "Send an empty request to clear the " + h.role + " default."
+}
+
+func (h chatDefaults) msgSaveErr() string { return "Could not save your " + h.role + " default." }
+
+func (h chatDefaults) msgClrErr() string { return "Could not clear your " + h.role + " default." }
 
 // refuseBearer turns away a token caller before the session check, with or
 // without a cookie: only the person themself sets their default.
@@ -89,17 +103,17 @@ func (h chatDefaults) put(w http.ResponseWriter, r *http.Request) {
 	}
 	user := person.UserID.String()
 	if msg, err := h.usable(r.Context(), user, choice); err != nil {
-		h.fail(w, msgDefaultSaveErr, err)
+		h.fail(w, h.msgSaveErr(), err)
 		return
 	} else if msg != "" {
 		httpserver.WriteJSON(w, http.StatusBadRequest, map[string]string{"error": msg})
 		return
 	}
-	if err := h.store.SetChatDefault(r.Context(), chat.Access{UserID: user}, choice); err != nil {
-		h.fail(w, msgDefaultSaveErr, err)
+	if err := h.store.SetChatDefault(r.Context(), chat.Access{UserID: user}, h.role, choice); err != nil {
+		h.fail(w, h.msgSaveErr(), err)
 		return
 	}
-	httpserver.WriteJSON(w, http.StatusOK, chatDefaultJSON{Role: "chat", RouteID: choice.RouteID, AccountID: choice.AccountID, ModelID: choice.ModelID})
+	httpserver.WriteJSON(w, http.StatusOK, chatDefaultJSON{Role: h.role, RouteID: choice.RouteID, AccountID: choice.AccountID, ModelID: choice.ModelID})
 }
 
 func (h chatDefaults) clear(w http.ResponseWriter, r *http.Request) {
@@ -111,16 +125,16 @@ func (h chatDefaults) clear(w http.ResponseWriter, r *http.Request) {
 	}
 	var one [1]byte
 	if r.URL.RawQuery != "" {
-		httpserver.WriteJSON(w, http.StatusBadRequest, map[string]string{"error": msgDefaultClear})
+		httpserver.WriteJSON(w, http.StatusBadRequest, map[string]string{"error": h.msgClear()})
 		return
 	}
 	// Anything but a clean end of an empty body, a read error too, clears nothing.
 	if n, err := io.ReadFull(r.Body, one[:]); n > 0 || !errors.Is(err, io.EOF) {
-		httpserver.WriteJSON(w, http.StatusBadRequest, map[string]string{"error": msgDefaultClear})
+		httpserver.WriteJSON(w, http.StatusBadRequest, map[string]string{"error": h.msgClear()})
 		return
 	}
-	if err := h.store.ClearChatDefault(r.Context(), chat.Access{UserID: person.UserID.String()}); err != nil {
-		h.fail(w, msgDefaultClrErr, err)
+	if err := h.store.ClearChatDefault(r.Context(), chat.Access{UserID: person.UserID.String()}, h.role); err != nil {
+		h.fail(w, h.msgClrErr(), err)
 		return
 	}
 	w.WriteHeader(http.StatusNoContent)

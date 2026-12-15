@@ -11,45 +11,55 @@ import (
 	"github.com/upmo-ai/upmo/internal/platform/audit"
 )
 
-// defaultRole is the one role a saved default has today.
-const defaultRole = "chat"
-
-// ChatDefault reads the person's own saved chat default under row security.
-// nil with no error means none is saved.
-func (s Store) ChatDefault(ctx context.Context, access app.Access) (*domain.PersonalDefault, error) {
+// PersonalDefaults reads the person's own saved chat and summarize defaults
+// in one query under row security. nil for a role means none is saved.
+func (s Store) PersonalDefaults(ctx context.Context, access app.Access) (chatRow, summarizeRow *domain.PersonalDefault, err error) {
 	tx, err := s.begin(ctx, access)
 	if err != nil {
-		return nil, err
+		return nil, nil, err
 	}
 	defer func() { _ = tx.Rollback(ctx) }()
-	var routeID, accountID, modelID *string
-	err = tx.QueryRow(ctx, `
-		SELECT route_id::text, account_id::text, model_id
+	rows, err := tx.Query(ctx, `
+		SELECT role, route_id::text, account_id::text, model_id
 		FROM chat.defaults
-		WHERE user_id = $1::uuid AND role = $2`, access.UserID, defaultRole).Scan(&routeID, &accountID, &modelID)
-	if errors.Is(err, pgx.ErrNoRows) {
-		return nil, tx.Commit(ctx)
-	}
+		WHERE user_id = $1::uuid AND role IN ('chat', 'summarize')`, access.UserID)
 	if err != nil {
-		return nil, err
+		return nil, nil, err
 	}
-	out := &domain.PersonalDefault{}
-	if routeID != nil {
-		out.RouteID = *routeID
+	for rows.Next() {
+		var role string
+		var routeID, accountID, modelID *string
+		if err := rows.Scan(&role, &routeID, &accountID, &modelID); err != nil {
+			rows.Close()
+			return nil, nil, err
+		}
+		out := &domain.PersonalDefault{}
+		if routeID != nil {
+			out.RouteID = *routeID
+		}
+		if accountID != nil {
+			out.AccountID = *accountID
+		}
+		if modelID != nil {
+			out.ModelID = *modelID
+		}
+		if role == "summarize" {
+			summarizeRow = out
+		} else {
+			chatRow = out
+		}
 	}
-	if accountID != nil {
-		out.AccountID = *accountID
+	rows.Close()
+	if err := rows.Err(); err != nil {
+		return nil, nil, err
 	}
-	if modelID != nil {
-		out.ModelID = *modelID
-	}
-	return out, tx.Commit(ctx)
+	return chatRow, summarizeRow, tx.Commit(ctx)
 }
 
-// SetChatDefault replaces the person's own chat default with choice, which is
+// SetChatDefault replaces the person's own default for role with choice, which is
 // a route id, or an account and a model, already checked. The change and its
 // audit event commit together; the same value again records no change.
-func (s Store) SetChatDefault(ctx context.Context, access app.Access, choice domain.PersonalDefault) error {
+func (s Store) SetChatDefault(ctx context.Context, access app.Access, role string, choice domain.PersonalDefault) error {
 	tx, err := s.begin(ctx, access)
 	if err != nil {
 		return err
@@ -63,7 +73,7 @@ func (s Store) SetChatDefault(ctx context.Context, access app.Access, choice dom
 		SET route_id = EXCLUDED.route_id, account_id = EXCLUDED.account_id, model_id = EXCLUDED.model_id
 		WHERE (d.route_id, d.account_id, d.model_id) IS DISTINCT FROM (EXCLUDED.route_id, EXCLUDED.account_id, EXCLUDED.model_id)
 		RETURNING true`,
-		access.UserID, defaultRole, choice.RouteID, choice.AccountID, choice.ModelID).Scan(&changed)
+		access.UserID, role, choice.RouteID, choice.AccountID, choice.ModelID).Scan(&changed)
 	if errors.Is(err, pgx.ErrNoRows) {
 		audit.NoChange(ctx)
 		return tx.Commit(ctx)
@@ -72,7 +82,7 @@ func (s Store) SetChatDefault(ctx context.Context, access app.Access, choice dom
 		return err
 	}
 	fields := []string{"role"}
-	values := map[string]audit.Change{"role": {To: defaultRole}}
+	values := map[string]audit.Change{"role": {To: role}}
 	if choice.RouteID != "" {
 		fields = append(fields, "route_id")
 		values["route_id"] = audit.Change{To: choice.RouteID}
@@ -87,15 +97,15 @@ func (s Store) SetChatDefault(ctx context.Context, access app.Access, choice dom
 	return tx.Commit(ctx)
 }
 
-// ClearChatDefault removes the person's own chat default. With no row saved
+// ClearChatDefault removes the person's own default for role. With no row saved
 // it records no change.
-func (s Store) ClearChatDefault(ctx context.Context, access app.Access) error {
+func (s Store) ClearChatDefault(ctx context.Context, access app.Access, role string) error {
 	tx, err := s.begin(ctx, access)
 	if err != nil {
 		return err
 	}
 	defer func() { _ = tx.Rollback(ctx) }()
-	tag, err := tx.Exec(ctx, `DELETE FROM chat.defaults WHERE user_id = $1::uuid AND role = $2`, access.UserID, defaultRole)
+	tag, err := tx.Exec(ctx, `DELETE FROM chat.defaults WHERE user_id = $1::uuid AND role = $2`, access.UserID, role)
 	if err != nil {
 		return err
 	}
@@ -103,7 +113,7 @@ func (s Store) ClearChatDefault(ctx context.Context, access app.Access) error {
 		audit.NoChange(ctx)
 		return tx.Commit(ctx)
 	}
-	if err := audit.Record(ctx, tx, audit.Event{Action: audit.ChatDefaultClear, Outcome: audit.Success, TargetID: access.UserID, Changes: audit.Changes{Fields: []string{"role"}, Values: map[string]audit.Change{"role": {To: defaultRole}}}}); err != nil {
+	if err := audit.Record(ctx, tx, audit.Event{Action: audit.ChatDefaultClear, Outcome: audit.Success, TargetID: access.UserID, Changes: audit.Changes{Fields: []string{"role"}, Values: map[string]audit.Change{"role": {To: role}}}}); err != nil {
 		return err
 	}
 	return tx.Commit(ctx)
