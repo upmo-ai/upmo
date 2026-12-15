@@ -14,7 +14,7 @@ if (!url) {
 const email = "ada@example.com";
 const password = "correct horse battery";
 
-// The chats e2e/seed-tasks.sql gives the person, newest first. The brain
+// The chats e2e/seed-chats.sql gives the person, newest first. The brain
 // derives each title from the chat's first user line.
 const closeTitle = "What should the October close check first?";
 const pricesTitle = "Summarize the supplier prices";
