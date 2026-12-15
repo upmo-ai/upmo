@@ -29,6 +29,11 @@ func (m memSecrets) Get(ref string) (string, error) {
 	return s, nil
 }
 
+func (m memSecrets) Read(_ context.Context, req KeyRequest) (Key, error) {
+	v, err := m.Get(req.Link.Account.CredentialRef)
+	return Key{Secret: v, ViaTeam: req.Link.ViaTeam}, err
+}
+
 type scriptDecider struct {
 	calls int
 	class []domain.FailureClass

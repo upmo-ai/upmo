@@ -170,6 +170,10 @@ func UsableAgent(a AgentView, routes []UsableRouteView, accounts []Provider, def
 // shortcut: a fixed cap of 10 implicit links tried per turn, make it a setting if people need more.
 const MaxImplicitLinks = 10
 
+// MaxTurnRequests caps the completion requests of one implicit turn: every
+// implicit link once, the pin with its retries.
+const MaxTurnRequests = MaxImplicitLinks + 1 + DefaultPinRetries
+
 // ImplicitChatRoute is the chat route a person gets when the default route
 // does not exist: one link per chat model of each account, in account order
 // and then model order. An account that is Rate limited or Offline still

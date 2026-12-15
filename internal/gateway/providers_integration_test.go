@@ -1336,15 +1336,25 @@ func refOf(t *testing.T, r *rig, id string) string {
 	return ref
 }
 
+// chainKeys reads a key straight from a secret chain, with no access check,
+// for rigs that test something other than the dispatch key read.
+type chainKeys struct{ app.Secrets }
+
+func (c chainKeys) Read(_ context.Context, req app.KeyRequest) (app.Key, error) {
+	v, err := c.Get(req.Link.Account.CredentialRef)
+	return app.Key{Secret: v, ViaTeam: req.Link.ViaTeam}, err
+}
+
 func TestDispatcherUsesAnOwnAccountsKeyFromTheDatabase(t *testing.T) {
 	r := newRig(t, masterKeys(t, 'a'))
 	prov := newFakeProvider(t)
 	made := r.mustAdd(ada, body("Mine", prov.url(), adaKey))
 	linkRoute(t, r, "draft", made.ID)
 	ref := refOf(t, r, made.ID)
+	gw := pgtest.Login(t, r.owner, "upmo_gateway")
 
 	mux := http.NewServeMux()
-	Mount(mux, r.owner, Chain{EnvSecrets{}, DBSecrets{Pool: r.owner, Keys: r.keys}}, nil)
+	Mount(mux, r.owner, DispatchKeys{Pool: gw, Env: EnvSecrets{}, Unwrap: r.worker.client(t, svcsig.AudienceWorkerGateway)}, nil)
 	code, out := chatVia(t, mux, "draft", ref)
 	if code != 200 || !strings.Contains(out, "hello from provider") {
 		t.Fatalf("chat = %d %s", code, out)
@@ -1386,14 +1396,15 @@ func TestDispatcherUsesAnOwnAccountsKeyFromTheDatabase(t *testing.T) {
 	prov.status.Store(200)
 	hits = prov.hits.Load()
 	wrong := http.NewServeMux()
-	Mount(wrong, r.owner, Chain{EnvSecrets{}, DBSecrets{Pool: r.owner, Keys: masterKeys(t, 'z')}}, nil)
+	wrongWorker := startKeyWorker(t, r, masterKeys(t, 'z'))
+	Mount(wrong, r.owner, DispatchKeys{Pool: gw, Env: EnvSecrets{}, Unwrap: wrongWorker.client(t, svcsig.AudienceWorkerGateway)}, nil)
 	code, out = chatVia(t, wrong, "draft", ref)
 	if code == 200 || prov.hits.Load() != hits || strings.Contains(out, adaKey) {
 		t.Fatalf("wrong master key: %d %s (hits %d -> %d)", code, out, hits, prov.hits.Load())
 	}
-	// With no database reader in the chain, the same.
+	// With no worker to open the sealed row, the same.
 	bare := http.NewServeMux()
-	Mount(bare, r.owner, Chain{EnvSecrets{}}, nil)
+	Mount(bare, r.owner, DispatchKeys{Pool: gw, Env: EnvSecrets{}}, nil)
 	if code, _ = chatVia(t, bare, "draft", ref); code == 200 || prov.hits.Load() != hits {
 		t.Fatalf("no reader: %d", code)
 	}
@@ -1426,7 +1437,7 @@ func TestACallToANameRepointedAtAnInternalAddressNeverDials(t *testing.T) {
 	store := postgres.Store{Pool: r.owner}
 	dispatch := app.Dispatch{
 		Routes:  store,
-		Secrets: Chain{DBSecrets{Pool: r.owner, Keys: r.keys}},
+		Secrets: chainKeys{Chain{DBSecrets{Pool: r.owner, Keys: r.keys}}},
 		Chat:    map[string]app.Chatter{domain.AdapterOpenAI: openai.Adapter{Lookup: lookup}},
 	}
 	call := func(route, ref string) error {
@@ -1585,7 +1596,7 @@ func TestMigrationLeavesExistingAccountsGlobal(t *testing.T) {
 	var n int
 	if err := owner.QueryRow(ctx, `
 		SELECT count(*) FROM pg_policies WHERE schemaname = 'gateway'
-		AND tablename IN ('provider_accounts', 'provider_models', 'credentials')`).Scan(&n); err != nil || n != 15 {
+		AND tablename IN ('provider_accounts', 'provider_models', 'credentials')`).Scan(&n); err != nil || n != 14 {
 		t.Fatalf("policies = %d, %v", n, err)
 	}
 	var forced int
@@ -2470,7 +2481,7 @@ func TestFeature_UPM365_DisabledAccountIsSkippedAndRestored(t *testing.T) {
 		Routes:  store,
 		Pins:    store,
 		Ledger:  store,
-		Secrets: Chain{DBSecrets{Pool: r.owner, Keys: r.keys}},
+		Secrets: chainKeys{Chain{DBSecrets{Pool: r.owner, Keys: r.keys}}},
 		Stream:  map[string]app.StreamChatter{domain.AdapterOpenAI: rec},
 	}
 	in := domain.Input{Messages: []domain.Message{{Role: domain.RoleUser, Text: "hi"}}}

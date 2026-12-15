@@ -21,6 +21,7 @@ import (
 	"github.com/upmo-ai/upmo/internal/chat/app"
 	"github.com/upmo-ai/upmo/internal/chat/domain"
 	"github.com/upmo-ai/upmo/internal/gateway"
+	gatewayapp "github.com/upmo-ai/upmo/internal/gateway/app"
 	"github.com/upmo-ai/upmo/internal/platform/svcsig"
 	"github.com/upmo-ai/upmo/internal/testutil/pgtest"
 )
@@ -1566,6 +1567,11 @@ func (s ownSecrets) Get(ref string) (string, error) {
 		return v, nil
 	}
 	return "", errors.New("no secret")
+}
+
+func (s ownSecrets) Read(_ context.Context, req gatewayapp.KeyRequest) (gatewayapp.Key, error) {
+	v, err := s.Get(req.Link.Account.CredentialRef)
+	return gatewayapp.Key{Secret: v, ViaTeam: req.Link.ViaTeam}, err
 }
 
 func TestAFirstChatWithNoRouteRepliesFromTheOwnAccount(t *testing.T) {

@@ -62,6 +62,9 @@ func run() error {
 	if err != nil {
 		return err
 	}
+	if err := gateway.CheckDispatchKeys(ctx, pool); err != nil {
+		return err
+	}
 
 	info := buildinfo.Info()
 	log.Info("gateway started", "version", info.Version, "commit", info.Commit, "build_time", info.BuildTime)
@@ -158,17 +161,19 @@ func routes(pool *pgxpool.Pool, cfg config.Config, workerKeys *keys.Client, log 
 	return metrics.MiddlewareWithMux("gateway", reg, mux)(signed), nil
 }
 
-// secretBackends is the order a key is looked for: the environment, then the
+// secretBackends is the dispatch key read: the access check in the
+// database first, then the order a key is looked for: the environment, the
 // keys people sealed into the database (when the worker's key service is
 // set up), then Vault.
-func secretBackends(pool *pgxpool.Pool, workerKeys *keys.Client) (gateway.Chain, error) {
+func secretBackends(pool *pgxpool.Pool, workerKeys *keys.Client) (gateway.DispatchKeys, error) {
 	fromEnv, err := secretchain.FromEnv(os.LookupEnv) // env, then Vault when set
 	if err != nil {
-		return nil, err
+		return gateway.DispatchKeys{}, err
 	}
-	chain := gateway.Chain{fromEnv[0]}
+	out := gateway.DispatchKeys{Pool: pool, Env: fromEnv[0], Vault: fromEnv[1:]}
 	if workerKeys != nil {
-		chain = append(chain, gateway.DBSecrets{Pool: pool, Unwrap: workerKeys})
+		// A nil *keys.Client in the interface would not be nil.
+		out.Unwrap = workerKeys
 	}
-	return append(chain, fromEnv[1:]...), nil
+	return out, nil
 }

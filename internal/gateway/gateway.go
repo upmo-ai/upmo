@@ -116,7 +116,7 @@ func WithSettingsManagers(fn func(context.Context) ([]string, error)) MountOptio
 }
 
 // Mount registers the JSON debug routes. cmd/gateway wraps them with HMAC.
-func Mount(mux *http.ServeMux, pool *pgxpool.Pool, secrets app.Secrets, log *slog.Logger, opts ...MountOption) {
+func Mount(mux *http.ServeMux, pool *pgxpool.Pool, secrets app.KeyReader, log *slog.Logger, opts ...MountOption) {
 	var cfg mountConfig
 	for _, opt := range opts {
 		opt(&cfg)
@@ -328,6 +328,25 @@ const (
 
 // Build returns the provider-neutral request for in.
 func Build(in Input) (Request, error) { return domain.Build(in) }
+
+// CheckDispatchKeys refuses a database whose schema predates the dispatch
+// key read: the gateway login must execute gateway.credential_for_dispatch
+// and must read no column of gateway.credentials. A stale dev database
+// would otherwise fail every key read as a credential fault.
+func CheckDispatchKeys(ctx context.Context, pool *pgxpool.Pool) error {
+	stale := fmt.Errorf("gateway: the database schema is older than this gateway; rebuild the database")
+	if pool == nil {
+		return stale
+	}
+	var ok bool
+	err := pool.QueryRow(ctx, `
+		SELECT has_function_privilege('gateway.credential_for_dispatch(uuid, text, text, text, text, text, uuid, uuid)', 'EXECUTE')
+		   AND NOT has_any_column_privilege('gateway.credentials', 'SELECT')`).Scan(&ok)
+	if err != nil || !ok {
+		return stale
+	}
+	return nil
+}
 
 // SchemaVersions returns each schema's applied migration head through the
 // gateway.schema_versions definer, for a serving role that may not read the

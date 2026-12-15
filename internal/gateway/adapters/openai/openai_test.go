@@ -627,6 +627,11 @@ func (m mapSecrets) Get(ref string) (string, error) {
 	return s, nil
 }
 
+func (m mapSecrets) Read(_ context.Context, req app.KeyRequest) (app.Key, error) {
+	v, err := m.Get(req.Link.Account.CredentialRef)
+	return app.Key{Secret: v, ViaTeam: req.Link.ViaTeam}, err
+}
+
 // classLedger keeps the class of every attempt row.
 type classLedger struct{ classes []domain.FailureClass }
 

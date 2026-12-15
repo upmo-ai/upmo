@@ -10,6 +10,7 @@ import (
 	"encoding/base64"
 	"encoding/json"
 	"encoding/pem"
+	"errors"
 	"fmt"
 	"io"
 	"net/http"
@@ -265,7 +266,7 @@ func TestTokenCacheDeduplicationEarlyRefreshAndKeyRotation(t *testing.T) {
 	}
 }
 
-func TestStaggered401EvictsOnlyFailedGenerationAndRetriesOnce(t *testing.T) {
+func TestStaggered401EvictsOnlyFailedGenerationAndReturnsStaleToken(t *testing.T) {
 	sa, _ := testServiceAccount(t, "bot@demo.iam.gserviceaccount.com", "key1234567890ab", "")
 	var mints atomic.Int32
 	tokenSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
@@ -275,9 +276,12 @@ func TestStaggered401EvictsOnlyFailedGenerationAndRetriesOnce(t *testing.T) {
 	}))
 	t.Cleanup(tokenSrv.Close)
 
-	// Two calls both start with cached tok-1. Call 1 gets immediate 401 -> refreshes to tok-2.
-	// Call 2's 401 arrives AFTER tok-2 is already cached -> must NOT evict tok-2, must reuse tok-2!
-	var tok1Hits atomic.Int32
+	// Two calls both start with cached tok-1. Call 1 gets an immediate 401 and
+	// returns the stale result; its next call mints tok-2. Call 2's 401 arrives
+	// after tok-2 is cached, so it must not evict tok-2, and its next call
+	// reuses tok-2.
+	var tok1Hits, tok2Hits atomic.Int32
+	bothSent := make(chan struct{})
 	secondCanReturn401 := make(chan struct{})
 	firstRefreshed := make(chan struct{})
 	apiSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -289,14 +293,20 @@ func TestStaggered401EvictsOnlyFailedGenerationAndRetriesOnce(t *testing.T) {
 				_, _ = fmt.Fprint(w, `{"choices":[{"finish_reason":"stop","message":{"content":"warm"}}],"usage":{"prompt_tokens":1,"completion_tokens":1}}`)
 				return
 			}
+			if n == 2 {
+				// Both callers send tok-1 before either 401 lands.
+				<-bothSent
+			}
 			if n == 3 {
-				// Second concurrent caller with stale tok-1: wait until first caller succeeded with tok-2.
+				close(bothSent)
+				// The second caller's stale tok-1 waits until the first caller succeeded with tok-2.
 				<-secondCanReturn401
 			}
 			w.WriteHeader(http.StatusUnauthorized)
 			return
 		}
 		if auth == "Bearer tok-2" {
+			tok2Hits.Add(1)
 			select {
 			case <-firstRefreshed:
 			default:
@@ -333,11 +343,16 @@ func TestStaggered401EvictsOnlyFailedGenerationAndRetriesOnce(t *testing.T) {
 
 	var wg sync.WaitGroup
 	errs := make(chan error, 2)
-	// Caller 1 and caller 2 both read cached tok-1.
+	// Caller 1 and caller 2 both read cached tok-1. Each call is one request:
+	// the stale result goes back, and the caller calls again, as dispatch does.
 	for range 2 {
 		wg.Add(1)
 		go func() {
 			defer wg.Done()
+			if _, class, err := a.Chat(context.Background(), attempt, req); class != domain.ClassCredential || !errors.Is(err, app.ErrStaleToken) {
+				errs <- fmt.Errorf("stale call: class=%s err=%v", class, err)
+				return
+			}
 			res, class, err := a.Chat(context.Background(), attempt, req)
 			if err != nil || class != domain.ClassOK || res.Text != "recovered" {
 				errs <- fmt.Errorf("res=%+v class=%s err=%v", res, class, err)
@@ -351,24 +366,28 @@ func TestStaggered401EvictsOnlyFailedGenerationAndRetriesOnce(t *testing.T) {
 	for err := range errs {
 		t.Fatal(err)
 	}
-	if mints.Load() != 2 {
-		t.Fatalf("total mints = %d, want 2 (staggered 401 must not evict newer gen)", mints.Load())
+	if mints.Load() != 2 || tok1Hits.Load() != 3 || tok2Hits.Load() != 2 {
+		t.Fatalf("mints=%d tok-1 hits=%d tok-2 hits=%d, want 2, 3, 2 (staggered 401 must not evict newer gen; one request per call)",
+			mints.Load(), tok1Hits.Load(), tok2Hits.Load())
 	}
 
-	// Persistent 401 on fresh token must stop after at most 1 retry (no loop).
+	// Persistent 401: the cached token returns the stale result with no mint;
+	// the next call mints once and its 401 is a plain credential failure.
+	var always401Hits atomic.Int32
 	always401 := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		always401Hits.Add(1)
 		w.WriteHeader(http.StatusUnauthorized)
 	}))
 	t.Cleanup(always401.Close)
 	before := mints.Load()
 	attempt.BaseURL = always401.URL + "/v1/projects/demo/locations/global/endpoints/openapi"
 	_, class, err := a.Chat(context.Background(), attempt, req)
-	if err == nil || class != domain.ClassCredential {
-		t.Fatalf("always 401: class=%s err=%v", class, err)
+	if class != domain.ClassCredential || !errors.Is(err, app.ErrStaleToken) || mints.Load() != before || always401Hits.Load() != 1 {
+		t.Fatalf("cached 401: class=%s err=%v mints=%d hits=%d", class, err, mints.Load()-before, always401Hits.Load())
 	}
-	// Cached tok-2 failed -> evicted -> minted tok-3 -> failed -> stopped (only +1 mint).
-	if mints.Load() != before+1 {
-		t.Fatalf("mints after persistent 401 = %d, want %d", mints.Load(), before+1)
+	_, class, err = a.Chat(context.Background(), attempt, req)
+	if class != domain.ClassCredential || err == nil || errors.Is(err, app.ErrStaleToken) || mints.Load() != before+1 || always401Hits.Load() != 2 {
+		t.Fatalf("fresh 401: class=%s err=%v mints=%d hits=%d", class, err, mints.Load()-before, always401Hits.Load())
 	}
 }
 
