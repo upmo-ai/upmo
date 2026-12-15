@@ -651,11 +651,12 @@ func TestStoredModelRunsWhenInstallRouteHasNoHop(t *testing.T) {
 		ledger: []string{"chat 11/own-1@0 user 01 "},
 	})
 	w.adapter.fail = map[string]domain.FailureClass{"own-1": domain.ClassOverloaded}
+	// A pin on no route link keeps the default pin retry, then nothing follows.
 	requireStored(t, "saved own model fails", w.send(t, httpapi.PathChatStream, storedModelBody(stOwn, "own-1")), storedCall{
 		status: http.StatusOK,
-		frames: "attempt own-1/overloaded/; error overloaded own-1",
-		calls:  "k11/own-1",
-		ledger: []string{"chat 11/own-1@0 user 01 overloaded"},
+		frames: "attempt own-1/overloaded/own-1; attempt own-1/overloaded/; error overloaded own-1",
+		calls:  "k11/own-1,k11/own-1",
+		ledger: []string{"chat 11/own-1@0 user 01 overloaded", "chat 11/own-1@0 user 01 overloaded"},
 	})
 	w.adapter.fail = nil
 	w.exec(t, `UPDATE gateway.provider_accounts SET visibility = 'private' WHERE id = $1::uuid`, stOther)

@@ -510,7 +510,8 @@ func TestPinOnCoolingAccountIsSkippedWithANotice(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	want := app.StreamNotice{FailedModel: "m2", Class: domain.ClassModelAccess, NextModel: "m1"}
+	// m1 is on the same cooling account, so the walk skips it and names none.
+	want := app.StreamNotice{FailedModel: "m2", Class: domain.ClassModelAccess, NextModel: ""}
 	if len(sink.notices) < 1 || sink.notices[0] != want || w.adapter.models() != "" {
 		t.Fatalf("notices = %+v, want the pinned model first: %+v", sink.notices, want)
 	}
