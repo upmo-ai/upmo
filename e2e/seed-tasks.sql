@@ -82,6 +82,11 @@ WHERE account_id IN (SELECT id FROM gateway.provider_accounts WHERE owner_user_i
 DELETE FROM gateway.provider_accounts WHERE owner_user_id = :'ada'::uuid;
 COMMIT;
 
+-- Every test user's saved chat default goes too, so a models flow that
+-- stopped half way never leaves the next flows off automatic chat routing.
+-- chat.defaults is under forced row security, which a superuser bypasses.
+DELETE FROM chat.defaults WHERE user_id IN (SELECT id FROM identity.users);
+
 -- The bell's rows are seeded below, so the old ones go first, dismissed or not.
 DELETE FROM notices.notifications WHERE user_id = :'ada'::uuid;
 

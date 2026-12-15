@@ -317,6 +317,40 @@ func UsableModel(p Provider, model string) bool { return domain.UsableModel(p, m
 // MarkUsable sets Usable on each route from the accounts the person can use.
 func MarkUsable(routes []ListedRoute, accounts []Provider) { app.MarkUsable(routes, accounts) }
 
+// StreamAdapter reports whether dispatch has a stream adapter for the
+// adapter key, so a chat reply through it would be attempted.
+func StreamAdapter(name string) bool {
+	_, ok := adapters()[name]
+	return ok
+}
+
+// EmbedAdapter reports whether dispatch would attempt an embed call through
+// the adapter key at baseURL: the adapter embeds, and an OpenAI-compatible
+// base URL has an embed path.
+func EmbedAdapter(name, baseURL string) bool {
+	a, ok := adapters()[name]
+	if !ok {
+		return false
+	}
+	if _, ok := a.(app.Embedder); !ok {
+		return false
+	}
+	return name != domain.AdapterOpenAI || domain.CompatPaths(baseURL).EmbedPath != ""
+}
+
+// FirstImplicitChat is the first link a person's chat reply would try when
+// the default chat route does not exist: the implicit chat route over the
+// accounts given, which must be ones they may use, skipping a disabled
+// account and one with no stream adapter. ok is false when there is none.
+func FirstImplicitChat(name string, accounts []Provider) (accountID, model string, ok bool) {
+	for _, link := range domain.ImplicitChatRoute(name, accounts).Links {
+		if !link.Account.Disabled && StreamAdapter(link.Account.Adapter) {
+			return link.Account.ID, link.Model, true
+		}
+	}
+	return "", "", false
+}
+
 // Message roles, input modalities, model kinds, and cache breakpoints.
 const (
 	RoleUser           = domain.RoleUser

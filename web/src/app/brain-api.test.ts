@@ -18,6 +18,7 @@ import {
   toChatLine,
   toChatSummary,
   toGatewayRoute,
+  toModelRole,
   toMember,
   toModelPricing,
   toNotification,
@@ -772,6 +773,59 @@ describe("toGatewayRoute", () => {
 
   it("refuses an answer with no usable flag", () => {
     expect(() => toGatewayRoute({ ...sent, usable: undefined })).toThrow("no usable");
+  });
+
+  it("reads the route id and can_use the Models picker needs", () => {
+    expect(toGatewayRoute({ ...sent, id: "01990000-0000-7000-8000-0000000000f1", can_use: false })).toMatchObject({
+      id: "01990000-0000-7000-8000-0000000000f1",
+      can_use: false,
+    });
+  });
+});
+
+describe("createBrainApi models", () => {
+  afterEach(() => {
+    vi.unstubAllGlobals();
+  });
+
+  const roles = [
+    { role: "chat", source: "saved", state: "ready", route: null, model: { account_id: "a1", model_id: "m1" } },
+    { role: "summarize", source: "reply", state: "same_as_reply", route: null, model: null },
+    { role: "memory_extract", source: "configured", state: "route_missing", route: { id: null, name: "memory-extract" }, model: null },
+    { role: "memory_embed", source: "configured", state: "memory_off", route: { id: null, name: "memory-embed" }, model: null },
+  ];
+
+  it("reads the roles, saves and clears the chat default, and has no decisions client", async () => {
+    const calls: string[] = [];
+    vi.stubGlobal(
+      "fetch",
+      vi.fn<typeof fetch>(async (input: RequestInfo | URL, init?: RequestInit) => {
+        const path = String(input);
+        calls.push(`${init?.method ?? "GET"} ${path} ${typeof init?.body === "string" ? init.body : ""}`.trim());
+        if (path === "/api/tasks") return Response.json([]);
+        if (path === "/api/models/roles") return Response.json({ roles });
+        if (path === "/api/chat/default" && init?.method === "PUT") return Response.json({ role: "chat" });
+        if (path === "/api/chat/default" && init?.method === "DELETE") return new Response(null, { status: 204 });
+        return Response.json({ error: "not found" }, { status: 404 });
+      }),
+    );
+    const api = createBrainApi();
+    expect("decisions" in api).toBe(false);
+    expect(await api.models.roles()).toEqual(roles);
+    await api.models.setChatDefault({ route_id: "r1" });
+    await api.models.clearChatDefault();
+    expect(calls).toEqual([
+      "GET /api/tasks",
+      "GET /api/models/roles",
+      'PUT /api/chat/default {"route_id":"r1"}',
+      "DELETE /api/chat/default",
+    ]);
+  });
+
+  it("refuses a role row with a missing key or an unknown state", () => {
+    const { model: _model, ...noModel } = roles[1]!;
+    expect(() => toModelRole(noModel)).toThrow("no route or model");
+    expect(() => toModelRole({ ...roles[0], state: "maybe" })).toThrow("unknown role state");
   });
 });
 

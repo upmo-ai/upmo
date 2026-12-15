@@ -112,7 +112,7 @@ const signedOut: CurrentUser = {
   offerDismissed: false,
 };
 
-function identityStub(): Pick<ApiClient, "session" | "me" | "passkeys" | "password" | "members" | "shares" | "tokens" | "connectors" | "providers" | "agents" | "knowledge" | "createTask" | "failTask" | "fundTask" | "endTask" | "resumeTask" | "defaultAgentId" | "postTaskMessage" | "gateway" | "decisions"> {
+function identityStub(): Pick<ApiClient, "session" | "me" | "passkeys" | "password" | "members" | "shares" | "tokens" | "connectors" | "providers" | "agents" | "knowledge" | "createTask" | "failTask" | "fundTask" | "endTask" | "resumeTask" | "defaultAgentId" | "postTaskMessage" | "gateway" | "models"> {
   const passkey: Passkey = { id: "pk", name: "Passkey", added: "", lastUsed: "" };
   const member: Member = { id: "m", name: "Member", email: "member@aster.example", role: "member", teams: [] };
   const share: TaskShare = { visibility: "private", members: [] };
@@ -295,14 +295,7 @@ function identityStub(): Pick<ApiClient, "session" | "me" | "passkeys" | "passwo
         return [];
       },
     },
-    decisions: {
-      async gates() {
-        return [];
-      },
-      async list() {
-        return [];
-      },
-    },
+    models: createStubApi().models,
   };
 }
 

@@ -1065,6 +1065,13 @@ func buildHandler(
 	chatDefaults{store: chatBook, providers: ideps.providers, routes: ideps.routes, log: log}.mount(mux, func(next http.Handler) http.Handler {
 		return identity.RequireSession(sessions, next)
 	})
+	modelRoles{
+		defaults: chatBook, providers: ideps.providers, routes: ideps.routes,
+		chatRoute: cfg.ChatRoute, embedRoute: cfg.EmbedRoute,
+		memoryOn: cfg.GatewayURL != "" && cfg.GatewayKey != "", log: log,
+	}.mount(mux, func(next http.Handler) http.Handler {
+		return identity.RequireSession(sessions, next)
+	})
 
 	knowledgeBook := knowledge.NewStore(pool, work)
 	var knowledgeEmbedFor func(userID string) knowledge.Embedder

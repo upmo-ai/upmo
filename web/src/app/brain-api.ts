@@ -77,7 +77,18 @@ import {
   type ArtifactRecord,
 } from "../features/artifacts/types";
 import type { Chat, ChatAttachment, ChatLine, ChatSummary, LineRole } from "../features/chat/types";
-import { routeCapabilities, type GatewayRoute, type RouteCapability, type RouteDecision, type RouteHop } from "../features/models/types";
+import {
+  routeCapabilities,
+  type ChatDefaultChoice,
+  type GatewayRoute,
+  type ModelRole,
+  type ModelRoleName,
+  type ModelRoleSource,
+  type ModelRoleState,
+  type RouteCapability,
+  type RouteDecision,
+  type RouteHop,
+} from "../features/models/types";
 import { adapterKey } from "../features/providers/rules";
 import type { ListedProvider } from "../features/providers/sharing";
 import { formatMicroUsd } from "../features/usage/format";
@@ -438,7 +449,7 @@ export function toGatewayRoute(value: unknown): GatewayRoute {
     throw new Error("The brain sent an unknown route decision.");
   }
   if (typeof source.usable !== "boolean") throw new Error("The brain sent no usable.");
-  return {
+  const route: GatewayRoute = {
     name: text(source, "name"),
     scope: source.scope === "own" ? "own" : "global",
     capability: capability as RouteCapability,
@@ -446,6 +457,46 @@ export function toGatewayRoute(value: unknown): GatewayRoute {
     usable: source.usable,
     hops: list(source.hops, "hops").map(toRouteHop),
   };
+  if (typeof source.id === "string" && source.id !== "") route.id = source.id;
+  if (typeof source.can_use === "boolean") route.can_use = source.can_use;
+  return route;
+}
+
+const roleNames: readonly ModelRoleName[] = ["chat", "summarize", "memory_extract", "memory_embed"];
+const roleSources: readonly ModelRoleSource[] = ["saved", "automatic", "reply", "configured"];
+const roleStates: readonly ModelRoleState[] = [
+  "ready",
+  "stale",
+  "no_usable_model",
+  "same_as_reply",
+  "route_missing",
+  "memory_off",
+];
+
+/**
+ * One row of GET /api/models/roles. route and model must be sent, each null
+ * or whole: a missing key is refused so it never reads as nothing chosen.
+ */
+export function toModelRole(value: unknown): ModelRole {
+  const source = record(value, "role");
+  const role = source.role;
+  if (!roleNames.some((known) => known === role)) throw new Error("The brain sent an unknown role.");
+  const from = source.source;
+  if (!roleSources.some((known) => known === from)) throw new Error("The brain sent an unknown role source.");
+  const state = source.state;
+  if (!roleStates.some((known) => known === state)) throw new Error("The brain sent an unknown role state.");
+  if (!("route" in source) || !("model" in source)) throw new Error("The brain sent no route or model.");
+  let route: ModelRole["route"] = null;
+  if (source.route !== null) {
+    const sent = record(source.route, "route");
+    route = { id: textOrNull(sent, "id"), name: text(sent, "name") };
+  }
+  let model: ModelRole["model"] = null;
+  if (source.model !== null) {
+    const sent = record(source.model, "model");
+    model = { account_id: text(sent, "account_id"), model_id: text(sent, "model_id") };
+  }
+  return { role: role as ModelRoleName, source: from as ModelRoleSource, state: state as ModelRoleState, route, model };
 }
 
 /** A chat in full, as GET /api/chats/{id} sends it: lines oldest first. */
@@ -1411,6 +1462,21 @@ export function createBrainApi(stub: ApiClient = createStubApi()): ApiClient {
       async routes() {
         if ((await chosen()) === "stub") return stub.gateway.routes();
         return list(await call("/api/gateway/routes"), "routes").map(toGatewayRoute);
+      },
+    },
+    models: {
+      async roles() {
+        if ((await chosen()) === "stub") return stub.models.roles();
+        const sent = record(await call("/api/models/roles"), "roles");
+        return list(sent.roles, "roles").map(toModelRole);
+      },
+      async setChatDefault(choice: ChatDefaultChoice) {
+        if ((await chosen()) === "stub") return stub.models.setChatDefault(choice);
+        await call("/api/chat/default", { method: "PUT", body: { ...choice } });
+      },
+      async clearChatDefault() {
+        if ((await chosen()) === "stub") return stub.models.clearChatDefault();
+        await call("/api/chat/default", { method: "DELETE" });
       },
     },
     chats: {

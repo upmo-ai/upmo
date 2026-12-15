@@ -13,25 +13,11 @@
   width: 100%;
 }
 
-.models-bar-met {
-  background-color: var(--emerald-soft);
-  color: var(--emerald-deep);
+.models-default-picker {
+  min-width: min(20rem, 100%);
 }
 
-.models-bar-missed {
-  background-color: var(--danger-soft);
-  color: var(--danger);
-}
-
-.models-fingerprint {
-  font: inherit;
-}
-
-.models-fingerprint-full {
-  max-width: min(32rem, calc(100vw - 2rem));
-}
-
-.models-fingerprint-text {
-  overflow-wrap: anywhere;
-  user-select: text;
+.models-roles {
+  margin: 0;
+  padding-left: 1.25rem;
 }
