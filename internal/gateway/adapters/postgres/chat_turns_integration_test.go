@@ -629,8 +629,13 @@ func TestStaleStoredChoiceFallsBack(t *testing.T) {
 	})
 	w.disp.Gates = nil
 
-	w.exec(t, `DELETE FROM gateway.routes WHERE name = 'chat'`)
 	w.exec(t, `UPDATE gateway.provider_accounts SET enabled = false WHERE id <> $1::uuid`, stOther)
+	requireStored(t, "every install hop account disabled", w.send(t, httpapi.PathChatStream, storedModelBody(stOther, "other-1")), storedCall{
+		status: http.StatusOK,
+		frames: "attempt /model_access/; error no_model ",
+	})
+
+	w.exec(t, `DELETE FROM gateway.routes WHERE name = 'chat'`)
 	requireStored(t, "nothing to fall back on", w.send(t, httpapi.PathChatStream, storedModelBody(stOther, "other-1")), storedCall{
 		status: http.StatusOK,
 		frames: "attempt /model_access/; error no_model ",

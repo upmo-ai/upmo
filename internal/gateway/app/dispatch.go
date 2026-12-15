@@ -1337,6 +1337,12 @@ func (d Dispatch) chatStreamWith(ctx context.Context, routeName, credentialRef s
 			pinFirst = true
 		} else {
 			if err != nil {
+				if stored && errors.Is(err, domain.ErrNoLink) {
+					// The install route has no usable hop: the skipped saved choice is told before no_model.
+					if nerr := sink.Notice(StreamNotice{Class: domain.ClassModelAccess}); nerr != nil {
+						return nerr
+					}
+				}
 				return err
 			}
 			var ferr error
