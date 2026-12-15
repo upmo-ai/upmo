@@ -1280,3 +1280,147 @@ func TestSummarizeThroughTheRealBrainAndGateway(t *testing.T) {
 		}
 	})
 }
+
+// TestSummarizeDefaultIsSeparateFromChat: the summarize default is saved and
+// cleared on its own paths, beside the chat default and never in place of
+// it. Only the signed-in person sets their own: a token caller is refused
+// with or without a cookie, no cookie is 401, and each person's rows stay
+// theirs. The body and usable-choice rules are the chat ones. A save and a
+// clear each record one event naming the summarize role, a no-op records
+// none, and a failed audit write rolls the change back.
+func TestSummarizeDefaultIsSeparateFromChat(t *testing.T) {
+	e := newDefaultsEnv(t)
+	const path = "/api/chat/default/summarize"
+	mine := `{"route_id":"` + defRoute + `"}`
+	own := `{"account_id":"` + defOwn + `","model_id":"own-1"}`
+	ownModel := "model " + defOwn + "/own-1"
+	workspaceModel := "model " + defWorkspace + "/workspace-1"
+	both := func(user string) string {
+		t.Helper()
+		return e.read(t, user, "chat") + " | " + e.read(t, user, "summarize")
+	}
+
+	requireAnswer(t, "PUT summarize route", e.do(t, http.MethodPut, path, mine), http.StatusOK, `{"role":"summarize","route_id":"`+defRoute+`"}`)
+	requireAnswer(t, "PUT chat model", e.do(t, http.MethodPut, "/api/chat/default", own), http.StatusOK, `{"role":"chat","account_id":"`+defOwn+`","model_id":"own-1"}`)
+	var rows int
+	if err := e.owner.QueryRow(e.ctx, `SELECT count(*) FROM chat.defaults WHERE user_id = $1::uuid`, defMember).Scan(&rows); err != nil || rows != 2 {
+		t.Fatalf("member rows = %d, %v", rows, err)
+	}
+	if c, s := e.saved(t, defMember, "chat"), e.saved(t, defMember, "summarize"); c != ownModel || s != "route "+defRoute {
+		t.Fatalf("member rows = chat %s, summarize %s", c, s)
+	}
+	if got := both(defMember); got != ownModel+" | route "+defRoute {
+		t.Fatalf("member reads %s", got)
+	}
+	if got := both(defManager); got != "none | none" {
+		t.Fatalf("manager reads %s", got)
+	}
+
+	rec := e.do(t, http.MethodDelete, path, "")
+	if rec.Code != http.StatusNoContent || rec.Body.Len() != 0 {
+		t.Fatalf("DELETE summarize = %d %q", rec.Code, rec.Body.String())
+	}
+	if c, s := e.saved(t, defMember, "chat"), e.saved(t, defMember, "summarize"); c != ownModel || s != "none" {
+		t.Fatalf("after the summarize clear: chat %s, summarize %s", c, s)
+	}
+
+	for _, cookie := range []*http.Cookie{nil, e.cookie} {
+		requireAnswer(t, "Bearer PUT", e.send(t, http.MethodPut, path, mine, cookie, "Bearer upmo_pat_x"), http.StatusForbidden, `{"error":"needs a signed-in person"}`)
+		requireAnswer(t, "Bearer DELETE", e.send(t, http.MethodDelete, path, "", cookie, "Bearer upmo_pat_x"), http.StatusForbidden, `{"error":"needs a signed-in person"}`)
+	}
+	requireAnswer(t, "PUT with no cookie", e.send(t, http.MethodPut, path, mine, nil, ""), http.StatusUnauthorized, `{"error":"unauthorized"}`)
+	requireAnswer(t, "DELETE with no cookie", e.send(t, http.MethodDelete, path, "", nil, ""), http.StatusUnauthorized, `{"error":"unauthorized"}`)
+	requireAnswer(t, "another person's account", e.do(t, http.MethodPut, path, `{"account_id":"`+defOther+`","model_id":"other-1"}`), http.StatusBadRequest, `{"error":"You cannot use that model for chat."}`)
+	requireAnswer(t, "another person's route", e.do(t, http.MethodPut, path, `{"route_id":"`+defTheirsRoute+`"}`), http.StatusBadRequest, `{"error":"You cannot use that route for chat."}`)
+	requireAnswer(t, "DELETE with a body", e.do(t, http.MethodDelete, path, `{}`), http.StatusBadRequest, `{"error":"Send an empty request to clear the summarize default."}`)
+	requireAnswer(t, "PUT with a role query", e.do(t, http.MethodPut, path+"?role=chat", mine), http.StatusBadRequest, `{"error":"Choose one route or one account and model."}`)
+	if c, s := e.saved(t, defMember, "chat"), e.saved(t, defMember, "summarize"); c != ownModel || s != "none" {
+		t.Fatalf("after the refusals: chat %s, summarize %s", c, s)
+	}
+
+	base := len(e.committed(t, defMember))
+	for i, step := range []struct {
+		method, body string
+		status       int
+	}{
+		{http.MethodPut, mine, http.StatusOK},
+		{http.MethodPut, mine, http.StatusOK},
+		{http.MethodDelete, "", http.StatusNoContent},
+		{http.MethodDelete, "", http.StatusNoContent},
+	} {
+		if rec := e.do(t, step.method, path, step.body); rec.Code != step.status {
+			t.Fatalf("audit step %d %s = %d %s", i, step.method, rec.Code, rec.Body.String())
+		}
+	}
+	events := e.committed(t, defMember)[base:]
+	if got, want := actionsOf(events), []string{"chat.default_set", "chat.default_clear"}; !slices.Equal(got, want) {
+		t.Fatalf("summarize events = %q, want %q", events, want)
+	}
+	for _, ev := range events {
+		if !strings.Contains(ev, " chat_default/"+defMember+" ") || !strings.Contains(ev, `"summarize"`) {
+			t.Fatalf("summarize event = %q", ev)
+		}
+	}
+
+	for _, user := range []string{defManager, defAdmin} {
+		cookie := e.cookies[user]
+		requireAnswer(t, "workspace model as "+user, e.send(t, http.MethodPut, path, `{"account_id":"`+defWorkspace+`","model_id":"workspace-1"}`, cookie, ""), http.StatusOK, `{"role":"summarize","account_id":"`+defWorkspace+`","model_id":"workspace-1"}`)
+		requireAnswer(t, "managed account as "+user, e.send(t, http.MethodPut, path, `{"account_id":"`+defManaged+`","model_id":"managed-1"}`, cookie, ""), http.StatusBadRequest, `{"error":"You cannot use that model for chat."}`)
+		requireAnswer(t, "managed route as "+user, e.send(t, http.MethodPut, path, `{"route_id":"`+defManagedRoute+`"}`, cookie, ""), http.StatusBadRequest, `{"error":"You cannot use that route for chat."}`)
+		if got := e.saved(t, user, "summarize"); got != workspaceModel {
+			t.Fatalf("summarize row of %s after the managed refusals = %s", user, got)
+		}
+	}
+
+	// Each person reads and changes only their own rows.
+	requireAnswer(t, "PUT summarize route again", e.do(t, http.MethodPut, path, mine), http.StatusOK, `{"role":"summarize","route_id":"`+defRoute+`"}`)
+	if got := both(defMember); got != ownModel+" | route "+defRoute {
+		t.Fatalf("member reads %s", got)
+	}
+	for _, user := range []string{defManager, defAdmin} {
+		if got := both(user); got != "none | "+workspaceModel {
+			t.Fatalf("%s reads %s", user, got)
+		}
+	}
+	if n, err := e.asApp(t, defMember, `UPDATE chat.defaults SET route_id = $2::uuid, account_id = NULL, model_id = NULL WHERE user_id = $1::uuid AND role = 'summarize'`, defManager, defRoute); err != nil || n != 0 {
+		t.Fatalf("member UPDATE of the manager's summarize row = %d, %v", n, err)
+	}
+	if n, err := e.asApp(t, defMember, `DELETE FROM chat.defaults WHERE user_id = $1::uuid AND role = 'summarize'`, defAdmin); err != nil || n != 0 {
+		t.Fatalf("member DELETE of the admin's summarize row = %d, %v", n, err)
+	}
+	for _, user := range []string{defManager, defAdmin} {
+		if rec := e.send(t, http.MethodDelete, path, "", e.cookies[user], ""); rec.Code != http.StatusNoContent || rec.Body.Len() != 0 {
+			t.Fatalf("DELETE summarize as %s = %d %q", user, rec.Code, rec.Body.String())
+		}
+		if got := e.saved(t, user, "summarize"); got != "none" {
+			t.Fatalf("summarize row of %s after their clear = %s", user, got)
+		}
+		if got := e.saved(t, defMember, "summarize"); got != "route "+defRoute {
+			t.Fatalf("member summarize row after the clear as %s = %s", user, got)
+		}
+	}
+	if got := e.saved(t, defAdmin, "summarize"); got != "none" {
+		t.Fatalf("admin summarize row = %s", got)
+	}
+
+	// A failed audit write rolls the change back.
+	base = len(e.committed(t, defMember))
+	e.exec(t, `
+		CREATE FUNCTION public.refuse_default_audit() RETURNS trigger LANGUAGE plpgsql AS $$
+		BEGIN
+			IF NEW.action LIKE 'chat.default%' AND NEW.outcome = 'success' THEN
+				RAISE EXCEPTION 'audit refused';
+			END IF;
+			RETURN NEW;
+		END $$`)
+	e.exec(t, `CREATE TRIGGER refuse_default_audit BEFORE INSERT ON audit.pending FOR EACH ROW EXECUTE FUNCTION public.refuse_default_audit()`)
+	requireAnswer(t, "PUT with the audit refused", e.do(t, http.MethodPut, path, own), http.StatusInternalServerError, `{"error":"Could not save your summarize default."}`)
+	requireAnswer(t, "DELETE with the audit refused", e.do(t, http.MethodDelete, path, ""), http.StatusInternalServerError, `{"error":"Could not clear your summarize default."}`)
+	if c, s := e.saved(t, defMember, "chat"), e.saved(t, defMember, "summarize"); c != ownModel || s != "route "+defRoute {
+		t.Fatalf("after the refused audit: chat %s, summarize %s", c, s)
+	}
+	if got := e.committed(t, defMember)[base:]; len(got) != 0 {
+		t.Fatalf("events after the refused audit = %q", got)
+	}
+	e.exec(t, `DROP TRIGGER refuse_default_audit ON audit.pending`)
+}

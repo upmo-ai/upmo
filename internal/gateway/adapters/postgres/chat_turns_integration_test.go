@@ -832,3 +832,170 @@ func TestStoredChoiceRequiresGatewayDependencies(t *testing.T) {
 		ledger: []string{"chat 11/own-1@1 user 01 "},
 	})
 }
+
+// downPins is a pin account store whose every lookup fails.
+type downPins struct{}
+
+func (downPins) PinAccount(context.Context, string, string, string) (domain.Account, bool, error) {
+	return domain.Account{}, false, errors.New("pin lookup down")
+}
+
+func (downPins) PinProvider(context.Context, string, []string, string, string) (domain.Account, bool, error) {
+	return domain.Account{}, false, errors.New("pin lookup down")
+}
+
+// downIDRoutes is a route store that loads routes by name but fails every
+// load by id.
+type downIDRoutes struct{ nameRoutes }
+
+func (downIDRoutes) ByIDFor(context.Context, string, domain.Principal) (domain.Route, error) {
+	return domain.Route{}, errors.New("route lookup down")
+}
+
+// withNoFallback adds "no_fallback":value right after the opening brace.
+func withNoFallback(body, value string) string {
+	return strings.Replace(body, "{", `{"no_fallback":`+value+",", 1)
+}
+
+// TestStoredNoFallbackEndsTerminally: with "no_fallback":true a stored chat
+// stream runs only the saved model or the saved route. A stale choice ends
+// with one no_model or no_route frame and no provider call or charge; a
+// usable one that fails ends the call on its own failure, and the installed
+// route's team-1 is never called. A team model's charge names the team. Bad
+// no_fallback input is a 400 before any frame, and an unexpected lookup
+// error stays a plain 400.
+func TestStoredNoFallbackEndsTerminally(t *testing.T) {
+	w := newStoredWorld(t)
+	w.exec(t, `INSERT INTO gateway.provider_models (account_id, model, position, retired) VALUES ($1::uuid, 'own-old', 2, true)`, stOwn)
+	w.route(t, stTheirs, stManager, "private", "theirs", "chat", [][2]string{{stHouse, "house-1"}})
+	w.route(t, stStream, stMember, "private", "mine-stream", "stream", [][2]string{{stOwn, "own-1"}})
+	w.route(t, stRevoked, stMember, "private", "mine-other", "chat", [][2]string{{stOther, "other-1"}})
+	const stTwoHop = "00000000-0000-4000-8000-000000000027"
+	w.route(t, stTwoHop, stMember, "private", "mine-two", "chat", [][2]string{{stOwn, "own-1"}, {stWorkspace, "workspace-1"}})
+	w.exec(t, `UPDATE gateway.route_links SET retry_budget = 1 WHERE route_id = $1::uuid AND position = 1`, stTwoHop)
+	w.exec(t, `UPDATE gateway.provider_accounts SET visibility = 'private' WHERE id = $1::uuid`, stOther)
+	model := func(account, name string) string { return withNoFallback(storedModelBody(account, name), "true") }
+	saved := func(id string) string { return withNoFallback(storedRouteBody(id), "true") }
+	noModel := storedCall{status: http.StatusOK, frames: "error no_model "}
+	noRoute := storedCall{status: http.StatusOK, frames: "error no_route "}
+
+	// A usable choice that fails ends on its own failure, though team-1 would answer.
+	w.adapter.fail = map[string]domain.FailureClass{"own-1": domain.ClassOverloaded}
+	requireStored(t, "own model fails", w.send(t, httpapi.PathChatStream, model(stOwn, "own-1")), storedCall{
+		status: http.StatusOK,
+		frames: "attempt own-1/overloaded/own-1; attempt own-1/overloaded/; error overloaded own-1",
+		calls:  "k11/own-1,k11/own-1",
+		ledger: []string{"chat 11/own-1@0 user 01 overloaded", "chat 11/own-1@0 user 01 overloaded"},
+	})
+	requireStored(t, "saved route fails", w.send(t, httpapi.PathChatStream, saved(stRoute)), storedCall{
+		status: http.StatusOK,
+		frames: "attempt own-1/overloaded/; error overloaded own-1",
+		calls:  "k11/own-1",
+		ledger: []string{"mine 11/own-1@1 user 01 overloaded"},
+	})
+	ownTwice := []string{"mine-two 11/own-1@1 user 01 overloaded", "mine-two 11/own-1@1 user 01 overloaded"}
+	requireStored(t, "two-hop route, first hop fails", w.send(t, httpapi.PathChatStream, saved(stTwoHop)), storedCall{
+		status: http.StatusOK,
+		frames: "attempt own-1/overloaded/own-1; attempt own-1/overloaded/workspace-1; delta from workspace-1; done workspace-1",
+		calls:  "k11/own-1,k11/own-1,k13/workspace-1",
+		ledger: append(slices.Clone(ownTwice), "mine-two 13/workspace-1@2 user 01 "),
+	})
+	w.adapter.fail = map[string]domain.FailureClass{"own-1": domain.ClassOverloaded, "workspace-1": domain.ClassOverloaded}
+	requireStored(t, "two-hop route, both hops fail", w.send(t, httpapi.PathChatStream, saved(stTwoHop)), storedCall{
+		status: http.StatusOK,
+		frames: "attempt own-1/overloaded/own-1; attempt own-1/overloaded/workspace-1; attempt workspace-1/overloaded/; error overloaded workspace-1",
+		calls:  "k11/own-1,k11/own-1,k13/workspace-1",
+		ledger: append(slices.Clone(ownTwice), "mine-two 13/workspace-1@2 user 01 overloaded"),
+	})
+	w.adapter.fail = nil
+
+	// A usable team model runs alone and its charge names the team.
+	team := w.send(t, httpapi.PathChatStream, model(stTeam, "team-1"))
+	requireStored(t, "team model", team, storedCall{
+		status: http.StatusOK,
+		frames: "delta from team-1; done team-1",
+		calls:  "k12/team-1",
+		ledger: []string{"chat 12/team-1@0 user 01 "},
+	})
+	var ownerTeam string
+	if err := w.pool.QueryRow(t.Context(), `
+		SELECT COALESCE(owner_team_id::text, '') FROM gateway.ledger
+		WHERE source_id = $1::uuid`, fmt.Sprintf("00000000-0000-4000-8000-0000000009%02d", w.sent)).Scan(&ownerTeam); err != nil || ownerTeam != stTeamID {
+		t.Fatalf("team model owner_team_id = %q, %v; want %s", ownerTeam, err, stTeamID)
+	}
+
+	// A cooled saved model is skipped and nothing follows.
+	w.disp.Gates = app.NewGates()
+	w.disp.Gates.Observe("r11", domain.ClassRateLimit, time.Minute)
+	requireStored(t, "cooled own model", w.send(t, httpapi.PathChatStream, model(stOwn, "own-1")), storedCall{
+		status: http.StatusOK,
+		frames: "attempt own-1/model_access/; error model_access own-1",
+	})
+	w.disp.Gates = nil
+
+	// Stale choices end terminally.
+	w.exec(t, `DELETE FROM gateway.routes WHERE id = $1::uuid`, stRoute)
+	for _, tc := range []struct {
+		name, body string
+		want       storedCall
+	}{
+		{"revoked account", model(stOther, "other-1"), noModel},
+		{"deleted account", model(stGone, "other-1"), noModel},
+		{"retired model", model(stOwn, "own-old"), noModel},
+		{"deleted route", saved(stRoute), noRoute},
+		{"another person's route", saved(stTheirs), noRoute},
+		{"stream route", saved(stStream), noRoute},
+		{"every hop's account revoked", saved(stRevoked), noModel},
+	} {
+		requireStored(t, tc.name, w.send(t, httpapi.PathChatStream, tc.body), tc.want)
+	}
+	requireStored(t, "no_fallback false", w.send(t, httpapi.PathChatStream, withNoFallback(storedModelBody(stOther, "other-1"), "false")), staleToInstall)
+
+	const refused = "Use a valid stored chat choice.\n"
+	who := fmt.Sprintf(`"prompt":"hi","user_id":%q`, stMember)
+	pin := `"pin":{"account_id":"` + stOwn + `","model":"own-1"}`
+	for _, tc := range []struct{ name, path, body, want string }{
+		{"null", httpapi.PathChatStream, withNoFallback(storedModelBody(stOwn, "own-1"), "null"), refused},
+		{"a string", httpapi.PathChatStream, withNoFallback(storedModelBody(stOwn, "own-1"), `"yes"`), "bad request\n"},
+		{"a number", httpapi.PathChatStream, withNoFallback(storedModelBody(stOwn, "own-1"), "1"), "bad request\n"},
+		{"true without stored", httpapi.PathChatStream, `{"no_fallback":true,"route":"chat",` + who + `,"source":"chat","default_route":true,` + pin + `}`, refused},
+		{"true with stored false", httpapi.PathChatStream, `{"no_fallback":true,"route":"chat",` + who + `,"source":"chat","default_route":true,"stored":false,` + pin + `}`, refused},
+		{"false without stored", httpapi.PathChatStream, `{"no_fallback":false,"route":"chat",` + who + `,"source":"chat","default_route":true,` + pin + `}`, refused},
+		{"unary chat", httpapi.PathChat, model(stOwn, "own-1"), refused},
+		{"a task", httpapi.PathChatStream, `{"no_fallback":true,"route":"chat",` + who + `,"source":"task","default_route":true,"stored":true,` + pin + `}`, refused},
+		{"a credential ref", httpapi.PathChatStream, `{"no_fallback":true,"route":"chat",` + who + `,"source":"chat","credential_ref":"r11","default_route":true,"stored":true,` + pin + `}`, refused},
+	} {
+		requireStored(t, tc.name, w.send(t, tc.path, tc.body), storedCall{status: http.StatusBadRequest, frames: tc.want})
+	}
+
+	full := w.disp
+	w.disp.Pins = nil
+	requireStored(t, "no pin store", w.send(t, httpapi.PathChatStream, model(stOwn, "own-1")), storedCall{
+		status: http.StatusBadRequest,
+		frames: "gateway: stored chat model requires a pin account store\n",
+	})
+	w.disp = full
+	w.disp.Routes = nameRoutes{store: w.store}
+	requireStored(t, "no ByIDFor", w.send(t, httpapi.PathChatStream, saved(stTwoHop)), storedCall{
+		status: http.StatusBadRequest,
+		frames: "gateway: stored chat route requires a route store with ByIDFor\n",
+	})
+	w.disp = full
+	w.disp.Pins = downPins{}
+	requireStored(t, "pin lookup down", w.send(t, httpapi.PathChatStream, model(stOwn, "own-1")), storedCall{
+		status: http.StatusBadRequest,
+		frames: "pin lookup down\n",
+	})
+	w.disp = full
+	w.disp.Routes = downIDRoutes{nameRoutes{store: w.store}}
+	requireStored(t, "route lookup down", w.send(t, httpapi.PathChatStream, saved(stTwoHop)), storedCall{
+		status: http.StatusBadRequest,
+		frames: "route lookup down\n",
+	})
+
+	// With no account store and no installed route, a stale model is still no_model.
+	w.disp = full
+	w.disp.Accounts = nil
+	w.exec(t, `DELETE FROM gateway.routes WHERE name = 'chat'`)
+	requireStored(t, "no account store", w.send(t, httpapi.PathChatStream, model(stOther, "other-1")), noModel)
+}
