@@ -2359,7 +2359,7 @@ GRANT SELECT, INSERT ON tasks.task_events TO upmo_runner;
 GRANT SELECT, INSERT ON tasks.chat_events TO upmo_runner;
 GRANT SELECT ON tasks.runs TO upmo_runner;
 GRANT UPDATE (turn_seq, msg_seq, snoozes) ON tasks.runs TO upmo_runner;
-GRANT SELECT, INSERT ON tasks.settlements TO upmo_runner;
+GRANT SELECT, INSERT, UPDATE (amount) ON tasks.settlements TO upmo_runner;
 GRANT SELECT, INSERT ON tasks.orphan_charges TO upmo_runner;
 GRANT SELECT, INSERT, UPDATE (history, updated_at) ON tasks.run_history TO upmo_runner;
 
@@ -2508,6 +2508,19 @@ CREATE POLICY settlements_runner_select ON tasks.settlements
 
 CREATE POLICY settlements_runner_insert ON tasks.settlements
   FOR INSERT TO upmo_runner
+  WITH CHECK (EXISTS (
+    SELECT 1 FROM tasks.tasks AS task
+    WHERE task.id = task_id
+      AND task.owner_user_id = NULLIF(current_setting('upmo.user_id', true), '')::uuid
+  ));
+
+CREATE POLICY settlements_runner_update ON tasks.settlements
+  FOR UPDATE TO upmo_runner
+  USING (EXISTS (
+    SELECT 1 FROM tasks.tasks AS task
+    WHERE task.id = task_id
+      AND task.owner_user_id = NULLIF(current_setting('upmo.user_id', true), '')::uuid
+  ))
   WITH CHECK (EXISTS (
     SELECT 1 FROM tasks.tasks AS task
     WHERE task.id = task_id

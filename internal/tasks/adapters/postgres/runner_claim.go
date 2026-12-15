@@ -55,14 +55,16 @@ func (s Store) ClaimRun(ctx context.Context, access app.Access, taskID, runID st
 
 	var ownerID, status, claimToken string
 	var runnerOwned, paused, tainted, privateRead, leaseLive bool
+	var budget, held, spent int64
 	err = tx.QueryRow(ctx, `
 		SELECT owner_user_id::text, runner_owned, status, paused, tainted, private_read,
-		       COALESCE(claim_token::text, ''), COALESCE(lease_until >= now(), false)
+		       COALESCE(claim_token::text, ''), COALESCE(lease_until >= now(), false),
+		       budget, held, spent
 		FROM tasks.tasks
 		WHERE id = $1::uuid
 		FOR UPDATE`, taskID).Scan(
 		&ownerID, &runnerOwned, &status, &paused, &tainted, &privateRead,
-		&claimToken, &leaseLive,
+		&claimToken, &leaseLive, &budget, &held, &spent,
 	)
 	if errors.Is(err, pgx.ErrNoRows) {
 		return ClaimState{}, app.ErrGone
@@ -117,6 +119,20 @@ func (s Store) ClaimRun(ctx context.Context, access app.Access, taskID, runID st
 	}
 
 	if turn != turnSeq+1 {
+		return ClaimState{}, app.ErrNotRunnable
+	}
+
+	// Charge what earlier claims spent at the gateway before a new claim runs.
+	nowPaused, err := reconcileLocked(audit.WithRunner(ctx, audit.CredentialRun), tx, taskID, lockedTask{
+		budget: budget, held: held, spent: spent, paused: paused, claimToken: claimToken, leaseLive: leaseLive,
+	})
+	if err != nil {
+		return ClaimState{}, err
+	}
+	if nowPaused {
+		if err := tx.Commit(ctx); err != nil {
+			return ClaimState{}, err
+		}
 		return ClaimState{}, app.ErrNotRunnable
 	}
 
@@ -437,7 +453,10 @@ func (s Store) SettleTx(ctx context.Context, tx pgx.Tx, taskID, runID, token str
 	})
 }
 
-// SettleOrphan charges actual for a lost or stopped claim without touching any live claim or reservation.
+// SettleOrphan charges a lost or stopped claim without touching any live
+// claim or reservation. A claim with gateway ledger rows settles at their
+// total, any other claim at actual. It charges only the rise over an earlier
+// settlement and returns app.ErrAlready when there is no rise.
 func (s Store) SettleOrphan(ctx context.Context, access app.Access, taskID, token string, actual int64) error {
 	if _, err := uuid.Parse(access.UserID); err != nil {
 		return app.ErrAccess
@@ -476,26 +495,33 @@ func (s Store) SettleOrphan(ctx context.Context, access app.Access, taskID, toke
 		return app.ErrAccess
 	}
 
-	if err := insertSettlement(ctx, tx, taskID, token, actual); err != nil {
-		return err
+	// A tagged claim settles at its gateway ledger total; an untagged one at the recorded actual.
+	var ledgerTotal int64
+	err = tx.QueryRow(ctx, `
+		SELECT total_micro_usd FROM gateway.task_ledger_totals($1::uuid, $2::uuid)`, taskID, token).Scan(&ledgerTotal)
+	target := actual
+	switch {
+	case err == nil:
+		target = ledgerTotal
+	case !errors.Is(err, pgx.ErrNoRows):
+		return fmt.Errorf("tasks: read ledger totals: %w", err)
 	}
-	nextSpent, nextPaused, err := applySettlementCharge(ctx, tx, taskID, budget, held, spent, actual, paused, false)
-	if err != nil {
-		return err
+
+	var old int64
+	settled := true
+	err = tx.QueryRow(ctx, `
+		SELECT amount FROM tasks.settlements
+		WHERE task_id = $1::uuid AND claim_token = $2::uuid`, taskID, token).Scan(&old)
+	if errors.Is(err, pgx.ErrNoRows) {
+		settled = false
+	} else if err != nil {
+		return fmt.Errorf("tasks: read orphan settlement: %w", err)
 	}
-	if err := audit.Record(ctx, tx, audit.Event{
-		Action: audit.TaskSettle, Outcome: audit.Success, TargetID: taskID,
-		Changes: audit.Changes{
-			Fields: []string{"amount", "claim_token", "mode", "paused", "spent"},
-			Values: map[string]audit.Change{
-				"amount":      {To: actual},
-				"claim_token": {To: token},
-				"mode":        {To: "orphan"},
-				"paused":      {From: paused, To: nextPaused},
-				"spent":       {From: spent, To: nextSpent},
-			},
-		},
-	}); err != nil {
+	if settled && target <= old {
+		return app.ErrAlready
+	}
+
+	if _, _, err := settleDelta(ctx, tx, taskID, token, target, old, budget, held, spent, paused, "orphan"); err != nil {
 		return err
 	}
 	return tx.Commit(ctx)

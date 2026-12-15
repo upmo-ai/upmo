@@ -101,6 +101,8 @@ type Principal struct {
 	Source       string
 	SourceID     string
 	AutomationID string
+	// ClaimToken is the task runner claim that made the call, or "".
+	ClaimToken string
 }
 
 // Usage is the normalized token counts for one attempt. Arrived is false

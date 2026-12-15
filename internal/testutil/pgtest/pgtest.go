@@ -60,11 +60,17 @@ func App(t *testing.T, owner *pgxpool.Pool) *pgxpool.Pool {
 	return As(t, owner, "upmo_app")
 }
 
-// Runner returns a pool on the same database as owner that runs as
-// upmo_runner.
+// Runner returns a pool on the same database as owner that logs in as
+// upmo_runner, the way the brain runner pool does, so session_user checks
+// see the runner.
 func Runner(t *testing.T, owner *pgxpool.Pool) *pgxpool.Pool {
 	t.Helper()
-	return As(t, owner, "upmo_runner")
+	pool, err := pgxpool.New(context.Background(), LoginURL(t, owner, "upmo_runner"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(pool.Close)
+	return pool
 }
 
 // As returns a pool on the same database as owner that switches to role on

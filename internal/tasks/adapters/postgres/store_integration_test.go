@@ -9,6 +9,7 @@ import (
 
 	"github.com/jackc/pgx/v5/pgxpool"
 
+	"github.com/upmo-ai/upmo/internal/gateway"
 	"github.com/upmo-ai/upmo/internal/identity"
 	"github.com/upmo-ai/upmo/internal/platform/audit"
 	"github.com/upmo-ai/upmo/internal/platform/jobs"
@@ -428,6 +429,10 @@ func up(t *testing.T) *pgxpool.Pool {
 		t.Fatal(err)
 	}
 	if err := migrate.Up(ctx, pool, tasks.Schema, tasks.Migrations()); err != nil {
+		t.Fatal(err)
+	}
+	// ClaimRun reads the gateway ledger through gateway.task_ledger_totals.
+	if err := migrate.Up(ctx, pool, gateway.Schema, gateway.Migrations()); err != nil {
 		t.Fatal(err)
 	}
 	if err := jobs.Up(ctx, pool); err != nil {

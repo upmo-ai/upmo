@@ -369,7 +369,7 @@ func TestMigrateCommandAppliesAllSchemasAndAgents(t *testing.T) {
 		"gateway.goose_db_version": {},
 		"gateway.ledger": {
 			Table:  []string{"SELECT"},
-			Select: []string{"agent_id", "at", "automation_id", "cache_read", "cache_write", "cache_write_1h", "charged_to_limit", "cost_micro_usd", "estimated", "failure_class", "hold_id", "id", "input_tokens", "latency_ms", "link_position", "list_cost_micro_usd", "model", "output_tokens", "owner_team_id", "parent_run_id", "plan_kind", "price_source", "price_version", "provider_account_id", "reasoning", "route", "run_id", "service_tier", "source", "source_id", "unknown_notified_at", "usage_arrived", "user_id"},
+			Select: []string{"agent_id", "at", "automation_id", "cache_read", "cache_write", "cache_write_1h", "charged_to_limit", "claim_token", "cost_micro_usd", "estimated", "failure_class", "hold_id", "id", "input_tokens", "latency_ms", "link_position", "list_cost_micro_usd", "model", "output_tokens", "owner_team_id", "parent_run_id", "plan_kind", "price_source", "price_version", "provider_account_id", "reasoning", "route", "run_id", "service_tier", "source", "source_id", "unknown_notified_at", "usage_arrived", "user_id"},
 		},
 		"gateway.price_overrides": {
 			Table:  []string{"DELETE", "INSERT", "SELECT", "UPDATE"},
@@ -922,7 +922,7 @@ func TestRunnerGrantMap(t *testing.T) {
 	runHistoryCols := []string{"history", "run_id", "updated_at"}
 	want["tasks.run_history"] = rolePrivs{Table: []string{"INSERT", "SELECT"}, Select: runHistoryCols, Insert: runHistoryCols, Update: []string{"history", "updated_at"}}
 	settlementCols := []string{"amount", "at", "claim_token", "task_id"}
-	want["tasks.settlements"] = rolePrivs{Table: []string{"INSERT", "SELECT"}, Select: settlementCols, Insert: settlementCols}
+	want["tasks.settlements"] = rolePrivs{Table: []string{"INSERT", "SELECT"}, Select: settlementCols, Insert: settlementCols, Update: []string{"amount"}}
 	orphanChargeCols := []string{"amount", "created_at", "task_id", "token"}
 	want["tasks.orphan_charges"] = rolePrivs{Table: []string{"INSERT", "SELECT"}, Select: orphanChargeCols, Insert: orphanChargeCols}
 	want["audit.pending"] = rolePrivs{
@@ -949,6 +949,7 @@ func TestRunnerGrantMap(t *testing.T) {
 		`SELECT email FROM identity.users`,
 		`SELECT password_hash FROM identity.users`,
 		`SELECT * FROM gateway.credentials`,
+		`SELECT * FROM gateway.ledger`,
 		`SELECT proxy_secret_hash FROM runtime.task_sandboxes`,
 		`SELECT * FROM tasks.goose_db_version`,
 		`UPDATE platform.river_job SET state = DEFAULT WHERE false`,
@@ -1048,9 +1049,17 @@ func TestRunnerGrantMap(t *testing.T) {
 	if err := runner.QueryRow(ctx, `SELECT active FROM identity.runner_access('018f3b2c-7a10-7c4a-8e11-555555555599'::uuid)`).Scan(new(bool)); err == nil || pgx.ErrNoRows != err {
 		t.Fatalf("missing runner_access row = %v, want pgx.ErrNoRows", err)
 	}
+	// The runner has gateway USAGE for task_ledger_totals only; the two
+	// PUBLIC gateway functions answer false for it.
 	var serving, dispatching bool
-	if err := runner.QueryRow(ctx, `SELECT gateway.serving(), gateway.dispatching()`).Scan(&serving, &dispatching); err == nil {
-		t.Fatalf("runner reached the gateway schema: serving=%t dispatching=%t", serving, dispatching)
+	if err := runner.QueryRow(ctx, `SELECT gateway.serving(), gateway.dispatching()`).Scan(&serving, &dispatching); err != nil || serving || dispatching {
+		t.Fatalf("runner serving=%t dispatching=%t err=%v, want false, false", serving, dispatching, err)
+	}
+	for _, role := range []string{"upmo_app", "upmo_gateway", "upmo_sandbox", "upmo_runner"} {
+		var canRun bool
+		if err := owner.QueryRow(ctx, `SELECT has_function_privilege($1, 'gateway.task_ledger_totals(uuid, uuid)', 'EXECUTE')`, role).Scan(&canRun); err != nil || canRun != (role == "upmo_runner") {
+			t.Errorf("%s EXECUTE gateway.task_ledger_totals = %t err=%v", role, canRun, err)
+		}
 	}
 	var super, bypass bool
 	if err := owner.QueryRow(ctx, `SELECT rolsuper, rolbypassrls FROM pg_roles WHERE rolname = 'upmo_runner'`).Scan(&super, &bypass); err != nil || super || bypass {

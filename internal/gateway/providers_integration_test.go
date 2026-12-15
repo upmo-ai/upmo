@@ -1626,6 +1626,18 @@ func TestMigrationLeavesExistingAccountsGlobal(t *testing.T) {
 	if err := owner.QueryRow(ctx, `SELECT max(version_id) FROM gateway.goose_db_version WHERE is_applied`).Scan(&version); err != nil || version != 1 {
 		t.Fatalf("version after re-up = %d, %v", version, err)
 	}
+	var fn, column, check, index bool
+	if err := owner.QueryRow(ctx, `
+		SELECT to_regprocedure('gateway.task_ledger_totals(uuid, uuid)') IS NOT NULL,
+		       EXISTS (SELECT 1 FROM information_schema.columns
+		               WHERE table_schema = 'gateway' AND table_name = 'ledger' AND column_name = 'claim_token' AND data_type = 'uuid'),
+		       EXISTS (SELECT 1 FROM pg_constraint WHERE conname = 'ledger_claim_token_check' AND conrelid = 'gateway.ledger'::regclass),
+		       to_regclass('gateway.ledger_task_claim') IS NOT NULL`).Scan(&fn, &column, &check, &index); err != nil {
+		t.Fatal(err)
+	}
+	if !fn || !column || !check || !index {
+		t.Fatalf("after re-up: function %t, column %t, check %t, index %t, want all true", fn, column, check, index)
+	}
 }
 
 func TestFeature_UPM362_ProbeStoresRecordedModels(t *testing.T) {

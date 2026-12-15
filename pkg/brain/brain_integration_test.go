@@ -440,6 +440,47 @@ func TestExtensionHooksCanEnqueueJobs(t *testing.T) {
 	}
 }
 
+func TestBrainSchedulesTaskReconcile(t *testing.T) {
+	owner := pgtest.New(t)
+	ctx := context.Background()
+	if err := brainops.MigrateAll(ctx, owner); err != nil {
+		t.Fatal(err)
+	}
+	cfg := Config{
+		Env:             "development",
+		SessionIdle:     identity.IdleTimeout,
+		SessionMaxAge:   identity.MaxAge,
+		PublicURL:       "http://localhost:5173",
+		WebAuthnRPID:    "localhost",
+		ShutdownTimeout: 2 * time.Second,
+	}
+	withWorker(t, owner, &cfg)
+	app, err := New(ctx, cfg,
+		servingPools(t, owner),
+		WithLogger(slog.New(slog.NewTextHandler(io.Discard, nil))),
+	)
+	if err != nil {
+		t.Fatalf("brain.New: %v", err)
+	}
+	defer app.Close()
+
+	// The periodic job runs on start, so brain inserts one task_reconcile job right away.
+	deadline := time.Now().Add(10 * time.Second)
+	for {
+		var n int
+		if err := owner.QueryRow(ctx, `SELECT count(*) FROM platform.river_job WHERE kind = 'task_reconcile'`).Scan(&n); err != nil {
+			t.Fatal(err)
+		}
+		if n >= 1 {
+			return
+		}
+		if time.Now().After(deadline) {
+			t.Fatal("brain inserted no task_reconcile job within 10s")
+		}
+		time.Sleep(50 * time.Millisecond)
+	}
+}
+
 func TestFeature_UPM365_UsesIncludesTeamSharedAgentsThroughBrain(t *testing.T) {
 	owner := pgtest.New(t)
 	ctx := context.Background()

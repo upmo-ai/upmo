@@ -622,11 +622,21 @@ func TestProviderAccountVisibilityUpDownUp(t *testing.T) {
 		t.Fatal(err)
 	}
 
+	if n := countGatewayFns(t, pool, "task_ledger_totals"); n != 1 {
+		t.Fatalf("task_ledger_totals functions after up = %d, want 1", n)
+	}
 	if _, err := provider.DownTo(ctx, 0); err != nil {
 		t.Fatalf("down to 0: %v", err)
 	}
 	if n := countRelation(t, pool, "provider_accounts"); n != 0 {
 		t.Fatalf("provider_accounts remains after down: %d", n)
+	}
+	if n := countGatewayFns(t, pool, "task_ledger_totals"); n != 0 {
+		t.Fatalf("task_ledger_totals functions after down = %d, want 0", n)
+	}
+	var runnerUsage bool
+	if err := pool.QueryRow(ctx, `SELECT has_schema_privilege('upmo_runner', 'gateway', 'USAGE')`).Scan(&runnerUsage); err != nil || runnerUsage {
+		t.Fatalf("upmo_runner gateway USAGE after down = %t, %v, want false", runnerUsage, err)
 	}
 
 	if _, err := provider.Up(ctx); err != nil {
@@ -634,6 +644,9 @@ func TestProviderAccountVisibilityUpDownUp(t *testing.T) {
 	}
 	if n := countRelation(t, pool, "provider_account_teams"); n != 0 {
 		t.Fatal("provider_account_teams remains after re-up")
+	}
+	if n := countGatewayFns(t, pool, "task_ledger_totals"); n != 1 {
+		t.Fatalf("task_ledger_totals functions after re-up = %d, want 1", n)
 	}
 	var version int
 	if err := pool.QueryRow(ctx, `SELECT max(version_id) FROM gateway.goose_db_version WHERE is_applied`).Scan(&version); err != nil || version != 1 {

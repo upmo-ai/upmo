@@ -65,6 +65,7 @@ func Open(baseURL, serviceKey string, development bool, caFile string) (Client, 
 
 type Request struct {
 	TaskID, RunID, AgentID, UserID, TeamID string
+	ClaimToken                             string
 	Route, System                          string
 	PinProvider, PinModel                  string
 	Tools                                  []agentloop.ToolDef
@@ -98,7 +99,7 @@ func validID(v string) bool {
 }
 
 func (c Client) Complete(ctx context.Context, req Request) (Done, error) {
-	if !validID(req.TaskID) || !validID(req.RunID) || !validID(req.AgentID) || !validID(req.UserID) || (req.TeamID != "" && !validID(req.TeamID)) || strings.TrimSpace(req.Route) == "" || strings.TrimSpace(req.Route) != req.Route {
+	if !validID(req.TaskID) || !validID(req.ClaimToken) || !validID(req.RunID) || !validID(req.AgentID) || !validID(req.UserID) || (req.TeamID != "" && !validID(req.TeamID)) || strings.TrimSpace(req.Route) == "" || strings.TrimSpace(req.Route) != req.Route {
 		return Done{}, fmt.Errorf("tasks: invalid gateway request")
 	}
 	if req.MaxOutputTokens <= 0 {
@@ -110,7 +111,7 @@ func (c Client) Complete(ctx context.Context, req Request) (Done, error) {
 	}
 	body := map[string]any{
 		"route": req.Route, "source": gatewayapi.SourceTask, "source_id": req.TaskID,
-		"run_id": req.RunID, "agent_id": req.AgentID, "user_id": req.UserID,
+		"claim_token": req.ClaimToken, "run_id": req.RunID, "agent_id": req.AgentID, "user_id": req.UserID,
 		"system": req.System, "tools": tools, "messages": req.Messages,
 		"max_output_tokens": req.MaxOutputTokens,
 	}
