@@ -37,6 +37,7 @@ import (
 	"github.com/upmo-ai/upmo/internal/platform/svcsig"
 	"github.com/upmo-ai/upmo/internal/platform/tlscheck"
 	"github.com/upmo-ai/upmo/internal/provision"
+	"github.com/upmo-ai/upmo/internal/tasks"
 )
 
 func command(name string, args []string) error {
@@ -657,7 +658,7 @@ func workerHandler(owner *pgxpool.Pool, cfg config.Config, ring gateway.Keyring,
 	mux.Handle("/internal/keys/", keyRoutes)
 	provision.Handler{
 		Owner:      owner,
-		Identity:   identity.WithProvisionAvatars(identity.Provision(owner, brainops.NewEmailSealer(ring), cfg.PublicURL), cfg.AvatarsDir),
+		Identity:   identity.WithProvisionSweepEnqueuer(identity.WithProvisionAvatars(identity.Provision(owner, brainops.NewEmailSealer(ring), cfg.PublicURL), cfg.AvatarsDir), tasks.EnqueueSweepTx),
 		MasterKeys: ring,
 		Keys:       keys,
 		Log:        log,

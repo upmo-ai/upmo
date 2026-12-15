@@ -584,7 +584,7 @@ func New(ctx context.Context, cfg Config, opts ...Option) (*App, error) {
 	}
 	members := identity.WithAvatars(identity.Members(pool, emails, cfg.PublicURL, brainops.LinkMail(env, internal.SMTP), log), cfg.AvatarsDir)
 	members = identity.WithSweepEnqueuer(members, tasks.EnqueueSweepTx)
-	roles := identity.Roles(pool, log)
+	roles := identity.WithRoleSweepEnqueuer(identity.Roles(pool, log), tasks.EnqueueSweepTx)
 	teams := identity.Teams(pool, log)
 	workspace := identity.Workspace(pool)
 	idFacade := identity.New(sessions, passkeys, passwords)

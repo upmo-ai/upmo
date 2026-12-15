@@ -106,6 +106,30 @@ func EnqueueSweepTx(ctx context.Context, tx pgx.Tx, userID string) error {
 	return nil
 }
 
+// requireLiveAccessTx returns app.ErrAccess unless userID is joined, not
+// disabled, and holds every permission in perms. Callers hold the owner
+// admission lock, so a revocation sweep that listed runs before this read is
+// seen here.
+func requireLiveAccessTx(ctx context.Context, tx pgx.Tx, userID string, perms ...string) error {
+	var ok bool
+	if err := tx.QueryRow(ctx, `
+		SELECT EXISTS (
+			SELECT 1
+			FROM identity.users AS u
+			JOIN identity.roles AS r ON r.id = u.role_id
+			WHERE u.id = $1::uuid
+			  AND u.joined_at IS NOT NULL
+			  AND u.disabled_at IS NULL
+			  AND identity.role_permissions(r.key, r.permissions) @> $2::text[]
+		)`, userID, perms).Scan(&ok); err != nil {
+		return fmt.Errorf("tasks: recheck access: %w", err)
+	}
+	if !ok {
+		return app.ErrAccess
+	}
+	return nil
+}
+
 // readmitTx ensures taskID has a live run after returning to work, admitting or
 // queueing a new run and enqueueing its first turn when admitted and runnable.
 func readmitTx(ctx context.Context, tx pgx.Tx, s Store, ownerID, taskID string) error {
@@ -117,6 +141,9 @@ func readmitConfirmedTx(ctx context.Context, tx pgx.Tx, s Store, ownerID, taskID
 }
 
 func readmitRunTx(ctx context.Context, tx pgx.Tx, s Store, ownerID, taskID string, confirmBusy bool) error {
+	if err := requireLiveAccessTx(ctx, tx, ownerID, "task:edit"); err != nil {
+		return err
+	}
 	var hasLive bool
 	if err := tx.QueryRow(ctx, `
 		SELECT EXISTS (
