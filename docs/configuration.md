@@ -12,7 +12,7 @@ The service does not start if one of these is missing.
 | --- | --- | --- |
 | `UPMO_DATABASE_URL` | `upmo worker`, `upmo` commands | Postgres URL of the privileged role. Brain HTTP, gateway and sandboxd never read it; sandboxd refuses to start when it is set. |
 | `UPMO_DATABASE_APP_URL` | brain | Postgres URL for the `upmo_app` role. |
-| `UPMO_DATABASE_RUNNER_URL` | brain | Postgres URL for the `upmo_runner` role, which writes the task runner columns. |
+| `UPMO_DATABASE_RUNNER_URL` | brain | Postgres URL for the `upmo_runner` role, which writes the task runner columns and reads task spend from the gateway ledger. |
 | `UPMO_DATABASE_GATEWAY_URL` | gateway | Postgres URL for the `upmo_gateway` role. |
 | `UPMO_PUBLIC_URL` | brain, gateway, `upmo worker`, `upmo` commands | Browser origin, an absolute http(s) URL. |
 | `UPMO_MASTER_KEY` | `upmo worker`, `upmo` commands that use secrets | Base64 of exactly 32 bytes. Wraps the data key of each provider credential, password hash and email address, and seals default backup archives. The worker checks passwords and opens stored addresses. Needed in every environment, including development. Brain, gateway and sandboxd refuse to start when it, or any `UPMO_MASTER_KEY_PREVIOUS_<id>`, is set. |
@@ -58,7 +58,7 @@ Every process connects to the same Postgres database, each as its own role.
 
 - `UPMO_DATABASE_URL` is the privileged role: a superuser or `BYPASSRLS` role that owns the tables. Only `upmo worker` and the `upmo` commands (`migrate`, `backup`, `restore`, `keys`, `bootstrap`, `recover`) use it. The worker runs migrations, sets the other roles' passwords, runs the jobs that read every person's rows, and serves provisioning.
 - `UPMO_DATABASE_APP_URL` is the role that serves web requests in brain. It is granted only what the app needs. Tables use row-level security. A request cannot change the schema or read another team's rows.
-- `UPMO_DATABASE_RUNNER_URL` is the role brain's task runner writes check results, plans, spend and taint with. `upmo_app` may not write those columns.
+- `UPMO_DATABASE_RUNNER_URL` is the role brain's task runner writes check results, plans, spend and taint with. It reads each task's model spend from the gateway ledger only through `gateway.task_ledger_totals`. `upmo_app` may not write those columns.
 - `UPMO_DATABASE_GATEWAY_URL` is the role gateway dispatches with. It reads routes and prices, and writes the ledger and spend. It reads a sealed credential only through `gateway.credential_for_dispatch`, which first checks that the caller may still use the account, so it gets a key only while access holds.
 - `UPMO_DATABASE_SANDBOX_URL` is the role sandboxd reads one bound credential with, only while its task runs.
 

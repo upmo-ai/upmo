@@ -42,6 +42,23 @@ type actorBody struct {
 	Source       string `json:"source"`
 	SourceID     string `json:"source_id"`
 	AutomationID string `json:"automation_id"`
+
+	// ClaimToken stays raw so an omitted key, null, "" and a non-string differ.
+	ClaimToken json.RawMessage `json:"claim_token"`
+}
+
+// claimToken is the canonical task claim token, or "" when the key is absent
+// or not a UUID string.
+func (a actorBody) claimToken() string {
+	var token string
+	if json.Unmarshal(a.ClaimToken, &token) != nil {
+		return ""
+	}
+	parsed, err := uuid.Parse(token)
+	if err != nil {
+		return ""
+	}
+	return parsed.String()
 }
 
 func canonicalUUID(id string) string {
@@ -61,6 +78,7 @@ func (a actorBody) principal() domain.Principal {
 		Source:       a.Source,
 		SourceID:     a.SourceID,
 		AutomationID: a.AutomationID,
+		ClaimToken:   a.claimToken(),
 	}
 }
 
@@ -80,6 +98,9 @@ func (a actorBody) check() error {
 	}
 	if a.Source == domain.SourceAutomation && a.AutomationID == "" {
 		return domain.Invalid("An automation source needs an automation ID.")
+	}
+	if a.ClaimToken != nil && (a.claimToken() == "" || a.Source != domain.SourceTask || a.SourceID == "") {
+		return domain.Invalid("Use a valid claim token for a task source.")
 	}
 	return nil
 }

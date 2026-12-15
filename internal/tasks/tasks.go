@@ -99,6 +99,17 @@ func AddSettleWorker(workers *river.Workers, store Store) {
 	postgres.AddSettleWorker(workers, store)
 }
 
+// ReconcileJobArgs is the River payload for the gateway ledger reconcile.
+type ReconcileJobArgs = app.ReconcileJobArgs
+
+// AddReconcileWorker registers the gateway ledger reconcile worker on workers.
+func AddReconcileWorker(workers *river.Workers, store Store) {
+	postgres.AddReconcileWorker(workers, store)
+}
+
+// ReconcilePeriodic schedules the gateway ledger reconcile every ten minutes.
+var ReconcilePeriodic = app.ReconcilePeriodic
+
 // Open is the task transition input kind that opens a new task.
 const Open = domain.Open
 

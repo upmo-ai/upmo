@@ -289,6 +289,7 @@ CREATE TABLE gateway.ledger (
   service_tier text NOT NULL DEFAULT '',
   unknown_notified_at timestamptz,
   hold_id uuid,
+  claim_token uuid,
   CONSTRAINT ledger_route_check CHECK (route <> ''),
   CONSTRAINT ledger_model_check CHECK (model <> ''),
   CONSTRAINT ledger_plan_check CHECK (plan_kind IN ('metered', 'subscription', 'local')),
@@ -324,6 +325,9 @@ CREATE TABLE gateway.ledger (
   ),
   CONSTRAINT ledger_unknown_notified_check CHECK (
     unknown_notified_at IS NULL OR price_source = 'unknown'
+  ),
+  CONSTRAINT ledger_claim_token_check CHECK (
+    claim_token IS NULL OR (source = 'task' AND source_id IS NOT NULL)
   )
 );
 
@@ -337,6 +341,9 @@ CREATE UNIQUE INDEX ledger_unknown_notified_pair
 CREATE UNIQUE INDEX ledger_hold_id
   ON gateway.ledger (hold_id)
   WHERE hold_id IS NOT NULL;
+CREATE INDEX ledger_task_claim
+  ON gateway.ledger (source_id, claim_token)
+  WHERE claim_token IS NOT NULL;
 
 -- usage_daily stores totals at day, payer, workspace, agent, provider account,
 -- model, plan and source grain. user_id is null for system rows, as in ledger.
@@ -1252,6 +1259,45 @@ $$;
 REVOKE ALL ON FUNCTION gateway.credential_for_sandbox(text, text, bytea) FROM PUBLIC;
 GRANT EXECUTE ON FUNCTION gateway.credential_for_sandbox(text, text, bytea) TO upmo_sandbox;
 
+-- Per-claim model spend of the caller's own tasks, the runner's only read of
+-- the ledger. Unpriced rows count as 0. Only a upmo_runner login may call it.
+-- +goose StatementBegin
+CREATE FUNCTION gateway.task_ledger_totals(p_task_id uuid DEFAULT NULL, p_claim_token uuid DEFAULT NULL)
+RETURNS TABLE (task_id uuid, claim_token uuid, total_micro_usd bigint)
+LANGUAGE plpgsql
+STABLE
+SECURITY DEFINER
+SET search_path = pg_catalog, pg_temp
+AS $$
+DECLARE
+  v_owner uuid := NULLIF(current_setting('upmo.user_id', true), '')::uuid;
+BEGIN
+  IF session_user <> 'upmo_runner' THEN
+    RAISE EXCEPTION 'gateway: task ledger refused' USING ERRCODE = '42501';
+  END IF;
+  IF v_owner IS NULL THEN
+    RETURN;
+  END IF;
+  RETURN QUERY
+    SELECT l.source_id, l.claim_token,
+           COALESCE(LEAST(SUM(COALESCE(l.cost_micro_usd, 0)), 9223372036854775807), 0)::bigint
+    FROM gateway.ledger AS l
+    JOIN tasks.tasks AS task ON task.id = l.source_id
+    WHERE l.source = 'task'
+      AND l.source_id IS NOT NULL
+      AND l.claim_token IS NOT NULL
+      AND task.owner_user_id = v_owner
+      AND (p_task_id IS NULL OR l.source_id = p_task_id)
+      AND (p_claim_token IS NULL OR l.claim_token = p_claim_token)
+    GROUP BY l.source_id, l.claim_token;
+END;
+$$;
+-- +goose StatementEnd
+
+REVOKE ALL ON FUNCTION gateway.task_ledger_totals(uuid, uuid) FROM PUBLIC;
+GRANT USAGE ON SCHEMA gateway TO upmo_runner;
+GRANT EXECUTE ON FUNCTION gateway.task_ledger_totals(uuid, uuid) TO upmo_runner;
+
 -- The one credential read the gateway has: before every completion request,
 -- one statement checks that the caller may still use the account, that the
 -- account still holds the ref and the endpoint the attempt will use, and
@@ -1327,6 +1373,8 @@ GRANT EXECUTE ON FUNCTION gateway.credential_for_dispatch(uuid, text, text, text
 -- +goose Down
 
 DROP FUNCTION IF EXISTS gateway.credential_for_dispatch(uuid, text, text, text, text, text, uuid, uuid);
+DROP FUNCTION IF EXISTS gateway.task_ledger_totals(uuid, uuid);
+REVOKE USAGE ON SCHEMA gateway FROM upmo_runner;
 
 DROP FUNCTION IF EXISTS gateway.credential_for_sandbox(text, text, bytea);
 DROP FUNCTION IF EXISTS gateway.bind_sandbox_credential(text, text, bytea);
