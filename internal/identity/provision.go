@@ -52,3 +52,10 @@ func WithProvisionAvatars(store ProvisionStore, dir string) ProvisionStore {
 	store.Blobs = blob.Volume{Root: dir}
 	return store
 }
+
+// WithProvisionSweepEnqueuer makes provisioning that disables a member or takes
+// task:edit from one enqueue a task sweep through enqueue.
+func WithProvisionSweepEnqueuer(store ProvisionStore, enqueue SweepEnqueuer) ProvisionStore {
+	store.SweepEnqueuer = enqueue
+	return store
+}

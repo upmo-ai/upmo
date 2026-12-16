@@ -171,6 +171,9 @@ type Config struct {
 	// events are pushed to over TLS (UPMO_AUDIT_SYSLOG_ADDR). Empty pushes
 	// no syslog.
 	AuditSyslogAddr string
+	// FakeHoldScript lets the gateway's fake-hold test model ask for approval
+	// (UPMO_FAKE_HOLD_SCRIPT=1). Gateway only, development only.
+	FakeHoldScript bool
 	// SMTP is the relay for invite and recover emails (UPMO_SMTP_*). Its Host
 	// is empty when mail is unset, and links are then only copied.
 	SMTP SMTP
@@ -279,6 +282,16 @@ func loadGateway(lookup func(string) (string, bool)) (Config, error) {
 	}
 	if cfg.GatewayKey == "" {
 		return Config{}, fmt.Errorf("config: UPMO_GATEWAY_KEY is required")
+	}
+	switch v, _ := lookup("UPMO_FAKE_HOLD_SCRIPT"); v {
+	case "":
+	case "1":
+		cfg.FakeHoldScript = true
+	default:
+		return Config{}, fmt.Errorf("config: UPMO_FAKE_HOLD_SCRIPT must be 1 or unset")
+	}
+	if cfg.FakeHoldScript && cfg.Env != EnvDevelopment {
+		return Config{}, fmt.Errorf("config: UPMO_FAKE_HOLD_SCRIPT is for development only")
 	}
 	return cfg, nil
 }

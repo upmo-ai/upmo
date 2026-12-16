@@ -41,8 +41,8 @@ import { pickableAgents } from "../features/chat/picks";
 import { stubLimits, usageFor, workspaceUsageFor } from "../features/usage/stub";
 import { formatMicroUsd } from "../features/usage/format";
 import type { Chat, ChatSummary } from "../features/chat/types";
-import { sampleDecisions, sampleGates, sampleRoutes } from "../features/models/sample";
-import type { DecisionBinding, DecisionGate, GatewayRoute } from "../features/models/types";
+import { sampleRoutes } from "../features/models/sample";
+import type { ChatDefaultChoice, GatewayRoute, ModelRole } from "../features/models/types";
 import type { Approval, AppNotification } from "../features/notifications/types";
 import { goalProblem, messageProblem, repoProblem, taskBudgetMax } from "../features/tasks/rules";
 import {
@@ -82,12 +82,12 @@ export type {
 } from "../features/artifacts/types";
 export type { Chat, ChatAttachment, ChatAttachmentUpload, ChatLine, ChatSummary, LineRole } from "../features/chat/types";
 export type {
-  DecisionBinding,
-  DecisionEval,
-  DecisionGate,
-  GateKind,
-  GateVerdict,
+  ChatDefaultChoice,
   GatewayRoute,
+  ModelRole,
+  ModelRoleName,
+  ModelRoleSource,
+  ModelRoleState,
   RouteCapability,
   RouteDecision,
   RouteHop,
@@ -765,6 +765,13 @@ export interface ApiClient {
     /** POST /api/chats/{id}/stop. Ends the reply that is streaming or waiting. */
     stop(id: string): Promise<void>;
     /**
+     * POST /api/chats/{id}/holds/{hold}/approve (202). Sends {allow_for_chat: true}
+     * only when allowForChat, else no body. May ask for a passkey first.
+     */
+    approveHold(id: string, holdId: string, allowForChat: boolean): Promise<void>;
+    /** POST /api/chats/{id}/holds/{hold}/deny with no body (202). */
+    denyHold(id: string, holdId: string): Promise<void>;
+    /**
      * POST /api/chats/{id}/branch. Copies the chat up to one line into a new
      * private chat. retry asks for a new reply on the cloned user line.
      */
@@ -789,14 +796,13 @@ export interface ApiClient {
     /** GET /api/gateway/routes */
     routes(): Promise<GatewayRoute[]>;
   };
-  decisions: {
-    /** GET /api/decisions/gates */
-    gates(): Promise<DecisionGate[]>;
-    /**
-     * GET /api/decisions. Every decision with the model and route it is bound
-     * to (null when unbound) and its last eval (null when never evaluated).
-     */
-    list(): Promise<DecisionBinding[]>;
+  models: {
+    /** GET /api/models/roles: what each model role would use for this person now. */
+    roles(): Promise<ModelRole[]>;
+    /** PUT /api/chat/default. 400 carries the sentence to show in BrainError.error. */
+    setChatDefault(choice: ChatDefaultChoice): Promise<void>;
+    /** DELETE /api/chat/default with an empty body: chat goes back to automatic. */
+    clearChatDefault(): Promise<void>;
   };
   /** GET /api/usage?range=today|7|30|90 */
   usage(range: UsageRange): Promise<Usage>;
@@ -896,19 +902,14 @@ export function agentsQueryKey() {
 }
 
 export const GATEWAY_ROUTES_KEY = ["gateway", "routes"] as const;
-export const DECISION_GATES_KEY = ["decisions", "gates"] as const;
-export const DECISIONS_KEY = ["decisions", "list"] as const;
+export const MODEL_ROLES_KEY = ["models", "roles"] as const;
 
 export function gatewayRoutesQueryKey() {
   return GATEWAY_ROUTES_KEY;
 }
 
-export function decisionGatesQueryKey() {
-  return DECISION_GATES_KEY;
-}
-
-export function decisionsQueryKey() {
-  return DECISIONS_KEY;
+export function modelRolesQueryKey() {
+  return MODEL_ROLES_KEY;
 }
 
 export function sessionQueryKey() {
@@ -1388,6 +1389,7 @@ export function createStubApi(options: StubOptions = {}): ApiClient {
     },
   ];
   const tokens: ApiToken[] = [];
+  let chatDefault: ChatDefaultChoice | null = null;
   const connectorGrants: ConnectorGrant[] = [
     {
       connector: "github",
@@ -2337,12 +2339,34 @@ export function createStubApi(options: StubOptions = {}): ApiClient {
         return copy(sampleRoutes);
       },
     },
-    decisions: {
-      async gates() {
-        return copy(sampleGates);
+    models: {
+      async roles() {
+        const saved = chatDefault;
+        let chatRole: ModelRole = {
+          role: "chat",
+          source: "automatic",
+          state: "ready",
+          route: { id: "sample-route-chat", name: "chat" },
+          model: null,
+        };
+        if (saved !== null && "route_id" in saved) {
+          const name = sampleRoutes.find((route) => route.id === saved.route_id)?.name ?? "";
+          chatRole = { ...chatRole, source: "saved", route: { id: saved.route_id, name } };
+        } else if (saved !== null) {
+          chatRole = { ...chatRole, source: "saved", route: null, model: { ...saved } };
+        }
+        return [
+          chatRole,
+          { role: "summarize", source: "reply", state: "same_as_reply", route: null, model: null },
+          { role: "memory_extract", source: "configured", state: "memory_off", route: { id: null, name: "memory-extract" }, model: null },
+          { role: "memory_embed", source: "configured", state: "memory_off", route: { id: null, name: "memory-embed" }, model: null },
+        ];
       },
-      async list() {
-        return copy(sampleDecisions);
+      async setChatDefault(choice) {
+        chatDefault = copy(choice);
+      },
+      async clearChatDefault() {
+        chatDefault = null;
       },
     },
     async usage(range) {

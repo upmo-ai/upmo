@@ -818,6 +818,13 @@ func TestAutoRunAuditPersistsSafeFields(t *testing.T) {
 	}
 	sealed := newSealer(t, owner)
 	store := tasks.NewStore(appPool, pgtest.Runner(t, owner), riverClient)
+	// OpenAuto rechecks the caller's live access, so the caller must be a joined member.
+	if _, err := owner.Exec(ctx, `
+		INSERT INTO identity.users (id, email, email_hash, email_hash_key_id, name, role_id, joined_at)
+		VALUES ($1::uuid, 'auto@example.test', sha256(convert_to('auto@example.test', 'UTF8')), 'k1', 'Auto',
+		        (SELECT id FROM identity.roles WHERE key = 'owner'), now())`, taskAccess.UserID); err != nil {
+		t.Fatal(err)
+	}
 
 	const (
 		agentID    = "018f3b2c-7a10-7c4a-8e11-aaaaaaaaaa88"

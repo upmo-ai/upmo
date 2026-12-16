@@ -1,65 +1,105 @@
-import type { DecisionBinding, DecisionGate, Scope } from "./types";
+import type { ProviderAccount } from "../../app/api";
+import type { GatewayRoute, ModelRole } from "./types";
 
-/** Whole percent of the labeled cases the route got right, rounded down. */
-export function gatePercent(gate: Pick<DecisionGate, "hit" | "total">): number {
-  if (gate.total <= 0) return 0;
-  return Math.floor((gate.hit * 100) / gate.total);
-}
-
-/** Compares whole numbers, so 89.5 against a bar of 90 is below it. */
-export function meetsBar(gate: Pick<DecisionGate, "hit" | "total" | "bar">): boolean {
-  return gate.total > 0 && gate.hit * 100 >= gate.bar * gate.total;
-}
-
-export function shortFingerprint(fingerprint: string): string {
-  return fingerprint.slice(0, 12);
-}
-
-/** Day, month, year and minute in UTC, or an empty string for a bad stamp. */
-export function formatUpdated(iso: string): string {
-  const date = new Date(iso);
-  if (Number.isNaN(date.getTime())) return "";
-  const day = new Intl.DateTimeFormat("en-GB", {
-    day: "numeric",
-    month: "short",
-    year: "numeric",
-    hour: "2-digit",
-    minute: "2-digit",
-    hourCycle: "h23",
-    timeZone: "UTC",
-  }).format(date);
-  return `${day} UTC`;
-}
-
-/** One row of the decision view: a decision, its binding and its gate. */
-export interface DecisionRow {
+/** One model of an account on the Models page. reason is empty while it is usable. */
+export interface ModelRow {
   key: string;
-  decision: string;
-  scope: Scope;
-  /** Null when the server sent a gate for a route no decision is bound to. */
-  binding: DecisionBinding | null;
-  /** The accepted gate of the bound route, or null when it has none. */
-  gate: DecisionGate | null;
+  account_id: string;
+  model: string;
+  account: string;
+  provider: string;
+  usable: boolean;
+  reason: string;
+}
+
+/** Why a model of an account cannot carry a chat now, in words, or "" when it can. */
+export function unavailableReason(account: ProviderAccount, model: string): string {
+  if (account.status === "Turned off by your workspace") return account.status;
+  if (!account.can_use) return "You cannot use this account";
+  if (account.enabled === false) return "Account is turned off";
+  if (account.status !== "Connected") return account.status;
+  if (account.enabled_models?.some((entry) => entry.id === model && entry.retired)) return "Retired by the provider";
+  if (!account.usable_models.includes(model)) return "Not a chat model";
+  return "";
 }
 
 /**
- * Joins each decision to the gate of the route it is bound to. A decision with
- * no route takes the gate of the route that shares its name, so one name never
- * gets two rows. A gate that no decision claims keeps a row of its own, so no
- * gate drops out of the view.
+ * Every model of every account the person can see, the usable ones first,
+ * each group in the order the brain lists the accounts and their models.
  */
-export function decisionRows(decisions: DecisionBinding[], gates: DecisionGate[]): DecisionRow[] {
-  const byRoute = new Map(gates.map((gate) => [gate.route, gate]));
-  const claimed = new Set<string>();
-  const rows: DecisionRow[] = decisions.map((binding) => {
-    const route = binding.route ?? binding.decision;
-    const gate = byRoute.get(route) ?? null;
-    if (gate) claimed.add(gate.route);
-    return { key: `decision:${binding.decision}`, decision: binding.decision, scope: binding.scope, binding, gate };
-  });
-  for (const gate of gates) {
-    if (claimed.has(gate.route)) continue;
-    rows.push({ key: `gate:${gate.route}`, decision: gate.route, scope: gate.scope, binding: null, gate });
+export function modelRows(accounts: readonly ProviderAccount[]): ModelRow[] {
+  const rows = accounts.flatMap((account) =>
+    account.models.map((model): ModelRow => {
+      const reason = unavailableReason(account, model);
+      return {
+        key: `${account.id}/${model}`,
+        account_id: account.id,
+        model,
+        account: account.name,
+        provider: account.provider,
+        usable: reason === "",
+        reason,
+      };
+    }),
+  );
+  return [...rows.filter((row) => row.usable), ...rows.filter((row) => !row.usable)];
+}
+
+/** The routes the chat default picker offers: chat routes the person may use now. */
+export function defaultRoutes(routes: readonly GatewayRoute[]): GatewayRoute[] {
+  return routes.filter((route) => route.capability === "chat" && route.can_use === true && route.usable && route.id);
+}
+
+/** The picker value of the automatic chat default. */
+export const AUTOMATIC = "automatic";
+
+export function routeValue(id: string): string {
+  return `route:${id}`;
+}
+
+export function modelValue(accountId: string, model: string): string {
+  return `model:${accountId}/${model}`;
+}
+
+/** The picker value of the chat role: the saved choice, automatic, or null for a stale one. */
+export function chatValue(role: ModelRole | undefined): string | null {
+  if (!role || role.source !== "saved") return AUTOMATIC;
+  if (role.state !== "ready") return null;
+  if (role.route?.id) return routeValue(role.route.id);
+  if (role.model) return modelValue(role.model.account_id, role.model.model_id);
+  return null;
+}
+
+const roleLabels: Record<ModelRole["role"], string> = {
+  chat: "Chat",
+  summarize: "Summarize",
+  memory_extract: "Memory extract",
+  memory_embed: "Memory embed",
+};
+
+/**
+ * One line of the roles strip. accountName names an account by id; an id it
+ * does not know is shown as sent.
+ */
+export function roleLine(role: ModelRole, accountName: (id: string) => string): string {
+  const label = roleLabels[role.role];
+  const target = role.route
+    ? `route ${role.route.name}`
+    : role.model
+      ? `${role.model.model_id} on ${accountName(role.model.account_id)}`
+      : "";
+  switch (role.state) {
+    case "same_as_reply":
+      return `${label}: same as the reply`;
+    case "memory_off":
+      return `${label}: memory is off`;
+    case "route_missing":
+      return `${label}: ${target} is missing`;
+    case "stale":
+      return `${label}: your saved choice is no longer available`;
+    case "no_usable_model":
+      return `${label}: ${role.source === "automatic" ? "Default (automatic), " : ""}No usable model${role.route ? ` on ${target}` : ""}`;
+    case "ready":
+      return `${label}: ${role.source === "automatic" ? "Default (automatic), " : ""}${target}`;
   }
-  return rows;
 }

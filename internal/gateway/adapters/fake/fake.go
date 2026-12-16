@@ -22,6 +22,7 @@ const (
 	ModelFailAfterTwo  = domain.ScriptedPrefix + "fail-after-2"
 	ModelToolCall      = domain.ScriptedPrefix + "tool-call"
 	ModelUsage         = domain.ScriptedPrefix + "usage"
+	ModelHold          = domain.ScriptedPrefix + "hold"
 )
 
 // UsageScript is what ModelUsage reports, so a test can tell every counter
@@ -49,6 +50,8 @@ type Adapter struct {
 	StreamFailClass domain.FailureClass
 	// Models overrides the model list returned by Probe when non-nil.
 	Models []domain.SeenModel
+	// HoldScript lets ModelHold ask for approval. Only an e2e gateway sets it.
+	HoldScript bool
 }
 
 // script returns the adapter as the model's script asks it to behave, and the
@@ -69,16 +72,23 @@ func (a Adapter) script(model string, req domain.Request) Adapter {
 	case ModelUsage:
 		a.Reply = fmt.Sprintf("max_output_tokens=%d tool_choice=%s:%s", req.MaxOutputTokens, req.ToolChoice.Mode, req.ToolChoice.Name)
 		a.Usage = UsageScript
+	case ModelHold:
+		if !a.HoldScript {
+			return a
+		}
+		if n := len(req.Messages); n > 0 && req.Messages[n-1].Role == domain.RoleTool {
+			return a.toolReply(req.Messages[n-1])
+		}
+		a.Reply = model + " says: checking before I open a task."
+		a.StreamDelay = slowDelay
+		a.ToolCalls = []domain.ToolCall{{
+			ID:        "call_hold_1",
+			Name:      "open_task",
+			Arguments: json.RawMessage(`{"goal":"Plan the e2e hold"}`),
+		}}
 	case ModelToolCall:
 		if n := len(req.Messages); n > 0 && req.Messages[n-1].Role == domain.RoleTool {
-			last := req.Messages[n-1]
-			prefix := "tool_result: "
-			if last.IsError {
-				prefix = "tool_error: "
-			}
-			a.Reply = prefix + last.Text
-			a.ToolCalls = nil
-			return a
+			return a.toolReply(req.Messages[n-1])
 		}
 		name := "echo"
 		for _, t := range req.Tools {
@@ -94,6 +104,18 @@ func (a Adapter) script(model string, req domain.Request) Adapter {
 			Arguments: json.RawMessage(`{"input":"hi"}`),
 		}}
 	}
+	return a
+}
+
+// toolReply answers a tool result with its text, so a browser check can read
+// what the tool returned.
+func (a Adapter) toolReply(last domain.Message) Adapter {
+	prefix := "tool_result: "
+	if last.IsError {
+		prefix = "tool_error: "
+	}
+	a.Reply = prefix + last.Text
+	a.ToolCalls = nil
 	return a
 }
 

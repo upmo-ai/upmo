@@ -1,7 +1,7 @@
 import { describe, expect, it } from "vitest";
 
 import { BrainError } from "../../app/api";
-import { awaitingReply, chatDay, formatActivity, formatCost, groupByDay, sendRefusal } from "./format";
+import { awaitingReply, chatDay, formatActivity, formatCost, groupByDay, holdRefusal, sendRefusal } from "./format";
 import type { ChatLine, ChatSummary } from "./types";
 
 // 5 November 2026, 10:30 local time.
@@ -91,5 +91,17 @@ describe("UPM-201 send refusals", () => {
     expect(sendRefusal(new BrainError(400, "a chat needs a line"))).toBe("a chat needs a line");
     expect(sendRefusal(new Error("The brain is offline."))).toBe("The brain is offline.");
     expect(sendRefusal("offline")).toBe("offline");
+  });
+});
+
+describe("UPM-471 hold refusals", () => {
+  it("UPM-471 words a hold refusal", () => {
+    expect(holdRefusal(new BrainError(403, "sign in again"))).toBe("Approval needs your passkey.");
+    expect(holdRefusal(new BrainError(409, "that hold was already decided"))).toBe(
+      "This approval was already decided or has expired.",
+    );
+    expect(holdRefusal(new BrainError(404, "no such hold"))).toBe("This approval was already decided or has expired.");
+    expect(holdRefusal(new BrainError(403, "unauthorized"))).toBe("You can read this chat but not write in it.");
+    expect(holdRefusal(new Error("x"))).toBe("x");
   });
 });

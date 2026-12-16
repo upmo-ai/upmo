@@ -76,4 +76,24 @@ export interface Chat {
   title?: string;
   /** Switch notices for replies still pending. Never read from the server. */
   notices?: ChatNotice[];
+  /** The reply that waits for this viewer to approve or deny. Absent when none does. */
+  hold?: ChatHold;
+}
+
+/** One held tool call, as its author sees it. */
+export interface ChatHoldCall {
+  call_id: string;
+  tool_name: string;
+  action: string;
+  preview: string;
+  untrusted_origin: boolean;
+}
+
+/** A reply paused until its author approves or denies its tool calls. line_id is the reply's id. */
+export interface ChatHold {
+  id: string;
+  line_id: string;
+  action: string;
+  can_allow_for_chat: boolean;
+  calls: ChatHoldCall[];
 }

@@ -18,6 +18,7 @@ import {
   toChatLine,
   toChatSummary,
   toGatewayRoute,
+  toModelRole,
   toMember,
   toModelPricing,
   toNotification,
@@ -465,6 +466,72 @@ describe("toChat and toChatLine", () => {
     expect(toChat(chat)).toEqual(chat);
     expect(toChat({ id: "01990000-0000-7000-8000-0000000000c1", lines: [userLine] }).title).toBeUndefined();
   });
+
+  const wireCall = {
+    call_id: "c1",
+    tool_name: "open_task",
+    op: "change",
+    action: 'change open_task (goal="Plan")',
+    preview: 'change open_task(goal="Plan")',
+    untrusted_origin: false,
+  };
+  const wireHold = {
+    id: "01990000-0000-7000-8000-0000000000a1",
+    line_id: "01990000-0000-7000-8000-0000000000b2",
+    reason: "ask",
+    action: 'change open_task (goal="Plan")',
+    preview: 'change open_task(goal="Plan")',
+    untrusted_origin: false,
+    can_allow_for_chat: true,
+    calls: [wireCall],
+  };
+  const chatWith = (hold: unknown) => ({ id: "01990000-0000-7000-8000-0000000000c1", lines: [userLine], hold });
+
+  it("UPM-471 reads a pending hold with its calls, and only the fields the card uses", () => {
+    expect(toChat(chatWith(wireHold)).hold).toEqual({
+      id: "01990000-0000-7000-8000-0000000000a1",
+      line_id: "01990000-0000-7000-8000-0000000000b2",
+      action: 'change open_task (goal="Plan")',
+      can_allow_for_chat: true,
+      calls: [
+        {
+          call_id: "c1",
+          tool_name: "open_task",
+          action: 'change open_task (goal="Plan")',
+          preview: 'change open_task(goal="Plan")',
+          untrusted_origin: false,
+        },
+      ],
+    });
+  });
+
+  it.each([
+    ["null", null],
+    ["absent", undefined],
+    ["an empty object", {}],
+    ["an id that is not a uuid", { ...wireHold, id: "h1" }],
+    ["a line_id that is not a string", { ...wireHold, line_id: 7 }],
+    ["an empty action", { ...wireHold, action: "" }],
+    ["no calls", { ...wireHold, calls: [] }],
+    ["a call without a preview", { ...wireHold, calls: [{ ...wireCall, preview: undefined }] }],
+    ["a call with an empty preview", { ...wireHold, calls: [{ ...wireCall, preview: "" }] }],
+    ["a call with untrusted_origin as text", { ...wireHold, calls: [{ ...wireCall, untrusted_origin: "false" }] }],
+  ])("UPM-471 reads no hold for %s", (_name, hold) => {
+    const chat = toChat(chatWith(hold));
+    expect("hold" in chat).toBe(false);
+    expect(chat.lines).toEqual([userLine]);
+  });
+
+  it.each([
+    [true, true],
+    [1, false],
+    ["true", false],
+    [undefined, false],
+  ])("UPM-471 offers allow for this chat only for literal true (%s)", (sent, want) => {
+    const hold = toChat(chatWith({ ...wireHold, can_allow_for_chat: sent })).hold;
+    expect(hold?.id).toBe("01990000-0000-7000-8000-0000000000a1");
+    expect(hold?.can_allow_for_chat).toBe(want);
+  });
 });
 
 describe("toProvider", () => {
@@ -772,6 +839,59 @@ describe("toGatewayRoute", () => {
 
   it("refuses an answer with no usable flag", () => {
     expect(() => toGatewayRoute({ ...sent, usable: undefined })).toThrow("no usable");
+  });
+
+  it("reads the route id and can_use the Models picker needs", () => {
+    expect(toGatewayRoute({ ...sent, id: "01990000-0000-7000-8000-0000000000f1", can_use: false })).toMatchObject({
+      id: "01990000-0000-7000-8000-0000000000f1",
+      can_use: false,
+    });
+  });
+});
+
+describe("createBrainApi models", () => {
+  afterEach(() => {
+    vi.unstubAllGlobals();
+  });
+
+  const roles = [
+    { role: "chat", source: "saved", state: "ready", route: null, model: { account_id: "a1", model_id: "m1" } },
+    { role: "summarize", source: "reply", state: "same_as_reply", route: null, model: null },
+    { role: "memory_extract", source: "configured", state: "route_missing", route: { id: null, name: "memory-extract" }, model: null },
+    { role: "memory_embed", source: "configured", state: "memory_off", route: { id: null, name: "memory-embed" }, model: null },
+  ];
+
+  it("reads the roles, saves and clears the chat default, and has no decisions client", async () => {
+    const calls: string[] = [];
+    vi.stubGlobal(
+      "fetch",
+      vi.fn<typeof fetch>(async (input: RequestInfo | URL, init?: RequestInit) => {
+        const path = String(input);
+        calls.push(`${init?.method ?? "GET"} ${path} ${typeof init?.body === "string" ? init.body : ""}`.trim());
+        if (path === "/api/tasks") return Response.json([]);
+        if (path === "/api/models/roles") return Response.json({ roles });
+        if (path === "/api/chat/default" && init?.method === "PUT") return Response.json({ role: "chat" });
+        if (path === "/api/chat/default" && init?.method === "DELETE") return new Response(null, { status: 204 });
+        return Response.json({ error: "not found" }, { status: 404 });
+      }),
+    );
+    const api = createBrainApi();
+    expect("decisions" in api).toBe(false);
+    expect(await api.models.roles()).toEqual(roles);
+    await api.models.setChatDefault({ route_id: "r1" });
+    await api.models.clearChatDefault();
+    expect(calls).toEqual([
+      "GET /api/tasks",
+      "GET /api/models/roles",
+      'PUT /api/chat/default {"route_id":"r1"}',
+      "DELETE /api/chat/default",
+    ]);
+  });
+
+  it("refuses a role row with a missing key or an unknown state", () => {
+    const { model: _model, ...noModel } = roles[1]!;
+    expect(() => toModelRole(noModel)).toThrow("no route or model");
+    expect(() => toModelRole({ ...roles[0], state: "maybe" })).toThrow("unknown role state");
   });
 });
 

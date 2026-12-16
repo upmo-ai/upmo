@@ -89,6 +89,9 @@ func OpenRunWorker(baseURL, serviceKey string, development bool, caFile string, 
 
 var AddRunWorker = app.AddRunWorker
 
+// EnqueueSweepTx enqueues one task_sweep job for a user inside the caller's transaction.
+var EnqueueSweepTx = postgres.EnqueueSweepTx
+
 // AddSweepWorker registers the owner run sweep worker on workers.
 func AddSweepWorker(workers *river.Workers, store Store) {
 	postgres.AddSweepWorker(workers, store)

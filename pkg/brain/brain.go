@@ -583,7 +583,8 @@ func New(ctx context.Context, cfg Config, opts ...Option) (*App, error) {
 		return nil, err
 	}
 	members := identity.WithAvatars(identity.Members(pool, emails, cfg.PublicURL, brainops.LinkMail(env, internal.SMTP), log), cfg.AvatarsDir)
-	roles := identity.Roles(pool, log)
+	members = identity.WithSweepEnqueuer(members, tasks.EnqueueSweepTx)
+	roles := identity.WithRoleSweepEnqueuer(identity.Roles(pool, log), tasks.EnqueueSweepTx)
 	teams := identity.Teams(pool, log)
 	workspace := identity.Workspace(pool)
 	idFacade := identity.New(sessions, passkeys, passwords)
@@ -732,6 +733,9 @@ func New(ctx context.Context, cfg Config, opts ...Option) (*App, error) {
 	chat.AddSweepWorker(workers, chat.NewStore(pool, nil))
 	tasks.AddSettleWorker(workers, tasks.NewStore(pool, runner, lazy))
 	tasks.AddReconcileWorker(workers, tasks.NewStore(pool, runner, lazy))
+	sweepStore := tasks.NewStore(pool, runner, lazy)
+	sweepStore.RunnerReady = func() bool { return ideps.taskWorkerRegistered }
+	tasks.AddSweepWorker(workers, sweepStore)
 	if cfg.GatewayURL != "" && cfg.GatewayKey != "" {
 		embedRoute := cfg.EmbedRoute
 		if embedRoute == "" {
@@ -805,7 +809,6 @@ func New(ctx context.Context, cfg Config, opts ...Option) (*App, error) {
 			return nil, fmt.Errorf("brain: task gateway: %w", err)
 		}
 		tasks.AddRunWorker(workers, taskWorker)
-		tasks.AddSweepWorker(workers, tasks.NewStore(pool, runner, lazy))
 		ideps.taskWorkerRegistered = true
 	}
 	for _, fn := range o.extraWorkers {
@@ -1064,6 +1067,13 @@ func buildHandler(
 	})
 
 	chatDefaults{store: chatBook, providers: ideps.providers, routes: ideps.routes, log: log}.mount(mux, func(next http.Handler) http.Handler {
+		return identity.RequireSession(sessions, next)
+	})
+	modelRoles{
+		defaults: chatBook, providers: ideps.providers, routes: ideps.routes,
+		chatRoute: cfg.ChatRoute, embedRoute: cfg.EmbedRoute,
+		memoryOn: cfg.GatewayURL != "" && cfg.GatewayKey != "", log: log,
+	}.mount(mux, func(next http.Handler) http.Handler {
 		return identity.RequireSession(sessions, next)
 	})
 

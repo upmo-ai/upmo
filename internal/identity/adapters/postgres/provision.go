@@ -26,6 +26,16 @@ type ProvisionStore struct {
 	Blobs     app.AvatarBlobs
 	PublicURL string
 	Now       func() time.Time
+	// SweepEnqueuer enqueues a task sweep when a member is disabled or loses
+	// task:edit. Nil enqueues nothing.
+	SweepEnqueuer SweepEnqueuer
+}
+
+func (s ProvisionStore) enqueueSweep(ctx context.Context, tx pgx.Tx, userID string) error {
+	if s.SweepEnqueuer != nil {
+		return s.SweepEnqueuer(ctx, tx, userID)
+	}
+	return nil
 }
 
 func (s ProvisionStore) now() time.Time {
@@ -274,13 +284,16 @@ func (s ProvisionStore) UpdateMember(ctx context.Context, externalID string, in 
 		userID     string
 		prevRole   string
 		disabledAt *time.Time
+		joinedAt   *time.Time
+		prevEdit   bool
 	)
 	err = tx.QueryRow(ctx, `
-		SELECT u.id::text, COALESCE(r.key, ''), u.disabled_at
+		SELECT u.id::text, COALESCE(r.key, ''), u.disabled_at, u.joined_at,
+		       'task:edit' = ANY (identity.role_permissions(r.key, r.permissions))
 		FROM identity.users AS u
 		JOIN identity.roles AS r ON r.id = u.role_id
 		WHERE u.external_id = $1
-		FOR NO KEY UPDATE OF u`, extID).Scan(&userID, &prevRole, &disabledAt)
+		FOR NO KEY UPDATE OF u FOR SHARE OF r`, extID).Scan(&userID, &prevRole, &disabledAt, &joinedAt, &prevEdit)
 	if errors.Is(err, pgx.ErrNoRows) {
 		return ProvisionMember{}, domain.ErrNoSuchMember
 	}
@@ -301,7 +314,10 @@ func (s ProvisionStore) UpdateMember(ctx context.Context, externalID string, in 
 	}
 
 	var roleID string
-	if err := tx.QueryRow(ctx, `SELECT id::text FROM identity.roles WHERE key = $1`, string(role)).Scan(&roleID); err != nil {
+	var nextEdit bool
+	if err := tx.QueryRow(ctx, `
+		SELECT id::text, 'task:edit' = ANY (identity.role_permissions(key, permissions))
+		FROM identity.roles WHERE key = $1`, string(role)).Scan(&roleID, &nextEdit); err != nil {
 		return ProvisionMember{}, err
 	}
 
@@ -391,6 +407,11 @@ func (s ProvisionStore) UpdateMember(ctx context.Context, externalID string, in 
 	}); err != nil {
 		return ProvisionMember{}, err
 	}
+	if (wasActive && !active) || (wasActive && active && joinedAt != nil && prevEdit && !nextEdit) {
+		if err := s.enqueueSweep(ctx, tx, userID); err != nil {
+			return ProvisionMember{}, err
+		}
+	}
 	if err := tx.Commit(ctx); err != nil {
 		return ProvisionMember{}, mapProvisionUserErr(err)
 	}
@@ -420,11 +441,12 @@ func (s ProvisionStore) DeleteMember(ctx context.Context, externalID, keyID stri
 	defer func() { _ = tx.Rollback(ctx) }()
 
 	var userID, oldAvatarKey string
+	var wasActive bool
 	err = tx.QueryRow(ctx, `
-		SELECT id::text, COALESCE(avatar_key, '')
+		SELECT id::text, COALESCE(avatar_key, ''), disabled_at IS NULL
 		FROM identity.users
 		WHERE external_id = $1
-		FOR NO KEY UPDATE`, extID).Scan(&userID, &oldAvatarKey)
+		FOR NO KEY UPDATE`, extID).Scan(&userID, &oldAvatarKey, &wasActive)
 	if errors.Is(err, pgx.ErrNoRows) {
 		return domain.ErrNoSuchMember
 	}
@@ -461,6 +483,11 @@ func (s ProvisionStore) DeleteMember(ctx context.Context, externalID, keyID stri
 		},
 	}); err != nil {
 		return err
+	}
+	if wasActive {
+		if err := s.enqueueSweep(ctx, tx, userID); err != nil {
+			return err
+		}
 	}
 	if err := tx.Commit(ctx); err != nil {
 		return mapProvisionUserErr(err)

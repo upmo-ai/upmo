@@ -76,8 +76,19 @@ import {
   type ArtifactKind,
   type ArtifactRecord,
 } from "../features/artifacts/types";
-import type { Chat, ChatAttachment, ChatLine, ChatSummary, LineRole } from "../features/chat/types";
-import { routeCapabilities, type GatewayRoute, type RouteCapability, type RouteDecision, type RouteHop } from "../features/models/types";
+import type { Chat, ChatAttachment, ChatHold, ChatHoldCall, ChatLine, ChatSummary, LineRole } from "../features/chat/types";
+import {
+  routeCapabilities,
+  type ChatDefaultChoice,
+  type GatewayRoute,
+  type ModelRole,
+  type ModelRoleName,
+  type ModelRoleSource,
+  type ModelRoleState,
+  type RouteCapability,
+  type RouteDecision,
+  type RouteHop,
+} from "../features/models/types";
 import { adapterKey } from "../features/providers/rules";
 import type { ListedProvider } from "../features/providers/sharing";
 import { formatMicroUsd } from "../features/usage/format";
@@ -438,13 +449,88 @@ export function toGatewayRoute(value: unknown): GatewayRoute {
     throw new Error("The brain sent an unknown route decision.");
   }
   if (typeof source.usable !== "boolean") throw new Error("The brain sent no usable.");
-  return {
+  const route: GatewayRoute = {
     name: text(source, "name"),
     scope: source.scope === "own" ? "own" : "global",
     capability: capability as RouteCapability,
     decision: decision as RouteDecision,
     usable: source.usable,
     hops: list(source.hops, "hops").map(toRouteHop),
+  };
+  if (typeof source.id === "string" && source.id !== "") route.id = source.id;
+  if (typeof source.can_use === "boolean") route.can_use = source.can_use;
+  return route;
+}
+
+const roleNames: readonly ModelRoleName[] = ["chat", "summarize", "memory_extract", "memory_embed"];
+const roleSources: readonly ModelRoleSource[] = ["saved", "automatic", "reply", "configured"];
+const roleStates: readonly ModelRoleState[] = [
+  "ready",
+  "stale",
+  "no_usable_model",
+  "same_as_reply",
+  "route_missing",
+  "memory_off",
+];
+
+/**
+ * One row of GET /api/models/roles. route and model must be sent, each null
+ * or whole: a missing key is refused so it never reads as nothing chosen.
+ */
+export function toModelRole(value: unknown): ModelRole {
+  const source = record(value, "role");
+  const role = source.role;
+  if (!roleNames.some((known) => known === role)) throw new Error("The brain sent an unknown role.");
+  const from = source.source;
+  if (!roleSources.some((known) => known === from)) throw new Error("The brain sent an unknown role source.");
+  const state = source.state;
+  if (!roleStates.some((known) => known === state)) throw new Error("The brain sent an unknown role state.");
+  if (!("route" in source) || !("model" in source)) throw new Error("The brain sent no route or model.");
+  let route: ModelRole["route"] = null;
+  if (source.route !== null) {
+    const sent = record(source.route, "route");
+    route = { id: textOrNull(sent, "id"), name: text(sent, "name") };
+  }
+  let model: ModelRole["model"] = null;
+  if (source.model !== null) {
+    const sent = record(source.model, "model");
+    model = { account_id: text(sent, "account_id"), model_id: text(sent, "model_id") };
+  }
+  return { role: role as ModelRoleName, source: from as ModelRoleSource, state: state as ModelRoleState, route, model };
+}
+
+const holdUUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+
+function filled(value: unknown): value is string {
+  return typeof value === "string" && value !== "";
+}
+
+/**
+ * The pending hold of a chat, or undefined unless it is whole: a malformed hold
+ * shows no card rather than failing the chat read.
+ */
+export function toChatHold(value: unknown): ChatHold | undefined {
+  if (!isRecord(value)) return undefined;
+  const source = value;
+  if (typeof source.id !== "string" || !holdUUID.test(source.id)) return undefined;
+  if (typeof source.line_id !== "string" || !holdUUID.test(source.line_id)) return undefined;
+  if (!filled(source.action)) return undefined;
+  if (!Array.isArray(source.calls)) return undefined;
+  const calls: ChatHoldCall[] = [];
+  for (const item of source.calls) {
+    if (!isRecord(item)) return undefined;
+    const { call_id, tool_name, action, preview, untrusted_origin } = item;
+    if (!filled(call_id) || !filled(tool_name) || !filled(action) || !filled(preview)) return undefined;
+    if (typeof untrusted_origin !== "boolean") return undefined;
+    calls.push({ call_id, tool_name, action, preview, untrusted_origin });
+  }
+  if (calls.length === 0) return undefined;
+  return {
+    id: source.id,
+    line_id: source.line_id,
+    action: source.action,
+    can_allow_for_chat: source.can_allow_for_chat === true,
+    calls,
   };
 }
 
@@ -457,6 +543,8 @@ export function toChat(value: unknown): Chat {
   if (typeof source.can_edit === "boolean") chat.can_edit = source.can_edit;
   if (typeof source.can_delete === "boolean") chat.can_delete = source.can_delete;
   if (typeof source.title === "string") chat.title = source.title;
+  const hold = toChatHold(source.hold);
+  if (hold) chat.hold = hold;
   return chat;
 }
 
@@ -1413,6 +1501,21 @@ export function createBrainApi(stub: ApiClient = createStubApi()): ApiClient {
         return list(await call("/api/gateway/routes"), "routes").map(toGatewayRoute);
       },
     },
+    models: {
+      async roles() {
+        if ((await chosen()) === "stub") return stub.models.roles();
+        const sent = record(await call("/api/models/roles"), "roles");
+        return list(sent.roles, "roles").map(toModelRole);
+      },
+      async setChatDefault(choice: ChatDefaultChoice) {
+        if ((await chosen()) === "stub") return stub.models.setChatDefault(choice);
+        await call("/api/chat/default", { method: "PUT", body: { ...choice } });
+      },
+      async clearChatDefault() {
+        if ((await chosen()) === "stub") return stub.models.clearChatDefault();
+        await call("/api/chat/default", { method: "DELETE" });
+      },
+    },
     chats: {
       // The stub plays the assistant a moment later; the brain only stores the
       // line, so a reply is worth waiting for only while the stub owes one.
@@ -1459,6 +1562,17 @@ export function createBrainApi(stub: ApiClient = createStubApi()): ApiClient {
       async stop(id) {
         if ((await chosen()) === "stub") return stub.chats.stop(id);
         await call(`${chatPath(id)}/stop`, { method: "POST" });
+      },
+      async approveHold(id, holdId, allowForChat) {
+        if ((await chosen()) === "stub") return stub.chats.approveHold(id, holdId, allowForChat);
+        await call(
+          `${chatPath(id)}/holds/${encodeURIComponent(holdId)}/approve`,
+          allowForChat ? { method: "POST", body: { allow_for_chat: true } } : { method: "POST" },
+        );
+      },
+      async denyHold(id, holdId) {
+        if ((await chosen()) === "stub") return stub.chats.denyHold(id, holdId);
+        await call(`${chatPath(id)}/holds/${encodeURIComponent(holdId)}/deny`, { method: "POST" });
       },
       async branch(id, upToLineId, opts) {
         if ((await chosen()) === "stub") return stub.chats.branch(id, upToLineId, opts);

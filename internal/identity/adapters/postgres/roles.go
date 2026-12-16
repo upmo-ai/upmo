@@ -3,6 +3,7 @@ package postgres
 import (
 	"context"
 	"errors"
+	"slices"
 
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgconn"
@@ -91,7 +92,34 @@ func (p Passkeys) ChangeRole(ctx context.Context, actorTokenHash []byte, id doma
 	}); err != nil {
 		return err
 	}
+	if slices.Contains(before, "task:edit") && !slices.Contains(permissions, "task:edit") {
+		if err := p.sweepRoleHolders(ctx, tx, id); err != nil {
+			return err
+		}
+	}
 	return tx.Commit(ctx)
+}
+
+// sweepRoleHolders enqueues one task sweep per active holder of role id. All
+// ids are read before the first enqueue runs on tx.
+func (p Passkeys) sweepRoleHolders(ctx context.Context, tx pgx.Tx, id domain.RoleID) error {
+	rows, err := tx.Query(ctx, `
+		SELECT id::text FROM identity.users
+		WHERE role_id = $1::uuid AND joined_at IS NOT NULL AND disabled_at IS NULL
+		ORDER BY id`, id)
+	if err != nil {
+		return err
+	}
+	holders, err := pgx.CollectRows(rows, pgx.RowTo[string])
+	if err != nil {
+		return err
+	}
+	for _, holder := range holders {
+		if err := p.enqueueSweep(ctx, tx, holder); err != nil {
+			return err
+		}
+	}
+	return nil
 }
 
 // DeleteRole removes a custom role that nobody holds, through the
@@ -136,6 +164,17 @@ func (p Passkeys) SetMemberRole(ctx context.Context, actorTokenHash []byte, user
 	if err != nil {
 		return mapIdentityDefinerError(err)
 	}
+	var lostEdit bool
+	if err := tx.QueryRow(ctx, `
+		SELECT u.joined_at IS NOT NULL AND u.disabled_at IS NULL
+		   AND 'task:edit' = ANY (identity.role_permissions(o.key, o.permissions))
+		   AND NOT ('task:edit' = ANY (identity.role_permissions(n.key, n.permissions)))
+		FROM identity.users AS u
+		JOIN identity.roles AS n ON n.id = u.role_id
+		JOIN identity.roles AS o ON o.id = $2::uuid
+		WHERE u.id = $1::uuid`, user, from).Scan(&lostEdit); err != nil {
+		return err
+	}
 	if err := audit.Record(ctx, tx, audit.Event{
 		Action:   audit.MemberRoleChange,
 		Outcome:  audit.Success,
@@ -147,6 +186,11 @@ func (p Passkeys) SetMemberRole(ctx context.Context, actorTokenHash []byte, user
 		},
 	}); err != nil {
 		return err
+	}
+	if lostEdit {
+		if err := p.enqueueSweep(ctx, tx, user.String()); err != nil {
+			return err
+		}
 	}
 	if err := tx.Commit(ctx); err != nil {
 		return mapLastOwner(err)

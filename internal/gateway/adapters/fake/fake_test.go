@@ -3,6 +3,7 @@ package fake
 import (
 	"context"
 	"encoding/json"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -125,6 +126,66 @@ func TestFakeToolCallsAndErrorToolResult(t *testing.T) {
 	cres, class, err := configured.Chat(context.Background(), app.Attempt{Model: "custom"}, turn0)
 	if err != nil || class != domain.ClassOK || len(cres.ToolCalls) != 1 || cres.Usage.Reasoning != 2 {
 		t.Fatalf("configured chat = %+v class=%s err=%v", cres, class, err)
+	}
+}
+
+func TestFakeHoldScriptsAHoldOnlyWithTheFlag(t *testing.T) {
+	attempt := app.Attempt{Model: ModelHold}
+	turn0 := domain.Request{Messages: []domain.Message{{Role: domain.RoleUser, Text: "open a task"}}}
+	run := func(a Adapter, req domain.Request) ([]string, domain.ChatResult) {
+		t.Helper()
+		var words []string
+		res, class, err := a.ChatStreamTools(context.Background(), attempt, req, app.StreamEvents{
+			Text: func(w string) error { words = append(words, w); return nil },
+		})
+		if class != domain.ClassOK || err != nil {
+			t.Fatalf("fake-hold ended %s, %v", class, err)
+		}
+		return words, res
+	}
+
+	words, res := run(Adapter{Reply: "ok"}, turn0)
+	if strings.Join(words, "") != "ok " || len(res.ToolCalls) != 0 || res.StopReason != "stop" {
+		t.Fatalf("fake-hold without the flag sent %q, calls %+v, stop %q", words, res.ToolCalls, res.StopReason)
+	}
+
+	held := Adapter{HoldScript: true}
+	words, res = run(held, turn0)
+	want := []string{"fake-hold ", "says: ", "checking ", "before ", "I ", "open ", "a ", "task. "}
+	if strings.Join(words, "|") != strings.Join(want, "|") {
+		t.Fatalf("fake-hold with the flag sent %q, want %q", words, want)
+	}
+	if len(res.ToolCalls) != 1 || res.StopReason != "tool_calls" {
+		t.Fatalf("fake-hold with the flag returned calls %+v, stop %q", res.ToolCalls, res.StopReason)
+	}
+	call := res.ToolCalls[0]
+	if call.ID != "call_hold_1" || call.Name != "open_task" || string(call.Arguments) != `{"goal":"Plan the e2e hold"}` {
+		t.Fatalf("fake-hold call = %+v (%s)", call, call.Arguments)
+	}
+
+	for _, isError := range []bool{false, true} {
+		turn1 := domain.Request{Messages: append(slices.Clone(turn0.Messages),
+			domain.Message{Role: domain.RoleAssistant, ToolCalls: res.ToolCalls},
+			domain.Message{Role: domain.RoleTool, ToolID: "call_hold_1", ToolName: "open_task", Text: "x", IsError: isError},
+		)}
+		words, after := run(held, turn1)
+		wantText := "tool_result: x "
+		if isError {
+			wantText = "tool_error: x "
+		}
+		if strings.Join(words, "") != wantText || len(after.ToolCalls) != 0 || after.StopReason != "stop" {
+			t.Fatalf("fake-hold after a tool message (error %v) sent %q, calls %+v", isError, words, after.ToolCalls)
+		}
+	}
+
+	models, _, err := (Adapter{}).Probe(context.Background(), app.Attempt{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, m := range models {
+		if m.ID == ModelHold {
+			t.Fatalf("Probe lists %q", ModelHold)
+		}
 	}
 }
 

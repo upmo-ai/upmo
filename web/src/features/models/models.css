@@ -4,6 +4,11 @@
   max-width: 100%;
 }
 
+.models-page > * {
+  min-width: 0;
+  max-width: 100%;
+}
+
 .models-hops[hidden] {
   display: none;
 }
@@ -13,25 +18,15 @@
   width: 100%;
 }
 
-.models-bar-met {
-  background-color: var(--emerald-soft);
-  color: var(--emerald-deep);
+.models-default-picker {
+  flex: 1 1 16rem;
+  width: 100%;
+  max-width: 24rem;
+  min-width: 0;
 }
 
-.models-bar-missed {
-  background-color: var(--danger-soft);
-  color: var(--danger);
-}
-
-.models-fingerprint {
-  font: inherit;
-}
-
-.models-fingerprint-full {
-  max-width: min(32rem, calc(100vw - 2rem));
-}
-
-.models-fingerprint-text {
+.models-roles {
+  margin: 0;
+  padding-left: 1.25rem;
   overflow-wrap: anywhere;
-  user-select: text;
 }
