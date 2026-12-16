@@ -415,6 +415,9 @@ func (s Store) OpenAuto(ctx context.Context, access app.Access, in app.AutoOpenI
 	if err := lockOwnerAdmission(ctx, tx, callerUUID.String()); err != nil {
 		return app.AutoOpenResult{}, err
 	}
+	if err := requireLiveAccessTx(ctx, tx, callerUUID.String(), "task:create", "task:edit"); err != nil {
+		return app.AutoOpenResult{}, err
+	}
 
 	var id string
 	err = tx.QueryRow(ctx, `
