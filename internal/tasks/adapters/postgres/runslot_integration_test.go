@@ -51,7 +51,7 @@ func TestVerifyingRunnerLifecycle(t *testing.T) {
 		if thirdRun, err := taskapp.Admit(ctx, store, ownerAccess, third.ID, ""); err != nil || thirdRun.State != domain.RunQueued {
 			t.Fatalf("third admission=%+v err=%v, want queued", thirdRun, err)
 		}
-		if _, err := taskapp.EndTask(ctx, store, ownerAccess, task.ID); err != nil {
+		if _, err := taskapp.EndTask(ctx, store, nil, ownerAccess, task.ID); err != nil {
 			t.Fatal(err)
 		}
 		assertRunEndedWithAudit(t, owner, run.ID, string(domain.RunAdmitted), 2)

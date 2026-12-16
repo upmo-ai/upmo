@@ -1069,10 +1069,10 @@ func TestRunnerSettleOrphan(t *testing.T) {
 	}
 
 	// SettleOrphan works on a Failed task and saturates at MaxInt64 / pauses at budget - held.
-	if _, err := app.EndTask(ctx, store, ownerAccess, task1.ID); err != nil {
+	if _, err := app.EndTask(ctx, store, nil, ownerAccess, task1.ID); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := app.EndTask(ctx, store, ownerAccess, task2.ID); err != nil {
+	if _, err := app.EndTask(ctx, store, nil, ownerAccess, task2.ID); err != nil {
 		t.Fatal(err)
 	}
 	failedTask := reach(t, store, "Orphan failed task", domain.Working)

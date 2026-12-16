@@ -172,9 +172,9 @@ func WakeTask(ctx context.Context, book WakeBook, access Access, taskID string) 
 	return app.WakeTask(ctx, book, access, taskID)
 }
 
-// EndTask validates the caller and ends a runner-owned task.
-func EndTask(ctx context.Context, book EndBook, access Access, taskID string) (app.TaskView, error) {
-	return app.EndTask(ctx, book, access, taskID)
+// EndTask validates the caller, ends a runner-owned task and releases its sandbox.
+func EndTask(ctx context.Context, book EndBook, boxes Sandboxes, access Access, taskID string) (app.TaskView, error) {
+	return app.EndTask(ctx, book, boxes, access, taskID)
 }
 
 // ListTasks validates the caller and returns visible tasks newest update first.

@@ -56,10 +56,11 @@ const (
 	ChatRunes = 4000
 )
 
-// Input is one thing that happened. Goal is read for Open. Body is read for Chat.
+// Input is one thing that happened. Goal and Repo are read for Open. Body is read for Chat.
 type Input struct {
 	Kind   Kind
 	Goal   string
+	Repo   string
 	Body   string
 	Turn   string
 	Reason string

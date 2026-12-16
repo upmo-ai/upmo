@@ -174,15 +174,25 @@ func WakeTask(ctx context.Context, book WakeBook, access Access, taskID string) 
 	return book.Wake(ctx, access, taskID)
 }
 
-// EndTask validates the caller and ends a runner-owned task.
-func EndTask(ctx context.Context, book EndBook, access Access, taskID string) (TaskView, error) {
+// EndTask validates the caller and ends a runner-owned task, then releases
+// the sandbox it holds, as StepTask does for Done and Failed. A failed
+// release does not undo the end: runtime logs it and sandboxd reclaims the
+// sandbox at its TTL.
+func EndTask(ctx context.Context, book EndBook, boxes Sandboxes, access Access, taskID string) (TaskView, error) {
 	if _, err := uuid.Parse(access.UserID); err != nil || access.Allow == "" {
 		return TaskView{}, ErrAccess
 	}
 	if _, err := uuid.Parse(taskID); err != nil {
 		return TaskView{}, ErrTask
 	}
-	return book.EndTask(ctx, access, taskID)
+	view, err := book.EndTask(ctx, access, taskID)
+	if err != nil {
+		return view, err
+	}
+	if boxes != nil {
+		_ = boxes.Release(context.WithoutCancel(ctx), taskID)
+	}
+	return view, nil
 }
 
 // ApplyTransition validates the caller and delegates one transition.

@@ -30,13 +30,18 @@ var (
 	errSandboxStarting = errors.New("the sandbox is still starting; try again shortly")
 	errSandboxStart    = errors.New("the sandbox could not start")
 	errNotRunning      = errors.New("the task is no longer running")
+	errSandboxGone     = errors.New("the sandbox is gone")
 	errOutOfTime       = errors.New("this step is out of time; continue in the next step")
 )
+
+// sandboxReplacedNote leads the result of a call that ran on a re-created sandbox.
+const sandboxReplacedNote = "Note: the task sandbox had expired and was replaced with a new one. Files and changes from earlier calls are gone."
 
 // TaskSandboxManager runs a task turn's sandbox tools in the task's own
 // sandbox. It creates the sandbox on the first call that needs it, waits
 // until any process has marked it ready, and acts only while Live reports
-// the turn's claim intact. The worker builds one per turn.
+// the turn's claim intact. A sandbox sandboxd no longer has is re-created
+// once and the call retried on it. The worker builds one per turn.
 type TaskSandboxManager struct {
 	Boxes *runtime.TaskSandboxes
 	// Repo is the repository the task was opened with, cloned into a new sandbox.
@@ -48,10 +53,15 @@ type TaskSandboxManager struct {
 	// Wait bounds the wait for a ready sandbox; zero is two minutes.
 	Wait time.Duration
 
-	task string
+	task      string
+	recreated bool
+	replaced  string
 }
 
-var _ agentloop.SandboxManager = (*TaskSandboxManager)(nil)
+var (
+	_ agentloop.SandboxManager  = (*TaskSandboxManager)(nil)
+	_ agentloop.SandboxReplacer = (*TaskSandboxManager)(nil)
+)
 
 // EnsureSeat returns the task's ready sandbox, creating it when the task
 // holds none. The task is the run's object, never a tool argument.
@@ -138,6 +148,37 @@ func (m *TaskSandboxManager) releaseOnFailure(ctx context.Context, err error) er
 	return m.Boxes.Release(ctx, m.task)
 }
 
+// recreate replaces a sandbox sandboxd no longer has: once per manager,
+// and only while the turn's claim is live. It returns the new seat.
+func (m *TaskSandboxManager) recreate(ctx context.Context) (string, error) {
+	if m.recreated {
+		return "", errSandboxGone
+	}
+	m.recreated = true
+	if err := m.live(ctx); err != nil {
+		return "", err
+	}
+	if err := m.Boxes.Release(ctx, m.task); err != nil {
+		return "", errSandboxStart
+	}
+	seat, err := m.seat(ctx)
+	if err != nil {
+		return "", err
+	}
+	m.replaced = seat
+	return seat, nil
+}
+
+// Replaced reports, once, the seat a call moved to and the note for its result.
+func (m *TaskSandboxManager) Replaced() (string, string) {
+	seat := m.replaced
+	m.replaced = ""
+	if seat == "" {
+		return "", ""
+	}
+	return seat, sandboxReplacedNote
+}
+
 // Exec runs a command in the sandbox, ending at least turnReserve before
 // the turn's deadline, with stdout and stderr each capped.
 func (m *TaskSandboxManager) Exec(ctx context.Context, seatID string, cmd agentloop.SandboxCommand) (agentloop.SandboxOutput, error) {
@@ -168,6 +209,13 @@ func (m *TaskSandboxManager) Exec(ctx context.Context, seatID string, cmd agentl
 		}
 		return nil
 	})
+	if errors.Is(err, runtime.ErrNotFound) {
+		seat, err := m.recreate(ctx)
+		if err != nil {
+			return agentloop.SandboxOutput{}, err
+		}
+		return m.Exec(ctx, seat, cmd)
+	}
 	if err != nil {
 		return agentloop.SandboxOutput{}, err
 	}
@@ -183,6 +231,13 @@ func (m *TaskSandboxManager) ReadFile(ctx context.Context, seatID, path string) 
 		return nil, errSandboxStart
 	}
 	data, err := m.Boxes.Provider.ReadFile(ctx, seatID, path)
+	if errors.Is(err, runtime.ErrNotFound) {
+		seat, err := m.recreate(ctx)
+		if err != nil {
+			return nil, err
+		}
+		return m.ReadFile(ctx, seat, path)
+	}
 	if err != nil {
 		return nil, err
 	}
@@ -199,7 +254,15 @@ func (m *TaskSandboxManager) WriteFile(ctx context.Context, seatID, path string,
 	if !m.Boxes.Ready() {
 		return errSandboxStart
 	}
-	return m.Boxes.Provider.WriteFile(ctx, seatID, path, data)
+	err := m.Boxes.Provider.WriteFile(ctx, seatID, path, data)
+	if errors.Is(err, runtime.ErrNotFound) {
+		seat, err := m.recreate(ctx)
+		if err != nil {
+			return err
+		}
+		return m.WriteFile(ctx, seat, path, data)
+	}
+	return err
 }
 
 // sandboxClasses are the shell and file classes behind a turn's sandbox

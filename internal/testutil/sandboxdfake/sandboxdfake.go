@@ -39,14 +39,18 @@ type Fake struct {
 	FailOn string
 	// Reply, when set, is the stdout of each command.
 	Reply func(args []string) string
+	// GoneOn, when set, makes every call whose file path or command
+	// arguments name it answer not_found, on any sandbox.
+	GoneOn string
 	// Gate, when set, holds every call to GatePath (Exec when empty) until
-	// it is closed, after closing Entered on the first.
+	// it is closed, after closing Entered on the first. Hold sets them once
+	// the fake is serving.
 	Gate     chan struct{}
 	Entered  chan struct{}
 	GatePath string
 
-	once     sync.Once
 	mu       sync.Mutex
+	entered  bool
 	next     int
 	live     map[string]bool
 	calls    []string
@@ -87,13 +91,22 @@ func (f *Fake) Serve(t testing.TB, key string) *httptest.Server {
 }
 
 func (f *Fake) serve(t testing.TB, w http.ResponseWriter, r *http.Request) {
-	gate := f.GatePath
-	if gate == "" {
-		gate = PathExec
+	f.mu.Lock()
+	gate, path := f.Gate, f.GatePath
+	if path == "" {
+		path = PathExec
 	}
-	if f.Gate != nil && r.URL.Path == gate {
-		f.once.Do(func() { close(f.Entered) })
-		<-f.Gate
+	if gate != nil && r.URL.Path == path {
+		if !f.entered {
+			f.entered = true
+			close(f.Entered)
+		}
+	} else {
+		gate = nil
+	}
+	f.mu.Unlock()
+	if gate != nil {
+		<-gate
 	}
 	var body struct {
 		ID        string   `json:"id"`
@@ -115,7 +128,8 @@ func (f *Fake) serve(t testing.TB, w http.ResponseWriter, r *http.Request) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	f.calls = append(f.calls, r.URL.Path)
-	if r.URL.Path != PathCreate && !f.live[body.ID] {
+	gone := f.GoneOn != "" && (body.Path == f.GoneOn || slices.Contains(body.Args, f.GoneOn))
+	if r.URL.Path != PathCreate && (!f.live[body.ID] || gone) {
 		w.Header().Set("Upmo-Error", "not_found")
 		w.WriteHeader(http.StatusNotFound)
 		_, _ = w.Write([]byte("{}"))
@@ -192,6 +206,15 @@ func (f *Fake) Execs() []Exec {
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	return slices.Clone(f.execs)
+}
+
+// Hold gates every later call to path until open is closed; entered closes
+// when the first arrives.
+func (f *Fake) Hold(path string) (entered, open chan struct{}) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.Gate, f.Entered, f.GatePath, f.entered = make(chan struct{}), make(chan struct{}), path, false
+	return f.Entered, f.Gate
 }
 
 // Forget makes every later call on id answer not_found, as when sandboxd

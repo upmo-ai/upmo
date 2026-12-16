@@ -63,11 +63,48 @@ type taskRunSnapshot struct {
 	Tainted, Paused                                                     bool
 }
 
+// RunTaskTurn runs one turn, then releases the task sandbox when the turn
+// left the task Done, Failed or ended.
 func (w TaskRunWorker) RunTaskTurn(ctx context.Context, job *river.Job[app.RunJobArgs]) error {
 	args := job.Args
 	if _, err := uuid.Parse(args.TaskID); err != nil || len(args.TaskID) != 36 || !uuidNotEmpty(args.RunID) || !uuidNotEmpty(args.UserID) || args.Seq < 1 {
 		return river.JobCancel(app.ErrNotRunnable)
 	}
+	err := w.runTaskTurn(ctx, args)
+	w.releaseEndedSandbox(ctx, args)
+	return err
+}
+
+// releaseEndedSandbox releases the task sandbox once the task is Done,
+// Failed or ended. Budget and limit pauses keep it; sandboxd reclaims it at
+// its TTL and a later turn re-creates it. A failure is logged.
+func (w TaskRunWorker) releaseEndedSandbox(ctx context.Context, args app.RunJobArgs) {
+	if !w.Sandboxes.Ready() {
+		return
+	}
+	cleanup, cancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
+	defer cancel()
+	tx, err := w.Store.beginRunner(cleanup, app.Access{UserID: args.UserID, Allow: "task:edit"})
+	if err != nil {
+		slog.Warn("tasks: release task sandbox", "task_id", args.TaskID, "error", err)
+		return
+	}
+	var status, reason string
+	err = tx.QueryRow(cleanup, `SELECT status, COALESCE(pause_reason, '') FROM tasks.tasks WHERE id = $1::uuid`, args.TaskID).Scan(&status, &reason)
+	_ = tx.Rollback(cleanup)
+	if err != nil {
+		slog.Warn("tasks: release task sandbox", "task_id", args.TaskID, "error", err)
+		return
+	}
+	if status != string(domain.Done) && status != string(domain.Failed) && reason != "ended" {
+		return
+	}
+	if err := w.Sandboxes.Release(cleanup, args.TaskID); err != nil {
+		slog.Warn("tasks: release task sandbox", "task_id", args.TaskID, "error", err)
+	}
+}
+
+func (w TaskRunWorker) runTaskTurn(ctx context.Context, args app.RunJobArgs) error {
 	access := app.Access{UserID: args.UserID, Allow: "task:edit"}
 	claim, err := w.Store.ClaimRun(ctx, access, args.TaskID, args.RunID, args.Seq)
 	if errors.Is(err, app.ErrBusy) {

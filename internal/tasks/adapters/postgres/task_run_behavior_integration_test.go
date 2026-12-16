@@ -712,7 +712,7 @@ func TestVerifierWakeQueuesNewRunAndKeepsGoalForRework(t *testing.T) {
 	ctx := context.Background()
 	owner, store, task, oldRun, _ := setupRunnerTask(t, domain.DefaultBudget, domain.Working)
 	prepareVerifierFixture(t, owner, store, task, true, true)
-	if _, err := taskapp.EndTask(ctx, store, ownerAccess, task.ID); err != nil {
+	if _, err := taskapp.EndTask(ctx, store, nil, ownerAccess, task.ID); err != nil {
 		t.Fatal(err)
 	}
 	var release taskapp.Run
@@ -737,7 +737,7 @@ func TestVerifierWakeQueuesNewRunAndKeepsGoalForRework(t *testing.T) {
 	if got := taskInt(t, owner, `SELECT count(*) FROM tasks.run_history WHERE run_id=$1::uuid`, runID); got != 0 {
 		t.Fatalf("new run has %d history rows before verifier turn", got)
 	}
-	if _, err := taskapp.EndTask(ctx, store, ownerAccess, release.TaskID); err != nil {
+	if _, err := taskapp.EndTask(ctx, store, nil, ownerAccess, release.TaskID); err != nil {
 		t.Fatal(err)
 	}
 	sweep := postgres.SweepWorker{Store: store}

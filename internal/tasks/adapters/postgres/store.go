@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"strings"
 
 	"github.com/google/uuid"
 	"github.com/jackc/pgx/v5"
@@ -12,6 +13,7 @@ import (
 
 	"github.com/upmo-ai/upmo/internal/platform/audit"
 	"github.com/upmo-ai/upmo/internal/platform/jobs"
+	"github.com/upmo-ai/upmo/internal/runtime"
 	"github.com/upmo-ai/upmo/internal/tasks/app"
 	"github.com/upmo-ai/upmo/internal/tasks/domain"
 )
@@ -877,11 +879,15 @@ func insertOpen(ctx context.Context, tx pgx.Tx, userID, allow string, input doma
 	if err != nil {
 		return app.Task{}, err
 	}
+	// The one write of tasks.repo: every open path stores only a clean, clonable repo.
+	if _, cerr := runtime.CloneURL(input.Repo); input.Repo != strings.TrimSpace(input.Repo) || cerr != nil {
+		return app.Task{}, fmt.Errorf("%w: repo is not a valid repository", domain.ErrInput)
+	}
 	var id string
 	err = tx.QueryRow(ctx, `
-		INSERT INTO tasks.tasks (owner_user_id, visibility, goal, status, allow, budget)
-		VALUES ($1::uuid, 'private', $2, $3, $4, $5)
-		RETURNING id::text`, userID, effect.Goal, string(next), allow, budgetOrDefault(0)).Scan(&id)
+		INSERT INTO tasks.tasks (owner_user_id, visibility, goal, status, allow, budget, repo)
+		VALUES ($1::uuid, 'private', $2, $3, $4, $5, $6)
+		RETURNING id::text`, userID, effect.Goal, string(next), allow, budgetOrDefault(0), input.Repo).Scan(&id)
 	if err != nil {
 		if isAccessRefusal(err) {
 			return app.Task{}, app.ErrAccess

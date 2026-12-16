@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"strings"
 
 	"github.com/upmo-ai/upmo/internal/runtime"
 	"github.com/upmo-ai/upmo/internal/tasks/domain"
@@ -72,7 +73,7 @@ func OpenTask(ctx context.Context, book Book, boxes Sandboxes, access Access, op
 		return Task{}, fmt.Errorf("%w: %w", ErrSandboxUnset, runtime.ErrSandboxdUnset)
 	}
 
-	task, err := ApplyTransition(ctx, book, access, "", domain.Input{Kind: domain.Open, Goal: open.Goal})
+	task, err := ApplyTransition(ctx, book, access, "", domain.Input{Kind: domain.Open, Goal: open.Goal, Repo: strings.TrimSpace(open.Repo)})
 	if err != nil || !needs {
 		return task, err
 	}

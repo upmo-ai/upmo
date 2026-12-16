@@ -158,10 +158,10 @@ func TestSandboxDefinerLiveSecret(t *testing.T) {
 	mustCode(t, "upmo_app SELECT proxy_secret_hash", err, "42501")
 
 	var filled bool
-	if err := app.QueryRow(ctx, `SELECT runtime.fill_task_sandbox($1, 'sb-1', $2)`, sandboxTask, at(20)).Scan(&filled); err != nil || !filled {
+	if err := app.QueryRow(ctx, `SELECT runtime.fill_task_sandbox($1, 'sb-1', $2, $3)`, sandboxTask, at(20), sandboxSecret(0x61)).Scan(&filled); err != nil || !filled {
 		t.Fatalf("fill sb-1 = %t %v, want true", filled, err)
 	}
-	if err := app.QueryRow(ctx, `SELECT runtime.fill_task_sandbox($1, 'sb-2', $2)`, sandboxTask, at(20)).Scan(&filled); err != nil || filled {
+	if err := app.QueryRow(ctx, `SELECT runtime.fill_task_sandbox($1, 'sb-2', $2, $3)`, sandboxTask, at(20), sandboxSecret(0x61)).Scan(&filled); err != nil || filled {
 		t.Fatalf("fill sb-2 = %t %v, want false", filled, err)
 	}
 	if id, _, _ := storedSandbox(t, owner); id != "sb-1" {
@@ -321,20 +321,20 @@ func TestSandboxBindingImmutable(t *testing.T) {
 	}
 
 	var filled bool
-	if err := app.QueryRow(ctx, `SELECT runtime.fill_task_sandbox('11111111-1111-7111-8111-111111111111', 'sb-1', timestamptz '2026-11-25T00:25:00Z')`).Scan(&filled); err != nil || !filled {
+	if err := app.QueryRow(ctx, `SELECT runtime.fill_task_sandbox('11111111-1111-7111-8111-111111111111', 'sb-1', timestamptz '2026-11-25T00:25:00Z', $1)`, sandboxSecret(0x61)).Scan(&filled); err != nil || !filled {
 		t.Fatalf("fill sb-1 = %t %v, want true", filled, err)
 	}
 	id, hash, expires := storedSandbox(t, owner)
 	if id != "sb-1" || !expires.Equal(at(25)) || !bytes.Equal(hash, sandboxSecret(0x61)) {
 		t.Fatalf("after fill sb-1: %q %s %x", id, expires, hash)
 	}
-	if err := app.QueryRow(ctx, `SELECT runtime.fill_task_sandbox('11111111-1111-7111-8111-111111111111', 'sb-2', timestamptz '2026-11-25T00:30:00Z')`).Scan(&filled); err != nil || filled {
+	if err := app.QueryRow(ctx, `SELECT runtime.fill_task_sandbox('11111111-1111-7111-8111-111111111111', 'sb-2', timestamptz '2026-11-25T00:30:00Z', $1)`, sandboxSecret(0x61)).Scan(&filled); err != nil || filled {
 		t.Fatalf("fill sb-2 = %t %v, want false", filled, err)
 	}
 	if id, _, expires := storedSandbox(t, owner); id != "sb-1" || !expires.Equal(at(25)) {
 		t.Fatalf("after fill sb-2: %q %s, want sb-1 and %s", id, expires, at(25))
 	}
-	_, err = sandbox.Exec(ctx, `SELECT runtime.fill_task_sandbox('11111111-1111-7111-8111-111111111111', 'sb-1', timestamptz '2026-11-25T00:25:00Z')`)
+	_, err = sandbox.Exec(ctx, `SELECT runtime.fill_task_sandbox('11111111-1111-7111-8111-111111111111', 'sb-1', timestamptz '2026-11-25T00:25:00Z', $1)`, sandboxSecret(0x61))
 	mustCode(t, "upmo_sandbox fill_task_sandbox", err, "42501")
 }
 

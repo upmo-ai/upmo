@@ -589,7 +589,7 @@ func TestMigrateCommandAppliesAllSchemasAndAgents(t *testing.T) {
 		"runtime.goose_db_version": {},
 		"runtime.task_sandboxes": {
 			Table:  []string{"DELETE"},
-			Select: []string{"created_at", "expires_at", "sandbox_id", "task_id"},
+			Select: []string{"created_at", "expires_at", "ready_at", "sandbox_id", "task_id"},
 			Insert: []string{"created_at", "expires_at", "proxy_secret_hash", "sandbox_id", "task_id"},
 			Update: []string{"expires_at"},
 		},
@@ -654,8 +654,8 @@ func TestMigrateCommandAppliesAllSchemasAndAgents(t *testing.T) {
 		},
 		"tasks.tasks": {
 			Table:  []string{"DELETE", "INSERT", "SELECT"},
-			Select: []string{"agent_id", "agent_version", "allow", "automation_id", "budget", "cause", "claim_token", "dry_run", "failures", "flow", "goal", "held", "id", "last_gap", "lease_until", "object_type", "open_digest", "open_key", "owner_user_id", "parent_id", "passes", "pause_reason", "paused", "plan", "plan_approval", "plan_digest", "private_read", "replanned", "reserved", "result", "runner_owned", "source_chat_id", "spent", "stalls", "status", "tainted", "template_id", "up_to_line_id", "updated_at", "visibility", "visibility_team_id", "worktree"},
-			Insert: []string{"agent_id", "agent_version", "allow", "automation_id", "budget", "cause", "claim_token", "dry_run", "failures", "flow", "goal", "held", "id", "last_gap", "lease_until", "object_type", "open_digest", "open_key", "owner_user_id", "parent_id", "passes", "pause_reason", "paused", "plan", "plan_approval", "plan_digest", "private_read", "replanned", "reserved", "result", "runner_owned", "source_chat_id", "spent", "stalls", "status", "tainted", "template_id", "up_to_line_id", "updated_at", "visibility", "visibility_team_id", "worktree"},
+			Select: []string{"agent_id", "agent_version", "allow", "automation_id", "budget", "cause", "claim_token", "dry_run", "failures", "flow", "goal", "held", "id", "last_gap", "lease_until", "object_type", "open_digest", "open_key", "owner_user_id", "parent_id", "passes", "pause_reason", "paused", "plan", "plan_approval", "plan_digest", "private_read", "replanned", "repo", "reserved", "result", "runner_owned", "source_chat_id", "spent", "stalls", "status", "tainted", "template_id", "up_to_line_id", "updated_at", "visibility", "visibility_team_id", "worktree"},
+			Insert: []string{"agent_id", "agent_version", "allow", "automation_id", "budget", "cause", "claim_token", "dry_run", "failures", "flow", "goal", "held", "id", "last_gap", "lease_until", "object_type", "open_digest", "open_key", "owner_user_id", "parent_id", "passes", "pause_reason", "paused", "plan", "plan_approval", "plan_digest", "private_read", "replanned", "repo", "reserved", "result", "runner_owned", "source_chat_id", "spent", "stalls", "status", "tainted", "template_id", "up_to_line_id", "updated_at", "visibility", "visibility_team_id", "worktree"},
 			Update: []string{"allow", "automation_id", "budget", "cause", "goal", "id", "object_type", "parent_id", "paused", "result", "status", "updated_at", "visibility", "visibility_team_id", "worktree"},
 		},
 		"tasks.template_deliveries": {
@@ -753,6 +753,33 @@ func TestMigrateCommandAppliesAllSchemasAndAgents(t *testing.T) {
 	if !endAppExec || endRunnerExec || endPublicExec || endPublicACL || !endDefiner || !endPinned {
 		t.Fatalf("tasks.end_task: upmo_app=%t upmo_runner=%t public=%t public_acl=%t prosecdef=%t search_path=%t, want true/false/false/false/true/true",
 			endAppExec, endRunnerExec, endPublicExec, endPublicACL, endDefiner, endPinned)
+	}
+	for _, fn := range []string{
+		"runtime.fill_task_sandbox(uuid, text, timestamptz, bytea)",
+		"runtime.drop_task_sandbox_claim(uuid, bytea)",
+		"runtime.ready_task_sandbox(uuid, text)",
+	} {
+		var appExec, runnerExec, publicExec, publicACL, definer, pinned bool
+		if err := owner.QueryRow(ctx, `
+			SELECT has_function_privilege('upmo_app', p.oid, 'EXECUTE'),
+			       has_function_privilege('upmo_runner', p.oid, 'EXECUTE'),
+			       has_function_privilege('public', p.oid, 'EXECUTE'),
+			       EXISTS (
+			         SELECT 1 FROM pg_catalog.aclexplode(COALESCE(p.proacl, pg_catalog.acldefault('f', p.proowner))) AS acl
+			         WHERE acl.grantee = 0 AND acl.privilege_type = 'EXECUTE'
+			       ),
+			       p.prosecdef,
+			       'search_path=pg_catalog, pg_temp' = ANY (COALESCE(p.proconfig, '{}'))
+			FROM pg_catalog.pg_proc AS p
+			WHERE p.oid = $1::regprocedure`, fn).Scan(
+			&appExec, &runnerExec, &publicExec, &publicACL, &definer, &pinned,
+		); err != nil {
+			t.Fatalf("%s: %v", fn, err)
+		}
+		if !appExec || runnerExec || publicExec || publicACL || !definer || !pinned {
+			t.Fatalf("%s: upmo_app=%t upmo_runner=%t public=%t public_acl=%t prosecdef=%t search_path=%t, want true/false/false/false/true/true",
+				fn, appExec, runnerExec, publicExec, publicACL, definer, pinned)
+		}
 	}
 }
 
@@ -905,7 +932,7 @@ func TestRunnerGrantMap(t *testing.T) {
 	for tbl := range got {
 		want[tbl] = rolePrivs{}
 	}
-	taskCols := []string{"agent_id", "agent_version", "allow", "automation_id", "budget", "cause", "claim_token", "dry_run", "failures", "flow", "goal", "held", "id", "last_gap", "lease_until", "object_type", "open_digest", "open_key", "owner_user_id", "parent_id", "passes", "pause_reason", "paused", "plan", "plan_approval", "plan_digest", "private_read", "replanned", "reserved", "result", "runner_owned", "source_chat_id", "spent", "stalls", "status", "tainted", "template_id", "up_to_line_id", "updated_at", "visibility", "visibility_team_id", "worktree"}
+	taskCols := []string{"agent_id", "agent_version", "allow", "automation_id", "budget", "cause", "claim_token", "dry_run", "failures", "flow", "goal", "held", "id", "last_gap", "lease_until", "object_type", "open_digest", "open_key", "owner_user_id", "parent_id", "passes", "pause_reason", "paused", "plan", "plan_approval", "plan_digest", "private_read", "replanned", "repo", "reserved", "result", "runner_owned", "source_chat_id", "spent", "stalls", "status", "tainted", "template_id", "up_to_line_id", "updated_at", "visibility", "visibility_team_id", "worktree"}
 	want["tasks.tasks"] = rolePrivs{
 		Table:  []string{"SELECT"},
 		Select: taskCols,
