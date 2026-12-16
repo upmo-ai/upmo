@@ -23,6 +23,8 @@ export interface RouteHop {
 }
 
 export interface GatewayRoute {
+  /** The brain sends one; sample rows may leave it out. */
+  id?: string;
   name: string;
   scope: Scope;
   capability: RouteCapability;
@@ -30,45 +32,30 @@ export interface GatewayRoute {
   hops: RouteHop[];
   /** Whether the signed-in person can use the route now. */
   usable: boolean;
+  /** Whether the person may route a call through it. The brain sends it. */
+  can_use?: boolean;
 }
 
-export type GateKind = "yesno" | "choice" | "filter" | "rank";
+/** A model role on the Models page, in the order GET /api/models/roles sends them. */
+export type ModelRoleName = "chat" | "summarize" | "memory_extract" | "memory_embed";
 
-export type GateVerdict = "pass" | "fail";
+/** Where a role's choice comes from: the person's own, the workspace's, or the reply's. */
+export type ModelRoleSource = "saved" | "automatic" | "reply" | "configured";
 
-/** An accepted decision gate: how a decide route scored against its bar. */
-export interface DecisionGate {
-  route: string;
-  scope: Scope;
-  kind: GateKind;
-  /** 64 hex characters that change when the route's models change. */
-  fingerprint: string;
-  verdict: GateVerdict;
-  hit: number;
-  total: number;
-  /** Whole percent the score must reach, 1 to 100. */
-  bar: number;
-  /** RFC 3339, UTC. */
-  updated_at: string;
-}
-
-/** The last time a decision was run against its gate. */
-export interface DecisionEval {
-  verdict: GateVerdict;
-  /** RFC 3339, UTC. */
-  at: string;
-  /** Fingerprint of the gate the run was scored against. */
-  gate: string;
-}
+export type ModelRoleState = "ready" | "stale" | "no_usable_model" | "same_as_reply" | "route_missing" | "memory_off";
 
 /**
- * One decision and what it is bound to. Bound to nothing, the model and route
- * are null. Never run, last_eval is null.
+ * One role and what it would use now. The route id is null when the route is
+ * missing or memory is off. Both are null when nothing the person may use is
+ * chosen.
  */
-export interface DecisionBinding {
-  decision: string;
-  scope: Scope;
-  model: string | null;
-  route: string | null;
-  last_eval: DecisionEval | null;
+export interface ModelRole {
+  role: ModelRoleName;
+  source: ModelRoleSource;
+  state: ModelRoleState;
+  route: { id: string | null; name: string } | null;
+  model: { account_id: string; model_id: string } | null;
 }
+
+/** The chat default PUT /api/chat/default takes: a route, or a model of an account. */
+export type ChatDefaultChoice = { route_id: string } | { account_id: string; model_id: string };

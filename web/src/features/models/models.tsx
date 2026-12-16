@@ -1,6 +1,5 @@
-import { Group, Popover, Stack, Text, Title } from "@mantine/core";
-import { IconCheck, IconX } from "@tabler/icons-react";
-import { useQuery } from "@tanstack/react-query";
+import { Group, Stack, Text, Title } from "@mantine/core";
+import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { useId, useState } from "react";
 import {
   Badge,
@@ -8,29 +7,26 @@ import {
   DataTable,
   EmptyState,
   PageHeader,
+  Select,
   StatusAlert,
   Table,
   type DataTableColumn,
 } from "@upmo-ai/components";
 
 import {
-  decisionGatesQueryKey,
-  decisionsQueryKey,
+  BrainError,
   gatewayRoutesQueryKey,
+  modelRolesQueryKey,
+  providersQueryKey,
   useApi,
-  type DecisionBinding,
-  type DecisionGate,
+  type ChatDefaultChoice,
   type GatewayRoute,
   type Scope,
 } from "../../app/api";
 import { ShellIcon } from "../../ui/icons";
-import { decisionRows, formatUpdated, gatePercent, meetsBar, shortFingerprint, type DecisionRow } from "./rules";
+import { AUTOMATIC, chatValue, defaultRoutes, modelRows, modelValue, roleLine, routeValue, type ModelRow } from "./rules";
 
 import "./models.css";
-
-function sentence(word: string): string {
-  return word === "" ? word : word.charAt(0).toUpperCase() + word.slice(1);
-}
 
 /** Global rows are read-only for everyone. */
 function ScopeBadge({ scope }: { scope: Scope }) {
@@ -177,179 +173,54 @@ function RoutesTable({ routes }: { routes: GatewayRoute[] }) {
   );
 }
 
-function BarBadge({ gate }: { gate: DecisionGate }) {
-  const met = meetsBar(gate);
-  return (
-    <Badge
-      variant="light"
-      size="sm"
-      radius="xl"
-      className={met ? "models-bar-met" : "models-bar-missed"}
-      leftSection={
-        met ? (
-          <IconCheck size={12} stroke={2.2} aria-hidden="true" />
-        ) : (
-          <IconX size={12} stroke={2.2} aria-hidden="true" />
-        )
-      }
-    >
-      {met ? "Meets bar" : "Below bar"}
-    </Badge>
-  );
-}
-
-/**
- * The short form is a button, so the full fingerprint opens on a keypress or a
- * tap as well as a click, and its text can be selected and copied.
- */
-function Fingerprint({ gate }: { gate: DecisionGate }) {
-  const short = shortFingerprint(gate.fingerprint);
-  const labelId = useId();
-  return (
-    <Popover position="bottom-start" shadow="md" withinPortal closeOnEscape returnFocus>
-      <Popover.Target>
-        <Button
-          variant="subtle"
-          size="compact-sm"
-          className="models-fingerprint"
-          aria-label={`${short}, show full fingerprint for ${gate.route}`}
-        >
-          {short}
-        </Button>
-      </Popover.Target>
-      <Popover.Dropdown aria-labelledby={labelId} className="models-fingerprint-full">
-        <Text size="xs" c="dimmed" id={labelId}>
-          {`Full fingerprint for ${gate.route}`}
-        </Text>
-        <Text size="sm" ff="monospace" className="models-fingerprint-text">
-          {gate.fingerprint}
-        </Text>
-      </Popover.Dropdown>
-    </Popover>
-  );
-}
-
-function Missing({ children }: { children: string }) {
-  return (
-    <Text size="sm" c="dimmed">
-      {children}
-    </Text>
-  );
-}
-
-function BoundModel({ binding }: { binding: DecisionBinding | null }) {
-  if (binding === null) return <Missing>No model bound</Missing>;
-  // A route can carry the decision without a model of its own.
-  const route =
-    binding.route !== null && (binding.model === null || binding.route !== binding.decision) ? binding.route : null;
-  if (binding.model === null && route === null) return <Missing>No model bound</Missing>;
-  return (
-    <Stack gap={0}>
-      {binding.model === null ? (
-        <Missing>No model bound</Missing>
-      ) : (
-        <Text size="sm" ff="monospace">
-          {binding.model}
-        </Text>
-      )}
-      {route !== null ? (
-        <Text size="xs" c="dimmed">{`via route ${route}`}</Text>
-      ) : null}
-    </Stack>
-  );
-}
-
-function LastEval({ binding }: { binding: DecisionBinding | null }) {
-  // A gate with no decision bound to it has no eval to report, so say so
-  // rather than claim it was never evaluated.
-  if (binding === null) return <Missing>No decision bound</Missing>;
-  const last = binding.last_eval;
-  if (last === null) return <Missing>Never evaluated</Missing>;
-  const when = formatUpdated(last.at);
-  return (
-    <Text size="sm">
-      {sentence(last.verdict)}
-      {", "}
-      {when === "" ? "date unknown" : <time dateTime={last.at}>{when}</time>}
-    </Text>
-  );
-}
-
-function GatesTable({
+function ModelsTable({
   rows,
-  gatesLoaded,
-  bindingsLoaded,
+  saving,
+  onSetDefault,
 }: {
-  rows: DecisionRow[];
-  gatesLoaded: boolean;
-  bindingsLoaded: boolean;
+  rows: ModelRow[];
+  saving: boolean;
+  onSetDefault: (row: ModelRow) => void;
 }) {
-  // A gate that failed to load is not the same as a decision with no gate.
-  const noGate = (fallback: string) => <Missing>{gatesLoaded ? fallback : "Not loaded"}</Missing>;
-  const columns: DataTableColumn<DecisionRow>[] = [
-    { key: "decision", header: "Decision", mono: true, render: (row) => row.decision },
+  const columns: DataTableColumn<ModelRow>[] = [
+    { key: "model", header: "Model", mono: true, render: (row) => row.model },
+    { key: "account", header: "Account", render: (row) => row.account },
     {
-      key: "kind",
-      header: "Kind",
-      render: (row) => (row.gate ? row.gate.kind : noGate("None")),
-    },
-    {
-      key: "fingerprint",
-      header: "Fingerprint",
-      mono: true,
-      render: (row) => (row.gate ? <Fingerprint gate={row.gate} /> : noGate("None")),
-    },
-    {
-      key: "verdict",
-      header: "Verdict",
-      render: (row) => (row.gate ? sentence(row.gate.verdict) : noGate("No gate yet")),
-    },
-    {
-      key: "score",
-      header: "Score",
-      numeric: true,
+      key: "availability",
+      header: "Availability",
       render: (row) =>
-        row.gate ? `${row.gate.hit} / ${row.gate.total} (${gatePercent(row.gate)}%)` : noGate("None"),
-    },
-    {
-      key: "bar",
-      header: "Bar",
-      numeric: true,
-      render: (row) => (row.gate ? `${row.gate.bar}%` : noGate("None")),
-    },
-    {
-      key: "updated",
-      header: "Updated",
-      render: (row) =>
-        row.gate ? (
-          <time dateTime={row.gate.updated_at}>{formatUpdated(row.gate.updated_at)}</time>
+        row.usable ? (
+          <Badge variant="light" size="sm" radius="xl">
+            Available
+          </Badge>
         ) : (
-          noGate("None")
+          <Text size="sm" c="dimmed">
+            {row.reason}
+          </Text>
         ),
     },
     {
-      key: "against",
-      header: "Against the bar",
-      render: (row) => (row.gate ? <BarBadge gate={row.gate} /> : noGate("None")),
+      key: "default",
+      header: "Default",
+      render: (row) =>
+        row.usable ? (
+          <Button
+            variant="subtle"
+            size="compact-sm"
+            aria-label={`Set ${row.model} on ${row.account} as default`}
+            disabled={saving}
+            onClick={() => onSetDefault(row)}
+          >
+            Set as default
+          </Button>
+        ) : null,
     },
-    {
-      key: "model",
-      header: "Bound model",
-      render: (row) => (bindingsLoaded ? <BoundModel binding={row.binding} /> : <Missing>Not loaded</Missing>),
-    },
-    {
-      key: "last-eval",
-      header: "Last eval",
-      render: (row) => (bindingsLoaded ? <LastEval binding={row.binding} /> : <Missing>Not loaded</Missing>),
-    },
-    { key: "scope", header: "Scope", render: (row) => <ScopeBadge scope={row.scope} /> },
   ];
-
   return (
     <DataTable
-      aria-label="Decision gates"
-      caption="Each decision with the model it is bound to and its last eval. A decide route changes model only when its gate reaches the bar."
-      minWidth={1260}
+      aria-label="Models"
+      caption="Usable models come first. A model you cannot use says why."
+      minWidth={640}
       columns={columns}
       rows={rows}
       rowKey={(row) => row.key}
@@ -357,35 +228,152 @@ function GatesTable({
   );
 }
 
+/** Why a save or clear was refused, in the words the brain sent when it sent some. */
+function saveProblem(error: Error): string {
+  if (error instanceof BrainError && error.error) return error.error;
+  return "Could not save your chat default.";
+}
+
 export function ModelsPage() {
   const api = useApi();
+  const queryClient = useQueryClient();
+  const [problem, setProblem] = useState("");
 
   const routes = useQuery({
     queryKey: gatewayRoutesQueryKey(),
     queryFn: () => api.gateway.routes(),
   });
-  const gates = useQuery({
-    queryKey: decisionGatesQueryKey(),
-    queryFn: () => api.decisions.gates(),
+  const providers = useQuery({
+    queryKey: providersQueryKey(),
+    queryFn: () => api.providers.list(),
   });
-  const decisions = useQuery({
-    queryKey: decisionsQueryKey(),
-    queryFn: () => api.decisions.list(),
+  const roles = useQuery({
+    queryKey: modelRolesQueryKey(),
+    queryFn: () => api.models.roles(),
   });
 
-  const rows = decisionRows(decisions.data ?? [], gates.data ?? []);
+  const save = useMutation({
+    mutationFn: (choice: ChatDefaultChoice | null) =>
+      choice === null ? api.models.clearChatDefault() : api.models.setChatDefault(choice),
+    onMutate: () => setProblem(""),
+    onSuccess: () => queryClient.invalidateQueries({ queryKey: modelRolesQueryKey() }),
+    onError: (error: Error) => setProblem(saveProblem(error)),
+  });
+
+  const accounts = providers.data ?? [];
+  const rows = modelRows(accounts);
+  const usableRows = rows.filter((row) => row.usable);
+  const pickRoutes = defaultRoutes(routes.data ?? []);
+  const accountName = (id: string) => accounts.find((account) => account.id === id)?.name ?? id;
+  const chatRole = roles.data?.find((role) => role.role === "chat");
+  const value = chatValue(chatRole);
+
+  const choices = [
+    { value: AUTOMATIC, label: "Default (automatic)" },
+    ...(usableRows.length > 0
+      ? [
+          {
+            group: "Models",
+            items: usableRows.map((row) => ({
+              value: modelValue(row.account_id, row.model),
+              label: `${row.model} on ${row.account}`,
+            })),
+          },
+        ]
+      : []),
+    ...(pickRoutes.length > 0
+      ? [{ group: "Routes", items: pickRoutes.map((route) => ({ value: routeValue(route.id ?? ""), label: `Route ${route.name}` })) }]
+      : []),
+  ];
+
+  function pick(next: string | null) {
+    if (next === null || next === value) return;
+    if (next === AUTOMATIC) {
+      save.mutate(null);
+      return;
+    }
+    if (next.startsWith("route:")) {
+      save.mutate({ route_id: next.slice("route:".length) });
+      return;
+    }
+    const row = usableRows.find((candidate) => modelValue(candidate.account_id, candidate.model) === next);
+    if (row) save.mutate({ account_id: row.account_id, model_id: row.model });
+  }
 
   return (
     <Stack gap="lg" className="models-page">
       <PageHeader
         title="Models and routes"
-        description="How Upmo reaches models, and whether each decision gate holds its bar. Read only."
+        description="The models you can use and which one your chats use by default. Only the chat default can be changed here."
       />
 
-      <Stack gap="sm" component="section" aria-labelledby="models-routes-heading">
-        <Title order={2} id="models-routes-heading">
-          Routes
+      <Stack gap="sm" component="section" aria-labelledby="models-default-heading">
+        <Title order={2} id="models-default-heading">
+          Chat default
         </Title>
+        {roles.isError ? <StatusAlert tone="critical">Model roles could not be loaded.</StatusAlert> : null}
+        {problem !== "" ? <StatusAlert tone="critical">{problem}</StatusAlert> : null}
+        <Group gap="sm" align="flex-end" wrap="wrap">
+          <div className="models-default-picker">
+            <Select
+            label="Chat default"
+            data={choices}
+            value={value}
+            placeholder={chatRole?.state === "stale" ? "Saved choice no longer available" : undefined}
+            disabled={roles.isPending || roles.isError || save.isPending}
+            allowDeselect={false}
+            onChange={pick}
+            />
+          </div>
+          {chatRole?.source === "saved" ? (
+            <Button variant="default" disabled={save.isPending} onClick={() => save.mutate(null)}>
+              Clear
+            </Button>
+          ) : null}
+        </Group>
+        {roles.data ? (
+          <ul aria-label="Roles" className="models-roles">
+            {roles.data.map((role) => (
+              <li key={role.role}>
+                <Text size="sm">{roleLine(role, accountName)}</Text>
+              </li>
+            ))}
+          </ul>
+        ) : null}
+      </Stack>
+
+      <Stack gap="sm" component="section" aria-labelledby="models-models-heading">
+        <Title order={2} id="models-models-heading">
+          Models
+        </Title>
+        {providers.isError ? (
+          <StatusAlert tone="critical">Models could not be loaded.</StatusAlert>
+        ) : providers.isPending ? (
+          <Text c="dimmed" role="status">
+            Loading models
+          </Text>
+        ) : rows.length === 0 ? (
+          <EmptyState
+            title="No models yet"
+            description="Models show up here once a provider is connected."
+            icon={<ShellIcon concept="nav.settings" size={24} />}
+          />
+        ) : (
+          <ModelsTable
+            rows={rows}
+            saving={save.isPending}
+            onSetDefault={(row) => save.mutate({ account_id: row.account_id, model_id: row.model })}
+          />
+        )}
+      </Stack>
+
+      <Stack gap="sm" component="section" aria-labelledby="models-advanced-heading">
+        <Title order={2} id="models-advanced-heading">
+          Advanced
+        </Title>
+        <Text size="sm" c="dimmed">
+          Routes, read only.
+        </Text>
         {routes.isError ? (
           <StatusAlert tone="critical">Routes could not be loaded.</StatusAlert>
         ) : routes.isPending ? (
@@ -400,29 +388,6 @@ export function ModelsPage() {
           />
         ) : (
           <RoutesTable routes={routes.data} />
-        )}
-      </Stack>
-
-      <Stack gap="sm" component="section" aria-labelledby="models-gates-heading">
-        <Title order={2} id="models-gates-heading">
-          Decision gates
-        </Title>
-        {gates.isError ? <StatusAlert tone="critical">Decision gates could not be loaded.</StatusAlert> : null}
-        {decisions.isError ? (
-          <StatusAlert tone="critical">Decision bindings could not be loaded.</StatusAlert>
-        ) : null}
-        {gates.isPending || decisions.isPending ? (
-          <Text c="dimmed" role="status">
-            Loading decision gates
-          </Text>
-        ) : rows.length > 0 ? (
-          <GatesTable rows={rows} gatesLoaded={!gates.isError} bindingsLoaded={!decisions.isError} />
-        ) : gates.isError || decisions.isError ? null : (
-          <EmptyState
-            title="No decision gates yet"
-            description="A gate shows up here once a decide route passes its labeled test."
-            icon={<ShellIcon concept="nav.settings" size={24} />}
-          />
         )}
       </Stack>
     </Stack>
