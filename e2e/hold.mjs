@@ -74,7 +74,7 @@ try {
     await draft.press("Enter");
   }
 
-  // 1. A new chat on the hold route; Agent and Model stay Auto.
+  // 1. A new chat on the hold route; the Agent stays Auto.
   await page.goto(new URL("/chat", url).href, { waitUntil: "domcontentloaded", timeout: 30_000 });
   await page.getByRole("heading", { level: 1, name: "Chat" }).waitFor();
   await page.getByRole("heading", { level: 2 }).first().waitFor();
@@ -82,8 +82,7 @@ try {
   await page.getByRole("heading", { level: 2, name: "New chat" }).waitFor();
   for (const [group, option] of [
     ["Agent", "Auto"],
-    ["Route", route],
-    ["Model", "Auto"],
+    ["Model or route", route],
   ]) {
     if ((await pill.getAttribute("aria-expanded")) !== "true") {
       await pill.click();

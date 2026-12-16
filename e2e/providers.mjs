@@ -97,7 +97,7 @@ try {
     await page.getByText(/Models & Pricing for/).waitFor();
   }
 
-  // The models the chat composer's Model menu offers under one provider.
+  // The models the chat composer's Model or route menu offers under one provider.
   async function pickerModels(provider) {
     // The picker shows Auto before the accounts load, so wait for the list it groups models from.
     const accounts = page.waitForResponse(
@@ -110,7 +110,7 @@ try {
     await heading("Chat").waitFor();
     const pill = page.getByRole("button", { name: /Agent, route and model:/ });
     await pill.click();
-    await page.getByRole("menuitem", { name: "Model", exact: true }).hover();
+    await page.getByRole("menuitem", { name: "Model or route", exact: true }).hover();
     // Auto is always offered, so the list has rendered once it is there.
     await page.getByRole("menuitemradio", { name: "Auto", exact: true }).first().waitFor();
     const group = page.getByRole("group", { name: provider, exact: true });

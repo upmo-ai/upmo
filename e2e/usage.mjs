@@ -12,10 +12,11 @@ if (!url) {
 }
 
 // The page reads the gateway's ledger through GET /api/usage, so this check
-// sends one real chat reply and finds its tokens on the page. The route
-// e2e-main and the model fake-ok are the ones e2e/seed-gateway.sql gives the
-// composer check. The fake adapter answers "fake-ok says: <12 words>" and
-// counts 1 input token and one output token for each word it sent: 14.
+// sends one real chat reply and finds its tokens on the page. The model
+// fake-ok is the one e2e/seed-gateway.sql gives the composer check; the
+// composer sends it as the pin alone. The fake adapter answers "fake-ok says:
+// <12 words>" and counts 1 input token and one output token for each word it
+// sent: 14.
 const replyInput = 1;
 const replyOutput = 14;
 const memberEmail = "usage.member@example.com";
@@ -96,8 +97,7 @@ async function sendChatReply(page) {
   await page.getByRole("heading", { level: 2, name: "New chat" }).waitFor();
   for (const [group, option] of [
     ["Agent", "Auto"],
-    ["Route", "e2e-main"],
-    ["Model", "fake-ok"],
+    ["Model or route", "fake-ok"],
   ]) {
     if ((await pill.getAttribute("aria-expanded")) !== "true") {
       await pill.click();
