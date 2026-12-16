@@ -95,6 +95,31 @@ $$;
 REVOKE ALL ON FUNCTION runtime.drop_task_sandbox_claim(uuid, bytea) FROM PUBLIC;
 GRANT EXECUTE ON FUNCTION runtime.drop_task_sandbox_claim(uuid, bytea) TO upmo_app;
 
+-- drop_held_task_sandbox drops the row only while it holds this sandbox, so
+-- a failed provisioning never drops the row another process made since.
+-- +goose StatementBegin
+CREATE FUNCTION runtime.drop_held_task_sandbox(task uuid, sandbox text)
+RETURNS boolean
+LANGUAGE plpgsql
+VOLATILE
+SECURITY DEFINER
+SET search_path = pg_catalog, pg_temp
+AS $$
+DECLARE
+  n bigint;
+BEGIN
+  DELETE FROM runtime.task_sandboxes AS t
+  WHERE t.task_id = task
+    AND t.sandbox_id = sandbox;
+  GET DIAGNOSTICS n = ROW_COUNT;
+  RETURN n = 1;
+END;
+$$;
+-- +goose StatementEnd
+
+REVOKE ALL ON FUNCTION runtime.drop_held_task_sandbox(uuid, text) FROM PUBLIC;
+GRANT EXECUTE ON FUNCTION runtime.drop_held_task_sandbox(uuid, text) TO upmo_app;
+
 -- ready_task_sandbox marks the row ready only while it holds this sandbox.
 -- A repeat call keeps the first time.
 -- +goose StatementBegin
@@ -124,6 +149,7 @@ GRANT EXECUTE ON FUNCTION runtime.ready_task_sandbox(uuid, text) TO upmo_app;
 -- +goose Down
 
 DROP FUNCTION IF EXISTS runtime.ready_task_sandbox(uuid, text);
+DROP FUNCTION IF EXISTS runtime.drop_held_task_sandbox(uuid, text);
 DROP FUNCTION IF EXISTS runtime.drop_task_sandbox_claim(uuid, bytea);
 DROP FUNCTION IF EXISTS runtime.fill_task_sandbox(uuid, text, timestamptz, bytea);
 DROP TABLE IF EXISTS runtime.task_sandboxes;

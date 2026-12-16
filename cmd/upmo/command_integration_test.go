@@ -757,6 +757,7 @@ func TestMigrateCommandAppliesAllSchemasAndAgents(t *testing.T) {
 	for _, fn := range []string{
 		"runtime.fill_task_sandbox(uuid, text, timestamptz, bytea)",
 		"runtime.drop_task_sandbox_claim(uuid, bytea)",
+		"runtime.drop_held_task_sandbox(uuid, text)",
 		"runtime.ready_task_sandbox(uuid, text)",
 	} {
 		var appExec, runnerExec, publicExec, publicACL, definer, pinned bool

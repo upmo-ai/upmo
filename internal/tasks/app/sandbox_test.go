@@ -110,7 +110,9 @@ func TestOpenTaskFailsTheTaskWhenAPhaseFailsAfterOpen(t *testing.T) {
 	if book.status != domain.Failed {
 		t.Fatalf("book = %s", book.status)
 	}
-	if !slices.Equal(boxes.released, []string{task.ID}) {
+	// Runtime destroyed the failed sandbox itself; done never releases the
+	// task, which another process may hold by now.
+	if len(boxes.released) != 0 {
 		t.Fatalf("released = %v", boxes.released)
 	}
 }
@@ -136,12 +138,14 @@ func TestOpenTaskLeavesAReadySandboxPreparing(t *testing.T) {
 
 func TestOpenTaskReportsASettleThatFails(t *testing.T) {
 	book := &fake{}
-	boxes := &fakeBoxes{ready: true, releaseErr: errors.New("sandboxd down")}
+	boxes := &fakeBoxes{ready: true}
 	if _, err := OpenTask(context.Background(), book, boxes, openAccess, Opening{Goal: "Fix the build", Classes: []string{"shell"}}); err != nil {
 		t.Fatal(err)
 	}
+	// The task ended meanwhile, so the Fail done applies is refused.
+	book.status = domain.Done
 	cause := &runtime.PhaseError{Phase: runtime.PhaseProbe, Err: runtime.ErrCommand}
-	if err := boxes.finish(cause); !errors.Is(err, boxes.releaseErr) || book.status != domain.Failed {
+	if err := boxes.finish(cause); !errors.Is(err, domain.ErrTerminal) || book.status != domain.Done {
 		t.Fatalf("settle = %v book = %s", err, book.status)
 	}
 }

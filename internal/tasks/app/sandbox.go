@@ -27,7 +27,9 @@ type Sandboxes interface {
 	// Provision creates the sandbox when repo or classes need one and
 	// returns once the task holds it. Clone, toolchain and probe then run
 	// in the background, and done gets the outcome once: nil at
-	// ready, or a runtime.PhaseError. done is not called after Release.
+	// ready, or a runtime.PhaseError after the failed sandbox is destroyed
+	// and its row dropped. done is not called after Release, nor when
+	// another process holds the task by then.
 	Provision(ctx context.Context, taskID, repo string, classes []runtime.Class, done runtime.Done) (bool, error)
 	// Release destroys the sandbox the task holds, if any.
 	Release(ctx context.Context, taskID string) error
@@ -78,14 +80,15 @@ func OpenTask(ctx context.Context, book Book, boxes Sandboxes, access Access, op
 		return task, err
 	}
 	// done runs after this call has returned, on a context runtime detaches
-	// from ctx. At ready there is nothing to do.
+	// from ctx. At ready there is nothing to do. On a failed phase runtime
+	// has already dropped and destroyed only that provisioning's sandbox.
 	id := task.ID
 	done := func(ctx context.Context, err error) error {
 		if err == nil {
 			return nil
 		}
 		_, ferr := book.Transition(ctx, access, id, domain.Input{Kind: domain.Fail})
-		return errors.Join(ferr, boxes.Release(ctx, id))
+		return ferr
 	}
 	if _, err := boxes.Provision(ctx, task.ID, open.Repo, classes, done); err != nil {
 		// The caller may have gone; cleanup still runs.

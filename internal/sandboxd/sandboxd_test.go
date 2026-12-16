@@ -301,8 +301,8 @@ func TestBrainTaskSandboxesProvisionAndRelease(t *testing.T) {
 
 // TestBrainSeatsProvisionOnTheStubFails shows the stub, which runs no
 // command, cannot provision: Provision returns once the sandbox is held, then
-// the clone phase fails with ErrUnsupported in the background and the binding
-// is still held for done to release.
+// the clone phase fails with ErrUnsupported in the background, and the
+// failed sandbox is destroyed and its binding dropped before done runs.
 func TestBrainSeatsProvisionOnTheStubFails(t *testing.T) {
 	key := serviceKey('k')
 	srv := start(t, key, "")
@@ -325,8 +325,11 @@ func TestBrainSeatsProvisionOnTheStubFails(t *testing.T) {
 	if !errors.As(err, &phase) || phase.Phase != runtime.PhaseClone || !errors.Is(err, runtime.ErrUnsupported) {
 		t.Fatalf("provisioning = %v", err)
 	}
-	if rec, ok := boxes.Progress(task); !ok || rec.Phase != runtime.PhaseFailed {
-		t.Fatalf("progress = %+v %t", rec, ok)
+	if _, ok := boxes.Progress(task); ok {
+		t.Fatal("progress kept after a failed phase")
+	}
+	if _, ok, err := boxes.Held(ctx, task); err != nil || ok {
+		t.Fatalf("held after a failed phase = %t %v", ok, err)
 	}
 	if err := boxes.Release(ctx, task); err != nil {
 		t.Fatal(err)

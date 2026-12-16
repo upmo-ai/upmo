@@ -111,10 +111,10 @@ func AcceptVerdict(input SubmitVerdictInput, plan domain.TaskPlan) ([]domain.Che
 // "shell" gives shell, "file" gives read_file and write_file. The executor
 // runs them in the task sandbox, so they have no direct handler.
 var (
-	shellTool = agentloop.ToolDef{Name: "shell", Description: "run a shell command in the task sandbox; returns Stdout, Stderr and ExitCode", Schema: json.RawMessage(`{"type":"object","properties":{"command":{"type":"string"},"dir":{"type":"string"},"timeout_seconds":{"type":"integer","minimum":1,"maximum":300}},"required":["command"]}`), Category: agentloop.CategorySandbox, Op: agentloop.OpChange}
+	shellTool = agentloop.ToolDef{Name: "shell", Description: "run a shell command in the task sandbox; returns Stdout, Stderr and ExitCode", Schema: json.RawMessage(`{"type":"object","properties":{"command":{"type":"string","maxLength":32768},"dir":{"type":"string"},"timeout_seconds":{"type":"integer","minimum":1,"maximum":300}},"required":["command"]}`), Category: agentloop.CategorySandbox, Op: agentloop.OpChange}
 	fileTools = []agentloop.ToolDef{
 		{Name: "read_file", Description: "read a file in the task sandbox", Schema: json.RawMessage(`{"type":"object","properties":{"path":{"type":"string"}},"required":["path"]}`), Category: agentloop.CategorySandbox, Op: agentloop.OpRead},
-		{Name: "write_file", Description: "write a file in the task sandbox", Schema: json.RawMessage(`{"type":"object","properties":{"path":{"type":"string"},"content":{"type":"string"}},"required":["path","content"]}`), Category: agentloop.CategorySandbox, Op: agentloop.OpChange},
+		{Name: "write_file", Description: "write a file in the task sandbox", Schema: json.RawMessage(`{"type":"object","properties":{"path":{"type":"string"},"content":{"type":"string","maxLength":65536}},"required":["path","content"]}`), Category: agentloop.CategorySandbox, Op: agentloop.OpChange},
 	}
 )
 

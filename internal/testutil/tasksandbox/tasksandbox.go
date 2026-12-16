@@ -89,6 +89,17 @@ func (m *Memory) DropClaim(_ context.Context, taskID string, secretHash []byte) 
 	return nil
 }
 
+// DropHeld forgets the row only while it holds sandboxID.
+func (m *Memory) DropHeld(_ context.Context, taskID, sandboxID string) (bool, error) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if r, ok := m.rows[taskID]; ok && sandboxID != "" && r.sandbox == sandboxID {
+		delete(m.rows, taskID)
+		return true, nil
+	}
+	return false, nil
+}
+
 // MarkReady marks the row ready while it holds sandboxID.
 func (m *Memory) MarkReady(_ context.Context, taskID, sandboxID string) (bool, error) {
 	m.mu.Lock()

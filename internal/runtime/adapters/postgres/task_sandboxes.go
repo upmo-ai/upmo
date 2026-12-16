@@ -111,6 +111,19 @@ func (s TaskSandboxes) DropClaim(ctx context.Context, taskID string, secretHash 
 	return nil
 }
 
+// DropHeld deletes the row only while it holds sandboxID, through
+// runtime.drop_held_task_sandbox, in one fenced statement.
+func (s TaskSandboxes) DropHeld(ctx context.Context, taskID, sandboxID string) (bool, error) {
+	if s.Pool == nil {
+		return false, errNoDatabase
+	}
+	var dropped bool
+	if err := s.Pool.QueryRow(ctx, `SELECT runtime.drop_held_task_sandbox($1::uuid, $2)`, taskID, sandboxID).Scan(&dropped); err != nil {
+		return false, fmt.Errorf("runtime: drop held task sandbox: %w", err)
+	}
+	return dropped, nil
+}
+
 // MarkReady sets ready_at through runtime.ready_task_sandbox: upmo_app may
 // not write it itself.
 func (s TaskSandboxes) MarkReady(ctx context.Context, taskID, sandboxID string) (bool, error) {

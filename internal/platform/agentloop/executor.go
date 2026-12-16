@@ -3,6 +3,7 @@ package agentloop
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"strconv"
@@ -332,6 +333,11 @@ func (e DefaultExecutor) execSandbox(ctx context.Context, run *RunState, call To
 	if e.Sandbox == nil {
 		return ToolResult{Output: "sandbox unavailable", IsError: true}, fmt.Errorf("agentloop: sandbox manager nil")
 	}
+	// The arguments land in run history, so an input over its cap is refused
+	// before any sandboxd call, a create included.
+	if msg := oversizedSandboxInput(call); msg != "" {
+		return ToolResult{Output: msg, IsError: true}, errors.New(msg)
+	}
 	if run.SeatID == "" {
 		seatID, err := e.Sandbox.EnsureSeat(ctx, run)
 		if err != nil {
@@ -347,6 +353,33 @@ func (e DefaultExecutor) execSandbox(ctx context.Context, run *RunState, call To
 		}
 	}
 	return res, err
+}
+
+const (
+	// MaxWriteFileContent caps the content of one write_file call, in bytes.
+	MaxWriteFileContent = 65536
+	// MaxShellCommand caps the command of one shell call, in bytes.
+	MaxShellCommand = 32768
+)
+
+// oversizedSandboxInput is the error text for a write_file content or a
+// shell command over its cap, or "" when the call is within them. Arguments
+// that do not parse are left to the call itself.
+func oversizedSandboxInput(call ToolCall) string {
+	var args struct {
+		Command string `json:"command"`
+		Content string `json:"content"`
+	}
+	if json.Unmarshal(call.Arguments, &args) != nil {
+		return ""
+	}
+	switch {
+	case call.Name == "write_file" && len(args.Content) > MaxWriteFileContent:
+		return fmt.Sprintf("content is too large: at most %d bytes per write_file call", MaxWriteFileContent)
+	case call.Name != "read_file" && call.Name != "write_file" && len(args.Command) > MaxShellCommand:
+		return fmt.Sprintf("command is too large: at most %d bytes", MaxShellCommand)
+	}
+	return ""
 }
 
 // sandboxCall runs one sandbox tool on run.SeatID. Command output and file

@@ -136,8 +136,7 @@ func TestTaskSandboxesProvisionCreatesForShellAndRepo(t *testing.T) {
 	}
 }
 
-func TestTaskSandboxesProvisionPhaseFailureKeepsTheBindingForRelease(t *testing.T) {
-	ctx := context.Background()
+func TestTaskSandboxesProvisionPhaseFailureDestroysItsOwnSandbox(t *testing.T) {
 	p := &fakeProvider{run: func(cmd Command) (Exit, string, error) {
 		if slices.Contains(cmd.Args, "clone") {
 			return Exit{Code: 128}, "fatal: unable to access the repository", nil
@@ -155,21 +154,12 @@ func TestTaskSandboxesProvisionPhaseFailureKeepsTheBindingForRelease(t *testing.
 	if !called || !errors.As(err, &phase) || phase.Phase != domain.PhaseClone || !errors.Is(err, ErrProvisionFailed) || !errors.Is(err, ErrCommand) {
 		t.Fatalf("done = %t %v", called, err)
 	}
-	if rec, ok := s.Progress(task); !ok || rec.Phase != domain.PhaseFailed {
-		t.Fatalf("progress = %+v %t", rec, ok)
-	}
-	// The caller fails the task and releases; until then the task sandbox is held.
-	if id, ok := held(t, s, task); !ok || id != "box-1" || len(p.destroyedIDs()) != 0 {
-		t.Fatalf("held = %q %t destroyed = %v", id, ok, p.destroyedIDs())
-	}
-	if err := s.Release(ctx, task); err != nil {
-		t.Fatal(err)
-	}
+	// Before done ran, the failed sandbox was destroyed and its row dropped.
 	if !slices.Equal(p.destroyedIDs(), []string{"box-1"}) || book.size() != 0 {
 		t.Fatalf("destroyed = %v rows = %d", p.destroyedIDs(), book.size())
 	}
 	if _, ok := s.Progress(task); ok {
-		t.Fatal("progress kept after release")
+		t.Fatal("progress kept after a failed phase")
 	}
 }
 
@@ -372,8 +362,8 @@ func TestTaskSandboxesProvisionSurvivesAPanic(t *testing.T) {
 				if !errors.Is(err, ErrProvisionFailed) {
 					t.Fatalf("done = %v", err)
 				}
-				if rec, ok := s.Progress(task); !ok || rec.Phase != domain.PhaseFailed {
-					t.Fatalf("progress = %+v %t", rec, ok)
+				if _, ok := s.Progress(task); ok {
+					t.Fatal("progress kept after a failed phase")
 				}
 			}
 		})
@@ -721,6 +711,16 @@ func (b *fakeStore) DropClaim(_ context.Context, taskID string, secretHash []byt
 		delete(b.rows, taskID)
 	}
 	return nil
+}
+
+func (b *fakeStore) DropHeld(_ context.Context, taskID, sandboxID string) (bool, error) {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	if id, ok := b.rows[taskID]; ok && id != "" && id == sandboxID {
+		delete(b.rows, taskID)
+		return true, nil
+	}
+	return false, nil
 }
 
 func (b *fakeStore) MarkReady(_ context.Context, taskID, sandboxID string) (bool, error) {

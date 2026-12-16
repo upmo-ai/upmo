@@ -825,3 +825,37 @@ func TestOpenTaskStoresRepo(t *testing.T) {
 		})
 	}
 }
+
+// Sandbox inputs over their caps are refused before any sandboxd call, so
+// their arguments cannot grow the run history past its limit, and the turn
+// still commits.
+func TestTaskRunCapsSandboxInputs(t *testing.T) {
+	for _, c := range []struct {
+		name, tool, args, want string
+	}{
+		{
+			name: "write_file content",
+			tool: "write_file",
+			args: fmt.Sprintf(`{"path":"big.txt","content":%q}`, strings.Repeat("a", 65537)),
+			want: "content is too large: at most 65536 bytes per write_file call",
+		},
+		{
+			name: "shell command",
+			tool: "shell",
+			args: fmt.Sprintf(`{"command":%q}`, strings.Repeat("a", 32769)),
+			want: "command is too large: at most 32768 bytes",
+		},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			r := newSandboxRig(t, domain.Working, []string{"shell", "file"})
+			r.step(t, c.tool, c.args)
+			if got := r.result(t); got != c.want {
+				t.Fatalf("result = %q, want %q", got, c.want)
+			}
+			noSandboxCalls(t, r)
+			if got := taskStatus(t, r.owner, r.task.ID); got != string(domain.Working) {
+				t.Fatalf("status = %s, want Working", got)
+			}
+		})
+	}
+}

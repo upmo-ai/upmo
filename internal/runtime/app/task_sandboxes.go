@@ -68,6 +68,9 @@ type TaskSandboxStore interface {
 	// DropClaim forgets taskID's pending task sandbox only while it is the
 	// claim secretHash made.
 	DropClaim(ctx context.Context, taskID string, secretHash []byte) error
+	// DropHeld forgets taskID's task sandbox only while it holds sandboxID,
+	// and reports whether it did.
+	DropHeld(ctx context.Context, taskID, sandboxID string) (bool, error)
 	// MarkReady records that taskID's task sandbox, holding sandboxID, has
 	// passed its provisioning. It reports false when the row holds no such sandbox.
 	MarkReady(ctx context.Context, taskID, sandboxID string) (bool, error)
@@ -122,7 +125,8 @@ type preparing struct {
 // Done receives the outcome of a provisioning that ran in the background:
 // nil at PhaseReady, or the PhaseError of the phase that failed. ctx is
 // detached from the request that opened the task and bounded, so done can
-// fail the task and Release the task sandbox. The error done returns is logged.
+// fail the task. By the time done gets an error, the failed sandbox is
+// already destroyed and its row dropped. The error done returns is logged.
 type Done func(ctx context.Context, err error) error
 
 // Ready reports whether TaskSandboxes can create a sandbox.
@@ -139,10 +143,13 @@ func (s *TaskSandboxes) Ready() bool {
 // provisioning phases then run in the background, on a context
 // detached from ctx and bounded by the task sandbox's TTL, because the sandbox is
 // gone after that anyway. When they stop, done is called once with the
-// outcome; a phase that fails leaves the task sandbox held, so done fails the task
-// and calls Release. done is not called once a Release has stopped the
-// phases, because whoever released the task sandbox has already moved the task on.
-// Progress shows the record from the start until Release.
+// outcome. A phase that fails drops the task sandbox only while it still
+// holds this sandbox, and destroys this sandbox; done then fails the task.
+// When another process holds the task by then, done is not called and its
+// row and sandbox are left alone. done is not called once a Release has
+// stopped the phases, because whoever released the task sandbox has
+// already moved the task on. Progress shows the record from the start
+// until Release or a failed phase.
 func (s *TaskSandboxes) Provision(ctx context.Context, taskID, repo string, classes []domain.Class, done Done) (bool, error) {
 	needs, err := domain.NeedsSandbox(repo, classes)
 	if err != nil || !needs {
@@ -193,9 +200,6 @@ func (s *TaskSandboxes) prepare(ctx context.Context, stop context.CancelFunc, ke
 	if !s.holds(key, mine) {
 		return
 	}
-	if err != nil {
-		s.warn("sandbox provisioning failed", "task", key, "sandbox", id, "phase", rec.Phase, "err", err)
-	}
 	settle, cancel := context.WithTimeout(context.WithoutCancel(ctx), settleTimeout)
 	defer cancel()
 	if err == nil {
@@ -208,6 +212,12 @@ func (s *TaskSandboxes) prepare(ctx context.Context, stop context.CancelFunc, ke
 		if err != nil {
 			s.warn("sandbox ready mark failed", "task", key, "sandbox", id, "err", err)
 		}
+	} else {
+		s.warn("sandbox provisioning failed", "task", key, "sandbox", id, "phase", rec.Phase, "err", err)
+	}
+	if err != nil && !s.dropFailed(settle, key, mine, id) {
+		// Another process holds the task now; its outcome is not this provisioning's.
+		return
 	}
 	if done == nil {
 		return
@@ -215,6 +225,21 @@ func (s *TaskSandboxes) prepare(ctx context.Context, stop context.CancelFunc, ke
 	if derr := done(settle, err); derr != nil {
 		s.warn("sandbox provisioning settle failed", "task", key, "sandbox", id, "err", derr)
 	}
+}
+
+// dropFailed cleans up a failed provisioning of sandbox id and nothing
+// else: it drops key's row only while the row still holds id, forgets
+// mine, and destroys id. It reports whether the row was still this
+// provisioning's, so done may settle the task.
+func (s *TaskSandboxes) dropFailed(ctx context.Context, key string, mine *preparing, id string) bool {
+	dropped, err := s.Store.DropHeld(ctx, key, id)
+	if err != nil {
+		s.warn("sandbox drop failed", "task", key, "sandbox", id, "err", err)
+	}
+	s.forget(key, mine)
+	// Best effort: a failure is logged and sandboxd reclaims it at its TTL.
+	_ = s.destroy(ctx, key, id)
+	return err == nil && dropped
 }
 
 // phases runs the Provisioner, turning a panic into a failed provisioning.
@@ -250,7 +275,7 @@ func (s *TaskSandboxes) Wait(ctx context.Context) error {
 }
 
 // Progress returns the provisioning record of taskID's task sandbox, from the
-// moment Provision starts until Release, including while its phases run.
+// moment Provision starts until Release or a failed phase, including while its phases run.
 // It lives in this process only; the task sandbox itself is in the Store.
 func (s *TaskSandboxes) Progress(taskID string) (domain.Record, bool) {
 	key, ok := taskKey(taskID)

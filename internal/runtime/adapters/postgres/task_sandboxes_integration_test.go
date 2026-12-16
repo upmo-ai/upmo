@@ -7,6 +7,7 @@ import (
 	"context"
 	"crypto/sha256"
 	"errors"
+	"fmt"
 	"io"
 	"slices"
 	"sync"
@@ -221,10 +222,7 @@ func TestSeatsReleaseAfterRestart(t *testing.T) {
 	provider := &fakeProvider{}
 
 	before := &runtime.TaskSandboxes{Provider: provider, Store: runtime.NewTaskSandboxStore(pgtest.App(t, owner))}
-	if needed, err := before.Provision(ctx, task, "org/name", nil, nil); err != nil || !needed {
-		t.Fatalf("provision = %t %v", needed, err)
-	}
-	if err := before.Wait(ctx); err != nil {
+	if _, err := before.Start(ctx, task, runtime.Spec{Image: "upmo/sandbox:base", Tier: runtime.TierContainer, TTL: time.Minute}); err != nil {
 		t.Fatal(err)
 	}
 
@@ -253,10 +251,7 @@ func TestSeatsReleaseKeepsTheSeatWhenDestroyFails(t *testing.T) {
 	ctx := context.Background()
 	provider := &fakeProvider{}
 	boxes := &runtime.TaskSandboxes{Provider: provider, Store: runtime.NewTaskSandboxStore(pgtest.App(t, owner))}
-	if _, err := boxes.Provision(ctx, task, "org/name", nil, nil); err != nil {
-		t.Fatal(err)
-	}
-	if err := boxes.Wait(ctx); err != nil {
+	if _, err := boxes.Start(ctx, task, runtime.Spec{Image: "upmo/sandbox:base", Tier: runtime.TierContainer, TTL: time.Minute}); err != nil {
 		t.Fatal(err)
 	}
 	provider.fail(errors.New("sandboxd down"))
@@ -396,6 +391,105 @@ func TestStartFencedByClaimHash(t *testing.T) {
 			t.Fatalf("B = %+v, want box-2", got)
 		}
 	})
+}
+
+// A slow creator whose row went stale, and was taken over by another
+// process, cleans up only its own sandbox when its phases fail late: the
+// new row and sandbox stay, and its done is not called.
+func TestFailedProvisionDropsOnlyItsOwnSandbox(t *testing.T) {
+	owner := up(t)
+	ctx := context.Background()
+	classes := []runtime.Class{runtime.ClassShell}
+	provider := &phaseProvider{fakeProvider: &fakeProvider{}, entered: make(chan struct{}), gate: make(chan struct{})}
+	a := &runtime.TaskSandboxes{Provider: provider, Store: runtime.NewTaskSandboxStore(pgtest.App(t, owner))}
+	b := &runtime.TaskSandboxes{Provider: provider, Store: runtime.NewTaskSandboxStore(pgtest.App(t, owner))}
+	settled := make(chan error, 1)
+	if _, err := a.Provision(ctx, task, "", classes, func(_ context.Context, err error) error {
+		settled <- err
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+	<-provider.entered
+
+	// A looks gone: its row never became ready and is past its expiry.
+	if _, err := owner.Exec(ctx, `UPDATE runtime.task_sandboxes SET expires_at = now() - interval '1 minute' WHERE task_id = $1`, task); err != nil {
+		t.Fatal(err)
+	}
+	if err := b.DropStale(ctx, task); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := b.Provision(ctx, task, "", classes, nil); err != nil {
+		t.Fatal(err)
+	}
+	if err := b.Wait(ctx); err != nil {
+		t.Fatal(err)
+	}
+	want := runtime.TaskSandboxState{SandboxID: "box-2", Ready: true}
+	if st, held, err := b.State(ctx, task); err != nil || !held || st != want {
+		t.Fatalf("B's row = %+v %t %v, want %+v", st, held, err, want)
+	}
+
+	// A's phase now fails.
+	close(provider.gate)
+	if err := a.Wait(ctx); err != nil {
+		t.Fatal(err)
+	}
+	select {
+	case err := <-settled:
+		t.Fatalf("A's done ran with %v, want not called", err)
+	default:
+	}
+	if st, held, err := b.State(ctx, task); err != nil || !held || st != want {
+		t.Fatalf("B's row after A failed = %+v %t %v, want %+v", st, held, err, want)
+	}
+	// B's DropStale destroyed box-1, then A destroyed it again; box-2 lives.
+	if got := provider.destroyedIDs(); !slices.Equal(got, []string{"box-1", "box-1"}) {
+		t.Fatalf("destroyed = %v, want [box-1 box-1]", got)
+	}
+}
+
+// phaseProvider creates box-1, box-2, ... and runs the provisioning phases
+// in memory. Exec on box-1 signals entered, waits for gate, then fails.
+type phaseProvider struct {
+	*fakeProvider
+	entered chan struct{}
+	gate    chan struct{}
+	once    sync.Once
+	n       int
+	files   map[string][]byte
+}
+
+func (p *phaseProvider) Create(_ context.Context, spec runtime.Spec) (runtime.Sandbox, error) {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	p.n++
+	return runtime.Sandbox{ID: fmt.Sprintf("box-%d", p.n), Tier: spec.Tier, Expires: time.Now().Add(spec.TTL)}, nil
+}
+
+func (p *phaseProvider) Exec(_ context.Context, id string, _ runtime.Command, _ func(runtime.Output) error) (runtime.Exit, error) {
+	if id != "box-1" {
+		return runtime.Exit{}, nil
+	}
+	p.once.Do(func() { close(p.entered) })
+	<-p.gate
+	return runtime.Exit{}, errors.New("toolchain down")
+}
+
+func (p *phaseProvider) WriteFile(_ context.Context, id, path string, data []byte) error {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	if p.files == nil {
+		p.files = map[string][]byte{}
+	}
+	p.files[id+":"+path] = slices.Clone(data)
+	return nil
+}
+
+func (p *phaseProvider) ReadFile(_ context.Context, id, path string) ([]byte, error) {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	return slices.Clone(p.files[id+":"+path]), nil
 }
 
 func TestStartStoresTheHashOfTheSecretCreateSent(t *testing.T) {

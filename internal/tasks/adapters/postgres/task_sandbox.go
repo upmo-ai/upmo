@@ -117,7 +117,9 @@ func (m *TaskSandboxManager) seat(ctx context.Context) (string, error) {
 			return "", errSandboxStart
 		case !held:
 			tried = true
-			needed, err := m.Boxes.Provision(ctx, m.task, m.Repo, m.Classes, m.releaseOnFailure)
+			// A failed phase drops only its own row and sandbox in runtime, so
+			// there is nothing for a done to clean up here.
+			needed, err := m.Boxes.Provision(ctx, m.task, m.Repo, m.Classes, nil)
 			switch {
 			case errors.Is(err, runtime.ErrAlreadyHeld):
 			case err != nil || !needed:
@@ -137,15 +139,6 @@ func (m *TaskSandboxManager) seat(ctx context.Context) (string, error) {
 		case <-time.After(min(left, sandboxPoll)):
 		}
 	}
-}
-
-// releaseOnFailure is the done of a sandbox this manager provisioned: a
-// failed phase releases it, so the row never stays pending after a failure.
-func (m *TaskSandboxManager) releaseOnFailure(ctx context.Context, err error) error {
-	if err == nil {
-		return nil
-	}
-	return m.Boxes.Release(ctx, m.task)
 }
 
 // recreate replaces a sandbox sandboxd no longer has: once per manager,

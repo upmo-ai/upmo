@@ -106,9 +106,9 @@ func TestStageToolsSandboxDefs(t *testing.T) {
 		desc   string
 		schema string
 	}{
-		"shell":      {agentloop.OpChange, "run a shell command in the task sandbox; returns Stdout, Stderr and ExitCode", `{"type":"object","properties":{"command":{"type":"string"},"dir":{"type":"string"},"timeout_seconds":{"type":"integer","minimum":1,"maximum":300}},"required":["command"]}`},
+		"shell":      {agentloop.OpChange, "run a shell command in the task sandbox; returns Stdout, Stderr and ExitCode", `{"type":"object","properties":{"command":{"type":"string","maxLength":32768},"dir":{"type":"string"},"timeout_seconds":{"type":"integer","minimum":1,"maximum":300}},"required":["command"]}`},
 		"read_file":  {agentloop.OpRead, "read a file in the task sandbox", `{"type":"object","properties":{"path":{"type":"string"}},"required":["path"]}`},
-		"write_file": {agentloop.OpChange, "write a file in the task sandbox", `{"type":"object","properties":{"path":{"type":"string"},"content":{"type":"string"}},"required":["path","content"]}`},
+		"write_file": {agentloop.OpChange, "write a file in the task sandbox", `{"type":"object","properties":{"path":{"type":"string"},"content":{"type":"string","maxLength":65536}},"required":["path","content"]}`},
 	}
 	for _, def := range defs[2:] {
 		w := want[def.Name]
