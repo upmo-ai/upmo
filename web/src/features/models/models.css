@@ -4,6 +4,11 @@
   max-width: 100%;
 }
 
+.models-page > * {
+  min-width: 0;
+  max-width: 100%;
+}
+
 .models-hops[hidden] {
   display: none;
 }
@@ -14,10 +19,14 @@
 }
 
 .models-default-picker {
-  min-width: min(20rem, 100%);
+  flex: 1 1 16rem;
+  width: 100%;
+  max-width: 24rem;
+  min-width: 0;
 }
 
 .models-roles {
   margin: 0;
   padding-left: 1.25rem;
+  overflow-wrap: anywhere;
 }

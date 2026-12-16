@@ -161,11 +161,34 @@ try {
   // Narrow screens scroll the tables inside their own region, not the page.
   await page.setViewportSize({ width: 360, height: 800 });
   await page.getByRole("heading", { level: 1, name: "Models and routes" }).waitFor();
-  const widths = await page.evaluate(() => ({
-    viewport: window.innerWidth,
-    scroll: document.documentElement.scrollWidth,
-  }));
-  if (widths.scroll > widths.viewport) {
+  const seen = [];
+  const overflowDeadline = Date.now() + 10_000;
+  for (;;) {
+    const delta = await page.evaluate(() => document.documentElement.scrollWidth - document.documentElement.clientWidth);
+    seen.push(delta);
+    const [a, b, c] = seen.slice(-3);
+    if (a === b && b === c) break;
+    if (Date.now() > overflowDeadline) {
+      throw new Error(`the sideways measure never settled; last readings: ${seen.join(", ")}`);
+    }
+    await page.waitForTimeout(50);
+  }
+  const widths = await page.evaluate(() => {
+    const viewport = window.innerWidth;
+    const client = document.documentElement.clientWidth;
+    const scroll = document.documentElement.scrollWidth;
+    if (scroll <= client && scroll <= viewport) return { ok: true, viewport, client, scroll };
+    let worst = null;
+    for (const el of document.body.querySelectorAll("*")) {
+      const right = el.getBoundingClientRect().right;
+      if (!worst || right > worst.right) {
+        const text = (el.textContent ?? "").replace(/\s+/g, " ").trim().slice(0, 80);
+        worst = { right: Math.round(right), tag: el.tagName, className: String(el.className), text };
+      }
+    }
+    return { ok: false, viewport, client, scroll, worst };
+  });
+  if (!widths.ok) {
     throw new Error(`models page scrolls sideways: ${JSON.stringify(widths)}`);
   }
   await page.setViewportSize({ width: 1280, height: 800 });
