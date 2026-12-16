@@ -30,3 +30,17 @@
   padding-left: 1.25rem;
   overflow-wrap: anywhere;
 }
+
+.models-steps {
+  display: grid;
+  gap: var(--mantine-spacing-sm);
+  margin: 0;
+  padding: 0;
+  list-style: none;
+}
+
+.models-step-picker {
+  flex: 1 1 16rem;
+  max-width: 28rem;
+  min-width: 0;
+}

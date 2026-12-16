@@ -1,5 +1,6 @@
 import { createRequire } from "node:module";
-import { signInWithPassword, storagePath } from "./session.mjs";
+import { memberPage } from "./member.mjs";
+import { bootstrapEmail, signInWithPassword, storagePath } from "./session.mjs";
 
 // The official image ships browsers, not the npm package. e2e/run.sh installs
 // playwright@1.61.1 and pg here. NODE_PATH does not apply to ESM imports.
@@ -24,7 +25,33 @@ const browser = await chromium.launch({
 const db = new Client({ connectionString: databaseUrl });
 await db.connect();
 
+// The routes and accounts these checks make; removed at the end, and before they are made again.
+const orderName = "e2e-order";
+const madeName = "e2e-made";
+const hiddenName = "e2e-hidden";
+// Two accounts Ada shares with everyone; the second one goes private under the member's route.
+const shareNames = ["e2e-route-one", "e2e-route-two"];
+const shareIds = [];
+// A person without settings:manage, invited by the owner through the live API.
+const memberEmail = "riley.routes@example.com";
+const memberName = "Riley Routes";
+let orderRouteId;
+let madeRouteId;
+let hiddenRouteId;
+let memberContext;
+let member;
 let context;
+
+async function dropRoute(id, request) {
+  const gone = await (request ?? context.request).delete(new URL(`/api/gateway/routes/${id}`, url).href);
+  if (gone.status() !== 204 && gone.status() !== 404) throw new Error(`deleting route ${id} answered ${gone.status()}`);
+}
+
+async function dropShareAccounts() {
+  await db.query("DELETE FROM gateway.provider_models WHERE account_id IN (SELECT id FROM gateway.provider_accounts WHERE name = ANY($1))", [shareNames]);
+  await db.query("DELETE FROM gateway.provider_accounts WHERE name = ANY($1)", [shareNames]);
+}
+
 try {
   context = await browser.newContext({
     storageState: storagePath,
@@ -158,6 +185,186 @@ try {
   await expectPicked("Default (automatic)");
   await chatLine.getByText(/^Chat: Default \(automatic\), .*route chat$/).waitFor();
 
+  // 12. Edit a route: move step 2 up and save; the new order holds after a reload.
+  const routesUrl = new URL("/api/gateway/routes", url).href;
+  // A route left by a stopped run goes first, so the name is free.
+  for (const left of await (await context.request.get(routesUrl)).json()) {
+    if (left.name === orderName) await dropRoute(left.id);
+  }
+  const made = await context.request.post(routesUrl, {
+    data: {
+      name: orderName,
+      capability: "chat",
+      decision: "",
+      hops: [
+        { account_id: accountId, model: "plain-1", position: 1 },
+        { account_id: accountId, model: "plain-2", position: 2 },
+      ],
+    },
+  });
+  if (made.status() !== 201) throw new Error(`creating ${orderName} answered ${made.status()}: ${await made.text()}`);
+  orderRouteId = (await made.json()).id;
+
+  async function storedOrder() {
+    const { rows } = await db.query("SELECT model FROM gateway.route_links WHERE route_id = $1 ORDER BY position", [orderRouteId]);
+    return rows.map((row) => row.model).join(",");
+  }
+
+  async function shownOrder(name = orderName) {
+    await openModels();
+    await routes.getByRole("button", { name: `Show 2 hops for ${name}`, exact: true }).click();
+    const table = page.getByRole("table", { name: `Hops for ${name}`, exact: true });
+    await table.waitFor();
+    return (await table.locator("tbody tr").evaluateAll((rows) => rows.map((row) => row.cells[2]?.textContent))).join(",");
+  }
+
+  // One step row of the form: Add step, then pick the model it names.
+  async function addStep(on, step, label) {
+    await on.getByRole("button", { name: "Add step", exact: true }).click();
+    await on.getByRole("combobox", { name: `Step ${step}`, exact: true }).click();
+    await on.getByRole("option", { name: label, exact: true }).click();
+  }
+
+  if ((await shownOrder()) !== "plain-1,plain-2") throw new Error(`${orderName} did not start as plain-1, plain-2`);
+  await routes.getByRole("link", { name: `Edit ${orderName}`, exact: true }).click();
+  await page.getByRole("heading", { level: 1, name: `Edit route ${orderName}` }).waitFor();
+  const steps = page.getByRole("list", { name: "Steps", exact: true });
+  await steps.getByRole("button", { name: "Move step 2 up", exact: true }).click();
+  const patched = page.waitForRequest(
+    (request) => request.method() === "PATCH" && new URL(request.url()).pathname === `/api/gateway/routes/${orderRouteId}`,
+  );
+  await page.getByRole("button", { name: "Save", exact: true }).click();
+  const sent = (await patched).postDataJSON();
+  const keys = Object.keys(sent).sort().join(",");
+  const hopKeys = sent.hops.map((hop) => Object.keys(hop).sort().join("+")).join(",");
+  const positions = sent.hops.map((hop) => hop.position).join(",");
+  if (keys !== "hops,name" || hopKeys !== "link_id+position,link_id+position" || positions !== "1,2") {
+    throw new Error(`the save sent ${JSON.stringify(sent)}`);
+  }
+  await page.getByText("Route saved.", { exact: true }).waitFor();
+  if ((await storedOrder()) !== "plain-2,plain-1") throw new Error(`the stored order is ${await storedOrder()}`);
+  await page.reload({ waitUntil: "domcontentloaded" });
+  await page.getByRole("heading", { level: 1, name: `Edit route ${orderName}` }).waitFor();
+  const first = page.getByRole("combobox", { name: "Step 1", exact: true });
+  await first.waitFor();
+  const firstValueDeadline = Date.now() + 5000;
+  while ((await first.inputValue()) !== "plain-2 on e2e-house") {
+    if (Date.now() > firstValueDeadline) throw new Error(`step 1 reads ${JSON.stringify(await first.inputValue())} after a reload`);
+    await page.waitForTimeout(100);
+  }
+  const after = await shownOrder();
+  if (after !== "plain-2,plain-1") throw new Error(`after a reload the table shows ${after}`);
+  await dropRoute(orderRouteId);
+  orderRouteId = undefined;
+
+  // 11. A route made on the page, with two steps, is listed with both and reads as yours.
+  for (const left of await (await context.request.get(routesUrl)).json()) {
+    if (left.name === madeName) await dropRoute(left.id);
+  }
+  await openModels();
+  await page.getByRole("link", { name: "New route", exact: true }).click();
+  await page.getByRole("heading", { level: 1, name: "New route" }).waitFor();
+  await page.getByRole("textbox", { name: "Name", exact: true }).fill(madeName);
+  await addStep(page, 1, "plain-1 on e2e-house");
+  await addStep(page, 2, "fake-ok on e2e-house");
+  await page.getByRole("button", { name: "Save", exact: true }).click();
+  await page.getByRole("heading", { level: 1, name: "Models and routes" }).waitFor();
+  madeRouteId = (await (await context.request.get(routesUrl)).json()).find((route) => route.name === madeName)?.id;
+  if (!madeRouteId) throw new Error(`${madeName} is not in GET /api/gateway/routes after a save`);
+  await routes.getByRole("row").filter({ hasText: madeName }).getByText("Yours", { exact: true }).waitFor();
+  const madeSteps = await shownOrder(madeName);
+  if (madeSteps !== "plain-1,fake-ok") throw new Error(`the new route shows ${madeSteps}`);
+
+  // 14. Shared with everyone, then deleted from the table through its dialog.
+  await routes.getByRole("link", { name: `Edit ${madeName}`, exact: true }).click();
+  await page.getByRole("heading", { level: 1, name: `Edit route ${madeName}` }).waitFor();
+  await page.getByRole("radio", { name: "Everyone", exact: true }).check();
+  await page.getByRole("button", { name: "Save sharing", exact: true }).click();
+  await page.getByText("Sharing saved.", { exact: true }).waitFor();
+  const sharedRoute = (await (await context.request.get(routesUrl)).json()).find((route) => route.name === madeName);
+  if (sharedRoute?.visibility !== "everyone") {
+    throw new Error(`after Save sharing the route reads ${JSON.stringify(sharedRoute?.visibility)}`);
+  }
+  await openModels();
+  await routes.getByRole("button", { name: `Delete ${madeName}`, exact: true }).click();
+  const deleteDialog = page.getByRole("dialog", { name: `Delete route ${madeName}?` });
+  await deleteDialog.getByText("Chat and agents that use it fall back to the automatic order.", { exact: true }).waitFor();
+  await deleteDialog.getByRole("button", { name: "Delete route", exact: true }).click();
+  await deleteDialog.waitFor({ state: "hidden" });
+  await routes.getByRole("cell", { name: madeName, exact: true }).waitFor({ state: "detached" });
+  if ((await (await context.request.get(routesUrl)).json()).some((route) => route.name === madeName)) {
+    throw new Error(`${madeName} is still in the list after Delete`);
+  }
+  madeRouteId = undefined;
+
+  // 13. A step whose account the person cannot see is kept when they save the route.
+  ({ context: memberContext, page: member } = await memberPage(browser, page, memberEmail, memberName));
+  // A route left by a stopped run goes first: it would hold on to the accounts below.
+  for (const left of await (await member.request.get(routesUrl)).json()) {
+    if (left.name.startsWith(hiddenName)) await dropRoute(left.id, member.request);
+  }
+  // Two accounts of Ada's, shared with everyone, written as e2e/seed-gateway.sql
+  // writes its own: the providers API asks for a fresh passkey, which this
+  // flow's person has no authenticator for.
+  const people = await (await context.request.get(new URL("/api/members", url).href)).json();
+  const ownerId = people.find((person) => person.email === bootstrapEmail)?.id;
+  if (!ownerId) throw new Error(`${bootstrapEmail} is not in GET /api/members`);
+  await dropShareAccounts();
+  for (const [at, shareName] of shareNames.entries()) {
+    const id = `e2e00000-0000-7000-8000-0000000000${at === 0 ? "11" : "12"}`;
+    await db.query(
+      "INSERT INTO gateway.provider_accounts (id, owner_user_id, name, adapter, credential_ref, plan_kind, house, visibility, provider, status) VALUES ($1, $2, $3, 'fake', $3, 'local', false, 'everyone', 'e2e', 'Connected')",
+      [id, ownerId, shareName],
+    );
+    await db.query("INSERT INTO gateway.provider_models (account_id, model, position) VALUES ($1, $2, 1)", [
+      id,
+      at === 0 ? "fake-ok" : "fake-slow",
+    ]);
+    shareIds.push(id);
+  }
+  await member.goto(new URL("/settings/models", url).href, { waitUntil: "domcontentloaded", timeout: 30_000 });
+  await member.getByRole("heading", { level: 1, name: "Models and routes" }).waitFor();
+  await member.getByRole("link", { name: "New route", exact: true }).click();
+  await member.getByRole("heading", { level: 1, name: "New route" }).waitFor();
+  await member.getByRole("textbox", { name: "Name", exact: true }).fill(hiddenName);
+  await addStep(member, 1, `fake-ok on ${shareNames[0]}`);
+  await addStep(member, 2, `fake-slow on ${shareNames[1]}`);
+  await member.getByRole("button", { name: "Save", exact: true }).click();
+  await member.getByRole("heading", { level: 1, name: "Models and routes" }).waitFor();
+  hiddenRouteId = (await (await member.request.get(routesUrl)).json()).find((route) => route.name === hiddenName)?.id;
+  if (!hiddenRouteId) throw new Error(`the member's ${hiddenName} is not in GET /api/gateway/routes`);
+
+  // The second account goes private: the member keeps a route they can no longer read in full.
+  await db.query("UPDATE gateway.provider_accounts SET visibility = 'private' WHERE id = $1", [shareIds[1]]);
+
+  await member.goto(new URL(`/settings/models/routes/${hiddenRouteId}/edit`, url).href, {
+    waitUntil: "domcontentloaded",
+    timeout: 30_000,
+  });
+  await member.getByRole("heading", { level: 1, name: `Edit route ${hiddenName}` }).waitFor();
+  await member.getByRole("list", { name: "Steps", exact: true }).getByText("Unavailable step", { exact: true }).waitFor();
+  if ((await member.getByRole("combobox", { name: "Step 2", exact: true }).count()) !== 0) {
+    throw new Error("the member is offered a picker for a step they cannot see");
+  }
+  await member.getByRole("textbox", { name: "Name", exact: true }).fill(`${hiddenName}-kept`);
+  await member.getByRole("button", { name: "Save", exact: true }).click();
+  await member.getByText("Route saved.", { exact: true }).waitFor();
+
+  const kept = (await (await member.request.get(routesUrl)).json()).find((route) => route.id === hiddenRouteId);
+  if (kept?.name !== `${hiddenName}-kept` || kept.hops.length !== 2) {
+    throw new Error(`after the rename the member reads ${JSON.stringify(kept)}`);
+  }
+  const { rows: keptSteps } = await db.query(
+    "SELECT provider_account_id::text AS account, model FROM gateway.route_links WHERE route_id = $1 ORDER BY position",
+    [hiddenRouteId],
+  );
+  if (keptSteps.length !== 2 || keptSteps[1].account !== shareIds[1] || keptSteps[1].model !== "fake-slow") {
+    throw new Error(`the stored steps are ${JSON.stringify(keptSteps)}`);
+  }
+
+  await dropRoute(hiddenRouteId, member.request);
+  hiddenRouteId = undefined;
+
   // Narrow screens scroll the tables inside their own region, not the page.
   await page.setViewportSize({ width: 360, height: 800 });
   await page.getByRole("heading", { level: 1, name: "Models and routes" }).waitFor();
@@ -195,7 +402,17 @@ try {
 
   console.log("models check passed");
 } finally {
-  // Whatever happened, the person goes back to automatic chat for the next flows.
+  // Whatever happened, the routes and accounts these checks made go, and the
+  // person goes back to automatic chat for the next flows. A route goes before
+  // the account it uses: an account a route uses cannot be removed.
+  if (member && hiddenRouteId) await dropRoute(hiddenRouteId, member.request).catch((cause) => console.error(cause));
+  if (memberContext) await memberContext.close().catch((cause) => console.error(cause));
+  if (context) {
+    for (const id of [orderRouteId, madeRouteId]) {
+      if (id) await dropRoute(id).catch((cause) => console.error(cause));
+    }
+  }
+  if (shareIds.length > 0) await dropShareAccounts().catch((cause) => console.error(cause));
   if (context) {
     const cleared = await context.request.delete(new URL("/api/chat/default", url).href);
     if (cleared.status() !== 204) {

@@ -291,6 +291,7 @@ function identityStub(): Pick<ApiClient, "session" | "me" | "passkeys" | "passwo
     knowledge: createStubApi().knowledge,
     agents: createStubApi().agents,
     gateway: {
+      ...createStubApi().gateway,
       async routes() {
         return [];
       },

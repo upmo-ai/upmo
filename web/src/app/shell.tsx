@@ -78,8 +78,8 @@ function isCurrent(pathname: string, to: string) {
   if (to === "/connectors") {
     return pathname === "/connectors" || pathname.startsWith("/connectors/");
   }
-  if (to === "/settings/providers") {
-    return pathname === "/settings/providers" || pathname.startsWith("/settings/providers/");
+  if (to === "/settings/providers" || to === "/settings/models") {
+    return pathname === to || pathname.startsWith(`${to}/`);
   }
   if (to === "/admin" || to === "/tasks" || to === "/knowledge") {
     return pathname === to || pathname.startsWith(`${to}/`);
@@ -118,6 +118,14 @@ function shellCrumbs(pathname: string): BreadcrumbItem[] {
 
   if (pathname === "/settings/models") {
     return [crumb("Workspace", "/settings/models"), { label: "Models and routes" }];
+  }
+
+  if (pathname === "/settings/models/routes/new") {
+    return [crumb("Workspace", "/settings/models"), crumb("Models and routes", "/settings/models"), { label: "New route" }];
+  }
+
+  if (pathname.startsWith("/settings/models/routes/") && pathname.endsWith("/edit")) {
+    return [crumb("Workspace", "/settings/models"), crumb("Models and routes", "/settings/models"), { label: "Edit route" }];
   }
 
   if (pathname === "/settings/providers") {

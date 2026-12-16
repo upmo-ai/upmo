@@ -1,5 +1,6 @@
 import { generateKeyPairSync } from "node:crypto";
 import { createRequire } from "node:module";
+import { memberPage } from "./member.mjs";
 import { signInWithPassword, storagePath } from "./session.mjs";
 
 const require = createRequire("/opt/playwright/package.json");
@@ -339,54 +340,7 @@ try {
 
   // A member, who lacks settings:manage, sees the prices of an account they
   // can use and no control to change them.
-  const roles = await (await page.request.get(pageUrl("/api/roles"))).json();
-  const memberRole = roles.find((role) => role.system === "member");
-  if (!memberRole) throw new Error("no member role to invite with");
-  let token;
-  const invited = await page.request.post(pageUrl("/api/members"), {
-    data: { email: memberEmail, name: memberName, role_id: memberRole.id },
-  });
-  if (invited.ok()) {
-    token = (await invited.json()).token;
-  } else if (invited.status() === 409) {
-    // A rerun's member exists: a fresh invite link if they never joined, a reset link if they did.
-    const members = await (await page.request.get(pageUrl("/api/members"))).json();
-    const member = members.find((person) => person.email === memberEmail);
-    if (!member) throw new Error("the member could not be found after a refused invite");
-    for (const kind of ["invite-link", "reset-link"]) {
-      const linked = await page.request.post(pageUrl(`/api/members/${member.id}/${kind}`));
-      if (linked.ok()) {
-        token = (await linked.json()).token;
-        break;
-      }
-    }
-  } else {
-    throw new Error(`inviting the member answered ${invited.status()}`);
-  }
-  if (!token) throw new Error("no sign-in link for the member");
-
-  const memberContext = await browser.newContext({
-    viewport: { width: 1280, height: 800 },
-    colorScheme: "light",
-    reducedMotion: "reduce",
-  });
-  const member = await memberContext.newPage();
-  const cdp = await memberContext.newCDPSession(member);
-  await cdp.send("WebAuthn.enable");
-  await cdp.send("WebAuthn.addVirtualAuthenticator", {
-    options: {
-      protocol: "ctap2",
-      ctap2Version: "ctap2_1",
-      transport: "internal",
-      hasResidentKey: true,
-      hasUserVerification: true,
-      isUserVerified: true,
-      automaticPresenceSimulation: true,
-    },
-  });
-  await member.goto(pageUrl(`/login/link#${token}`), { waitUntil: "domcontentloaded", timeout: 30_000 });
-  await member.getByRole("button", { name: "Create your passkey" }).click({ noWaitAfter: true });
-  await member.getByRole("heading", { level: 1, name: "Home" }).waitFor({ timeout: 15_000 });
+  const { context: memberContext, page: member } = await memberPage(browser, page, memberEmail, memberName);
   await member.goto(pageUrl(`/settings/providers/${houseAccount}/prices`), {
     waitUntil: "domcontentloaded",
     timeout: 30_000,

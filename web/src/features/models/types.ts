@@ -38,6 +38,46 @@ export interface GatewayRoute {
   usable: boolean;
   /** Whether the person may route a call through it. The brain sends it. */
   can_use?: boolean;
+  /** Set up with the workspace; nobody edits it here. */
+  installed: boolean;
+  visibility: RouteVisibility;
+  team_ids: string[];
+  team_names: string[];
+  /** Whether the person may edit, share or delete it, as the brain decides. */
+  can_manage: boolean;
+  is_owner: boolean;
+}
+
+export type RouteVisibility = "private" | "team" | "everyone";
+
+/**
+ * One step a route save sends: a kept step names its stored link and its new
+ * position only; a new or changed step names an account, a model and its position.
+ */
+export type RouteHopInput = { link_id: string; position: number } | { account_id: string; model: string; position: number };
+
+/** PATCH /api/gateway/routes/{id}: the name and the steps in order, nothing else. */
+export interface RouteUpdate {
+  name: string;
+  hops: RouteHopInput[];
+}
+
+/**
+ * POST /api/gateway/routes. The editor makes chat routes only, and the brain
+ * refuses a route with no capability, so the pair is always sent and never guessed.
+ * A new route is private: the share block changes that afterwards.
+ */
+export interface RouteCreate {
+  name: string;
+  capability: "chat";
+  decision: "";
+  hops: RouteHopInput[];
+}
+
+/** PUT /api/gateway/routes/{id}/share: who may use the route. */
+export interface RouteShare {
+  visibility: RouteVisibility;
+  team_ids: string[];
 }
 
 /** A model role on the Models page, in the order GET /api/models/roles sends them. */

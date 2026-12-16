@@ -88,6 +88,7 @@ import {
   type RouteCapability,
   type RouteDecision,
   type RouteHop,
+  type RouteVisibility,
 } from "../features/models/types";
 import { adapterKey } from "../features/providers/rules";
 import type { ListedProvider } from "../features/providers/sharing";
@@ -421,6 +422,11 @@ export function toChatLine(value: unknown): ChatLine {
   return parsed;
 }
 
+/** A flag the brain leaves out when false. Sent, it must be a boolean: null or "true" is refused. */
+function optionalFlag(source: Json, key: string): boolean {
+  return key in source ? flag(source, key) : false;
+}
+
 function toRouteHop(value: unknown): RouteHop {
   const source = record(value, "hop");
   const hop: RouteHop = {
@@ -430,10 +436,16 @@ function toRouteHop(value: unknown): RouteHop {
     weight: whole(source, "weight"),
     retry: whole(source, "retry"),
     link_id: text(source, "link_id"),
-    unavailable: source.unavailable === true,
+    unavailable: optionalFlag(source, "unavailable"),
   };
+  if (hop.link_id === "") throw new Error("The brain sent no link_id.");
   if (typeof source.account_id === "string" && source.account_id !== "") hop.account_id = source.account_id;
   return hop;
+}
+
+function routeVisibility(value: unknown): RouteVisibility {
+  if (value === "private" || value === "team" || value === "everyone") return value;
+  throw new Error("The brain sent an unknown route visibility.");
 }
 
 /**
@@ -458,6 +470,12 @@ export function toGatewayRoute(value: unknown): GatewayRoute {
     decision: decision as RouteDecision,
     usable: source.usable,
     hops: list(source.hops, "hops").map(toRouteHop),
+    installed: flag(source, "installed"),
+    visibility: routeVisibility(source.visibility),
+    team_ids: strings(source.team_ids, "team_ids"),
+    team_names: strings(source.team_names, "team_names"),
+    can_manage: flag(source, "can_manage"),
+    is_owner: flag(source, "is_owner"),
   };
   if (typeof source.id === "string" && source.id !== "") route.id = source.id;
   if (typeof source.can_use === "boolean") route.can_use = source.can_use;
@@ -1257,6 +1275,10 @@ function agentPath(id: string) {
   return `/api/agents/${encodeURIComponent(id)}`;
 }
 
+function routePath(id: string) {
+  return `/api/gateway/routes/${encodeURIComponent(id)}`;
+}
+
 function artifactPath(id: string) {
   return `/api/artifacts/${encodeURIComponent(id)}`;
 }
@@ -1501,6 +1523,23 @@ export function createBrainApi(stub: ApiClient = createStubApi()): ApiClient {
       async routes() {
         if ((await chosen()) === "stub") return stub.gateway.routes();
         return list(await call("/api/gateway/routes"), "routes").map(toGatewayRoute);
+      },
+      async createRoute(input) {
+        if ((await chosen()) === "stub") return stub.gateway.createRoute(input);
+        return toGatewayRoute(await call("/api/gateway/routes", { method: "POST", body: input }));
+      },
+      async updateRoute(id, input) {
+        if ((await chosen()) === "stub") return stub.gateway.updateRoute(id, input);
+        const body = { name: input.name, hops: input.hops };
+        return toGatewayRoute(await call(routePath(id), { method: "PATCH", body }));
+      },
+      async shareRoute(id, share) {
+        if ((await chosen()) === "stub") return stub.gateway.shareRoute(id, share);
+        return toGatewayRoute(await call(`${routePath(id)}/share`, { method: "PUT", body: share }));
+      },
+      async removeRoute(id) {
+        if ((await chosen()) === "stub") return stub.gateway.removeRoute(id);
+        await call(routePath(id), { method: "DELETE" });
       },
     },
     models: {

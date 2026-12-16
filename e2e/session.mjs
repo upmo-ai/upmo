@@ -1,7 +1,8 @@
 import { readFile, writeFile } from "node:fs/promises";
 
 // Password set by e2e/passkeys.mjs on the bootstrap person.
-const email = "ada@example.com";
+export const bootstrapEmail = "ada@example.com";
+const email = bootstrapEmail;
 const password = "correct horse battery";
 
 export const storagePath = "/tmp/upmo-e2e-state.json";

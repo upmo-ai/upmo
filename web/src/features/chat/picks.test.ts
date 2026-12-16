@@ -40,6 +40,12 @@ const route = (name: string, over: Partial<GatewayRoute> = {}): GatewayRoute => 
   decision: "",
   usable: true,
   hops: [],
+  installed: true,
+  visibility: "everyone",
+  team_ids: [],
+  team_names: [],
+  can_manage: false,
+  is_owner: false,
   ...over,
 });
 
