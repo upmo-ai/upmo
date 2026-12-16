@@ -58,6 +58,9 @@ func (s Store) Wake(ctx context.Context, access app.Access, taskID string) (app.
 	if err := lockOwnerAdmission(ctx, tx, ownerID); err != nil {
 		return app.TaskView{}, err
 	}
+	if err := requireLiveAccessTx(ctx, tx, ownerID, "task:edit"); err != nil {
+		return app.TaskView{}, err
+	}
 
 	var lockedOwner, lockedStatus, pauseReason string
 	var lockedRunnerOwned, paused bool

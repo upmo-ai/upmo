@@ -14,11 +14,22 @@ import (
 	"github.com/upmo-ai/upmo/internal/platform/audit"
 )
 
+// SweepEnqueuer enqueues task_sweep for userID inside tx. Nil means no enqueue.
+type SweepEnqueuer func(ctx context.Context, tx pgx.Tx, userID string) error
+
 // Passkeys is the passkey, link, challenge and throttle tables.
 type Passkeys struct {
-	Pool   *pgxpool.Pool
-	Emails app.EmailSealer
-	Blobs  app.AvatarBlobs
+	Pool          *pgxpool.Pool
+	Emails        app.EmailSealer
+	Blobs         app.AvatarBlobs
+	SweepEnqueuer SweepEnqueuer
+}
+
+func (p Passkeys) enqueueSweep(ctx context.Context, tx pgx.Tx, userID string) error {
+	if p.SweepEnqueuer != nil {
+		return p.SweepEnqueuer(ctx, tx, userID)
+	}
+	return nil
 }
 
 func (p Passkeys) SweepChallenges(ctx context.Context, now time.Time) error {
