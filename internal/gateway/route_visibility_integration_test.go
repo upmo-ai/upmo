@@ -1116,21 +1116,37 @@ func TestRoutePatchRefusesForeignOrBadLinkIDs(t *testing.T) {
 		raw, _ := json.Marshal(extra)
 		refused("kept step with "+string(raw), "A kept step takes only its position.", hop)
 	}
+	// A null link_id is not a new step, even with an account the member can use.
+	const usable = "60000000-0000-7000-8000-0000000000d1"
+	w.seedAccount(usable, "ref_487_n", visOwner, "everyone", "m-n")
+	refused("a null link_id", "Choose steps from this route.",
+		map[string]any{"link_id": nil, "account_id": usable, "model": "m-n"})
 }
 
 func TestRouteCreateRefusesLinkIDs(t *testing.T) {
 	w := newRouteVisWorld(t)
-	code, raw := w.call(visMember, http.MethodPost, "/api/gateway/routes", map[string]any{
-		"name":       "new-with-link",
-		"capability": "chat",
-		"hops":       []map[string]any{{"link_id": "71000000-0000-7000-8000-0000000000ff", "position": 1}},
-	})
-	if code != http.StatusUnprocessableEntity || message(t, raw) != "A new route has no steps to keep." {
-		t.Fatalf("POST with a link_id = %d %s", code, raw)
-	}
-	var n int
-	if err := w.owner.QueryRow(context.Background(), `SELECT count(*) FROM gateway.routes WHERE name = 'new-with-link'`).Scan(&n); err != nil || n != 0 {
-		t.Fatalf("routes named new-with-link = %d, %v", n, err)
+	const acct = "60000000-0000-7000-8000-0000000000d2"
+	w.seedAccount(acct, "ref_487_c", visOwner, "everyone", "m-c")
+	for _, c := range []struct {
+		name string
+		hop  map[string]any
+	}{
+		{"new-with-link", map[string]any{"link_id": "71000000-0000-7000-8000-0000000000ff", "position": 1}},
+		{"new-with-empty-link", map[string]any{"link_id": "", "account_id": acct, "model": "m-c"}},
+		{"new-with-null-link", map[string]any{"link_id": nil, "account_id": acct, "model": "m-c"}},
+	} {
+		code, raw := w.call(visMember, http.MethodPost, "/api/gateway/routes", map[string]any{
+			"name":       c.name,
+			"capability": "chat",
+			"hops":       []map[string]any{c.hop},
+		})
+		if code != http.StatusUnprocessableEntity || message(t, raw) != "A new route has no steps to keep." {
+			t.Errorf("POST %s = %d %s", c.name, code, raw)
+		}
+		var n int
+		if err := w.owner.QueryRow(context.Background(), `SELECT count(*) FROM gateway.routes WHERE name = $1`, c.name).Scan(&n); err != nil || n != 0 {
+			t.Errorf("routes named %s = %d, %v", c.name, n, err)
+		}
 	}
 }
 
