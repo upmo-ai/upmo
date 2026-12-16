@@ -68,6 +68,8 @@ type Request struct {
 	ClaimToken                             string
 	Route, System                          string
 	PinProvider, PinModel                  string
+	PinAccount, RouteID                    string
+	DefaultRoute, Stored                   bool
 	Tools                                  []agentloop.ToolDef
 	Messages                               []agentloop.Message
 	MaxOutputTokens                        int
@@ -99,7 +101,7 @@ func validID(v string) bool {
 }
 
 func (c Client) Complete(ctx context.Context, req Request) (Done, error) {
-	if !validID(req.TaskID) || !validID(req.ClaimToken) || !validID(req.RunID) || !validID(req.AgentID) || !validID(req.UserID) || (req.TeamID != "" && !validID(req.TeamID)) || strings.TrimSpace(req.Route) == "" || strings.TrimSpace(req.Route) != req.Route {
+	if !validID(req.TaskID) || !validID(req.ClaimToken) || !validID(req.RunID) || !validID(req.AgentID) || !validID(req.UserID) || (req.TeamID != "" && !validID(req.TeamID)) || strings.TrimSpace(req.Route) == "" || strings.TrimSpace(req.Route) != req.Route || (req.PinAccount != "" && req.PinProvider != "") {
 		return Done{}, fmt.Errorf("tasks: invalid gateway request")
 	}
 	if req.MaxOutputTokens <= 0 {
@@ -118,7 +120,19 @@ func (c Client) Complete(ctx context.Context, req Request) (Done, error) {
 	if req.TeamID != "" {
 		body["team_id"] = req.TeamID
 	}
-	if req.PinProvider != "" && req.PinModel != "" {
+	if req.DefaultRoute {
+		body["default_route"] = true
+	}
+	if req.Stored {
+		body["stored"] = true
+	}
+	if req.RouteID != "" {
+		body["route_id"] = req.RouteID
+	}
+	switch {
+	case req.PinAccount != "" && req.PinModel != "":
+		body["pin"] = map[string]string{"account_id": req.PinAccount, "model": req.PinModel}
+	case req.PinProvider != "" && req.PinModel != "":
 		body["pin"] = map[string]string{"provider": req.PinProvider, "model": req.PinModel}
 	}
 	raw, err := json.Marshal(body)

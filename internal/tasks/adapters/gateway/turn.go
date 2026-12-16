@@ -19,8 +19,13 @@ type Turns struct {
 	ClaimToken string
 }
 
+// ModelMeta is the route and pin of a task turn. DefaultRoute says Route is
+// the install's default; Stored says RouteID or the account pin is the
+// owner's saved default.
 type ModelMeta struct {
 	Route, PinProvider, PinModel string
+	PinAccount, RouteID          string
+	DefaultRoute, Stored         bool
 	ContextWindow                int
 }
 
@@ -35,6 +40,8 @@ func (m turnModel) Complete(ctx context.Context, req agentloop.PromptRequest) (a
 		TaskID: m.turns.TaskID, ClaimToken: m.turns.ClaimToken, RunID: req.RunID, AgentID: m.turns.AgentID,
 		UserID: req.UserID, TeamID: m.turns.TeamID, Route: m.turns.ModelMeta.Route,
 		PinProvider: m.turns.ModelMeta.PinProvider, PinModel: m.turns.ModelMeta.PinModel,
+		PinAccount: m.turns.ModelMeta.PinAccount, RouteID: m.turns.ModelMeta.RouteID,
+		DefaultRoute: m.turns.ModelMeta.DefaultRoute, Stored: m.turns.ModelMeta.Stored,
 		System: req.System, Tools: tools, Messages: req.Messages,
 	})
 	if err != nil {

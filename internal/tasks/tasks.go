@@ -6,6 +6,7 @@ package tasks
 import (
 	"context"
 	"embed"
+	"errors"
 	"io/fs"
 	"log/slog"
 
@@ -76,14 +77,25 @@ const (
 // RunAgentLookup finds an agent using the task owner's access.
 type RunAgentLookup = postgres.TaskRunAgentLookup
 
+// SavedChoice is a task owner's saved chat default: a route id, or an
+// account and a model.
+type SavedChoice = domain.SavedChoice
+
+// SavedDefaultReader reads the saved chat default of the task owner, and
+// only theirs. nil with no error means none is saved.
+type SavedDefaultReader func(ctx context.Context, ownerID string) (*SavedChoice, error)
+
 // OpenRunWorker creates a task runner backed by the signed gateway client.
-func OpenRunWorker(baseURL, serviceKey string, development bool, caFile string, store Store, agentLookup RunAgentLookup, defaultRoute string) (TaskRunner, error) {
+func OpenRunWorker(baseURL, serviceKey string, development bool, caFile string, store Store, agentLookup RunAgentLookup, defaultRoute string, savedDefault SavedDefaultReader) (TaskRunner, error) {
 	client, err := gateway.Open(baseURL, serviceKey, development, caFile)
 	if err != nil {
 		return nil, err
 	}
+	if savedDefault == nil {
+		return nil, errors.New("tasks: saved default reader required")
+	}
 	return &postgres.TaskRunWorker{
-		Store: store, Gateway: client, Agents: agentLookup, DefaultRoute: defaultRoute,
+		Store: store, Gateway: client, Agents: agentLookup, DefaultRoute: defaultRoute, SavedDefault: savedDefault,
 	}, nil
 }
 

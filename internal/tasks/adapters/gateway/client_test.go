@@ -70,6 +70,62 @@ func TestClientUsesTaskSourceAndRejectsInvalidIdentity(t *testing.T) {
 	}
 }
 
+// The stored-choice fields are written only when set: false and empty are
+// absent, never null or "". The pin is an account and a model, or a provider
+// and a model; both is refused before any call.
+func TestClientBodyShapes(t *testing.T) {
+	secret := svcsig.KeyPrefix + "gateway_" + base64.RawStdEncoding.EncodeToString([]byte(strings.Repeat("k", 32)))
+	var received map[string]json.RawMessage
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if err := json.NewDecoder(r.Body).Decode(&received); err != nil {
+			t.Error(err)
+		}
+		_, _ = fmt.Fprintln(w, `{"done":{"model":"fake","input_tokens":1,"output_tokens":2,"cost_micro_usd":17}}`)
+	}))
+	defer server.Close()
+	client, err := Open(server.URL, secret, true, "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	const routeID, account = "018f3b2c-7a10-7c4a-8e11-aaaaaaaaaa06", "018f3b2c-7a10-7c4a-8e11-aaaaaaaaaa07"
+	base := Request{TaskID: "018f3b2c-7a10-7c4a-8e11-aaaaaaaaaa01", ClaimToken: uuid.NewString(), RunID: "018f3b2c-7a10-7c4a-8e11-aaaaaaaaaa02", AgentID: "018f3b2c-7a10-7c4a-8e11-aaaaaaaaaa03", UserID: "018f3b2c-7a10-7c4a-8e11-aaaaaaaaaa04", Route: "work", Messages: []agentloop.Message{{Role: agentloop.RoleUser, Text: "hello"}}}
+	for _, tc := range []struct {
+		name string
+		edit func(*Request)
+		want map[string]string // key -> raw JSON; "" means absent
+	}{
+		{"agent route", func(*Request) {}, map[string]string{"route": `"work"`, "default_route": "", "stored": "", "route_id": "", "pin": ""}},
+		{"default route", func(r *Request) { r.DefaultRoute = true }, map[string]string{"default_route": "true", "stored": "", "route_id": "", "pin": ""}},
+		{"saved route", func(r *Request) { r.DefaultRoute, r.Stored, r.RouteID = true, true, routeID }, map[string]string{"default_route": "true", "stored": "true", "route_id": `"` + routeID + `"`, "pin": ""}},
+		{"saved model", func(r *Request) { r.DefaultRoute, r.Stored, r.PinAccount, r.PinModel = true, true, account, "m" }, map[string]string{"default_route": "true", "stored": "true", "route_id": "", "pin": `{"account_id":"` + account + `","model":"m"}`}},
+		{"agent model", func(r *Request) { r.DefaultRoute, r.PinProvider, r.PinModel = true, "openai", "m" }, map[string]string{"default_route": "true", "stored": "", "route_id": "", "pin": `{"model":"m","provider":"openai"}`}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			req := base
+			tc.edit(&req)
+			received = nil
+			if _, err := client.Complete(t.Context(), req); err != nil {
+				t.Fatal(err)
+			}
+			for key, want := range tc.want {
+				raw, ok := received[key]
+				if want == "" && ok {
+					t.Errorf("%s = %s, want absent", key, raw)
+				}
+				if want != "" && string(raw) != want {
+					t.Errorf("%s = %s, want %s", key, raw, want)
+				}
+			}
+		})
+	}
+	both := base
+	both.PinAccount, both.PinProvider, both.PinModel = account, "openai", "m"
+	received = nil
+	if _, err := client.Complete(t.Context(), both); err == nil || received != nil {
+		t.Fatalf("both pins: err = %v, request sent = %t", err, received != nil)
+	}
+}
+
 func TestClientWrapsTransportError(t *testing.T) {
 	secret := svcsig.KeyPrefix + "gateway_" + base64.RawStdEncoding.EncodeToString([]byte(strings.Repeat("k", 32)))
 	server := httptest.NewServer(http.HandlerFunc(func(http.ResponseWriter, *http.Request) {}))

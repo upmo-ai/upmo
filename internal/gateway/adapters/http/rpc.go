@@ -190,7 +190,7 @@ func (b chatBody) storedChoice(stream bool) (stored bool, routeID string, noFall
 		}
 		return false, "", false, nil
 	}
-	if !stream || b.Source != domain.SourceChat || !isUUID(b.UserID) || b.CredentialRef != "" || !b.DefaultRoute {
+	if !stream || (b.Source != domain.SourceChat && !b.taskClaim()) || !isUUID(b.UserID) || b.CredentialRef != "" || !b.DefaultRoute {
 		return false, "", false, errStoredChoice
 	}
 	if _, err := domain.CleanRouteName(b.Route); err != nil {
@@ -211,6 +211,26 @@ func (b chatBody) storedChoice(stream bool) (stored bool, routeID string, noFall
 		}
 		return true, "", noFallback, nil
 	}
+}
+
+// taskClaim says a body is a task's turn under its run claim: source task
+// with a source id and a claim token. Only such a task call gets what a chat
+// call gets on the default route.
+func (b chatBody) taskClaim() bool {
+	return b.Source == domain.SourceTask && b.SourceID != "" && b.claimToken() != ""
+}
+
+// errTaskDefault is a task's default-route call without its run claim, a
+// user ID or with a credential ref.
+var errTaskDefault = domain.Invalid("Use a valid task default route call.")
+
+// taskDefault refuses a task's default-route call that is not under its run
+// claim, for a person, with no credential ref.
+func (b chatBody) taskDefault() error {
+	if b.Source == domain.SourceTask && b.DefaultRoute && (!b.taskClaim() || !isUUID(b.UserID) || b.CredentialRef != "") {
+		return errTaskDefault
+	}
+	return nil
 }
 
 func isNull(raw json.RawMessage) bool {
@@ -345,6 +365,10 @@ func (h Handler) chat(w http.ResponseWriter, r *http.Request) {
 		failStored(w, err)
 		return
 	}
+	if err := body.taskDefault(); err != nil {
+		failStored(w, err)
+		return
+	}
 	res, err := h.Dispatch.ChatCall(r.Context(), body.Route, body.CredentialRef, body.principal(), chatInput(body))
 	if err != nil {
 		h.failDispatch(w, body.principal(), err)
@@ -391,6 +415,10 @@ func (h Handler) chatStream(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if _, _, _, err := body.storedChoice(true); err != nil {
+		failStored(w, err)
+		return
+	}
+	if err := body.taskDefault(); err != nil {
 		failStored(w, err)
 		return
 	}
@@ -441,7 +469,7 @@ func (h Handler) streamReply(ctx context.Context, w http.ResponseWriter, body ch
 		}
 		return h.Dispatch.ChatStreamStored(ctx, body.Route, body.principal(), in, body.pin(), body.MaxOutputTokens, noFallback, out)
 	}
-	if body.DefaultRoute && body.Source == domain.SourceChat && body.CredentialRef == "" {
+	if body.DefaultRoute && (body.Source == domain.SourceChat || body.taskClaim()) && body.CredentialRef == "" {
 		return h.Dispatch.ChatStreamDefault(ctx, body.Route, body.CredentialRef, body.principal(), in, body.pin(), body.MaxOutputTokens, out)
 	}
 	return h.Dispatch.ChatStreamPinned(ctx, body.Route, body.CredentialRef, body.principal(), in, body.pin(), body.MaxOutputTokens, out)

@@ -1101,8 +1101,8 @@ func (d Dispatch) ChatStreamPinned(ctx context.Context, routeName, credentialRef
 }
 
 // ChatStreamDefault is ChatStreamPinned on the install's default chat route.
-// When that route does not exist, a person's chat call with no credential ref
-// is served from the accounts they may use, as if the route listed every chat
+// When that route does not exist, a person's chat or task call with no
+// credential ref is served from the accounts they may use, as if the route listed every chat
 // model of theirs, their teams' and the workspace's.
 func (d Dispatch) ChatStreamDefault(ctx context.Context, routeName, credentialRef string, who domain.Principal, in domain.Input, pin domain.Pin, maxOutputTokens int, sink StreamSink) error {
 	return d.chatStream(ctx, routeName, credentialRef, who, in, pin, maxOutputTokens, sink, true)
@@ -1274,7 +1274,8 @@ func (d Dispatch) chatStreamWith(ctx context.Context, routeName, credentialRef s
 	default:
 		route, err = d.routeByName(ctx, routeName, who)
 	}
-	implicit := defaultRoute && who.Source == domain.SourceChat && who.User != "" && credentialRef == "" && errors.Is(err, domain.ErrNoRoute)
+	// The HTTP layer lets a task here only under its run claim.
+	implicit := defaultRoute && (who.Source == domain.SourceChat || who.Source == domain.SourceTask) && who.User != "" && credentialRef == "" && errors.Is(err, domain.ErrNoRoute)
 	if implicit {
 		if d.Accounts == nil {
 			if stored {

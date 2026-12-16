@@ -599,7 +599,7 @@ func TestRunTaskTurnModelErrorClassification(t *testing.T) {
 			Gateway: client,
 			Agents:  behaviorAgents{enabled: true},
 			ResolveModel: func(ctx context.Context, userID string, _ agentapp.Agent, teams []string) (gateway.TaskModelMeta, error) {
-				return gateway.ResolveTaskModel(ctx, nil, userID, teams, "", "chat", "", "")
+				return gateway.ResolveTaskModel(ctx, nil, userID, teams, "", gateway.TaskModelChoice{Route: "chat", Default: true})
 			},
 		}
 		err := worker.RunTaskTurn(ctx, taskJob(task, run, 1, time.Now()))
