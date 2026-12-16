@@ -41,8 +41,10 @@ type RouteStore interface {
 
 // NewRouteHop is one hop in a create or update request. Nil pointer fields
 // take defaults (sequential position when all positions are omitted, weight 1,
-// retry 1).
+// retry 1). A hop with LinkID keeps that stored step of the route being
+// updated and takes only Position: it gets no defaults.
 type NewRouteHop struct {
+	LinkID               string
 	Position             *int
 	AccountID            string
 	Model                string
@@ -227,6 +229,11 @@ func (s RouteService) Create(ctx context.Context, user string, in NewRoute) (Lis
 	cap, dec, err := domain.CleanRouteCapability(in.Capability, in.Decision)
 	if err != nil {
 		return ListedRoute{}, err
+	}
+	for _, h := range in.Hops {
+		if h.LinkID != "" {
+			return ListedRoute{}, domain.Invalid("A new route has no steps to keep.")
+		}
 	}
 	rawHops, err := normalizeNewHops(in.Hops)
 	if err != nil {
@@ -425,15 +432,19 @@ func normalizeNewHops(in []NewRouteHop) ([]domain.RouteHop, error) {
 		if h.Position != nil {
 			pos = *h.Position
 		}
-		weight := 1
+		weight, retry := 1, 1
+		if h.LinkID != "" {
+			// A kept step takes its weight and retry from the stored row.
+			weight, retry = 0, 0
+		}
 		if h.Weight != nil {
 			weight = *h.Weight
 		}
-		retry := 1
 		if h.Retry != nil {
 			retry = *h.Retry
 		}
 		out = append(out, domain.RouteHop{
+			LinkID:               h.LinkID,
 			Position:             pos,
 			AccountID:            h.AccountID,
 			Model:                h.Model,

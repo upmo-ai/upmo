@@ -1,6 +1,10 @@
 package domain
 
-import "testing"
+import (
+	"reflect"
+	"strings"
+	"testing"
+)
 
 func house() Account {
 	return Account{ID: "h", Adapter: "fake", CredentialRef: "house", PlanKind: PlanMetered, House: true}
@@ -150,5 +154,52 @@ func TestCleanRouteValidation(t *testing.T) {
 	}
 	if len(hops[1].RequiredCapabilities) != 2 || hops[1].RequiredCapabilities[0] != "tools" || hops[1].RequiredCapabilities[1] != "vision" {
 		t.Fatalf("required capabilities = %v", hops[1].RequiredCapabilities)
+	}
+}
+
+func TestCleanRouteHopsKeptSteps(t *testing.T) {
+	const (
+		acct  = "018f3b2c-7a10-7c4a-8e11-111111111111"
+		linkA = "018f3b2c-7a10-7c4a-8e11-aaaaaaaaaaaa"
+		linkB = "018f3b2c-7a10-7c4a-8e11-bbbbbbbbbbbb"
+	)
+	keep, other := "Choose steps from this route.", "A kept step takes only its position."
+	for _, c := range []struct {
+		name string
+		in   []RouteHop
+		want string
+	}{
+		{"not a uuid", []RouteHop{{LinkID: "not-a-uuid", Position: 1}}, keep},
+		{"repeated link", []RouteHop{{LinkID: linkA, Position: 1}, {LinkID: " " + linkA + " ", Position: 2}}, keep},
+		{"with an account", []RouteHop{{LinkID: linkA, Position: 1, AccountID: acct}}, other},
+		{"with a model", []RouteHop{{LinkID: linkA, Position: 1, Model: "m"}}, other},
+		{"with a weight", []RouteHop{{LinkID: linkA, Position: 1, Weight: 1}}, other},
+		{"with a retry", []RouteHop{{LinkID: linkA, Position: 1, Retry: 1}}, other},
+		{"with capabilities", []RouteHop{{LinkID: linkA, Position: 1, RequiredCapabilities: []string{}}}, other},
+		{"without a position", []RouteHop{{LinkID: linkA}}, "Each hop position must be at least 1."},
+	} {
+		_, err := CleanRouteHops(c.in)
+		if err == nil || err.Error() != c.want {
+			t.Errorf("%s: err = %v, want %q", c.name, err, c.want)
+		}
+	}
+
+	// Two kept steps carry no pair, so they never collide with each other or
+	// with a new step; the store checks the pairs once they are resolved.
+	got, err := CleanRouteHops([]RouteHop{
+		{LinkID: linkB, Position: 3},
+		{Position: 1, AccountID: acct, Model: "m", Weight: 1, Retry: 1},
+		{LinkID: strings.ToUpper(linkA), Position: 2},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	want := []RouteHop{
+		{Position: 1, AccountID: acct, Model: "m", Weight: 1, Retry: 1},
+		{LinkID: linkA, Position: 2},
+		{LinkID: linkB, Position: 3},
+	}
+	if !reflect.DeepEqual(got, want) {
+		t.Fatalf("hops = %+v, want %+v", got, want)
 	}
 }

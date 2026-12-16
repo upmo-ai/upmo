@@ -128,8 +128,8 @@ describe("UPM-202 models and routes", () => {
               decision: "",
               usable: true,
               hops: [
-                { position: 2, adapter: "b", model: "second", weight: 1, retry: 0 },
-                { position: 1, adapter: "a", model: "first", weight: 1, retry: 0 },
+                { position: 2, adapter: "b", model: "second", weight: 1, retry: 0, link_id: "l2", unavailable: false },
+                { position: 1, adapter: "a", model: "first", weight: 1, retry: 0, link_id: "l1", unavailable: false },
               ],
             },
           ];
@@ -147,6 +147,44 @@ describe("UPM-202 models and routes", () => {
       .slice(1)
       .map((row) => (row as HTMLTableRowElement).cells[2]?.textContent);
     expect(models).toEqual(["first", "second"]);
+  });
+
+  it("UPM-487 shows a step whose account the person cannot see as an unavailable step", async () => {
+    const stub = createStubApi();
+    const client: ApiClient = {
+      ...stub,
+      gateway: {
+        async routes() {
+          return [
+            {
+              name: "mixed",
+              scope: "global",
+              capability: "chat",
+              decision: "",
+              usable: true,
+              hops: [
+                { position: 1, adapter: "a", model: "seen", weight: 1, retry: 1, link_id: "l1", unavailable: false },
+                { position: 2, adapter: "", model: "", weight: 2, retry: 3, link_id: "l2", unavailable: true },
+              ],
+            },
+          ];
+        },
+      },
+    };
+    renderAt("/settings/models", client);
+    const table = await screen.findByRole("table", { name: "Routes" });
+    act(() => {
+      fireEvent.click(within(table).getByRole("button", { name: "Show 2 hops for mixed" }));
+    });
+    const hops = screen.getByRole("table", { name: "Hops for mixed" });
+    const rows = within(hops)
+      .getAllByRole("row")
+      .slice(1)
+      .map((row) => Array.from((row as HTMLTableRowElement).cells).map((cell) => cell.textContent));
+    expect(rows).toEqual([
+      ["1", "a", "seen", "1", "1"],
+      ["2", "", "Unavailable step", "2", "3"],
+    ]);
   });
 
   it("UPM-51 marks global routes, and an own route differently", async () => {

@@ -811,11 +811,20 @@ describe("toGatewayRoute", () => {
     capability: "chat",
     decision: "",
     usable: true,
-    hops: [{ position: 1, adapter: "anthropic", model: "claude-opus-5-5", weight: 3, retry: 1 }],
+    hops: [
+      {
+        position: 1,
+        adapter: "anthropic",
+        model: "claude-opus-5-5",
+        weight: 3,
+        retry: 1,
+        link_id: "01990000-0000-7000-8000-0000000000a1",
+      },
+    ],
   };
 
   it("reads a route and its hops, as a workspace route since the brain sends no scope", () => {
-    expect(toGatewayRoute(sent)).toEqual({ ...sent, scope: "global" });
+    expect(toGatewayRoute(sent)).toEqual({ ...sent, scope: "global", hops: [{ ...sent.hops[0], unavailable: false }] });
     expect(toGatewayRoute({ ...sent, scope: "own", capability: "decide", decision: "yesno" })).toMatchObject({
       scope: "own",
       capability: "decide",
@@ -828,6 +837,16 @@ describe("toGatewayRoute", () => {
       toGatewayRoute({ ...sent, hops: [{ ...sent.hops[0], account_id: "01990000-0000-7000-8000-0000000000e1" }] }),
     ).toMatchObject({ hops: [{ account_id: "01990000-0000-7000-8000-0000000000e1" }] });
     expect(toGatewayRoute(sent).hops[0]).not.toHaveProperty("account_id");
+  });
+
+  it("UPM-487 reads a step's link id and whether its account is hidden", () => {
+    const hidden = { position: 2, adapter: "", model: "", weight: 2, retry: 3, link_id: "01990000-0000-7000-8000-0000000000a2", unavailable: true };
+    expect(toGatewayRoute({ ...sent, hops: [...sent.hops, hidden] }).hops).toEqual([
+      { ...sent.hops[0], unavailable: false },
+      hidden,
+    ]);
+    const { link_id: _dropped, ...noLink } = sent.hops[0]!;
+    expect(() => toGatewayRoute({ ...sent, hops: [noLink] })).toThrow("no link_id");
   });
 
   it("refuses a capability or decision the web does not know, and a hop with no model", () => {

@@ -153,9 +153,16 @@ func getRoute(ctx context.Context, q querier, id string) (app.ListedRoute, error
 	return item, nil
 }
 
+// routeHopsOf runs under the reader's row security, so the account join is
+// empty for an account they cannot see: that step is masked, never dropped.
 func routeHopsOf(ctx context.Context, q querier, ids []string) (map[string][]app.ListedHop, error) {
 	rows, err := q.Query(ctx, `
-		SELECT l.route_id::text, l.position, COALESCE(a.adapter, ''), l.model, l.weight, l.retry_budget, l.provider_account_id::text, l.required_capabilities
+		SELECT l.route_id::text, l.id::text, l.position, COALESCE(a.adapter, ''),
+			CASE WHEN a.id IS NULL THEN '' ELSE l.model END,
+			l.weight, l.retry_budget,
+			CASE WHEN a.id IS NULL THEN '' ELSE l.provider_account_id::text END,
+			CASE WHEN a.id IS NULL THEN '{}'::text[] ELSE l.required_capabilities END,
+			a.id IS NULL
 		FROM gateway.route_links AS l
 		LEFT JOIN gateway.provider_accounts AS a ON a.id = l.provider_account_id
 		WHERE l.route_id = ANY($1::uuid[])
@@ -166,10 +173,11 @@ func routeHopsOf(ctx context.Context, q querier, ids []string) (map[string][]app
 	defer rows.Close()
 	out := map[string][]app.ListedHop{}
 	for rows.Next() {
-		var routeID, adapter, model, accountID string
+		var routeID, linkID, adapter, model, accountID string
 		var pos, weight, retry int
 		var need []string
-		if err := rows.Scan(&routeID, &pos, &adapter, &model, &weight, &retry, &accountID, &need); err != nil {
+		var unavailable bool
+		if err := rows.Scan(&routeID, &linkID, &pos, &adapter, &model, &weight, &retry, &accountID, &need, &unavailable); err != nil {
 			return nil, err
 		}
 		out[routeID] = append(out[routeID], app.ListedHop{
@@ -180,6 +188,8 @@ func routeHopsOf(ctx context.Context, q querier, ids []string) (map[string][]app
 			Retry:                retry,
 			AccountID:            accountID,
 			RequiredCapabilities: need,
+			LinkID:               linkID,
+			Unavailable:          unavailable,
 		})
 	}
 	return out, rows.Err()
@@ -300,8 +310,16 @@ func (r Routes) Update(ctx context.Context, who app.Caller, id string, spec app.
 	if err := checkPrivateNameCollision(ctx, tx, spec.Visibility, spec.Name, id); err != nil {
 		return app.ListedRoute{}, err
 	}
+	hops := spec.Hops
 	if spec.HopsSet {
-		if err := checkHopAccounts(ctx, tx, spec.Visibility, spec.Hops); err != nil {
+		// The route row is locked above, so its links cannot change under us.
+		if hops, err = keepRouteLinks(ctx, tx, id, spec.Hops); err != nil {
+			return app.ListedRoute{}, err
+		}
+		if err := checkHopAccounts(ctx, tx, spec.Visibility, newHops(spec.Hops)); err != nil {
+			return app.ListedRoute{}, err
+		}
+		if err := checkHopPairs(hops); err != nil {
 			return app.ListedRoute{}, err
 		}
 	} else if spec.Visibility != domain.VisibilityPrivate {
@@ -324,8 +342,16 @@ func (r Routes) Update(ctx context.Context, who app.Caller, id string, spec app.
 		if _, err := tx.Exec(ctx, `DELETE FROM gateway.route_links WHERE route_id = $1::uuid`, id); err != nil {
 			return app.ListedRoute{}, err
 		}
-		if err := putRouteLinks(ctx, tx, id, spec.Hops); err != nil {
+		if err := putRouteLinks(ctx, tx, id, hops); err != nil {
 			return app.ListedRoute{}, err
+		}
+		// A kept step may name an account the editor cannot see, so the check
+		// runs on the stored links, after they are written. A refusal rolls
+		// the whole update back.
+		if spec.Visibility != domain.VisibilityPrivate {
+			if err := checkExistingRouteAccountsShared(ctx, tx, id); err != nil {
+				return app.ListedRoute{}, err
+			}
 		}
 	}
 	made, err := getRoute(ctx, tx, id)
@@ -550,6 +576,72 @@ func checkHopAccounts(ctx context.Context, tx pgx.Tx, routeVisibility string, ho
 	return nil
 }
 
+// keepRouteLinks resolves every kept hop to its stored link of route id, with
+// the link's account, model, weight, retry and capabilities. A link id that is
+// not a link of this route is refused.
+func keepRouteLinks(ctx context.Context, tx pgx.Tx, routeID string, hops []domain.RouteHop) ([]domain.RouteHop, error) {
+	rows, err := tx.Query(ctx, `
+		SELECT id::text, provider_account_id::text, model, weight, retry_budget, required_capabilities
+		FROM gateway.route_links
+		WHERE route_id = $1::uuid`, routeID)
+	if err != nil {
+		return nil, err
+	}
+	stored := map[string]domain.RouteHop{}
+	for rows.Next() {
+		var h domain.RouteHop
+		if err := rows.Scan(&h.LinkID, &h.AccountID, &h.Model, &h.Weight, &h.Retry, &h.RequiredCapabilities); err != nil {
+			rows.Close()
+			return nil, err
+		}
+		stored[h.LinkID] = h
+	}
+	rows.Close()
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	out := make([]domain.RouteHop, 0, len(hops))
+	for _, h := range hops {
+		if h.LinkID == "" {
+			out = append(out, h)
+			continue
+		}
+		kept, ok := stored[h.LinkID]
+		if !ok {
+			return nil, domain.Invalid("Choose steps from this route.")
+		}
+		kept.Position = h.Position
+		out = append(out, kept)
+	}
+	return out, nil
+}
+
+// newHops is the hops that are not kept from the stored route.
+func newHops(hops []domain.RouteHop) []domain.RouteHop {
+	out := make([]domain.RouteHop, 0, len(hops))
+	for _, h := range hops {
+		if h.LinkID == "" {
+			out = append(out, h)
+		}
+	}
+	return out
+}
+
+// checkHopPairs refuses a repeated (account, model) pair once kept hops are
+// resolved.
+func checkHopPairs(hops []domain.RouteHop) error {
+	type pair struct{ account, model string }
+	seen := make(map[pair]bool, len(hops))
+	for _, h := range hops {
+		k := pair{h.AccountID, h.Model}
+		if seen[k] {
+			return domain.Invalid("A route cannot repeat the same provider account and model.")
+		}
+		seen[k] = true
+	}
+	return nil
+}
+
 func checkExistingRouteAccountsShared(ctx context.Context, tx pgx.Tx, routeID string) error {
 	var hasPrivate bool
 	if err := tx.QueryRow(ctx, `SELECT gateway.route_has_private_account($1::uuid)`, routeID).Scan(&hasPrivate); err != nil {
@@ -567,10 +659,18 @@ func putRouteLinks(ctx context.Context, tx pgx.Tx, routeID string, hops []domain
 		if need == nil {
 			need = []string{}
 		}
-		if _, err := tx.Exec(ctx, `
+		args := []any{routeID, h.Position, h.AccountID, h.Model, h.Weight, h.Retry, need}
+		sql := `
 			INSERT INTO gateway.route_links (route_id, position, provider_account_id, model, weight, retry_budget, required_capabilities)
-			VALUES ($1::uuid, $2, $3::uuid, $4, $5, $6, $7::text[])`,
-			routeID, h.Position, h.AccountID, h.Model, h.Weight, h.Retry, need); err != nil {
+			VALUES ($1::uuid, $2, $3::uuid, $4, $5, $6, $7::text[])`
+		if h.LinkID != "" {
+			// A kept step keeps its id, so the same edit sent twice is the same.
+			args = append(args, h.LinkID)
+			sql = `
+			INSERT INTO gateway.route_links (route_id, position, provider_account_id, model, weight, retry_budget, required_capabilities, id)
+			VALUES ($1::uuid, $2, $3::uuid, $4, $5, $6, $7::text[], $8::uuid)`
+		}
+		if _, err := tx.Exec(ctx, sql, args...); err != nil {
 			return err
 		}
 	}

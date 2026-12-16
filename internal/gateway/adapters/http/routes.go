@@ -49,12 +49,64 @@ func (h RoutesHandler) MountRoutes(mux *http.ServeMux, guard func(http.Handler) 
 }
 
 type routeHopBody struct {
+	LinkID               string   `json:"link_id"`
 	Position             *int     `json:"position"`
 	AccountID            string   `json:"account_id"`
 	Model                string   `json:"model"`
 	Weight               *int     `json:"weight"`
 	Retry                *int     `json:"retry"`
 	RequiredCapabilities []string `json:"required_capabilities"`
+	// more is set when the item names any key besides link_id and position,
+	// even as null, "", 0 or [].
+	more bool
+	// hasLinkID is set when the item names link_id, with any value.
+	hasLinkID  bool
+	nullLinkID bool
+}
+
+func (b *routeHopBody) UnmarshalJSON(raw []byte) error {
+	type plain routeHopBody
+	var keys map[string]json.RawMessage
+	if err := json.Unmarshal(raw, &keys); err != nil {
+		return err
+	}
+	if err := json.Unmarshal(raw, (*plain)(b)); err != nil {
+		return err
+	}
+	for k := range keys {
+		if k != "link_id" && k != "position" {
+			b.more = true
+		}
+	}
+	if v, ok := keys["link_id"]; ok {
+		b.hasLinkID = true
+		b.nullLinkID = string(v) == "null"
+	}
+	return nil
+}
+
+// noLinkIDs refuses a new route item that names link_id, with any value.
+func noLinkIDs(in []routeHopBody) error {
+	for _, h := range in {
+		if h.hasLinkID {
+			return domain.Invalid("A new route has no steps to keep.")
+		}
+	}
+	return nil
+}
+
+// keptStepsOnlyPosition refuses a null link_id and a kept step that names
+// anything but its position: presence decides, so an empty value counts.
+func keptStepsOnlyPosition(in []routeHopBody) error {
+	for _, h := range in {
+		if h.nullLinkID {
+			return domain.Invalid("Choose steps from this route.")
+		}
+		if h.LinkID != "" && h.more {
+			return domain.Invalid("A kept step takes only its position.")
+		}
+	}
+	return nil
 }
 
 func toNewRouteHops(in []routeHopBody) []app.NewRouteHop {
@@ -64,6 +116,7 @@ func toNewRouteHops(in []routeHopBody) []app.NewRouteHop {
 	out := make([]app.NewRouteHop, 0, len(in))
 	for _, h := range in {
 		out = append(out, app.NewRouteHop{
+			LinkID:               h.LinkID,
 			Position:             h.Position,
 			AccountID:            h.AccountID,
 			Model:                h.Model,
@@ -172,6 +225,10 @@ func (h RoutesHandler) create(w http.ResponseWriter, r *http.Request) {
 	if !decodeRoute(w, r, &body) {
 		return
 	}
+	if err := noLinkIDs(body.Hops); err != nil {
+		h.refuse(w, err)
+		return
+	}
 	made, err := h.Service.Create(r.Context(), userID, app.NewRoute{
 		Name:       body.Name,
 		Capability: body.Capability,
@@ -211,6 +268,10 @@ func (h RoutesHandler) update(w http.ResponseWriter, r *http.Request) {
 	}
 	var hops *[]app.NewRouteHop
 	if body.Hops != nil {
+		if err := keptStepsOnlyPosition(*body.Hops); err != nil {
+			h.refuse(w, err)
+			return
+		}
 		converted := toNewRouteHops(*body.Hops)
 		hops = &converted
 	}

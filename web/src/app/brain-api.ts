@@ -429,6 +429,8 @@ function toRouteHop(value: unknown): RouteHop {
     model: text(source, "model"),
     weight: whole(source, "weight"),
     retry: whole(source, "retry"),
+    link_id: text(source, "link_id"),
+    unavailable: source.unavailable === true,
   };
   if (typeof source.account_id === "string" && source.account_id !== "") hop.account_id = source.account_id;
   return hop;

@@ -13,6 +13,11 @@ type ListedHop struct {
 	// can be computed. Empty on a link with no account.
 	AccountID            string   `json:"account_id,omitempty"`
 	RequiredCapabilities []string `json:"required_capabilities,omitempty"`
+	// LinkID names the stored step (gateway.route_links.id), never an account.
+	LinkID string `json:"link_id"`
+	// Unavailable marks a step whose account the reader cannot see: it then
+	// carries no account id, model, adapter or capabilities.
+	Unavailable bool `json:"unavailable,omitempty"`
 }
 
 // ListedRoute is one route and its hops for a settings screen.
