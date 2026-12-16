@@ -82,8 +82,8 @@ func TestKeepChatTriggerAndRevokeProtectRollingSummaryMonotonicity(t *testing.T)
 }
 
 // defaultsShape is the saved chat default table as the catalog has it: row
-// security, its policies, and what upmo_app may do. It is "" when the table
-// is gone.
+// security, its policies, what upmo_app may do, and the roles it accepts. It
+// is "" when the table is gone.
 func defaultsShape(t *testing.T, pool *pgxpool.Pool) string {
 	t.Helper()
 	ctx := context.Background()
@@ -95,7 +95,7 @@ func defaultsShape(t *testing.T, pool *pgxpool.Pool) string {
 		return ""
 	}
 	var rls, force bool
-	var policies, grants, columns string
+	var policies, grants, columns, roles string
 	if err := pool.QueryRow(ctx, `
 		SELECT c.relrowsecurity, c.relforcerowsecurity,
 		       (SELECT string_agg(policyname || ':' || cmd || ':' || array_to_string(roles, '+'), ',' ORDER BY policyname)
@@ -105,16 +105,19 @@ func defaultsShape(t *testing.T, pool *pgxpool.Pool) string {
 		        WHERE table_schema = 'chat' AND table_name = 'defaults' AND grantee = 'upmo_app'),
 		       (SELECT string_agg(column_name, ',' ORDER BY column_name)
 		        FROM information_schema.column_privileges
-		        WHERE table_schema = 'chat' AND table_name = 'defaults' AND grantee = 'upmo_app' AND privilege_type = 'UPDATE')
-		FROM pg_class AS c WHERE c.oid = 'chat.defaults'::regclass`).Scan(&rls, &force, &policies, &grants, &columns); err != nil {
+		        WHERE table_schema = 'chat' AND table_name = 'defaults' AND grantee = 'upmo_app' AND privilege_type = 'UPDATE'),
+		       (SELECT pg_get_constraintdef(oid) FROM pg_constraint
+		        WHERE conrelid = 'chat.defaults'::regclass AND conname = 'defaults_role_check')
+		FROM pg_class AS c WHERE c.oid = 'chat.defaults'::regclass`).Scan(&rls, &force, &policies, &grants, &columns, &roles); err != nil {
 		t.Fatal(err)
 	}
-	return fmt.Sprintf("rls=%t force=%t policies=%s grants=%s update=%s", rls, force, policies, grants, columns)
+	return fmt.Sprintf("rls=%t force=%t policies=%s grants=%s update=%s roles=%s", rls, force, policies, grants, columns, roles)
 }
 
 const wantDefaultsShape = "rls=true force=true" +
 	" policies=defaults_delete:DELETE:upmo_app,defaults_insert:INSERT:upmo_app,defaults_select:SELECT:upmo_app,defaults_update:UPDATE:upmo_app" +
-	" grants=DELETE,INSERT,SELECT update=account_id,model_id,route_id"
+	" grants=DELETE,INSERT,SELECT update=account_id,model_id,route_id" +
+	" roles=CHECK ((role = ANY (ARRAY['chat'::text, 'summarize'::text])))"
 
 func TestStreamMigrationGoesDownAndUpAgain(t *testing.T) {
 	pool := pgtest.New(t)

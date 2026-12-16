@@ -177,6 +177,14 @@ type defaultsEnv struct {
 // route (team-1). Everyone is signed in.
 func newDefaultsEnv(t *testing.T) *defaultsEnv {
 	t.Helper()
+	return newDefaultsEnvOn(t, "chat")
+}
+
+// newDefaultsEnvOn is newDefaultsEnv with chatRoute as the install's chat
+// route. A name other than "chat" also gets an installed chat route of its
+// own with one hop, workspace-1.
+func newDefaultsEnvOn(t *testing.T, chatRoute string) *defaultsEnv {
+	t.Helper()
 	ctx := context.Background()
 	owner := pgtest.New(t)
 	if err := brainops.MigrateAll(ctx, owner); err != nil {
@@ -242,6 +250,15 @@ func newDefaultsEnv(t *testing.T) *defaultsEnv {
 		{defDeadRoute, defMember, "private", "{}", "mine-dead", "chat", defOther, "other-1"},
 		{"", defInstaller, "everyone", "{}", "alt", "chat", defTeam, "team-1"},
 	} {
+		if r.name == "chat" && chatRoute != "chat" {
+			exec(`
+				WITH r AS (
+					INSERT INTO gateway.routes (id, owner_user_id, visibility, team_ids, installed, name, capability)
+					VALUES (uuidv7(), NULL, 'everyone', '{}', true, $1, 'chat')
+					RETURNING id)
+				INSERT INTO gateway.route_links (route_id, position, provider_account_id, model, retry_budget)
+				SELECT id, 1, $2::uuid, 'workspace-1', 0 FROM r`, chatRoute, defWorkspace)
+		}
 		exec(`
 			WITH r AS (
 				INSERT INTO gateway.routes (id, owner_user_id, visibility, team_ids, installed, name, capability)
@@ -285,7 +302,7 @@ func newDefaultsEnv(t *testing.T) *defaultsEnv {
 	cfg := Config{
 		Env: "development", PublicURL: "http://localhost:5173", WebAuthnRPID: "localhost",
 		SessionIdle: identity.IdleTimeout, SessionMaxAge: identity.MaxAge, ShutdownTimeout: 2 * time.Second,
-		GatewayURL: server.URL, GatewayKey: secret, ChatRoute: "chat", TaskWorkers: 1,
+		GatewayURL: server.URL, GatewayKey: secret, ChatRoute: chatRoute, TaskWorkers: 1,
 	}
 	withWorker(t, owner, &cfg)
 	brain, err := New(ctx, cfg, servingPools(t, owner), WithLogger(slog.New(slog.NewTextHandler(io.Discard, nil))))
@@ -344,12 +361,12 @@ func requireAnswer(t *testing.T, name string, rec *httptest.ResponseRecorder, st
 	}
 }
 
-// saved reads the person's chat default as the table owner: "none", or
+// saved reads the person's default for role as the table owner: "none", or
 // "route <id>", or "model <account>/<model>".
-func (e *defaultsEnv) saved(t *testing.T, user string) string {
+func (e *defaultsEnv) saved(t *testing.T, user, role string) string {
 	t.Helper()
 	var routeID, accountID, modelID *string
-	err := e.owner.QueryRow(e.ctx, `SELECT route_id::text, account_id::text, model_id FROM chat.defaults WHERE user_id = $1::uuid AND role = 'chat'`, user).Scan(&routeID, &accountID, &modelID)
+	err := e.owner.QueryRow(e.ctx, `SELECT route_id::text, account_id::text, model_id FROM chat.defaults WHERE user_id = $1::uuid AND role = $2`, user, role).Scan(&routeID, &accountID, &modelID)
 	return savedText(t, err, routeID, accountID, modelID)
 }
 
@@ -368,12 +385,16 @@ func savedText(t *testing.T, err error, routeID, accountID, modelID *string) str
 	return fmt.Sprintf("malformed %v %v %v", routeID, accountID, modelID)
 }
 
-// read is the person's chat default as the reply worker reads it.
-func (e *defaultsEnv) read(t *testing.T, user string) string {
+// read is the person's default for role as the reply worker reads it.
+func (e *defaultsEnv) read(t *testing.T, user, role string) string {
 	t.Helper()
-	got, err := chat.NewStore(e.brain.deps.App, nil).ChatDefault(e.ctx, chat.Access{UserID: user})
+	chatRow, summarizeRow, err := chat.NewStore(e.brain.deps.App, nil).PersonalDefaults(e.ctx, chat.Access{UserID: user})
 	if err != nil {
 		t.Fatal(err)
+	}
+	got := chatRow
+	if role == "summarize" {
+		got = summarizeRow
 	}
 	switch {
 	case got == nil:
@@ -504,7 +525,7 @@ func TestSavedChatModelGoesFirstThroughTheRealBrainAndGateway(t *testing.T) {
 	if got, want := strings.TrimSpace(put.Body.String()), `{"role":"chat","account_id":"`+defOwn+`","model_id":"own-1"}`; got != want {
 		t.Fatalf("PUT body = %s, want %s", got, want)
 	}
-	if got := e.saved(t, defMember); got != "model "+defOwn+"/own-1" {
+	if got := e.saved(t, defMember, "chat"); got != "model "+defOwn+"/own-1" {
 		t.Fatalf("stored row = %s", got)
 	}
 	var audited int
@@ -540,7 +561,7 @@ func TestChatDefaultIsSelfOnly(t *testing.T) {
 		requireAnswer(t, "PUT as "+c.user, e.send(t, http.MethodPut, "/api/chat/default", c.body, e.cookies[c.user], ""), http.StatusOK, c.answer)
 	}
 	for _, c := range choices {
-		if got := e.read(t, c.user); got != c.saved {
+		if got := e.read(t, c.user, "chat"); got != c.saved {
 			t.Fatalf("reader for %s = %s, want %s", c.user, got, c.saved)
 		}
 	}
@@ -593,7 +614,7 @@ func TestChatDefaultIsSelfOnly(t *testing.T) {
 	requireAnswer(t, "DELETE with a user_id query", e.do(t, http.MethodDelete, "/api/chat/default?user_id="+defManager, ""), http.StatusBadRequest, `{"error":"Send an empty request to clear the chat default."}`)
 	requireAnswer(t, "DELETE with a user_id", e.do(t, http.MethodDelete, "/api/chat/default", `{"user_id":"`+defManager+`"}`), http.StatusBadRequest, `{"error":"Send an empty request to clear the chat default."}`)
 	for _, c := range choices {
-		if got := e.saved(t, c.user); got != c.saved {
+		if got := e.saved(t, c.user, "chat"); got != c.saved {
 			t.Fatalf("row of %s after the refusals = %s, want %s", c.user, got, c.saved)
 		}
 	}
@@ -603,11 +624,11 @@ func TestChatDefaultIsSelfOnly(t *testing.T) {
 		if rec.Code != http.StatusNoContent || rec.Body.Len() != 0 {
 			t.Fatalf("DELETE as %s = %d %q", c.user, rec.Code, rec.Body.String())
 		}
-		if got := e.read(t, c.user); got != "none" {
+		if got := e.read(t, c.user, "chat"); got != "none" {
 			t.Fatalf("reader for %s after clear = %s", c.user, got)
 		}
 		for _, other := range choices {
-			if other.user > c.user && e.saved(t, other.user) != other.saved {
+			if other.user > c.user && e.saved(t, other.user, "chat") != other.saved {
 				t.Fatalf("clear as %s changed the row of %s", c.user, other.user)
 			}
 		}
@@ -620,15 +641,16 @@ func TestChatDefaultIsSelfOnly(t *testing.T) {
 // TestChatDefaultChoiceShape: a route and a model replace the same one row,
 // with the other side NULL. Every half, mixed, null, empty, malformed or
 // trailing body is 400 and changes nothing; a 120-rune cataloged model is
-// saved and a 121-rune one is not. The table refuses mixed, partial and
-// summarize rows and a second row for the same person and role.
+// saved and a 121-rune one is not. The table refuses mixed and partial rows,
+// a role other than chat and summarize, and a second row for the same person
+// and role; a summarize row sits beside the chat one.
 func TestChatDefaultChoiceShape(t *testing.T) {
 	e := newDefaultsEnv(t)
 	long := strings.Repeat("ü", 120)
 	e.exec(t, `INSERT INTO gateway.provider_models (account_id, model, position) VALUES ($1::uuid, $2, 9)`, defOwn, long)
 
 	requireAnswer(t, "PUT route", e.do(t, http.MethodPut, "/api/chat/default", `{"route_id":"`+defRoute+`"}`), http.StatusOK, `{"role":"chat","route_id":"`+defRoute+`"}`)
-	if got := e.saved(t, defMember); got != "route "+defRoute {
+	if got := e.saved(t, defMember, "chat"); got != "route "+defRoute {
 		t.Fatalf("after the route = %s", got)
 	}
 	requireAnswer(t, "PUT model", e.do(t, http.MethodPut, "/api/chat/default", `{"account_id":"`+defOwn+`","model_id":"own-1"}`), http.StatusOK, `{"role":"chat","account_id":"`+defOwn+`","model_id":"own-1"}`)
@@ -636,7 +658,7 @@ func TestChatDefaultChoiceShape(t *testing.T) {
 	if err := e.owner.QueryRow(e.ctx, `SELECT count(*) FROM chat.defaults WHERE user_id = $1::uuid`, defMember).Scan(&rows); err != nil || rows != 1 {
 		t.Fatalf("member rows = %d, %v", rows, err)
 	}
-	if got := e.saved(t, defMember); got != "model "+defOwn+"/own-1" {
+	if got := e.saved(t, defMember, "chat"); got != "model "+defOwn+"/own-1" {
 		t.Fatalf("after the model = %s", got)
 	}
 
@@ -668,7 +690,7 @@ func TestChatDefaultChoiceShape(t *testing.T) {
 		`{"account_id":"` + defOwn + `","model_id":"` + long + `ü"}`,
 	} {
 		requireAnswer(t, "PUT "+body, e.do(t, http.MethodPut, "/api/chat/default", body), http.StatusBadRequest, shape)
-		if got := e.saved(t, defMember); got != "model "+defOwn+"/own-1" {
+		if got := e.saved(t, defMember, "chat"); got != "model "+defOwn+"/own-1" {
 			t.Fatalf("after PUT %s the row = %s", body, got)
 		}
 	}
@@ -678,7 +700,7 @@ func TestChatDefaultChoiceShape(t *testing.T) {
 	cutRec := httptest.NewRecorder()
 	e.brain.Handler().ServeHTTP(cutRec, cut)
 	requireAnswer(t, "DELETE with an unreadable body", cutRec, http.StatusBadRequest, `{"error":"Send an empty request to clear the chat default."}`)
-	if got := e.saved(t, defMember); got != "model "+defOwn+"/own-1" {
+	if got := e.saved(t, defMember, "chat"); got != "model "+defOwn+"/own-1" {
 		t.Fatalf("after the unreadable DELETE the row = %s", got)
 	}
 	requireAnswer(t, "PUT 120 runes", e.do(t, http.MethodPut, "/api/chat/default", `{"account_id":"`+defOwn+`","model_id":"`+long+`"}`), http.StatusOK, `{"role":"chat","account_id":"`+defOwn+`","model_id":"`+long+`"}`)
@@ -696,7 +718,9 @@ func TestChatDefaultChoiceShape(t *testing.T) {
 		{"empty model", `INSERT INTO chat.defaults (user_id, role, account_id, model_id) VALUES ($1::uuid, 'chat', $2::uuid, '')`, []any{defAdmin, defWorkspace}, "23514"},
 		{"121-rune model", `INSERT INTO chat.defaults (user_id, role, account_id, model_id) VALUES ($1::uuid, 'chat', $2::uuid, $3)`, []any{defAdmin, defWorkspace, long + "ü"}, "23514"},
 		{"nothing", `INSERT INTO chat.defaults (user_id, role) VALUES ($1::uuid, 'chat')`, []any{defAdmin}, "23514"},
-		{"summarize", `INSERT INTO chat.defaults (user_id, role, route_id) VALUES ($1::uuid, 'summarize', $2::uuid)`, []any{defAdmin, defInstall}, "23514"},
+		{"summarize", `INSERT INTO chat.defaults (user_id, role, route_id) VALUES ($1::uuid, 'summarize', $2::uuid)`, []any{defAdmin, defInstall}, ""},
+		{"other role", `INSERT INTO chat.defaults (user_id, role, route_id) VALUES ($1::uuid, 'reply', $2::uuid)`, []any{defAdmin, defInstall}, "23514"},
+		{"second summarize row", `INSERT INTO chat.defaults (user_id, role, route_id) VALUES ($1::uuid, 'summarize', $2::uuid)`, []any{defAdmin, defRoute}, "23505"},
 		{"second chat row", `INSERT INTO chat.defaults (user_id, role, route_id) VALUES ($1::uuid, 'chat', $2::uuid)`, []any{defMember, defRoute}, "23505"},
 	} {
 		user := tc.args[0].(string)
@@ -704,15 +728,25 @@ func TestChatDefaultChoiceShape(t *testing.T) {
 			t.Fatalf("%s = %v, want %s", tc.name, err, tc.state)
 		}
 	}
-	if got := e.saved(t, defAdmin); got != "none" {
-		t.Fatalf("admin row after the refused inserts = %s", got)
+	if got := e.saved(t, defAdmin, "chat"); got != "none" {
+		t.Fatalf("admin chat row after the refused inserts = %s", got)
+	}
+	if got := e.saved(t, defAdmin, "summarize"); got != "route "+defInstall {
+		t.Fatalf("admin summarize row = %s", got)
 	}
 
+	// The chat DELETE clears only the caller's chat row.
 	if rec := e.do(t, http.MethodDelete, "/api/chat/default", ""); rec.Code != http.StatusNoContent {
 		t.Fatalf("DELETE = %d %s", rec.Code, rec.Body.String())
 	}
-	if err := e.owner.QueryRow(e.ctx, `SELECT count(*) FROM chat.defaults`).Scan(&rows); err != nil || rows != 0 {
+	if err := e.owner.QueryRow(e.ctx, `SELECT count(*) FROM chat.defaults WHERE user_id = $1::uuid`, defMember).Scan(&rows); err != nil || rows != 0 {
+		t.Fatalf("member rows after the clear = %d, %v", rows, err)
+	}
+	if err := e.owner.QueryRow(e.ctx, `SELECT count(*) FROM chat.defaults`).Scan(&rows); err != nil || rows != 1 {
 		t.Fatalf("rows after the clear = %d, %v", rows, err)
+	}
+	if got := e.saved(t, defAdmin, "summarize"); got != "route "+defInstall {
+		t.Fatalf("admin summarize row after the member's clear = %s", got)
 	}
 }
 
@@ -742,7 +776,7 @@ func TestChatDefaultRequiresUsableChoice(t *testing.T) {
 		{"a route with no usable hop", `{"route_id":"` + defDeadRoute + `"}`, route},
 	} {
 		requireAnswer(t, tc.name, e.do(t, http.MethodPut, "/api/chat/default", tc.body), http.StatusBadRequest, tc.want)
-		if got := e.saved(t, defMember); got != "route "+defRoute {
+		if got := e.saved(t, defMember, "chat"); got != "route "+defRoute {
 			t.Fatalf("after %s the row = %s", tc.name, got)
 		}
 	}
@@ -751,7 +785,7 @@ func TestChatDefaultRequiresUsableChoice(t *testing.T) {
 		requireAnswer(t, "workspace model as "+user, e.send(t, http.MethodPut, "/api/chat/default", `{"account_id":"`+defWorkspace+`","model_id":"workspace-1"}`, cookie, ""), http.StatusOK, `{"role":"chat","account_id":"`+defWorkspace+`","model_id":"workspace-1"}`)
 		requireAnswer(t, "managed account as "+user, e.send(t, http.MethodPut, "/api/chat/default", `{"account_id":"`+defManaged+`","model_id":"managed-1"}`, cookie, ""), http.StatusBadRequest, model)
 		requireAnswer(t, "managed route as "+user, e.send(t, http.MethodPut, "/api/chat/default", `{"route_id":"`+defManagedRoute+`"}`, cookie, ""), http.StatusBadRequest, route)
-		if got := e.saved(t, user); got != "model "+defWorkspace+"/workspace-1" {
+		if got := e.saved(t, user, "chat"); got != "model "+defWorkspace+"/workspace-1" {
 			t.Fatalf("row of %s after the managed refusals = %s", user, got)
 		}
 	}
@@ -843,7 +877,7 @@ func TestStaleStoredChoiceFallsBack(t *testing.T) {
 	if len(bodies) != 1 || !strings.HasPrefix(bodies[0], `{"attempt":{"failed_model":"","failure_class":"model_access","next_model":"workspace-1"}}`+"\n") {
 		t.Fatalf("streams = %q", bodies)
 	}
-	if got := e.saved(t, defMember); got != "model "+defOwn+"/own-1" {
+	if got := e.saved(t, defMember, "chat"); got != "model "+defOwn+"/own-1" {
 		t.Fatalf("saved row after the stale reply = %s", got)
 	}
 
@@ -869,7 +903,7 @@ func TestStaleStoredChoiceFallsBack(t *testing.T) {
 	if err := e.owner.QueryRow(e.ctx, `SELECT count(*) FROM gateway.ledger WHERE provider_account_id = $1::uuid`, defOther).Scan(&billed); err != nil || billed != 0 {
 		t.Fatalf("ledger rows on account 15 = %d, %v", billed, err)
 	}
-	if got := e.saved(t, defMember); got != "model "+defOther+"/other-1" {
+	if got := e.saved(t, defMember, "chat"); got != "model "+defOther+"/other-1" {
 		t.Fatalf("saved row after the revoked reply = %s", got)
 	}
 }
@@ -1054,7 +1088,7 @@ func TestChatDefaultAuditIsAtomic(t *testing.T) {
 	e.exec(t, `CREATE TRIGGER refuse_default_audit BEFORE INSERT ON audit.pending FOR EACH ROW EXECUTE FUNCTION public.refuse_default_audit()`)
 	requireAnswer(t, "PUT with the audit refused", e.do(t, http.MethodPut, "/api/chat/default", own), http.StatusInternalServerError, `{"error":"Could not save your chat default."}`)
 	requireAnswer(t, "DELETE with the audit refused", e.do(t, http.MethodDelete, "/api/chat/default", ""), http.StatusInternalServerError, `{"error":"Could not clear your chat default."}`)
-	if got := e.saved(t, defMember); got != "route "+defRoute {
+	if got := e.saved(t, defMember, "chat"); got != "route "+defRoute {
 		t.Fatalf("row after the refused audit = %s", got)
 	}
 	e.exec(t, `DROP TRIGGER refuse_default_audit ON audit.pending`)
@@ -1107,7 +1141,7 @@ func TestChatDefaultAuditIsAtomic(t *testing.T) {
 	if codes := race(save(own), save(own)); !slices.Equal(codes, []int{http.StatusOK, http.StatusOK}) {
 		t.Fatalf("identical saves = %v", codes)
 	}
-	if got := e.saved(t, defMember); got != "model "+defOwn+"/own-1" {
+	if got := e.saved(t, defMember, "chat"); got != "model "+defOwn+"/own-1" {
 		t.Fatalf("row after identical saves = %s", got)
 	}
 	if got := actionsOf(e.committed(t, defMember))[3:]; !slices.Equal(got, []string{"chat.default_set"}) {
@@ -1118,10 +1152,275 @@ func TestChatDefaultAuditIsAtomic(t *testing.T) {
 		t.Fatalf("save and clear = %v", codes)
 	}
 	last := actionsOf(e.committed(t, defMember))[4:]
-	switch got := e.saved(t, defMember); {
+	switch got := e.saved(t, defMember, "chat"); {
 	case slices.Equal(last, []string{"chat.default_set", "chat.default_clear"}) && got == "none":
 	case slices.Equal(last, []string{"chat.default_clear", "chat.default_set"}) && got == "route "+defRoute:
 	default:
 		t.Fatalf("save and clear left %s with events %q", got, last)
 	}
+}
+
+// summaryLedger is one ledger row of a chat reply's round, as the owner reads it.
+type summaryLedger struct {
+	route, account, model, user, agent, source, sourceID, runID string
+	position                                                    int
+}
+
+// summarizeRound fills one chat with a long first exchange and a short second
+// one on the install's route, makes workspace-1's window small enough that
+// the third line needs a summary, saves the member's summarize model, and
+// says the third line (body) to an agent with no route and no model. It
+// returns the round's ledger rows in order, the provider calls of the round,
+// the agent and the reply.
+func summarizeRound(t *testing.T, e *defaultsEnv, body func(agentID string) string) (rows []summaryLedger, calls []string, agentID, replyID, chatID string) {
+	t.Helper()
+	chatID = e.say(t, `{"body":"`+strings.Repeat("a", 30000)+`"}`)
+	if state := e.ended(t, chatID); state != "done" {
+		t.Fatalf("first reply = %s", state)
+	}
+	if rec := e.do(t, http.MethodPost, "/api/chats/"+chatID, `{"body":"second"}`); rec.Code != http.StatusAccepted {
+		t.Fatalf("second line = %d %s", rec.Code, rec.Body.String())
+	}
+	if state := e.ended(t, chatID); state != "done" {
+		t.Fatalf("second reply = %s", state)
+	}
+	var models []string
+	if err := e.owner.QueryRow(e.ctx, `SELECT array_agg(model ORDER BY seq) FROM chat.lines WHERE chat_id = $1::uuid AND role = 'assistant'`, chatID).Scan(&models); err != nil || !slices.Equal(models, []string{"workspace-1", "workspace-1"}) {
+		t.Fatalf("prior assistant models = %v, %v", models, err)
+	}
+	// 30,000 characters are 7,500 tokens: over 60 percent of 10,000.
+	e.exec(t, `INSERT INTO gateway.prices (vendor, model, version, context_window) VALUES ('', 'workspace-1', 'test', 10000)`)
+	requireAnswer(t, "PUT summarize", e.do(t, http.MethodPut, "/api/chat/default/summarize", `{"account_id":"`+defOwn+`","model_id":"own-1"}`),
+		http.StatusOK, `{"role":"summarize","account_id":"`+defOwn+`","model_id":"own-1"}`)
+	if err := e.owner.QueryRow(e.ctx, `
+		INSERT INTO agents.agents (owner_user_id, visibility, team_ids, name, slug)
+		VALUES ($1::uuid, 'private', '{}'::uuid[], 'Plain agent', 'plain-agent')
+		RETURNING id::text`, defMember).Scan(&agentID); err != nil {
+		t.Fatal(err)
+	}
+	e.adapter.take()
+	var before int
+	if err := e.owner.QueryRow(e.ctx, `SELECT count(*) FROM gateway.ledger WHERE source_id = $1::uuid`, chatID).Scan(&before); err != nil {
+		t.Fatal(err)
+	}
+	if rec := e.do(t, http.MethodPost, "/api/chats/"+chatID, body(agentID)); rec.Code != http.StatusAccepted {
+		t.Fatalf("third line = %d %s", rec.Code, rec.Body.String())
+	}
+	if state := e.ended(t, chatID); state != "done" {
+		t.Fatalf("third reply = %s", state)
+	}
+	calls = e.adapter.take()
+	if err := e.owner.QueryRow(e.ctx, `SELECT id::text FROM chat.runs WHERE chat_id = $1::uuid ORDER BY created_at DESC LIMIT 1`, chatID).Scan(&replyID); err != nil {
+		t.Fatal(err)
+	}
+	var summary string
+	if err := e.owner.QueryRow(e.ctx, `SELECT COALESCE(rolling_summary, '') FROM chat.chats WHERE id = $1::uuid`, chatID).Scan(&summary); err != nil || summary != "from own-1" {
+		t.Fatalf("rolling summary = %q, %v", summary, err)
+	}
+	got, err := e.owner.Query(e.ctx, `
+		SELECT route, link_position, COALESCE(provider_account_id::text, ''), model, COALESCE(user_id::text, ''),
+		       COALESCE(agent_id::text, ''), source, COALESCE(source_id::text, ''), COALESCE(run_id::text, '')
+		FROM gateway.ledger WHERE source_id = $1::uuid
+		ORDER BY at OFFSET $2`, chatID, before)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer got.Close()
+	for got.Next() {
+		var row summaryLedger
+		if err := got.Scan(&row.route, &row.position, &row.account, &row.model, &row.user, &row.agent, &row.source, &row.sourceID, &row.runID); err != nil {
+			t.Fatal(err)
+		}
+		rows = append(rows, row)
+	}
+	if err := got.Err(); err != nil {
+		t.Fatal(err)
+	}
+	return rows, calls, agentID, replyID, chatID
+}
+
+// TestSummarizeThroughTheRealBrainAndGateway is the tracer of the summarize
+// default: a member saves a summarize model with PUT
+// /api/chat/default/summarize, and the next reply that needs a rolling
+// summary calls it first, on the install's chat route at position 0, with
+// the reply's agent, person, chat and run on the ledger. The reply itself
+// then runs on its own binding. With an install chat route of another name
+// and a composer route, the summary still runs on the install's route.
+func TestSummarizeThroughTheRealBrainAndGateway(t *testing.T) {
+	t.Run("install route chat", func(t *testing.T) {
+		e := newDefaultsEnv(t)
+		rows, calls, agentID, replyID, chatID := summarizeRound(t, e, func(agentID string) string {
+			return `{"body":"third","agent_id":"` + agentID + `"}`
+		})
+		want := []summaryLedger{
+			{route: "chat", position: 0, account: defOwn, model: "own-1", user: defMember, agent: agentID, source: "chat", sourceID: chatID, runID: replyID},
+			{route: "chat", position: 1, account: defWorkspace, model: "workspace-1", user: defMember, agent: agentID, source: "chat", sourceID: chatID, runID: replyID},
+		}
+		if !slices.Equal(rows, want) {
+			t.Fatalf("round ledger = %+v, want %+v", rows, want)
+		}
+		if !slices.Equal(calls, []string{"k11/own-1", "k13/workspace-1"}) {
+			t.Fatalf("provider calls = %v", calls)
+		}
+	})
+	t.Run("install route house-chat", func(t *testing.T) {
+		e := newDefaultsEnvOn(t, "house-chat")
+		rows, calls, agentID, replyID, chatID := summarizeRound(t, e, func(agentID string) string {
+			return `{"body":"third","route":"alt","agent_id":"` + agentID + `"}`
+		})
+		want := []summaryLedger{
+			{route: "house-chat", position: 0, account: defOwn, model: "own-1", user: defMember, agent: agentID, source: "chat", sourceID: chatID, runID: replyID},
+			{route: "alt", position: 1, account: defTeam, model: "team-1", user: defMember, agent: agentID, source: "chat", sourceID: chatID, runID: replyID},
+		}
+		if !slices.Equal(rows, want) {
+			t.Fatalf("round ledger = %+v, want %+v", rows, want)
+		}
+		if !slices.Equal(calls, []string{"k11/own-1", "k12/team-1"}) {
+			t.Fatalf("provider calls = %v", calls)
+		}
+	})
+}
+
+// TestSummarizeDefaultIsSeparateFromChat: the summarize default is saved and
+// cleared on its own paths, beside the chat default and never in place of
+// it. Only the signed-in person sets their own: a token caller is refused
+// with or without a cookie, no cookie is 401, and each person's rows stay
+// theirs. The body and usable-choice rules are the chat ones. A save and a
+// clear each record one event naming the summarize role, a no-op records
+// none, and a failed audit write rolls the change back.
+func TestSummarizeDefaultIsSeparateFromChat(t *testing.T) {
+	e := newDefaultsEnv(t)
+	const path = "/api/chat/default/summarize"
+	mine := `{"route_id":"` + defRoute + `"}`
+	own := `{"account_id":"` + defOwn + `","model_id":"own-1"}`
+	ownModel := "model " + defOwn + "/own-1"
+	workspaceModel := "model " + defWorkspace + "/workspace-1"
+	both := func(user string) string {
+		t.Helper()
+		return e.read(t, user, "chat") + " | " + e.read(t, user, "summarize")
+	}
+
+	requireAnswer(t, "PUT summarize route", e.do(t, http.MethodPut, path, mine), http.StatusOK, `{"role":"summarize","route_id":"`+defRoute+`"}`)
+	requireAnswer(t, "PUT chat model", e.do(t, http.MethodPut, "/api/chat/default", own), http.StatusOK, `{"role":"chat","account_id":"`+defOwn+`","model_id":"own-1"}`)
+	var rows int
+	if err := e.owner.QueryRow(e.ctx, `SELECT count(*) FROM chat.defaults WHERE user_id = $1::uuid`, defMember).Scan(&rows); err != nil || rows != 2 {
+		t.Fatalf("member rows = %d, %v", rows, err)
+	}
+	if c, s := e.saved(t, defMember, "chat"), e.saved(t, defMember, "summarize"); c != ownModel || s != "route "+defRoute {
+		t.Fatalf("member rows = chat %s, summarize %s", c, s)
+	}
+	if got := both(defMember); got != ownModel+" | route "+defRoute {
+		t.Fatalf("member reads %s", got)
+	}
+	if got := both(defManager); got != "none | none" {
+		t.Fatalf("manager reads %s", got)
+	}
+
+	rec := e.do(t, http.MethodDelete, path, "")
+	if rec.Code != http.StatusNoContent || rec.Body.Len() != 0 {
+		t.Fatalf("DELETE summarize = %d %q", rec.Code, rec.Body.String())
+	}
+	if c, s := e.saved(t, defMember, "chat"), e.saved(t, defMember, "summarize"); c != ownModel || s != "none" {
+		t.Fatalf("after the summarize clear: chat %s, summarize %s", c, s)
+	}
+
+	for _, cookie := range []*http.Cookie{nil, e.cookie} {
+		requireAnswer(t, "Bearer PUT", e.send(t, http.MethodPut, path, mine, cookie, "Bearer upmo_pat_x"), http.StatusForbidden, `{"error":"needs a signed-in person"}`)
+		requireAnswer(t, "Bearer DELETE", e.send(t, http.MethodDelete, path, "", cookie, "Bearer upmo_pat_x"), http.StatusForbidden, `{"error":"needs a signed-in person"}`)
+	}
+	requireAnswer(t, "PUT with no cookie", e.send(t, http.MethodPut, path, mine, nil, ""), http.StatusUnauthorized, `{"error":"unauthorized"}`)
+	requireAnswer(t, "DELETE with no cookie", e.send(t, http.MethodDelete, path, "", nil, ""), http.StatusUnauthorized, `{"error":"unauthorized"}`)
+	requireAnswer(t, "another person's account", e.do(t, http.MethodPut, path, `{"account_id":"`+defOther+`","model_id":"other-1"}`), http.StatusBadRequest, `{"error":"You cannot use that model for chat."}`)
+	requireAnswer(t, "another person's route", e.do(t, http.MethodPut, path, `{"route_id":"`+defTheirsRoute+`"}`), http.StatusBadRequest, `{"error":"You cannot use that route for chat."}`)
+	requireAnswer(t, "DELETE with a body", e.do(t, http.MethodDelete, path, `{}`), http.StatusBadRequest, `{"error":"Send an empty request to clear the summarize default."}`)
+	requireAnswer(t, "PUT with a role query", e.do(t, http.MethodPut, path+"?role=chat", mine), http.StatusBadRequest, `{"error":"Choose one route or one account and model."}`)
+	if c, s := e.saved(t, defMember, "chat"), e.saved(t, defMember, "summarize"); c != ownModel || s != "none" {
+		t.Fatalf("after the refusals: chat %s, summarize %s", c, s)
+	}
+
+	base := len(e.committed(t, defMember))
+	for i, step := range []struct {
+		method, body string
+		status       int
+	}{
+		{http.MethodPut, mine, http.StatusOK},
+		{http.MethodPut, mine, http.StatusOK},
+		{http.MethodDelete, "", http.StatusNoContent},
+		{http.MethodDelete, "", http.StatusNoContent},
+	} {
+		if rec := e.do(t, step.method, path, step.body); rec.Code != step.status {
+			t.Fatalf("audit step %d %s = %d %s", i, step.method, rec.Code, rec.Body.String())
+		}
+	}
+	events := e.committed(t, defMember)[base:]
+	if got, want := actionsOf(events), []string{"chat.default_set", "chat.default_clear"}; !slices.Equal(got, want) {
+		t.Fatalf("summarize events = %q, want %q", events, want)
+	}
+	for _, ev := range events {
+		if !strings.Contains(ev, " chat_default/"+defMember+" ") || !strings.Contains(ev, `"summarize"`) {
+			t.Fatalf("summarize event = %q", ev)
+		}
+	}
+
+	for _, user := range []string{defManager, defAdmin} {
+		cookie := e.cookies[user]
+		requireAnswer(t, "workspace model as "+user, e.send(t, http.MethodPut, path, `{"account_id":"`+defWorkspace+`","model_id":"workspace-1"}`, cookie, ""), http.StatusOK, `{"role":"summarize","account_id":"`+defWorkspace+`","model_id":"workspace-1"}`)
+		requireAnswer(t, "managed account as "+user, e.send(t, http.MethodPut, path, `{"account_id":"`+defManaged+`","model_id":"managed-1"}`, cookie, ""), http.StatusBadRequest, `{"error":"You cannot use that model for chat."}`)
+		requireAnswer(t, "managed route as "+user, e.send(t, http.MethodPut, path, `{"route_id":"`+defManagedRoute+`"}`, cookie, ""), http.StatusBadRequest, `{"error":"You cannot use that route for chat."}`)
+		if got := e.saved(t, user, "summarize"); got != workspaceModel {
+			t.Fatalf("summarize row of %s after the managed refusals = %s", user, got)
+		}
+	}
+
+	// Each person reads and changes only their own rows.
+	requireAnswer(t, "PUT summarize route again", e.do(t, http.MethodPut, path, mine), http.StatusOK, `{"role":"summarize","route_id":"`+defRoute+`"}`)
+	if got := both(defMember); got != ownModel+" | route "+defRoute {
+		t.Fatalf("member reads %s", got)
+	}
+	for _, user := range []string{defManager, defAdmin} {
+		if got := both(user); got != "none | "+workspaceModel {
+			t.Fatalf("%s reads %s", user, got)
+		}
+	}
+	if n, err := e.asApp(t, defMember, `UPDATE chat.defaults SET route_id = $2::uuid, account_id = NULL, model_id = NULL WHERE user_id = $1::uuid AND role = 'summarize'`, defManager, defRoute); err != nil || n != 0 {
+		t.Fatalf("member UPDATE of the manager's summarize row = %d, %v", n, err)
+	}
+	if n, err := e.asApp(t, defMember, `DELETE FROM chat.defaults WHERE user_id = $1::uuid AND role = 'summarize'`, defAdmin); err != nil || n != 0 {
+		t.Fatalf("member DELETE of the admin's summarize row = %d, %v", n, err)
+	}
+	for _, user := range []string{defManager, defAdmin} {
+		if rec := e.send(t, http.MethodDelete, path, "", e.cookies[user], ""); rec.Code != http.StatusNoContent || rec.Body.Len() != 0 {
+			t.Fatalf("DELETE summarize as %s = %d %q", user, rec.Code, rec.Body.String())
+		}
+		if got := e.saved(t, user, "summarize"); got != "none" {
+			t.Fatalf("summarize row of %s after their clear = %s", user, got)
+		}
+		if got := e.saved(t, defMember, "summarize"); got != "route "+defRoute {
+			t.Fatalf("member summarize row after the clear as %s = %s", user, got)
+		}
+	}
+	if got := e.saved(t, defAdmin, "summarize"); got != "none" {
+		t.Fatalf("admin summarize row = %s", got)
+	}
+
+	// A failed audit write rolls the change back.
+	base = len(e.committed(t, defMember))
+	e.exec(t, `
+		CREATE FUNCTION public.refuse_default_audit() RETURNS trigger LANGUAGE plpgsql AS $$
+		BEGIN
+			IF NEW.action LIKE 'chat.default%' AND NEW.outcome = 'success' THEN
+				RAISE EXCEPTION 'audit refused';
+			END IF;
+			RETURN NEW;
+		END $$`)
+	e.exec(t, `CREATE TRIGGER refuse_default_audit BEFORE INSERT ON audit.pending FOR EACH ROW EXECUTE FUNCTION public.refuse_default_audit()`)
+	requireAnswer(t, "PUT with the audit refused", e.do(t, http.MethodPut, path, own), http.StatusInternalServerError, `{"error":"Could not save your summarize default."}`)
+	requireAnswer(t, "DELETE with the audit refused", e.do(t, http.MethodDelete, path, ""), http.StatusInternalServerError, `{"error":"Could not clear your summarize default."}`)
+	if c, s := e.saved(t, defMember, "chat"), e.saved(t, defMember, "summarize"); c != ownModel || s != "route "+defRoute {
+		t.Fatalf("after the refused audit: chat %s, summarize %s", c, s)
+	}
+	if got := e.committed(t, defMember)[base:]; len(got) != 0 {
+		t.Fatalf("events after the refused audit = %q", got)
+	}
+	e.exec(t, `DROP TRIGGER refuse_default_audit ON audit.pending`)
 }

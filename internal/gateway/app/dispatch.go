@@ -1120,15 +1120,17 @@ var ErrStoredAccounts = errors.New("gateway: stored chat fallback requires a cha
 // pin goes first; when the person can no longer use it, or it is gone, it is
 // skipped with a notice that names no model, and the call goes on as
 // ChatStreamDefault. The fallback is the full order of the route, never only
-// the person's own links.
-func (d Dispatch) ChatStreamStored(ctx context.Context, routeName string, who domain.Principal, in domain.Input, pin domain.Pin, maxOutputTokens int, sink StreamSink) error {
+// the person's own links. With noFallback the saved model runs alone: one it
+// can no longer use ends the call as domain.ErrNoLink before any frame, and
+// its failure ends the call, with no route after it.
+func (d Dispatch) ChatStreamStored(ctx context.Context, routeName string, who domain.Principal, in domain.Input, pin domain.Pin, maxOutputTokens int, noFallback bool, sink StreamSink) error {
 	if pin.IsZero() || pin.Provider != "" {
 		return domain.Invalid("Use a valid stored chat choice.")
 	}
 	if d.Pins == nil {
 		return ErrStoredPins
 	}
-	return d.chatStreamWith(ctx, routeName, "", who, in, pin, maxOutputTokens, sink, streamMode{defaultRoute: true, stored: true})
+	return d.chatStreamWith(ctx, routeName, "", who, in, pin, maxOutputTokens, sink, streamMode{defaultRoute: true, stored: true, noFallback: noFallback})
 }
 
 // ErrStoredRoutes is a stored chat route on a dispatch whose route store
@@ -1140,8 +1142,11 @@ var ErrStoredRoutes = errors.New("gateway: stored chat route requires a route st
 // and nothing else: when they all fail the reply fails. A saved route that is
 // gone, that the person may no longer use, that is not a chat route or that
 // has no hop they may use is stale: it is skipped with a notice that names no
-// model, and the call goes on as ChatStreamDefault on routeName.
-func (d Dispatch) ChatStreamStoredRoute(ctx context.Context, routeName, routeID string, who domain.Principal, in domain.Input, maxOutputTokens int, sink StreamSink) error {
+// model, and the call goes on as ChatStreamDefault on routeName. With
+// noFallback a stale saved route ends the call before any frame instead:
+// domain.ErrNoRoute when it is gone, not theirs or not a chat route, and
+// domain.ErrNoLink when no hop is left for them.
+func (d Dispatch) ChatStreamStoredRoute(ctx context.Context, routeName, routeID string, who domain.Principal, in domain.Input, maxOutputTokens int, noFallback bool, sink StreamSink) error {
 	ids, ok := d.Routes.(IDRoutes)
 	if !ok {
 		return ErrStoredRoutes
@@ -1154,14 +1159,21 @@ func (d Dispatch) ChatStreamStoredRoute(ctx context.Context, routeName, routeID 
 		return err
 	}
 	saved, err := ids.ByIDFor(ctx, routeID, who)
-	stale := errors.Is(err, domain.ErrNoRoute) || errors.Is(err, domain.ErrNoLink)
-	if err != nil && !stale {
+	noRoute, noLink := errors.Is(err, domain.ErrNoRoute), errors.Is(err, domain.ErrNoLink)
+	if err != nil && !noRoute && !noLink {
 		return err
 	}
-	if !stale {
-		stale = saved.Capability != domain.CapChat || !d.hasStreamLink(saved, who, teams)
+	if err == nil {
+		noRoute = saved.Capability != domain.CapChat
+		noLink = !noRoute && !d.hasStreamLink(saved, who, teams)
 	}
-	if stale {
+	switch {
+	case noFallback && noRoute:
+		return domain.ErrNoRoute
+	case noFallback && noLink:
+		return domain.ErrNoLink
+	}
+	if noRoute || noLink {
 		return d.chatStreamWith(ctx, routeName, "", who, in, domain.Pin{}, maxOutputTokens, sink, streamMode{defaultRoute: true, stored: true, stale: true})
 	}
 	return d.chatStreamWith(ctx, saved.Name, "", who, in, domain.Pin{}, maxOutputTokens, sink, streamMode{saved: &saved})
@@ -1191,10 +1203,11 @@ func (d Dispatch) chatStream(ctx context.Context, routeName, credentialRef strin
 // default: one they may not use, or that is gone, is skipped, not refused.
 // stale says the person's saved route was skipped before the walk, so the
 // walk starts with the notice. saved is the person's saved route, already
-// loaded, which the walk runs alone.
+// loaded, which the walk runs alone. noFallback, with stored, says the saved
+// model runs alone: no install route, no implicit one, nothing after it.
 type streamMode struct {
-	defaultRoute, stored, stale bool
-	saved                       *domain.Route
+	defaultRoute, stored, stale, noFallback bool
+	saved                                   *domain.Route
 }
 
 // chatStreamWith walks the stream as mode says.
@@ -1221,6 +1234,9 @@ func (d Dispatch) chatStreamWith(ctx context.Context, routeName, credentialRef s
 	// Whose account the pin names is settled first, so another person's
 	// account is refused whatever else is wrong with the call.
 	account, found, reach, via, err := d.pinAccount(ctx, who, teams, pin)
+	if mode.noFallback && errors.Is(err, domain.ErrPinAccount) {
+		return domain.ErrNoLink
+	}
 	if stored && errors.Is(err, domain.ErrPinAccount) {
 		// A saved model the person may no longer use is stale: skip it.
 		account, found, reach, via, err = domain.Account{}, false, domain.ReachNone, "", nil
@@ -1246,9 +1262,16 @@ func (d Dispatch) chatStreamWith(ctx context.Context, routeName, credentialRef s
 	// ByName checks the route, and a route with no hops is a config error that
 	// a pin does not bypass.
 	var route domain.Route
-	if mode.saved != nil {
+	switch {
+	case mode.saved != nil:
 		route = *mode.saved
-	} else {
+	case mode.noFallback:
+		// The saved model alone, on an empty route of the install's name.
+		route = domain.Route{Name: routeName, Capability: domain.CapChat}
+		if d.pinLink(route, account, found, via, pin) == nil {
+			return domain.ErrNoLink
+		}
+	default:
 		route, err = d.routeByName(ctx, routeName, who)
 	}
 	implicit := defaultRoute && who.Source == domain.SourceChat && who.User != "" && credentialRef == "" && errors.Is(err, domain.ErrNoRoute)

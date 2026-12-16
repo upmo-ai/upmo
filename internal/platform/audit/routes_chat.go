@@ -14,6 +14,8 @@ func chatRoutes() []entry {
 		{pattern: "DELETE /api/chats/{id}", route: Route{Action: ChatDelete}},
 		{pattern: "PUT /api/chat/default", route: Route{Action: ChatDefaultSet}},
 		{pattern: "DELETE /api/chat/default", route: Route{Action: ChatDefaultClear}},
+		{pattern: "PUT /api/chat/default/summarize", route: Route{Action: ChatDefaultSet}},
+		{pattern: "DELETE /api/chat/default/summarize", route: Route{Action: ChatDefaultClear}},
 		{pattern: "POST /api/agents", route: Route{Action: AgentCreate}},
 		{pattern: "PATCH /api/agents/{id}", route: Route{Action: AgentUpdate}},
 		{pattern: "DELETE /api/agents/{id}", route: Route{Action: AgentDelete}},

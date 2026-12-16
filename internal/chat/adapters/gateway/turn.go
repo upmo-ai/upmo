@@ -56,6 +56,7 @@ func (m turnModel) Complete(ctx context.Context, req agentloop.PromptRequest) (a
 		DefaultRoute:    m.route.DefaultRoute,
 		RouteID:         m.route.RouteID,
 		Stored:          m.route.Stored,
+		NoFallback:      m.route.NoFallback,
 		ChatID:          m.route.ChatID,
 		CredentialRef:   m.route.CredentialRef,
 		UserID:          req.UserID,

@@ -23,7 +23,7 @@ const (
 
 // chatDefaultReader reads a person's own chat default.
 type chatDefaultReader interface {
-	ChatDefault(ctx context.Context, access chat.Access) (*chat.PersonalDefault, error)
+	PersonalDefaults(ctx context.Context, access chat.Access) (chatRow, summarizeRow *chat.PersonalDefault, err error)
 }
 
 // modelRoles serves GET /api/models/roles: what each model role would use for
@@ -80,7 +80,7 @@ func (h modelRoles) get(w http.ResponseWriter, r *http.Request) {
 }
 
 func (h modelRoles) resolve(ctx context.Context, user string) ([]roleRow, error) {
-	saved, err := h.defaults.ChatDefault(ctx, chat.Access{UserID: user})
+	saved, _, err := h.defaults.PersonalDefaults(ctx, chat.Access{UserID: user})
 	if err != nil {
 		return nil, err
 	}

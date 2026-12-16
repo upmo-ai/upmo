@@ -467,6 +467,10 @@ type stubGateway struct {
 
 type stubCall struct {
 	Route           string `json:"route"`
+	DefaultRoute    bool   `json:"default_route"`
+	RouteID         string `json:"route_id"`
+	Stored          *bool  `json:"stored"`
+	NoFallback      *bool  `json:"no_fallback"`
 	CredentialRef   string `json:"credential_ref"`
 	UserID          string `json:"user_id"`
 	MaxOutputTokens int    `json:"max_output_tokens"`
@@ -559,6 +563,11 @@ func (s *frames) attempt(failed, class, next string) {
 
 func (s *frames) done(model string, in, out int, cost *int64) {
 	s.line(map[string]any{"done": map[string]any{"model": model, "input_tokens": in, "output_tokens": out, "cost_micro_usd": cost}})
+}
+
+// doneWindow writes a done frame that also reports the model's context window.
+func (s *frames) doneWindow(model string, in, out int, cost *int64, window int) {
+	s.line(map[string]any{"done": map[string]any{"model": model, "input_tokens": in, "output_tokens": out, "cost_micro_usd": cost, "context_window": window}})
 }
 
 // stubTool is one tool call the model asks for in a done frame.
