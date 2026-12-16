@@ -1,19 +1,23 @@
-import { Group, Stack, Text } from "@mantine/core";
+import { Group, Stack, Text, Title } from "@mantine/core";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
-import { Link, useParams } from "@tanstack/react-router";
+import { Link, useNavigate, useParams } from "@tanstack/react-router";
 import { useRef, useState } from "react";
-import { Button, Input, PageHeader, Select, StatusAlert } from "@upmo-ai/components";
+import { Button, Checkbox, Input, PageHeader, Radio, Select, StatusAlert } from "@upmo-ai/components";
 
 import {
   BrainError,
   GATEWAY_ROUTES_KEY,
+  PROVIDERS_KEY,
   gatewayRoutesQueryKey,
   providersQueryKey,
+  teamsQueryKey,
   useApi,
   type GatewayRoute,
   type RouteHopInput,
+  type RouteVisibility,
 } from "../../app/api";
 import { modelChoices, type ModelChoice } from "../chat/picks";
+import { fetchCanShare } from "../providers/sharing";
 
 import "./models.css";
 
@@ -77,9 +81,21 @@ function pickerData(choices: readonly ModelChoice[], row: StepRow) {
   return groups;
 }
 
-function problemOf(error: Error): string {
+function problemOf(error: Error, fallback: string): string {
   if (error instanceof BrainError && error.error) return error.error;
-  return "Could not save the route.";
+  return fallback;
+}
+
+const CHANGED = "This route changed since you opened it. Review the steps and save again.";
+
+/** The stored route is still the one the form loaded: same name, same steps in the same order. */
+function sameRoute(fresh: GatewayRoute, loaded: GatewayRoute): boolean {
+  const steps = (route: GatewayRoute) =>
+    [...route.hops]
+      .sort((a, b) => a.position - b.position)
+      .map((hop) => hop.link_id)
+      .join(",");
+  return fresh.name === loaded.name && steps(fresh) === steps(loaded);
 }
 
 function BackToModels() {
@@ -179,40 +195,97 @@ function StepList({
   );
 }
 
-/** The edit form for a route the person may change. It keeps what the last save returned. */
-export function RouteForm({ route, choices }: { route: GatewayRoute & { id: string }; choices: readonly ModelChoice[] }) {
+/** What a Save did: wrote the route, found it changed since the form loaded, or found it gone. */
+type SaveResult =
+  | { kind: "saved"; route: GatewayRoute }
+  | { kind: "stale"; route: GatewayRoute }
+  | { kind: "gone" };
+
+/**
+ * The form for one route: a new one when route is null, otherwise the one the
+ * person may change. It keeps what the last save returned.
+ */
+export function RouteForm({
+  route,
+  choices,
+}: {
+  route: (GatewayRoute & { id: string }) | null;
+  choices: readonly ModelChoice[];
+}) {
   const api = useApi();
   const queryClient = useQueryClient();
-  // The route as last loaded or saved.
+  const navigate = useNavigate();
+  // The route as last loaded or saved; null while it is a new one.
   const [loaded, setLoaded] = useState(route);
-  const [name, setName] = useState(route.name);
-  const [rows, setRows] = useState<StepRow[]>(() => rowsOf(route));
+  const [name, setName] = useState(route?.name ?? "");
+  const [rows, setRows] = useState<StepRow[]>(() => (route ? rowsOf(route) : []));
   const [problem, setProblem] = useState("");
   const [saved, setSaved] = useState(false);
+  const [gone, setGone] = useState(false);
 
-  const save = useMutation({
-    mutationFn: () => api.gateway.updateRoute(loaded.id, { name: name.trim(), hops: buildRouteHops(rows) }),
+  const save = useMutation<SaveResult, Error>({
+    mutationFn: async () => {
+      const hops = buildRouteHops(rows);
+      if (loaded === null) {
+        // The brain refuses a route with no capability, and the editor makes chat routes.
+        const made = await api.gateway.createRoute({ name: name.trim(), capability: "chat", decision: "", hops });
+        return { kind: "saved", route: made };
+      }
+      // Nobody else's change is overwritten: the stored route is read again right before the save.
+      const fresh = (await api.gateway.routes()).find((item) => item.id === loaded.id);
+      if (!fresh) return { kind: "gone" };
+      if (!sameRoute(fresh, loaded)) return { kind: "stale", route: fresh };
+      return { kind: "saved", route: await api.gateway.updateRoute(loaded.id, { name: name.trim(), hops }) };
+    },
     onMutate: () => {
       setProblem("");
       setSaved(false);
     },
-    onSuccess: async (fresh) => {
-      // The returned steps carry new link ids; saving again with no edits keeps them all.
-      setLoaded({ ...fresh, id: loaded.id });
-      setName(fresh.name);
-      setRows(rowsOf(fresh));
-      setSaved(true);
+    onSuccess: async (result) => {
+      if (result.kind === "gone") {
+        setGone(true);
+        return;
+      }
+      if (result.kind === "stale" && loaded !== null) {
+        setProblem(CHANGED);
+        setLoaded({ ...result.route, id: loaded.id });
+        setName(result.route.name);
+        setRows(rowsOf(result.route));
+        return;
+      }
       await queryClient.invalidateQueries({ queryKey: GATEWAY_ROUTES_KEY });
+      if (loaded === null) {
+        await navigate({ to: LIST_PATH });
+        return;
+      }
+      // The returned steps carry new link ids; saving again with no edits keeps them all.
+      setLoaded({ ...result.route, id: loaded.id });
+      setName(result.route.name);
+      setRows(rowsOf(result.route));
+      setSaved(true);
     },
-    onError: (error: Error) => setProblem(problemOf(error)),
+    onError: (error: Error) => setProblem(problemOf(error, "Could not save the route.")),
   });
 
   const incomplete = rows.some((row) => row.link_id === null && (row.account_id === "" || row.model === ""));
   const blocked = name.trim() === "" || rows.length === 0 || incomplete || save.isPending;
 
+  if (gone) {
+    return (
+      <Stack gap="md" className="models-page">
+        <PageHeader title="Edit route" />
+        <Text>This route no longer exists.</Text>
+        <BackToModels />
+      </Stack>
+    );
+  }
+
   return (
     <Stack gap="lg" className="models-page">
-      <PageHeader title={`Edit route ${loaded.name}`} description="Name the route and choose the models it tries, in order." />
+      <PageHeader
+        title={loaded === null ? "New route" : `Edit route ${loaded.name}`}
+        description="Name the route and choose the models it tries, in order."
+      />
       {problem !== "" ? <StatusAlert tone="critical">{problem}</StatusAlert> : null}
       {saved ? <StatusAlert tone="positive">Route saved.</StatusAlert> : null}
       <Input label="Name" value={name} onChange={(event) => setName(event.currentTarget.value)} />
@@ -227,6 +300,95 @@ export function RouteForm({ route, choices }: { route: GatewayRoute & { id: stri
       </Group>
     </Stack>
   );
+}
+
+/**
+ * Who may use the route, for a person the brain lets share. It offers what the
+ * brain would allow and nothing else: Only me is the owner's to pick.
+ */
+function ShareBlock({ route }: { route: GatewayRoute & { id: string } }) {
+  const api = useApi();
+  const queryClient = useQueryClient();
+  const canShare = useQuery({ queryKey: [...PROVIDERS_KEY, "sharing"], queryFn: fetchCanShare });
+  const teams = useQuery({
+    queryKey: teamsQueryKey(),
+    queryFn: () => api.shares.teams(),
+    enabled: canShare.data === true,
+  });
+  const [visibility, setVisibility] = useState<RouteVisibility>(route.visibility);
+  const [teamIds, setTeamIds] = useState<string[]>(route.team_ids);
+  const [problem, setProblem] = useState("");
+  const [shared, setShared] = useState(false);
+
+  const share = useMutation({
+    mutationFn: () =>
+      api.gateway.shareRoute(route.id, { visibility, team_ids: visibility === "team" ? teamIds : [] }),
+    onMutate: () => {
+      setProblem("");
+      setShared(false);
+    },
+    onSuccess: async (fresh) => {
+      setVisibility(fresh.visibility);
+      setTeamIds(fresh.team_ids);
+      setShared(true);
+      await queryClient.invalidateQueries({ queryKey: GATEWAY_ROUTES_KEY });
+    },
+    onError: (error: Error) => setProblem(problemOf(error, "Could not share the route.")),
+  });
+
+  if (canShare.data !== true) return null;
+  const teamList = teams.data ?? [];
+  const blocked = (visibility === "team" && teamIds.length === 0) || share.isPending;
+
+  return (
+    <Stack gap="sm" component="section" aria-labelledby="route-share-heading">
+      <Title order={2} id="route-share-heading" size="h4">
+        Who can use this route
+      </Title>
+      {problem !== "" ? <StatusAlert tone="critical">{problem}</StatusAlert> : null}
+      {shared ? <StatusAlert tone="positive">Sharing saved.</StatusAlert> : null}
+      <Radio.Group value={visibility} onChange={(value) => setVisibility(value as RouteVisibility)}>
+        <Stack gap="xs">
+          {route.is_owner ? <Radio value="private" label="Only me" /> : null}
+          <Radio value="team" label="Teams" description="Members of the teams you choose can use it." />
+          <Radio value="everyone" label="Everyone" description="Anyone in the workspace can use it." />
+        </Stack>
+      </Radio.Group>
+      {visibility === "team" ? (
+        teamList.length === 0 ? (
+          <Text size="sm" c="dimmed">
+            There are no teams yet. Make one under Teams first.
+          </Text>
+        ) : (
+          <Stack gap="xs">
+            {teamList.map((team) => (
+              <Checkbox
+                key={team.id}
+                label={team.name}
+                checked={teamIds.includes(team.id)}
+                onChange={() =>
+                  setTeamIds((current) =>
+                    current.includes(team.id) ? current.filter((id) => id !== team.id) : [...current, team.id],
+                  )
+                }
+              />
+            ))}
+          </Stack>
+        )
+      ) : null}
+      <div>
+        <Button variant="default" disabled={blocked} onClick={() => share.mutate()}>
+          Save sharing
+        </Button>
+      </div>
+    </Stack>
+  );
+}
+
+export function NewRoutePage() {
+  const api = useApi();
+  const providers = useQuery({ queryKey: providersQueryKey(), queryFn: () => api.providers.list() });
+  return <RouteForm route={null} choices={modelChoices(providers.data ?? [])} />;
 }
 
 export function EditRoutePage() {
@@ -265,5 +427,10 @@ export function EditRoutePage() {
       </Stack>
     );
   }
-  return <RouteForm key={route.id} route={{ ...route, id: route.id }} choices={modelChoices(providers.data ?? [])} />;
+  return (
+    <Stack gap="xl" className="models-page">
+      <RouteForm key={route.id} route={{ ...route, id: route.id }} choices={modelChoices(providers.data ?? [])} />
+      <ShareBlock key={route.id} route={{ ...route, id: route.id }} />
+    </Stack>
+  );
 }

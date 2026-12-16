@@ -5,6 +5,7 @@ import { useId, useState } from "react";
 import {
   Badge,
   Button,
+  ConfirmDialog,
   DataTable,
   EmptyState,
   PageHeader,
@@ -22,18 +23,19 @@ import {
   useApi,
   type ChatDefaultChoice,
   type GatewayRoute,
-  type Scope,
 } from "../../app/api";
 import { ShellIcon } from "../../ui/icons";
 import { AUTOMATIC, chatValue, defaultRoutes, modelRows, modelValue, roleLine, routeValue, type ModelRow } from "./rules";
 
 import "./models.css";
 
-/** Global rows are read-only for everyone. */
-function ScopeBadge({ scope }: { scope: Scope }) {
+/** Where the route comes from: the workspace's own installed routes, or the person's. */
+function RouteBadge({ route }: { route: GatewayRoute }) {
+  const label = route.installed ? "Installed" : route.is_owner ? "Yours" : "";
+  if (label === "") return null;
   return (
     <Badge variant="light" size="sm" radius="xl">
-      {scope === "global" ? "Global" : "Own"}
+      {label}
     </Badge>
   );
 }
@@ -102,7 +104,22 @@ function HopsCell({
 }
 
 function RoutesTable({ routes }: { routes: GatewayRoute[] }) {
+  const api = useApi();
+  const queryClient = useQueryClient();
   const [opened, setOpened] = useState<ReadonlySet<string>>(new Set());
+  const [removing, setRemoving] = useState<GatewayRoute | null>(null);
+  const [removeProblem, setRemoveProblem] = useState("");
+
+  const remove = useMutation({
+    mutationFn: (id: string) => api.gateway.removeRoute(id),
+    onMutate: () => setRemoveProblem(""),
+    onSuccess: async () => {
+      setRemoving(null);
+      await queryClient.invalidateQueries({ queryKey: gatewayRoutesQueryKey() });
+    },
+    onError: (error: Error) =>
+      setRemoveProblem(error instanceof BrainError && error.error ? error.error : "Could not delete the route."),
+  });
 
   function toggle(name: string) {
     setOpened((current) => {
@@ -159,34 +176,67 @@ function RoutesTable({ routes }: { routes: GatewayRoute[] }) {
         <HopsCell route={route} open={opened.has(route.name)} onToggle={() => toggle(route.name)} />
       ),
     },
-    { key: "scope", header: "Scope", render: (route) => <ScopeBadge scope={route.scope} /> },
+    { key: "source", header: "Source", render: (route) => <RouteBadge route={route} /> },
     {
       key: "actions",
       header: "Actions",
       render: (route) =>
         route.id && route.can_manage && !route.installed ? (
-          <Button
-            component={Link}
-            to={`/settings/models/routes/${encodeURIComponent(route.id)}/edit`}
-            variant="subtle"
-            size="compact-sm"
-            aria-label={`Edit ${route.name}`}
-          >
-            Edit
-          </Button>
+          <Group gap="xs" wrap="nowrap">
+            <Button
+              component={Link}
+              to={`/settings/models/routes/${encodeURIComponent(route.id)}/edit`}
+              variant="subtle"
+              size="compact-sm"
+              aria-label={`Edit ${route.name}`}
+            >
+              Edit
+            </Button>
+            <Button
+              variant="subtle"
+              size="compact-sm"
+              aria-label={`Delete ${route.name}`}
+              onClick={() => {
+                setRemoveProblem("");
+                setRemoving(route);
+              }}
+            >
+              Delete
+            </Button>
+          </Group>
         ) : null,
     },
   ];
 
   return (
-    <DataTable
-      aria-label="Routes"
-      caption="Each route tries its hops in order. Open a route to see them."
-      minWidth={640}
-      columns={columns}
-      rows={routes}
-      rowKey={(route) => route.name}
-    />
+    <>
+      <DataTable
+        aria-label="Routes"
+        caption="Each route tries its hops in order. Open a route to see them."
+        minWidth={640}
+        columns={columns}
+        rows={routes}
+        rowKey={(route) => route.name}
+      />
+      <ConfirmDialog
+        opened={removing !== null}
+        title={removing ? `Delete route ${removing.name}?` : "Delete route"}
+        body="Chat and agents that use it fall back to the automatic order."
+        action="Delete route"
+        destructive
+        busy={remove.isPending}
+        onClose={() => setRemoving(null)}
+        onConfirm={() => {
+          if (removing?.id) remove.mutate(removing.id);
+        }}
+      >
+        {removeProblem !== "" ? (
+          <StatusAlert tone="critical" title="Could not delete">
+            {removeProblem}
+          </StatusAlert>
+        ) : null}
+      </ConfirmDialog>
+    </>
   );
 }
 
@@ -388,9 +438,14 @@ export function ModelsPage() {
         <Title order={2} id="models-advanced-heading">
           Advanced
         </Title>
-        <Text size="sm" c="dimmed">
-          Routes, read only.
-        </Text>
+        <Group gap="sm" justify="space-between" align="center" wrap="wrap">
+          <Text size="sm" c="dimmed">
+            Routes. Installed ones are read only.
+          </Text>
+          <Button component={Link} to="/settings/models/routes/new" variant="default">
+            New route
+          </Button>
+        </Group>
         {routes.isError ? (
           <StatusAlert tone="critical">Routes could not be loaded.</StatusAlert>
         ) : routes.isPending ? (

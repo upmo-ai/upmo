@@ -3,7 +3,7 @@ import { act, cleanup, fireEvent, render, screen, waitFor, within } from "@testi
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
 
 import { App } from "../../App";
-import { BrainError, createStubApi, type ApiClient, type ModelRole } from "../../app/api";
+import { BrainError, createStubApi, type ApiClient, type GatewayRoute, type ModelRole } from "../../app/api";
 import { AppProviders } from "../../theme";
 import { sampleRoutes } from "./sample";
 
@@ -201,7 +201,7 @@ describe("UPM-202 models and routes", () => {
     ]);
   });
 
-  it("UPM-51 marks global routes, and an own route differently", async () => {
+  it("UPM-477 marks an installed route and the person's own route differently", async () => {
     const stub = createStubApi();
     const client: ApiClient = {
       ...stub,
@@ -220,11 +220,79 @@ describe("UPM-202 models and routes", () => {
       "Capability",
       "Decision",
       "Hops",
-      "Scope",
+      "Source",
       "Actions",
     ]);
-    expect(cellTexts(rowFor(routes, "chat"))[4]).toBe("Global");
-    expect(cellTexts(rowFor(routes, "mine"))[4]).toBe("Own");
+    expect(cellTexts(rowFor(routes, "chat"))[4]).toBe("Installed");
+    expect(cellTexts(rowFor(routes, "mine"))[4]).toBe("Yours");
+  });
+
+  it("UPM-477 Edit and Delete only on routes the person manages, badges from fields", async () => {
+    const stub = createStubApi();
+    const shape = {
+      scope: "global" as const,
+      capability: "chat" as const,
+      decision: "" as const,
+      usable: true,
+      hops: [],
+      team_ids: [],
+      team_names: [],
+    };
+    const routes: GatewayRoute[] = [
+      { ...shape, id: "r-house", name: "house", installed: true, can_manage: true, is_owner: false, visibility: "everyone" },
+      { ...shape, id: "r-mine", name: "mine", installed: false, can_manage: true, is_owner: true, visibility: "private" },
+      { ...shape, id: "r-theirs", name: "theirs", installed: false, can_manage: false, is_owner: false, visibility: "everyone" },
+    ];
+    const removed: string[] = [];
+    const client: ApiClient = {
+      ...stub,
+      gateway: {
+        ...stub.gateway,
+        async routes() {
+          return routes.map((route) => ({ ...route }));
+        },
+        async removeRoute(id) {
+          removed.push(id);
+          routes.splice(
+            routes.findIndex((route) => route.id === id),
+            1,
+          );
+        },
+      },
+    };
+    renderAt("/settings/models", client);
+    const table = await screen.findByRole("table", { name: "Routes" });
+    expect(screen.getByRole("link", { name: "New route" }).getAttribute("href")).toBe("/settings/models/routes/new");
+
+    // Installed: the badge says so and nothing here changes it.
+    const house = rowFor(table, "house");
+    expect(cellTexts(house)[4]).toBe("Installed");
+    expect(within(house).queryByRole("link", { name: "Edit house" })).toBeNull();
+    expect(within(house).queryByRole("button", { name: "Delete house" })).toBeNull();
+
+    // Someone else's shared route: the person may use it, not manage it.
+    const theirs = rowFor(table, "theirs");
+    expect(cellTexts(theirs)[4]).toBe("");
+    expect(within(theirs).queryByRole("link", { name: "Edit theirs" })).toBeNull();
+    expect(within(theirs).queryByRole("button", { name: "Delete theirs" })).toBeNull();
+
+    const own = rowFor(table, "mine");
+    expect(cellTexts(own)[4]).toBe("Yours");
+    expect(within(own).getByRole("link", { name: "Edit mine" }).getAttribute("href")).toBe(
+      "/settings/models/routes/r-mine/edit",
+    );
+    act(() => {
+      fireEvent.click(within(own).getByRole("button", { name: "Delete mine" }));
+    });
+    const dialog = await screen.findByRole("dialog", { name: "Delete route mine?" });
+    expect(within(dialog).getByText("Chat and agents that use it fall back to the automatic order.")).toBeTruthy();
+    act(() => {
+      fireEvent.click(within(dialog).getByRole("button", { name: "Delete route" }));
+    });
+    await waitFor(() => expect(removed).toEqual(["r-mine"]));
+    await waitFor(() => {
+      expect(within(screen.getByRole("table", { name: "Routes" })).queryByText("mine")).toBeNull();
+    });
   });
 
   it("UPM-202 shows an empty state when there are no routes", async () => {

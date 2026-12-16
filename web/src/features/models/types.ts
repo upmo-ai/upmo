@@ -62,6 +62,24 @@ export interface RouteUpdate {
   hops: RouteHopInput[];
 }
 
+/**
+ * POST /api/gateway/routes. The editor makes chat routes only, and the brain
+ * refuses a route with no capability, so the pair is always sent and never guessed.
+ * A new route is private: the share block changes that afterwards.
+ */
+export interface RouteCreate {
+  name: string;
+  capability: "chat";
+  decision: "";
+  hops: RouteHopInput[];
+}
+
+/** PUT /api/gateway/routes/{id}/share: who may use the route. */
+export interface RouteShare {
+  visibility: RouteVisibility;
+  team_ids: string[];
+}
+
 /** A model role on the Models page, in the order GET /api/models/roles sends them. */
 export type ModelRoleName = "chat" | "summarize" | "memory_extract" | "memory_embed";
 

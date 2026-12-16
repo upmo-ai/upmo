@@ -966,6 +966,54 @@ describe("createBrainApi gateway routes", () => {
       `PATCH /api/gateway/routes/${stored.id} {"name":"mine","hops":[{"link_id":"01990000-0000-7000-8000-0000000000a8","position":1},{"account_id":"01990000-0000-7000-8000-0000000000e1","model":"m1","position":2}]}`,
     ]);
   });
+
+  it("UPM-477 makes, shares and deletes a route on the brain's own paths", async () => {
+    const stored = {
+      id: "01990000-0000-7000-8000-0000000000f1",
+      name: "mine",
+      capability: "chat",
+      decision: "",
+      usable: true,
+      hops: [{ position: 1, adapter: "fake", model: "m1", weight: 1, retry: 0, link_id: "01990000-0000-7000-8000-0000000000a9" }],
+      installed: false,
+      visibility: "everyone",
+      team_ids: [],
+      team_names: [],
+      can_manage: true,
+      is_owner: true,
+    };
+    const calls: string[] = [];
+    vi.stubGlobal(
+      "fetch",
+      vi.fn<typeof fetch>(async (input: RequestInfo | URL, init?: RequestInit) => {
+        const path = String(input);
+        calls.push(`${init?.method ?? "GET"} ${path} ${typeof init?.body === "string" ? init.body : ""}`.trim());
+        if (path === "/api/tasks") return Response.json([]);
+        if (path === "/api/gateway/routes" && init?.method === "POST") return Response.json(stored, { status: 201 });
+        if (path === `/api/gateway/routes/${stored.id}/share`) return Response.json(stored);
+        if (path === `/api/gateway/routes/${stored.id}` && init?.method === "DELETE") {
+          return new Response(null, { status: 204 });
+        }
+        return Response.json({ error: "not found" }, { status: 404 });
+      }),
+    );
+    const api = createBrainApi();
+    const made = await api.gateway.createRoute({
+      name: "mine",
+      capability: "chat",
+      decision: "",
+      hops: [{ account_id: "01990000-0000-7000-8000-0000000000e1", model: "m1", position: 1 }],
+    });
+    expect(made.id).toBe(stored.id);
+    expect((await api.gateway.shareRoute(stored.id, { visibility: "everyone", team_ids: [] })).visibility).toBe("everyone");
+    await api.gateway.removeRoute(stored.id);
+    expect(calls).toEqual([
+      "GET /api/tasks",
+      'POST /api/gateway/routes {"name":"mine","capability":"chat","decision":"","hops":[{"account_id":"01990000-0000-7000-8000-0000000000e1","model":"m1","position":1}]}',
+      `PUT /api/gateway/routes/${stored.id}/share {"visibility":"everyone","team_ids":[]}`,
+      `DELETE /api/gateway/routes/${stored.id}`,
+    ]);
+  });
 });
 
 describe("createBrainApi models", () => {

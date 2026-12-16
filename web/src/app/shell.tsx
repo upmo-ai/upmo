@@ -120,6 +120,10 @@ function shellCrumbs(pathname: string): BreadcrumbItem[] {
     return [crumb("Workspace", "/settings/models"), { label: "Models and routes" }];
   }
 
+  if (pathname === "/settings/models/routes/new") {
+    return [crumb("Workspace", "/settings/models"), crumb("Models and routes", "/settings/models"), { label: "New route" }];
+  }
+
   if (pathname.startsWith("/settings/models/routes/") && pathname.endsWith("/edit")) {
     return [crumb("Workspace", "/settings/models"), crumb("Models and routes", "/settings/models"), { label: "Edit route" }];
   }

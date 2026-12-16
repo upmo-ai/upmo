@@ -1275,6 +1275,10 @@ function agentPath(id: string) {
   return `/api/agents/${encodeURIComponent(id)}`;
 }
 
+function routePath(id: string) {
+  return `/api/gateway/routes/${encodeURIComponent(id)}`;
+}
+
 function artifactPath(id: string) {
   return `/api/artifacts/${encodeURIComponent(id)}`;
 }
@@ -1520,10 +1524,22 @@ export function createBrainApi(stub: ApiClient = createStubApi()): ApiClient {
         if ((await chosen()) === "stub") return stub.gateway.routes();
         return list(await call("/api/gateway/routes"), "routes").map(toGatewayRoute);
       },
+      async createRoute(input) {
+        if ((await chosen()) === "stub") return stub.gateway.createRoute(input);
+        return toGatewayRoute(await call("/api/gateway/routes", { method: "POST", body: input }));
+      },
       async updateRoute(id, input) {
         if ((await chosen()) === "stub") return stub.gateway.updateRoute(id, input);
         const body = { name: input.name, hops: input.hops };
-        return toGatewayRoute(await call(`/api/gateway/routes/${encodeURIComponent(id)}`, { method: "PATCH", body }));
+        return toGatewayRoute(await call(routePath(id), { method: "PATCH", body }));
+      },
+      async shareRoute(id, share) {
+        if ((await chosen()) === "stub") return stub.gateway.shareRoute(id, share);
+        return toGatewayRoute(await call(`${routePath(id)}/share`, { method: "PUT", body: share }));
+      },
+      async removeRoute(id) {
+        if ((await chosen()) === "stub") return stub.gateway.removeRoute(id);
+        await call(routePath(id), { method: "DELETE" });
       },
     },
     models: {

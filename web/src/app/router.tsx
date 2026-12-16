@@ -26,7 +26,7 @@ import { TaskPage, TasksPage } from "../features/tasks/tasks";
 import { KnowledgeFolderPage } from "../features/knowledge/folder";
 import { KnowledgePage } from "../features/knowledge/knowledge";
 import { ModelsPage } from "../features/models/models";
-import { EditRoutePage } from "../features/models/route-form";
+import { EditRoutePage, NewRoutePage } from "../features/models/route-form";
 import { PersonalisationPage } from "../features/memory/memory";
 import { UsagePage } from "../features/usage/usage";
 import { validateUsageSearch } from "../features/usage/range";
@@ -321,6 +321,12 @@ const modelsIndexRoute = createRoute({
   component: ModelsPage,
 });
 
+const newRouteRoute = createRoute({
+  getParentRoute: () => settingsModelsRoute,
+  path: "routes/new",
+  component: NewRoutePage,
+});
+
 const editRouteRoute = createRoute({
   getParentRoute: () => settingsModelsRoute,
   path: "routes/$routeId/edit",
@@ -396,7 +402,7 @@ const routeTree = rootRoute.addChildren([
         editProviderRoute,
         providerPricesRoute,
       ]),
-      settingsModelsRoute.addChildren([modelsIndexRoute, editRouteRoute]),
+      settingsModelsRoute.addChildren([modelsIndexRoute, newRouteRoute, editRouteRoute]),
     ]),
     adminRoute.addChildren([
       adminIndexRoute,
