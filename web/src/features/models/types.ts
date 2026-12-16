@@ -38,6 +38,28 @@ export interface GatewayRoute {
   usable: boolean;
   /** Whether the person may route a call through it. The brain sends it. */
   can_use?: boolean;
+  /** Set up with the workspace; nobody edits it here. */
+  installed: boolean;
+  visibility: RouteVisibility;
+  team_ids: string[];
+  team_names: string[];
+  /** Whether the person may edit, share or delete it, as the brain decides. */
+  can_manage: boolean;
+  is_owner: boolean;
+}
+
+export type RouteVisibility = "private" | "team" | "everyone";
+
+/**
+ * One step a route save sends: a kept step names its stored link and its new
+ * position only; a new or changed step names an account, a model and its position.
+ */
+export type RouteHopInput = { link_id: string; position: number } | { account_id: string; model: string; position: number };
+
+/** PATCH /api/gateway/routes/{id}: the name and the steps in order, nothing else. */
+export interface RouteUpdate {
+  name: string;
+  hops: RouteHopInput[];
 }
 
 /** A model role on the Models page, in the order GET /api/models/roles sends them. */

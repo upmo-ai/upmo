@@ -119,11 +119,18 @@ describe("UPM-202 models and routes", () => {
     const client: ApiClient = {
       ...stub,
       gateway: {
+        ...stub.gateway,
         async routes() {
           return [
             {
               name: "shuffled",
               scope: "global",
+              installed: true,
+              visibility: "everyone",
+              team_ids: [],
+              team_names: [],
+              can_manage: false,
+              is_owner: false,
               capability: "chat",
               decision: "",
               usable: true,
@@ -154,11 +161,18 @@ describe("UPM-202 models and routes", () => {
     const client: ApiClient = {
       ...stub,
       gateway: {
+        ...stub.gateway,
         async routes() {
           return [
             {
               name: "mixed",
               scope: "global",
+              installed: true,
+              visibility: "everyone",
+              team_ids: [],
+              team_names: [],
+              can_manage: false,
+              is_owner: false,
               capability: "chat",
               decision: "",
               usable: true,
@@ -192,9 +206,10 @@ describe("UPM-202 models and routes", () => {
     const client: ApiClient = {
       ...stub,
       gateway: {
+        ...stub.gateway,
         async routes() {
           const routes = await stub.gateway.routes();
-          return [...routes, { name: "mine", scope: "own", capability: "chat", decision: "", usable: true, hops: [] }];
+          return [...routes, { name: "mine", scope: "own", capability: "chat", decision: "", usable: true, hops: [], installed: false, visibility: "private", team_ids: [], team_names: [], can_manage: true, is_owner: true }];
         },
       },
     };
@@ -206,6 +221,7 @@ describe("UPM-202 models and routes", () => {
       "Decision",
       "Hops",
       "Scope",
+      "Actions",
     ]);
     expect(cellTexts(rowFor(routes, "chat"))[4]).toBe("Global");
     expect(cellTexts(rowFor(routes, "mine"))[4]).toBe("Own");
@@ -213,7 +229,7 @@ describe("UPM-202 models and routes", () => {
 
   it("UPM-202 shows an empty state when there are no routes", async () => {
     const stub = createStubApi();
-    renderAt("/settings/models", { ...stub, gateway: { routes: async () => [] } });
+    renderAt("/settings/models", { ...stub, gateway: { ...stub.gateway, routes: async () => [] } });
     expect(await screen.findByRole("heading", { name: "No routes yet" })).toBeTruthy();
     expect(screen.queryByRole("table", { name: "Routes" })).toBeNull();
     expect(await screen.findByRole("table", { name: "Models" })).toBeTruthy();
@@ -224,7 +240,7 @@ describe("UPM-202 models and routes", () => {
     const refuse = async (): Promise<never> => {
       throw new BrainError(403, "forbidden", "Refused.");
     };
-    const history = renderAt("/settings/models", { ...stub, gateway: { routes: refuse } });
+    const history = renderAt("/settings/models", { ...stub, gateway: { ...stub.gateway, routes: refuse } });
     expect((await screen.findByText("Routes could not be loaded.")).closest("[role='alert']")).toBeTruthy();
     expect(screen.queryByText("Needs settings access")).toBeNull();
     expect(history.location.pathname).toBe("/settings/models");

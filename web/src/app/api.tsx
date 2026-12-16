@@ -42,7 +42,7 @@ import { stubLimits, usageFor, workspaceUsageFor } from "../features/usage/stub"
 import { formatMicroUsd } from "../features/usage/format";
 import type { Chat, ChatSummary } from "../features/chat/types";
 import { sampleRoutes } from "../features/models/sample";
-import type { ChatDefaultChoice, GatewayRoute, ModelRole } from "../features/models/types";
+import type { ChatDefaultChoice, GatewayRoute, ModelRole, RouteHop, RouteUpdate } from "../features/models/types";
 import type { Approval, AppNotification } from "../features/notifications/types";
 import { goalProblem, messageProblem, repoProblem, taskBudgetMax } from "../features/tasks/rules";
 import {
@@ -91,6 +91,9 @@ export type {
   RouteCapability,
   RouteDecision,
   RouteHop,
+  RouteHopInput,
+  RouteUpdate,
+  RouteVisibility,
   Scope,
 } from "../features/models/types";
 export type { Approval, AppNotification, NotificationKind } from "../features/notifications/types";
@@ -797,6 +800,8 @@ export interface ApiClient {
   gateway: {
     /** GET /api/gateway/routes */
     routes(): Promise<GatewayRoute[]>;
+    /** PATCH /api/gateway/routes/{id}: name and ordered steps. A refusal is a BrainError with the text to show. */
+    updateRoute(id: string, input: RouteUpdate): Promise<GatewayRoute>;
   };
   models: {
     /** GET /api/models/roles: what each model role would use for this person now. */
@@ -1392,6 +1397,9 @@ export function createStubApi(options: StubOptions = {}): ApiClient {
   ];
   const tokens: ApiToken[] = [];
   let chatDefault: ChatDefaultChoice | null = null;
+  // Routes the stub may change: a copy of the sample, so one stub never changes another.
+  const gatewayRoutes: GatewayRoute[] = copy(sampleRoutes);
+  let nextLink = 1;
   const connectorGrants: ConnectorGrant[] = [
     {
       connector: "github",
@@ -1526,7 +1534,7 @@ export function createStubApi(options: StubOptions = {}): ApiClient {
       );
     }
     const name = agent.route || "chat";
-    return sampleRoutes.some(
+    return gatewayRoutes.some(
       (route) => route.name === name && (route.capability === "chat" || route.capability === "stream") && route.usable,
     );
   };
@@ -2338,7 +2346,25 @@ export function createStubApi(options: StubOptions = {}): ApiClient {
     chats: createChatsStub(options.replyDelayMs),
     gateway: {
       async routes() {
-        return copy(sampleRoutes);
+        return copy(gatewayRoutes);
+      },
+      async updateRoute(id, input) {
+        const route = gatewayRoutes.find((item) => item.id === id);
+        if (!route) throw new BrainError(404, "Not found.");
+        if (route.installed || !route.can_manage) throw new BrainError(403, "This route cannot be changed.");
+        const known = new Map(route.hops.map((hop) => [hop.link_id, hop]));
+        const hops = input.hops.map((item): RouteHop => {
+          if ("link_id" in item) {
+            const kept = known.get(item.link_id);
+            if (!kept) throw new BrainError(422, "Choose steps from this route.");
+            return { ...kept, position: item.position };
+          }
+          const link_id = `stub-link-${nextLink++}`;
+          return { position: item.position, adapter: "stub", model: item.model, weight: 1, retry: 0, account_id: item.account_id, link_id, unavailable: false };
+        });
+        route.name = input.name;
+        route.hops = hops;
+        return copy(route);
       },
     },
     models: {
@@ -2352,7 +2378,7 @@ export function createStubApi(options: StubOptions = {}): ApiClient {
           model: null,
         };
         if (saved !== null && "route_id" in saved) {
-          const name = sampleRoutes.find((route) => route.id === saved.route_id)?.name ?? "";
+          const name = gatewayRoutes.find((route) => route.id === saved.route_id)?.name ?? "";
           chatRole = { ...chatRole, source: "saved", route: { id: saved.route_id, name } };
         } else if (saved !== null) {
           chatRole = { ...chatRole, source: "saved", route: null, model: { ...saved } };

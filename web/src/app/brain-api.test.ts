@@ -821,6 +821,12 @@ describe("toGatewayRoute", () => {
         link_id: "01990000-0000-7000-8000-0000000000a1",
       },
     ],
+    installed: false,
+    visibility: "team",
+    team_ids: ["01990000-0000-7000-8000-0000000000c1"],
+    team_names: ["Finance"],
+    can_manage: true,
+    is_owner: false,
   };
 
   it("reads a route and its hops, as a workspace route since the brain sends no scope", () => {
@@ -856,6 +862,53 @@ describe("toGatewayRoute", () => {
     expect(() => toGatewayRoute("chat")).toThrow("no route");
   });
 
+  it("UPM-477 reads the share and manage fields strictly", () => {
+    expect(toGatewayRoute(sent)).toMatchObject({
+      installed: false,
+      visibility: "team",
+      team_ids: ["01990000-0000-7000-8000-0000000000c1"],
+      team_names: ["Finance"],
+      can_manage: true,
+      is_owner: false,
+    });
+    expect(toGatewayRoute({ ...sent, team_ids: [], team_names: [], visibility: "private" })).toMatchObject({
+      team_ids: [],
+      team_names: [],
+      visibility: "private",
+    });
+    const wrong: Record<string, unknown> = {
+      installed: "false",
+      visibility: "public",
+      team_ids: ["ok", 4],
+      team_names: "Finance",
+      can_manage: 1,
+      is_owner: "true",
+    };
+    for (const key of Object.keys(wrong)) {
+      const message = key === "visibility" ? "unknown route visibility" : `no ${key}`;
+      const { [key]: _gone, ...absent } = sent as Record<string, unknown>;
+      expect(() => toGatewayRoute(absent), `${key} absent`).toThrow(message);
+      expect(() => toGatewayRoute({ ...sent, [key]: null }), `${key} null`).toThrow(message);
+      expect(() => toGatewayRoute({ ...sent, [key]: wrong[key] }), `${key} wrong type`).toThrow(message);
+    }
+    expect(() => toGatewayRoute({ ...sent, visibility: "" })).toThrow("unknown route visibility");
+  });
+
+  it("UPM-477 reads a step's link id and unavailable strictly", () => {
+    const hop = sent.hops[0]!;
+    const withHop = (over: Record<string, unknown>) => toGatewayRoute({ ...sent, hops: [{ ...hop, ...over }] }).hops[0];
+    expect(() => withHop({ link_id: "" })).toThrow("no link_id");
+    expect(() => withHop({ link_id: null })).toThrow("no link_id");
+    const { link_id: _dropped, ...noLink } = hop;
+    expect(() => toGatewayRoute({ ...sent, hops: [noLink] })).toThrow("no link_id");
+    expect(withHop({})?.unavailable).toBe(false);
+    expect(withHop({ unavailable: true })?.unavailable).toBe(true);
+    expect(withHop({ unavailable: false })?.unavailable).toBe(false);
+    expect(() => withHop({ unavailable: null })).toThrow("no unavailable");
+    expect(() => withHop({ unavailable: "true" })).toThrow("no unavailable");
+    expect(() => withHop({ unavailable: 1 })).toThrow("no unavailable");
+  });
+
   it("refuses an answer with no usable flag", () => {
     expect(() => toGatewayRoute({ ...sent, usable: undefined })).toThrow("no usable");
   });
@@ -865,6 +918,53 @@ describe("toGatewayRoute", () => {
       id: "01990000-0000-7000-8000-0000000000f1",
       can_use: false,
     });
+  });
+});
+
+describe("createBrainApi gateway routes", () => {
+  afterEach(() => {
+    vi.unstubAllGlobals();
+  });
+
+  it("UPM-477 saves a route by PATCH with its name and steps only, and reads the route back", async () => {
+    const stored = {
+      id: "01990000-0000-7000-8000-0000000000f1",
+      name: "mine",
+      capability: "chat",
+      decision: "",
+      usable: true,
+      hops: [{ position: 1, adapter: "fake", model: "m1", weight: 1, retry: 0, link_id: "01990000-0000-7000-8000-0000000000a9" }],
+      installed: false,
+      visibility: "private",
+      team_ids: [],
+      team_names: [],
+      can_manage: true,
+      is_owner: true,
+    };
+    const calls: string[] = [];
+    vi.stubGlobal(
+      "fetch",
+      vi.fn<typeof fetch>(async (input: RequestInfo | URL, init?: RequestInit) => {
+        const path = String(input);
+        calls.push(`${init?.method ?? "GET"} ${path} ${typeof init?.body === "string" ? init.body : ""}`.trim());
+        if (path === "/api/tasks") return Response.json([]);
+        if (path === `/api/gateway/routes/${stored.id}` && init?.method === "PATCH") return Response.json(stored);
+        return Response.json({ error: "not found" }, { status: 404 });
+      }),
+    );
+    const api = createBrainApi();
+    const saved = await api.gateway.updateRoute(stored.id, {
+      name: "mine",
+      hops: [
+        { link_id: "01990000-0000-7000-8000-0000000000a8", position: 1 },
+        { account_id: "01990000-0000-7000-8000-0000000000e1", model: "m1", position: 2 },
+      ],
+    });
+    expect(saved.hops[0]?.link_id).toBe("01990000-0000-7000-8000-0000000000a9");
+    expect(calls).toEqual([
+      "GET /api/tasks",
+      `PATCH /api/gateway/routes/${stored.id} {"name":"mine","hops":[{"link_id":"01990000-0000-7000-8000-0000000000a8","position":1},{"account_id":"01990000-0000-7000-8000-0000000000e1","model":"m1","position":2}]}`,
+    ]);
   });
 });
 

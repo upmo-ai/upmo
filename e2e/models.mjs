@@ -24,7 +24,17 @@ const browser = await chromium.launch({
 const db = new Client({ connectionString: databaseUrl });
 await db.connect();
 
+// The route the edit check makes; removed at the end, and before it is made again.
+const orderName = "e2e-order";
+let orderRouteId;
 let context;
+
+async function dropOrderRoute(id) {
+  const gone = await context.request.delete(new URL(`/api/gateway/routes/${id}`, url).href);
+  if (gone.status() !== 204 && gone.status() !== 404) throw new Error(`deleting ${orderName} answered ${gone.status()}`);
+  if (id === orderRouteId) orderRouteId = undefined;
+}
+
 try {
   context = await browser.newContext({
     storageState: storagePath,
@@ -158,6 +168,70 @@ try {
   await expectPicked("Default (automatic)");
   await chatLine.getByText(/^Chat: Default \(automatic\), .*route chat$/).waitFor();
 
+  // 12. Edit a route: move step 2 up and save; the new order holds after a reload.
+  const routesUrl = new URL("/api/gateway/routes", url).href;
+  // A route left by a stopped run goes first, so the name is free.
+  for (const left of await (await context.request.get(routesUrl)).json()) {
+    if (left.name === orderName) await dropOrderRoute(left.id);
+  }
+  const made = await context.request.post(routesUrl, {
+    data: {
+      name: orderName,
+      capability: "chat",
+      decision: "",
+      hops: [
+        { account_id: accountId, model: "plain-1", position: 1 },
+        { account_id: accountId, model: "plain-2", position: 2 },
+      ],
+    },
+  });
+  if (made.status() !== 201) throw new Error(`creating ${orderName} answered ${made.status()}: ${await made.text()}`);
+  orderRouteId = (await made.json()).id;
+
+  async function storedOrder() {
+    const { rows } = await db.query("SELECT model FROM gateway.route_links WHERE route_id = $1 ORDER BY position", [orderRouteId]);
+    return rows.map((row) => row.model).join(",");
+  }
+
+  async function shownOrder() {
+    await openModels();
+    await routes.getByRole("button", { name: `Show 2 hops for ${orderName}`, exact: true }).click();
+    const table = page.getByRole("table", { name: `Hops for ${orderName}`, exact: true });
+    await table.waitFor();
+    return (await table.locator("tbody tr").evaluateAll((rows) => rows.map((row) => row.cells[2]?.textContent))).join(",");
+  }
+
+  if ((await shownOrder()) !== "plain-1,plain-2") throw new Error(`${orderName} did not start as plain-1, plain-2`);
+  await routes.getByRole("link", { name: `Edit ${orderName}`, exact: true }).click();
+  await page.getByRole("heading", { level: 1, name: `Edit route ${orderName}` }).waitFor();
+  const steps = page.getByRole("list", { name: "Steps", exact: true });
+  await steps.getByRole("button", { name: "Move step 2 up", exact: true }).click();
+  const patched = page.waitForRequest(
+    (request) => request.method() === "PATCH" && new URL(request.url()).pathname === `/api/gateway/routes/${orderRouteId}`,
+  );
+  await page.getByRole("button", { name: "Save", exact: true }).click();
+  const sent = (await patched).postDataJSON();
+  const keys = Object.keys(sent).sort().join(",");
+  const hopKeys = sent.hops.map((hop) => Object.keys(hop).sort().join("+")).join(",");
+  const positions = sent.hops.map((hop) => hop.position).join(",");
+  if (keys !== "hops,name" || hopKeys !== "link_id+position,link_id+position" || positions !== "1,2") {
+    throw new Error(`the save sent ${JSON.stringify(sent)}`);
+  }
+  await page.getByText("Route saved.", { exact: true }).waitFor();
+  if ((await storedOrder()) !== "plain-2,plain-1") throw new Error(`the stored order is ${await storedOrder()}`);
+  await page.reload({ waitUntil: "domcontentloaded" });
+  await page.getByRole("heading", { level: 1, name: `Edit route ${orderName}` }).waitFor();
+  const first = page.getByRole("combobox", { name: "Step 1", exact: true });
+  await first.waitFor();
+  const firstValueDeadline = Date.now() + 5000;
+  while ((await first.inputValue()) !== "plain-2 on e2e-house") {
+    if (Date.now() > firstValueDeadline) throw new Error(`step 1 reads ${JSON.stringify(await first.inputValue())} after a reload`);
+    await page.waitForTimeout(100);
+  }
+  const after = await shownOrder();
+  if (after !== "plain-2,plain-1") throw new Error(`after a reload the table shows ${after}`);
+  await dropOrderRoute(orderRouteId);
+
   // Narrow screens scroll the tables inside their own region, not the page.
   await page.setViewportSize({ width: 360, height: 800 });
   await page.getByRole("heading", { level: 1, name: "Models and routes" }).waitFor();
@@ -196,6 +270,7 @@ try {
   console.log("models check passed");
 } finally {
   // Whatever happened, the person goes back to automatic chat for the next flows.
+  if (context && orderRouteId) await dropOrderRoute(orderRouteId).catch((cause) => console.error(cause));
   if (context) {
     const cleared = await context.request.delete(new URL("/api/chat/default", url).href);
     if (cleared.status() !== 204) {

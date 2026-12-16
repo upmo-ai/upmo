@@ -1,5 +1,6 @@
 import { Group, Stack, Text, Title } from "@mantine/core";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
+import { Link } from "@tanstack/react-router";
 import { useId, useState } from "react";
 import {
   Badge,
@@ -159,6 +160,22 @@ function RoutesTable({ routes }: { routes: GatewayRoute[] }) {
       ),
     },
     { key: "scope", header: "Scope", render: (route) => <ScopeBadge scope={route.scope} /> },
+    {
+      key: "actions",
+      header: "Actions",
+      render: (route) =>
+        route.id && route.can_manage && !route.installed ? (
+          <Button
+            component={Link}
+            to={`/settings/models/routes/${encodeURIComponent(route.id)}/edit`}
+            variant="subtle"
+            size="compact-sm"
+            aria-label={`Edit ${route.name}`}
+          >
+            Edit
+          </Button>
+        ) : null,
+    },
   ];
 
   return (
