@@ -8,6 +8,7 @@ import (
 	"testing"
 
 	"github.com/upmo-ai/upmo/internal/gateway/domain"
+	"github.com/upmo-ai/upmo/internal/testutil/pgtest"
 )
 
 func TestResolveTaskModelPinsRoutesAndCatalog(t *testing.T) {
@@ -102,5 +103,87 @@ func TestResolveTaskModelPinsRoutesAndCatalog(t *testing.T) {
 	}
 	if _, err := ResolveTaskModel(ctx, r.app, ada, nil, "", TaskModelChoice{Route: "missing_agent_route"}); !errors.Is(err, ErrTaskModelUnavailable) {
 		t.Fatalf("missing agent route err = %v, want ErrTaskModelUnavailable", err)
+	}
+}
+
+// TestResolveTaskModelNarrowsTeamsToTheTaskTeam: the estimate sees the teams
+// the turn's gateway call sees. The owner is on Alpha and Beta, and the Beta
+// account sorts first, so a task on Alpha is priced from the Alpha account
+// and a saved pin on the Beta account is not the first model. A task on a
+// team the owner is not on reaches nothing.
+func TestResolveTaskModelNarrowsTeamsToTheTaskTeam(t *testing.T) {
+	ctx := context.Background()
+	pool := pgtest.New(t)
+	migrateWithIdentity(t, pool)
+
+	addUser := func(name, role string) string {
+		var id string
+		if err := pool.QueryRow(ctx, `
+			INSERT INTO identity.users (email, email_hash, email_hash_key_id, name, role_id, joined_at)
+			VALUES ($1, sha256(convert_to($1, 'UTF8')), 'k1', $2, (SELECT id FROM identity.roles WHERE key = $3), now())
+			RETURNING id::text`, name+"@example.com", name, role).Scan(&id); err != nil {
+			t.Fatal(err)
+		}
+		return id
+	}
+	_ = addUser("narrow-founder", "owner")
+	owner := addUser("narrow-member", "member")
+	addTeam := func(name string, join bool) string {
+		var id string
+		if err := pool.QueryRow(ctx, `INSERT INTO identity.teams (name) VALUES ($1) RETURNING id::text`, name).Scan(&id); err != nil {
+			t.Fatal(err)
+		}
+		if join {
+			if _, err := pool.Exec(ctx, `INSERT INTO identity.team_members (team_id, user_id) VALUES ($1::uuid, $2::uuid)`, id, owner); err != nil {
+				t.Fatal(err)
+			}
+		}
+		return id
+	}
+	alpha, beta, outside := addTeam("Alpha", true), addTeam("Beta", true), addTeam("Gamma", false)
+
+	// Both accounts are reachable only through their one team. "a_beta" sorts
+	// before "b_alpha", so the Beta account leads the owner's implicit order.
+	addAccount := func(name, team, plan, model string, window int) string {
+		var id string
+		if err := pool.QueryRow(ctx, `
+			INSERT INTO gateway.provider_accounts (owner_user_id,visibility,team_ids,name,provider,adapter,credential_ref,plan_kind,house,status)
+			VALUES ($1::uuid,'team',ARRAY[$2]::uuid[],$3,'openai','fake',$4,$5,false,'Connected') RETURNING id::text`,
+			owner, team, name, "narrow_"+name, plan).Scan(&id); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := pool.Exec(ctx, `INSERT INTO gateway.provider_models (account_id,model,position) VALUES ($1::uuid,$2,1)`, id, model); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := pool.Exec(ctx, `INSERT INTO gateway.prices(vendor,model,version,context_window) VALUES('openai',$1,'test',$2)`, model, window); err != nil {
+			t.Fatal(err)
+		}
+		return id
+	}
+	const betaWindow, alphaWindow = 61111, 62222
+	betaAccount := addAccount("a_beta", beta, "metered", "beta_model", betaWindow)
+	addAccount("b_alpha", alpha, "subscription", "alpha_model", alphaWindow)
+
+	both := []string{alpha, beta}
+	savedPin := TaskModelChoice{Route: "chat", Default: true, Stored: true, PinAccount: betaAccount, PinModel: "beta_model"}
+	for _, tc := range []struct {
+		name   string
+		teamID string
+		choice TaskModelChoice
+		plan   string
+		window int
+	}{
+		{"no task team takes the whole order", "", TaskModelChoice{Route: "chat", Default: true}, "metered", betaWindow},
+		{"a task on Alpha is priced from Alpha", alpha, TaskModelChoice{Route: "chat", Default: true}, "subscription", alphaWindow},
+		{"a saved pin on Beta serves a task with no team", "", savedPin, "metered", betaWindow},
+		{"a saved pin on Beta is skipped by a task on Alpha", alpha, savedPin, "subscription", alphaWindow},
+	} {
+		got, err := ResolveTaskModel(ctx, pool, owner, both, tc.teamID, tc.choice)
+		if err != nil || got.PlanKind != tc.plan || got.ContextWindow != tc.window {
+			t.Fatalf("%s: meta = %+v, err = %v, want plan %q window %d", tc.name, got, err, tc.plan, tc.window)
+		}
+	}
+	if _, err := ResolveTaskModel(ctx, pool, owner, both, outside, TaskModelChoice{Route: "chat", Default: true}); !errors.Is(err, ErrTaskModelUnavailable) {
+		t.Fatalf("task on a team the owner is not on: err = %v, want ErrTaskModelUnavailable", err)
 	}
 }

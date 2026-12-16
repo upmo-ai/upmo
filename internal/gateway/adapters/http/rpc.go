@@ -365,6 +365,10 @@ func (h Handler) chat(w http.ResponseWriter, r *http.Request) {
 		failStored(w, err)
 		return
 	}
+	if err := body.taskDefault(); err != nil {
+		failStored(w, err)
+		return
+	}
 	res, err := h.Dispatch.ChatCall(r.Context(), body.Route, body.CredentialRef, body.principal(), chatInput(body))
 	if err != nil {
 		h.failDispatch(w, body.principal(), err)

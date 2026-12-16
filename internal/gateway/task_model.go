@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"slices"
 
 	"github.com/jackc/pgx/v5/pgxpool"
 
@@ -62,6 +63,16 @@ func ResolveTaskModel(ctx context.Context, pool *pgxpool.Pool, userID string, te
 	}
 	if choice.PinAccount != "" && choice.PinProvider != "" {
 		return TaskModelMeta{}, fmt.Errorf("gateway: task model has two pins")
+	}
+	// The turn's gateway call narrows the owner's teams to the task's team,
+	// the way Dispatch.teamsOf does, so the estimate prices the account that
+	// call will reach.
+	if teamID != "" {
+		if slices.Contains(teams, teamID) {
+			teams = []string{teamID}
+		} else {
+			teams = []string{}
+		}
 	}
 	store := postgres.Store{Pool: pool}
 	who := domain.Principal{User: userID, TeamID: teamID, TeamIDs: append([]string{}, teams...)}

@@ -130,6 +130,17 @@ func TestChatStreamTaskDefaultRouteNeedsAClaimToken(t *testing.T) {
 			}
 		})
 	}
+	t.Run("default route without a claim token on the unary path", func(t *testing.T) {
+		var routes int
+		mux := http.NewServeMux()
+		Handler{Dispatch: app.Dispatch{Routes: countRoutes{&routes}}}.Mount(mux)
+		body := `{"route":"ghost","prompt":"hi","user_id":"018f3b2c-7a10-7c4a-8e11-0000000000a1",` + task + `,"default_route":true}`
+		rec := httptest.NewRecorder()
+		mux.ServeHTTP(rec, httptest.NewRequest(http.MethodPost, PathChat, strings.NewReader(body)))
+		if rec.Code != http.StatusBadRequest || rec.Body.String() != refused || routes != 0 {
+			t.Fatalf("status=%d body=%q routes=%d", rec.Code, rec.Body.String(), routes)
+		}
+	})
 	t.Run("stored choice on the unary path", func(t *testing.T) {
 		var routes int
 		mux := http.NewServeMux()
