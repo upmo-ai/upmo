@@ -61,6 +61,8 @@ func TestTaskSandboxesWithURLNeedsTheSandboxdKey(t *testing.T) {
 	}
 }
 
+func noSavedDefault(context.Context, string) (*tasks.SavedChoice, error) { return nil, nil }
+
 func TestBrainTaskGatewayWiring(t *testing.T) {
 	key := svcsig.KeyPrefix + "gateway_" + base64.RawStdEncoding.EncodeToString(make([]byte, 32))
 	for _, tc := range []struct {
@@ -73,7 +75,7 @@ func TestBrainTaskGatewayWiring(t *testing.T) {
 		{"production without CA", config.Config{Env: config.EnvProduction, GatewayURL: "https://gateway:8443", GatewayKey: key}, "tlscheck: UPMO_TLS_CA_FILE must name a readable PEM CA file"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			if _, err := openTaskRunWorker(tc.cfg, tasks.Store{}, nil); err == nil || err.Error() != tc.want {
+			if _, err := openTaskRunWorker(tc.cfg, tasks.Store{}, nil, noSavedDefault); err == nil || err.Error() != tc.want {
 				t.Fatalf("openTaskRunWorker error = %v, want %q", err, tc.want)
 			}
 		})
@@ -140,7 +142,10 @@ func TestBrainServiceTLSWiringForwardsCAFile(t *testing.T) {
 		{
 			"task gateway",
 			config.Config{Env: config.EnvProduction, GatewayURL: "https://gateway:8443", GatewayKey: gatewayKey},
-			func(cfg config.Config) error { _, err := openTaskRunWorker(cfg, tasks.Store{}, nil); return err },
+			func(cfg config.Config) error {
+				_, err := openTaskRunWorker(cfg, tasks.Store{}, nil, noSavedDefault)
+				return err
+			},
 			noCA,
 		},
 		{

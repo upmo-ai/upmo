@@ -39,6 +39,18 @@ type TaskRunWorker struct {
 	Agents       TaskRunAgentLookup
 	DefaultRoute string
 	ResolveModel func(context.Context, string, agents.Agent, []string) (gatewayapi.TaskModelMeta, error)
+	// SavedDefault reads the task owner's saved chat default; nil result is
+	// none saved. A nil func is none saved too: OpenRunWorker never leaves it
+	// nil.
+	SavedDefault func(ctx context.Context, ownerID string) (*domain.SavedChoice, error)
+}
+
+// installRoute is the install's chat route, "chat" when none is set.
+func (w TaskRunWorker) installRoute() string {
+	if w.DefaultRoute == "" {
+		return "chat"
+	}
+	return w.DefaultRoute
 }
 
 type taskRunSnapshot struct {
@@ -111,11 +123,16 @@ func (w TaskRunWorker) RunTaskTurn(ctx context.Context, job *river.Job[app.RunJo
 	if w.ResolveModel != nil {
 		meta, err = w.ResolveModel(ctx, args.UserID, agent, teams)
 	} else {
-		route := agent.DefaultRoute
-		if route == "" && agent.DefaultModelProvider == "" && agent.DefaultModelID == "" {
-			route = w.DefaultRoute
+		agentModel := domain.AgentModel{Route: agent.DefaultRoute, Provider: agent.DefaultModelProvider, Model: agent.DefaultModelID}
+		var saved *domain.SavedChoice
+		if domain.SavedEligible(agentModel) && w.SavedDefault != nil {
+			// Only the owner's own saved default applies, read fresh each step.
+			if saved, err = w.SavedDefault(ctx, args.UserID); err != nil {
+				return w.snoozeOrFail(ctx, access, args, claim.Token, true)
+			}
 		}
-		meta, err = gatewayapi.ResolveTaskModel(ctx, w.Store.Pool, args.UserID, teams, snapshot.TeamID, route, agent.DefaultModelProvider, agent.DefaultModelID)
+		choice := domain.ChooseModel(agentModel, saved, w.installRoute())
+		meta, err = gatewayapi.ResolveTaskModel(ctx, w.Store.Pool, args.UserID, teams, snapshot.TeamID, gatewayapi.TaskModelChoice(choice))
 	}
 	if errors.Is(err, gatewayapi.ErrTaskModelUnavailable) {
 		return w.failAndRelease(ctx, access, args.TaskID, claim.Token, domain.CauseAccess)
@@ -188,6 +205,10 @@ func (w TaskRunWorker) RunTaskTurn(ctx context.Context, job *river.Job[app.RunJo
 	model.ModelMeta.Route = meta.Route
 	model.ModelMeta.PinProvider = meta.PinProvider
 	model.ModelMeta.PinModel = meta.PinModel
+	model.ModelMeta.PinAccount = meta.PinAccount
+	model.ModelMeta.RouteID = meta.RouteID
+	model.ModelMeta.DefaultRoute = meta.DefaultRoute
+	model.ModelMeta.Stored = meta.Stored
 	model.ModelMeta.ContextWindow = meta.ContextWindow
 	modelAccess := agentloop.AccessScope{UserID: args.UserID, Allow: access.Allow, UserTeams: teams, ObjectID: args.TaskID, ObjectVisibility: agentloop.Visibility(snapshot.Visibility), VisibilityTeamID: snapshot.TeamID}
 	turnStore := TaskTurnStore{Store: w.Store, Scope: modelAccess, ClaimToken: claim.Token}

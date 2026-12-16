@@ -113,20 +113,21 @@ func requireImplicitModel(t *testing.T, sink *recordingSink, model string) {
 	}
 }
 
-func TestChatStreamDefaultOnlyOnTheDefaultForAChatPerson(t *testing.T) {
+func TestChatStreamDefaultOnlyOnTheDefaultForAPerson(t *testing.T) {
 	d, accounts, ledger := implicitDispatch(implicitProvider("own", domain.VisibilityPrivate, "own-1"))
 	who := implicitPerson()
-	if err := d.ChatStreamPinned(t.Context(), "chat", "", who, streamInput(), domain.Pin{}, 0, &recordingSink{}); !errors.Is(err, domain.ErrNoRoute) {
-		t.Fatalf("explicit route: %v", err)
-	}
-	task := who
-	task.Source = domain.SourceTask
-	if err := d.ChatStreamDefault(t.Context(), "chat", "", task, streamInput(), domain.Pin{}, 0, &recordingSink{}); !errors.Is(err, domain.ErrNoRoute) || accounts.calls != 0 {
-		t.Fatalf("task: err=%v account lookups=%d", err, accounts.calls)
+	if err := d.ChatStreamPinned(t.Context(), "chat", "", who, streamInput(), domain.Pin{}, 0, &recordingSink{}); !errors.Is(err, domain.ErrNoRoute) || accounts.calls != 0 {
+		t.Fatalf("explicit route: err=%v account lookups=%d", err, accounts.calls)
 	}
 	requireImplicitModel(t, callImplicit(t, d, who, domain.Pin{}), "own-1")
 	if accounts.calls != 1 || len(ledger.rows) != 1 || ledger.rows[0].AccountID != "own" {
 		t.Fatalf("account lookups=%d ledger=%+v", accounts.calls, ledger.rows)
+	}
+	task := who
+	task.Source, task.SourceID, task.ClaimToken = domain.SourceTask, "t1", "c1"
+	requireImplicitModel(t, callImplicit(t, d, task, domain.Pin{}), "own-1")
+	if accounts.calls != 2 || len(ledger.rows) != 2 || ledger.rows[1].AccountID != "own" {
+		t.Fatalf("task: account lookups=%d ledger=%+v", accounts.calls, ledger.rows)
 	}
 }
 
@@ -139,6 +140,9 @@ func TestChatStreamDefaultNeverServesASystemCallerOrAKey(t *testing.T) {
 		{who: domain.Principal{Source: domain.SourceSystem}},
 		{who: domain.Principal{Source: domain.SourceChat}},
 		{who: implicitPerson(), ref: "byok"},
+		{who: domain.Principal{Source: domain.SourceTask, SourceID: "t1", ClaimToken: "c1"}},
+		{who: domain.Principal{User: "u1", Source: domain.SourceTask, SourceID: "t1", ClaimToken: "c1"}, ref: "byok"},
+		{who: domain.Principal{User: "u1", Source: domain.SourceAutomation}},
 	} {
 		err := d.ChatStreamDefault(t.Context(), "chat", tc.ref, tc.who, streamInput(), domain.Pin{}, 0, &recordingSink{})
 		if !errors.Is(err, domain.ErrNoRoute) || accounts.calls != 0 || len(ledger.rows) != 0 {

@@ -803,7 +803,7 @@ func New(ctx context.Context, cfg Config, opts ...Option) (*App, error) {
 			cleanupPools()
 			return nil, fmt.Errorf("brain: chat reply worker: %w", err)
 		}
-		taskWorker, err := openTaskRunWorker(internal, tasks.NewStore(pool, runner, lazy), agentStore)
+		taskWorker, err := openTaskRunWorker(internal, tasks.NewStore(pool, runner, lazy), agentStore, ownerSavedDefault(chat.NewStore(pool, nil)))
 		if err != nil {
 			cleanupPools()
 			return nil, fmt.Errorf("brain: task gateway: %w", err)
@@ -1351,8 +1351,20 @@ func openConverter(cfg config.Config) (knowledge.Converter, error) {
 	return converter, nil
 }
 
-func openTaskRunWorker(cfg config.Config, store tasks.Store, agents tasks.RunAgentLookup) (tasks.TaskRunner, error) {
-	return tasks.OpenRunWorker(cfg.GatewayURL, cfg.GatewayKey, cfg.Env == config.EnvDevelopment, cfg.TLSCAFile, store, agents, cfg.ChatRoute)
+func openTaskRunWorker(cfg config.Config, store tasks.Store, agents tasks.RunAgentLookup, savedDefault tasks.SavedDefaultReader) (tasks.TaskRunner, error) {
+	return tasks.OpenRunWorker(cfg.GatewayURL, cfg.GatewayKey, cfg.Env == config.EnvDevelopment, cfg.TLSCAFile, store, agents, cfg.ChatRoute, savedDefault)
+}
+
+// ownerSavedDefault reads a task owner's saved chat default under their own
+// row security, so it never returns another person's row.
+func ownerSavedDefault(store chat.Store) tasks.SavedDefaultReader {
+	return func(ctx context.Context, owner string) (*tasks.SavedChoice, error) {
+		row, _, err := store.PersonalDefaults(ctx, chat.Access{UserID: owner})
+		if err != nil || row == nil {
+			return nil, err
+		}
+		return &tasks.SavedChoice{RouteID: row.RouteID, AccountID: row.AccountID, ModelID: row.ModelID}, nil
+	}
 }
 
 type auditCallers struct {
