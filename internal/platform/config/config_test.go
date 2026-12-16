@@ -372,6 +372,34 @@ func TestLoadGatewayHoldsOnlyItsOwnKeys(t *testing.T) {
 	}
 }
 
+func TestLoadGatewayFakeHoldScriptIsDevelopmentOnly(t *testing.T) {
+	load := func(script, env string) (Config, error) {
+		vars := withWorker(allKeys(t), "gateway")
+		if script != "unset" {
+			vars["UPMO_FAKE_HOLD_SCRIPT"] = script
+		}
+		if env != "" {
+			vars["UPMO_ENV"] = env
+		}
+		return loadGateway(lookupFrom(vars))
+	}
+	if cfg, err := load("unset", "development"); err != nil || cfg.FakeHoldScript {
+		t.Fatalf("unset = %v %v, want false", cfg.FakeHoldScript, err)
+	}
+	if cfg, err := load("", "development"); err != nil || cfg.FakeHoldScript {
+		t.Fatalf("empty = %v %v, want false", cfg.FakeHoldScript, err)
+	}
+	if cfg, err := load("1", "development"); err != nil || !cfg.FakeHoldScript {
+		t.Fatalf("1 in development = %v %v, want true", cfg.FakeHoldScript, err)
+	}
+	if _, err := load("1", ""); err == nil || err.Error() != "config: UPMO_FAKE_HOLD_SCRIPT is for development only" {
+		t.Fatalf("1 in production = %v", err)
+	}
+	if _, err := load("yes", "development"); err == nil || err.Error() != "config: UPMO_FAKE_HOLD_SCRIPT must be 1 or unset" {
+		t.Fatalf("yes = %v", err)
+	}
+}
+
 func TestLoadSandboxdHoldsOnlyItsOwnKeys(t *testing.T) {
 	env := allKeys(t)
 	delete(env, "UPMO_DATABASE_URL")

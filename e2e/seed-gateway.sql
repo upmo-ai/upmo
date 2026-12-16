@@ -9,6 +9,7 @@
 --   e2e-main   plain-1, then fake-ok
 --   e2e-slow   fake-slow
 --   e2e-spare  plain-2
+--   e2e-hold   fake-hold (asks to open a task; needs UPMO_FAKE_HOLD_SCRIPT)
 --
 -- The models page (e2e/models.mjs) reads its routes from here too: chat, with
 -- three hops, and agent-dispatch. Their links sit on a global account for an
@@ -34,6 +35,7 @@ INSERT INTO gateway.provider_models (account_id, model, position) VALUES
   ('e2e00000-0000-7000-8000-00000000f001', 'fake-fail-after-2', 4),
   ('e2e00000-0000-7000-8000-00000000f001', 'plain-1', 5),
   ('e2e00000-0000-7000-8000-00000000f001', 'plain-2', 6),
+  ('e2e00000-0000-7000-8000-00000000f001', 'fake-hold', 7),
   ('e2e00000-0000-7000-8000-00000000f002', 'claude-3-7-sonnet', 1),
   ('e2e00000-0000-7000-8000-00000000f002', 'gpt-4.1', 2),
   ('e2e00000-0000-7000-8000-00000000f002', 'llama3.3:70b', 3),
@@ -44,12 +46,14 @@ INSERT INTO gateway.routes (id, name, capability, decision, installed) VALUES
   ('e2e00000-0000-7000-8000-00000000f102', 'e2e-spare', 'chat', '', true),
   ('e2e00000-0000-7000-8000-00000000f103', 'e2e-slow', 'chat', '', true),
   ('e2e00000-0000-7000-8000-00000000f104', 'chat', 'chat', '', true),
-  ('e2e00000-0000-7000-8000-00000000f105', 'agent-dispatch', 'decide', 'choice', true);
+  ('e2e00000-0000-7000-8000-00000000f105', 'agent-dispatch', 'decide', 'choice', true),
+  ('e2e00000-0000-7000-8000-00000000f106', 'e2e-hold', 'chat', '', true);
 INSERT INTO gateway.route_links (route_id, position, provider_account_id, model) VALUES
   ('e2e00000-0000-7000-8000-00000000f101', 1, 'e2e00000-0000-7000-8000-00000000f001', 'plain-1'),
   ('e2e00000-0000-7000-8000-00000000f101', 2, 'e2e00000-0000-7000-8000-00000000f001', 'fake-ok'),
   ('e2e00000-0000-7000-8000-00000000f102', 1, 'e2e00000-0000-7000-8000-00000000f001', 'plain-2'),
   ('e2e00000-0000-7000-8000-00000000f103', 1, 'e2e00000-0000-7000-8000-00000000f001', 'fake-slow'),
+  ('e2e00000-0000-7000-8000-00000000f106', 1, 'e2e00000-0000-7000-8000-00000000f001', 'fake-hold'),
   ('e2e00000-0000-7000-8000-00000000f104', 1, 'e2e00000-0000-7000-8000-00000000f002', 'claude-3-7-sonnet'),
   ('e2e00000-0000-7000-8000-00000000f104', 2, 'e2e00000-0000-7000-8000-00000000f002', 'gpt-4.1'),
   ('e2e00000-0000-7000-8000-00000000f104', 3, 'e2e00000-0000-7000-8000-00000000f002', 'llama3.3:70b'),

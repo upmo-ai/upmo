@@ -7,3 +7,5 @@ services:
     ports: !override []
   gateway:
     ports: !override []
+    environment:
+      UPMO_FAKE_HOLD_SCRIPT: "1"

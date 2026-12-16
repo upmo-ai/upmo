@@ -608,6 +608,14 @@ func (s Store) CommitRound(ctx context.Context, access app.Access, claim app.Cla
 		if err := putTailTx(ctx, tx, claim.Job.ChatID, claim.Job.ReplyID, rc.Tail); err != nil {
 			return err
 		}
+		// The hold row tells every stream of the chat to read it again. It
+		// carries nothing: only the author's read has the hold.
+		if _, err := tx.Exec(ctx, `
+			INSERT INTO chat.deltas (chat_id, line_id, seq, kind, body)
+			SELECT $1::uuid, $2::uuid, COALESCE(max(seq), 0) + 1, 'hold', ''
+			FROM chat.deltas WHERE chat_id = $1::uuid AND line_id = $2::uuid`, claim.Job.ChatID, claim.Job.ReplyID); err != nil {
+			return fmt.Errorf("chat: hold delta: %w", err)
+		}
 		if rc.Turn.Hold == nil {
 			return errors.New("chat: missing hold batch")
 		}

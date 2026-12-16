@@ -466,6 +466,72 @@ describe("toChat and toChatLine", () => {
     expect(toChat(chat)).toEqual(chat);
     expect(toChat({ id: "01990000-0000-7000-8000-0000000000c1", lines: [userLine] }).title).toBeUndefined();
   });
+
+  const wireCall = {
+    call_id: "c1",
+    tool_name: "open_task",
+    op: "change",
+    action: 'change open_task (goal="Plan")',
+    preview: 'change open_task(goal="Plan")',
+    untrusted_origin: false,
+  };
+  const wireHold = {
+    id: "01990000-0000-7000-8000-0000000000a1",
+    line_id: "01990000-0000-7000-8000-0000000000b2",
+    reason: "ask",
+    action: 'change open_task (goal="Plan")',
+    preview: 'change open_task(goal="Plan")',
+    untrusted_origin: false,
+    can_allow_for_chat: true,
+    calls: [wireCall],
+  };
+  const chatWith = (hold: unknown) => ({ id: "01990000-0000-7000-8000-0000000000c1", lines: [userLine], hold });
+
+  it("UPM-471 reads a pending hold with its calls, and only the fields the card uses", () => {
+    expect(toChat(chatWith(wireHold)).hold).toEqual({
+      id: "01990000-0000-7000-8000-0000000000a1",
+      line_id: "01990000-0000-7000-8000-0000000000b2",
+      action: 'change open_task (goal="Plan")',
+      can_allow_for_chat: true,
+      calls: [
+        {
+          call_id: "c1",
+          tool_name: "open_task",
+          action: 'change open_task (goal="Plan")',
+          preview: 'change open_task(goal="Plan")',
+          untrusted_origin: false,
+        },
+      ],
+    });
+  });
+
+  it.each([
+    ["null", null],
+    ["absent", undefined],
+    ["an empty object", {}],
+    ["an id that is not a uuid", { ...wireHold, id: "h1" }],
+    ["a line_id that is not a string", { ...wireHold, line_id: 7 }],
+    ["an empty action", { ...wireHold, action: "" }],
+    ["no calls", { ...wireHold, calls: [] }],
+    ["a call without a preview", { ...wireHold, calls: [{ ...wireCall, preview: undefined }] }],
+    ["a call with an empty preview", { ...wireHold, calls: [{ ...wireCall, preview: "" }] }],
+    ["a call with untrusted_origin as text", { ...wireHold, calls: [{ ...wireCall, untrusted_origin: "false" }] }],
+  ])("UPM-471 reads no hold for %s", (_name, hold) => {
+    const chat = toChat(chatWith(hold));
+    expect("hold" in chat).toBe(false);
+    expect(chat.lines).toEqual([userLine]);
+  });
+
+  it.each([
+    [true, true],
+    [1, false],
+    ["true", false],
+    [undefined, false],
+  ])("UPM-471 offers allow for this chat only for literal true (%s)", (sent, want) => {
+    const hold = toChat(chatWith({ ...wireHold, can_allow_for_chat: sent })).hold;
+    expect(hold?.id).toBe("01990000-0000-7000-8000-0000000000a1");
+    expect(hold?.can_allow_for_chat).toBe(want);
+  });
 });
 
 describe("toProvider", () => {

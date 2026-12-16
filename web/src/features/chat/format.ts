@@ -82,3 +82,12 @@ export function sendRefusal(error: unknown): string {
   if (error instanceof BrainError && error.status === 403) return "You can read this chat but not write in it.";
   return error instanceof Error ? error.message : String(error);
 }
+
+/** A hold decision the brain refused: a passkey still owed, a hold gone stale, or a send refusal. */
+export function holdRefusal(error: unknown): string {
+  if (error instanceof BrainError && error.status === 403 && error.error === "sign in again") return "Approval needs your passkey.";
+  if (error instanceof BrainError && (error.status === 409 || error.status === 404)) {
+    return "This approval was already decided or has expired.";
+  }
+  return sendRefusal(error);
+}

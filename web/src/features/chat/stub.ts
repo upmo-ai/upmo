@@ -274,6 +274,13 @@ export function createChatsStub(
       line.status = "stopped";
       chat.lines.push(line);
     },
+    // The sample chats never hold a reply.
+    async approveHold() {
+      throw new BrainError(404, "no such hold");
+    },
+    async denyHold() {
+      throw new BrainError(404, "no such hold");
+    },
     async branch(id: string, upToLineId: string, opts?: { retry?: boolean; picks?: ChatPicks }) {
       const source = find(id);
       let index = source.lines.findIndex((line) => line.id === upToLineId);

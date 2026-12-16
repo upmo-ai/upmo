@@ -176,7 +176,13 @@ func (t rigActionTools) CreateAutomation(ctx context.Context, access chat.Access
 
 func newToolsRig(t *testing.T) (*rig, rigActionTools) {
 	t.Helper()
-	r := newRig(t, app.ReplyConfig{})
+	return newToolsRigWith(t, app.ReplyConfig{})
+}
+
+// newToolsRigWith is newToolsRig with a reply config.
+func newToolsRigWith(t *testing.T, cfg app.ReplyConfig) (*rig, rigActionTools) {
+	t.Helper()
+	r := newRig(t, cfg)
 	ctx := context.Background()
 	if err := migrate.Up(ctx, r.owner, tasks.Schema, tasks.Migrations()); err != nil {
 		t.Fatal(err)
@@ -972,7 +978,7 @@ func TestHoldApproveAndDenyLifecycleRedactedAuthorOnlyViewAnd24hExpiry(t *testin
 	if err := r.run(revokedJob, 1); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := r.owner.Exec(ctx, `INSERT INTO chat.deltas (chat_id, line_id, seq, kind, body) VALUES ($1::uuid, $2::uuid, 1, 'text', repeat('x', 40000))`, revokedChat, revokedJob.Args.ReplyID); err != nil {
+	if _, err := r.owner.Exec(ctx, `INSERT INTO chat.deltas (chat_id, line_id, seq, kind, body) VALUES ($1::uuid, $2::uuid, 2, 'text', repeat('x', 40000))`, revokedChat, revokedJob.Args.ReplyID); err != nil {
 		t.Fatal(err)
 	}
 	if _, err := r.owner.Exec(ctx, `DELETE FROM identity.shares WHERE object_type = 'chat' AND object_id = $1::uuid AND user_id = $2::uuid`, revokedChat, otherUser); err != nil {

@@ -91,6 +91,25 @@ type mountConfig struct {
 	metrics          *metrics.Registry
 	timeZone         func(context.Context) (string, error)
 	settingsManagers func(context.Context) ([]string, error)
+	fakeHoldScript   bool
+}
+
+// WithFakeHoldScript lets the fake adapter's fake-hold model ask for
+// approval. Only an e2e gateway turns it on.
+func WithFakeHoldScript(on bool) MountOption {
+	return func(c *mountConfig) {
+		c.fakeHoldScript = on
+	}
+}
+
+// mountAdapters is the table Mount dispatches to. Only it carries the fake
+// hold script; the provider settings and probes read adapters() as is.
+func mountAdapters(cfg mountConfig) map[string]adapter {
+	table := adapters()
+	f := table[domain.AdapterFake].(fake.Adapter)
+	f.HoldScript = cfg.fakeHoldScript
+	table[domain.AdapterFake] = f
+	return table
 }
 
 // WithMetrics attaches a Prometheus registry to the gateway dispatch handler.
@@ -141,7 +160,7 @@ func Mount(mux *http.ServeMux, pool *pgxpool.Pool, secrets app.KeyReader, log *s
 	chat := map[string]app.Chatter{}
 	stream := map[string]app.StreamChatter{}
 	embed := map[string]app.Embedder{}
-	for name, a := range adapters() {
+	for name, a := range mountAdapters(cfg) {
 		decide[name], chat[name], stream[name] = a, a, a
 		// An adapter without embeddings stays out of the embed table, so an
 		// embed route that reaches it finds no embed adapter and moves on.

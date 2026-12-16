@@ -86,7 +86,8 @@ export function withDelta(chat: Chat | undefined, delta: Delta): Chat | undefine
 /**
  * The chat with a stored line in it. It replaces the pending reply of the same
  * id and is otherwise added once. A reply to a user line takes the place of any
- * other reply to that line that failed, and the notices of its own id go.
+ * other reply to that line that failed, and the notices of its own id go, as
+ * does a hold on that reply.
  */
 export function withLine(chat: Chat | undefined, line: ChatLine): Chat | undefined {
   if (!chat) return undefined;
@@ -97,7 +98,9 @@ export function withLine(chat: Chat | undefined, line: ChatLine): Chat | undefin
     (seen) => seen.id === line.id || !(line.reply_to && seen.reply_to === line.reply_to && seen.status === "failed"),
   );
   const notices = chat.notices?.filter((notice) => notice.line_id !== line.id);
-  return { ...chat, lines, ...(notices === undefined ? {} : { notices }) };
+  const { hold: _hold, ...rest } = chat;
+  const hold = chat.hold?.line_id === line.id ? undefined : chat.hold;
+  return { ...rest, lines, ...(notices === undefined ? {} : { notices }), ...(hold === undefined ? {} : { hold }) };
 }
 
 /** The chat with a switch notice added, or unchanged when the same notice is already there. */
@@ -240,6 +243,11 @@ export function useChatStream(chatId: string | undefined): StreamState {
       heard(event);
       const notice = parseNotice(event.data);
       if (notice !== null) void apply((cached) => withNotice(cached, notice));
+    });
+    // A hold carries nothing: only the author's read of the chat has it.
+    source.addEventListener("hold", (event) => {
+      heard(event);
+      void queryClient.invalidateQueries({ queryKey: key });
     });
     source.addEventListener("line", async (event) => {
       heard(event);
