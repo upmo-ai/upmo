@@ -4,10 +4,13 @@ import type { GatewayRoute } from "../models/types";
 // The value of the Auto choice on every axis: nothing is sent for it.
 export const AUTO = "auto";
 
-/** What the composer has picked on each axis: Auto, an agent id, a route name, a model choice value. */
-export type Picks = { agent: string; route: string; model: string };
+// A target naming a route reads "route:<route name>"; any other target is Auto or a model choice value.
+export const ROUTE_PREFIX = "route:";
 
-export const autoPicks: Picks = { agent: AUTO, route: AUTO, model: AUTO };
+/** What the composer has picked: Auto or an agent id, and Auto, a model choice value or a route target. */
+export type Picks = { agent: string; target: string };
+
+export const autoPicks: Picks = { agent: AUTO, target: AUTO };
 
 /** One model a person can pin: an account they may use and a model id on it. */
 export type ModelChoice = {
@@ -66,19 +69,25 @@ export function validPicks(
   routes: readonly GatewayRoute[],
   models: readonly ModelChoice[],
 ): Picks {
+  const target = picks.target;
+  const known = target.startsWith(ROUTE_PREFIX)
+    ? routes.some((item) => ROUTE_PREFIX + item.name === target)
+    : models.some((item) => item.value === target);
   return {
     agent: agents.some((item) => item.id === picks.agent && item.can_use) ? picks.agent : AUTO,
-    route: routes.some((item) => item.name === picks.route) ? picks.route : AUTO,
-    model: models.some((item) => item.value === picks.model) ? picks.model : AUTO,
+    target: known ? target : AUTO,
   };
 }
 
-/** The picks as the chat API takes them: Auto leaves its field out. */
+/** The picks as the chat API takes them: Auto leaves its field out, and a target sends a route or a pin, never both. */
 export function chatPicks(picks: Picks, models: readonly ModelChoice[]): ChatPicks {
   const out: ChatPicks = {};
   if (picks.agent !== AUTO) out.agent_id = picks.agent;
-  if (picks.route !== AUTO) out.route = picks.route;
-  const model = models.find((item) => item.value === picks.model);
+  if (picks.target.startsWith(ROUTE_PREFIX)) {
+    out.route = picks.target.slice(ROUTE_PREFIX.length);
+    return out;
+  }
+  const model = models.find((item) => item.value === picks.target);
   if (model) out.pin = { account_id: model.account_id, model: model.model };
   return out;
 }
@@ -99,7 +108,7 @@ export function loadPicks(): Picks {
       const value = (raw as Record<string, unknown>)[name];
       return typeof value === "string" && value !== "" ? value : AUTO;
     };
-    return { agent: field("agent"), route: field("route"), model: field("model") };
+    return { agent: field("agent"), target: field("target") };
   } catch {
     return autoPicks;
   }

@@ -23,6 +23,7 @@ const databaseUrl = "postgres://upmo:upmo@postgres:5432/upmo";
 const accountId = "e2e00000-0000-7000-8000-00000000f001";
 const agentName = "e2e-composer agent";
 const otherAgentName = "e2e-composer other agent";
+const fallbackAgentName = "e2e-composer fallback agent";
 
 const reply = "this reply is scripted so the browser checks can read it whole.";
 
@@ -39,7 +40,7 @@ async function dropAgents(page) {
     throw new Error(`listing agents answered ${listed.status()}`);
   }
   for (const agent of await listed.json()) {
-    if (agent.name === agentName || agent.name === otherAgentName) {
+    if ([agentName, otherAgentName, fallbackAgentName].includes(agent.name)) {
       const gone = await page.request.delete(new URL(`/api/agents/${agent.id}`, url).href);
       if (!gone.ok() && gone.status() !== 404) {
         throw new Error(`deleting agent ${agent.id} answered ${gone.status()}`);
@@ -82,18 +83,23 @@ try {
     await page.getByText("Write a message to start this chat.").waitFor();
   }
 
-  // The picks outlive a page load, so every flow sets all three.
-  async function pick({ agent = "Auto", route = "Auto", model = "Auto" }) {
+  // The picks outlive a page load, so every flow sets both. A target is a
+  // model in its provider's section "e2e", or a route in the "Routes" section.
+  async function pick({ agent = "Auto", model, route }) {
+    const target = model
+      ? page.getByRole("group", { name: "e2e", exact: true }).getByRole("menuitemradio", { name: model, exact: true })
+      : route
+        ? page.getByRole("group", { name: "Routes", exact: true }).getByRole("menuitemradio", { name: route, exact: true })
+        : page.getByRole("menuitemradio", { name: /^Auto/ });
     for (const [group, option] of [
-      ["Agent", agent],
-      ["Route", route],
-      ["Model", model],
+      ["Agent", () => page.getByRole("menuitemradio", { name: agent === "Auto" ? /^Auto/ : agent, exact: agent !== "Auto" })],
+      ["Model or route", () => target],
     ]) {
       if ((await pill.getAttribute("aria-expanded")) !== "true") {
         await pill.click();
       }
       await page.getByRole("menuitem", { name: group, exact: true }).hover();
-      await page.getByRole("menuitemradio", { name: option, exact: true }).click();
+      await option().click();
     }
     if ((await pill.getAttribute("aria-expanded")) === "true") {
       await page.keyboard.press("Escape");
@@ -140,15 +146,13 @@ try {
   }
 
   await dropAgents(page);
-  async function makeAgent(name) {
+  async function makeAgent(name, defaults = { route: "", model_provider: "", model_id: "" }) {
     const made = await page.request.post(new URL("/api/agents", url).href, {
       data: {
         name,
         description: "Picked by the composer check",
         prompt_overlay: "",
-        route: "",
-        model_provider: "",
-        model_id: "",
+        ...defaults,
         enabled: true,
       },
     });
@@ -159,40 +163,50 @@ try {
   }
   const agentId = await makeAgent(agentName);
   const otherAgentId = await makeAgent(otherAgentName);
+  // Its own level: the pin fails over to its own route, never the install's.
+  await makeAgent(fallbackAgentName, { route: "e2e-slow", model_provider: "e2e", model_id: "fake-fail-ratelimit" });
 
-  // 1. The three picks go out with the line, and the line survives a reload.
+  // 1. A route goes out alone with the agent, and its own first hop answers.
   await newChat();
-  await pick({ agent: agentName, route: "e2e-main", model: "fake-ok" });
-  const first = "Composer check: the picks go with the line";
-  const body = await sendLine(first);
-  if (body.body !== first || body.agent_id !== agentId || body.route !== "e2e-main") {
-    throw new Error(`flow 1: the line was posted as ${JSON.stringify(body)}`);
+  let start = await dbNow();
+  await pick({ agent: agentName, route: "e2e-main" });
+  const routed = await sendLine("Composer check: the route goes alone");
+  if (routed.agent_id !== agentId || routed.route !== "e2e-main" || "pin" in routed) {
+    throw new Error(`flow 1: the line was posted as ${JSON.stringify(routed)}`);
   }
-  expectPins(body, "fake-ok", "flow 1");
-  await log.getByText(first, { exact: true }).waitFor();
-  await log.getByText(/^fake-ok says: /).waitFor();
-  await page.reload({ waitUntil: "domcontentloaded", timeout: 30_000 });
-  await log.getByText(first, { exact: true }).waitFor();
-  await log.getByText(/^fake-ok says: /).waitFor();
+  const hop = await ledgerSince(start, "plain-1");
+  if (hop.length !== 1 || hop[0].route !== "e2e-main") {
+    throw new Error(`flow 1: the ledger holds ${JSON.stringify(hop)} for plain-1, expected one row on e2e-main`);
+  }
 
-  // 2. A pinned model goes first, ahead of the route's own first hop.
+  // 2. A model goes out alone as the pin, answers first, and the line
+  // survives a reload.
   await newChat();
-  await pick({ route: "e2e-main", model: "fake-ok" });
-  const start = await dbNow();
-  await sendLine("Composer check: pin goes first");
+  await pick({ agent: agentName, model: "fake-ok" });
+  start = await dbNow();
+  const first = "Composer check: the pin goes alone";
+  const body = await sendLine(first);
+  if (body.body !== first || body.agent_id !== agentId || "route" in body) {
+    throw new Error(`flow 2: the line was posted as ${JSON.stringify(body)}`);
+  }
+  expectPins(body, "fake-ok", "flow 2");
+  await log.getByText(first, { exact: true }).waitFor();
   await log.getByText(/^fake-ok says: /).waitFor();
   const pinned = await ledgerSince(start, "fake-ok");
-  if (pinned.length !== 1 || pinned[0].route !== "e2e-main" || pinned[0].link_position !== 0) {
+  if (pinned.length !== 1 || pinned[0].link_position !== 0) {
     throw new Error(`flow 2: the ledger holds ${JSON.stringify(pinned)} for fake-ok, expected one row at position 0`);
   }
   const { rows: passed } = await db.query("SELECT 1 FROM gateway.ledger WHERE at >= $1 AND model = 'plain-1'", [start]);
   if (passed.length !== 0) {
-    throw new Error(`flow 2: the route's first hop was called too: ${JSON.stringify(passed)}`);
+    throw new Error(`flow 2: a route hop was called too: ${JSON.stringify(passed)}`);
   }
+  await page.reload({ waitUntil: "domcontentloaded", timeout: 30_000 });
+  await log.getByText(first, { exact: true }).waitFor();
+  await log.getByText(/^fake-ok says: /).waitFor();
 
   // 3. A slow reply keeps streaming while the person is elsewhere.
   await newChat();
-  await pick({ route: "e2e-slow", model: "fake-slow" });
+  await pick({ model: "fake-slow" });
   await sendLine("Composer check: slow reply");
   await log.getByText(/fake-slow says:/).waitFor();
   if ((await log.innerText()).includes("whole.")) {
@@ -205,9 +219,13 @@ try {
   await log.getByText(`fake-slow says: ${reply}`, { exact: true }).waitFor({ timeout: 15_000 });
 
   // 4. A model that does not answer is named with the one tried next, in
-  // words, with nothing from the provider.
+  // words, with nothing from the provider. The agent's model fails over to the
+  // agent's own route, and Auto names the agent's model.
   await newChat();
-  await pick({ route: "e2e-slow", model: "fake-fail-ratelimit" });
+  await pick({ agent: fallbackAgentName });
+  await page
+    .getByRole("button", { name: `Agent, route and model: ${fallbackAgentName} · Auto (e2e/fake-fail-ratelimit)`, exact: true })
+    .waitFor();
   // A notice stays only until the next model's first word, a fraction of a
   // second, so the page records each one as it is drawn.
   await page.evaluate(() => {
@@ -218,7 +236,7 @@ try {
   await sendLine("Composer check: failure notice");
   await log.getByText(`fake-slow says: ${reply}`, { exact: true }).waitFor({ timeout: 15_000 });
   const notices = await page.evaluate(() => [...window.heardNotices]);
-  // The pinned model is tried once more before the route's own, so one notice
+  // The agent's model is tried once more before the route's own, so one notice
   // names it twice; the one that matters names the next model.
   if (!notices.includes("fake-fail-ratelimit didn't answer (rate limited), trying fake-slow")) {
     throw new Error(`flow 4: no notice names the failed and the next model: ${JSON.stringify(notices)}`);
@@ -237,7 +255,7 @@ try {
 
   // 5. Retry asks again on the picks as they are now.
   await newChat();
-  await pick({ agent: agentName, route: "e2e-main", model: "fake-fail-after-2" });
+  await pick({ agent: agentName, model: "fake-fail-after-2" });
   const failing = "Composer check: retry on new picks";
   const sent = await sendLine(failing);
   expectPins(sent, "fake-fail-after-2", "flow 5");
@@ -250,25 +268,27 @@ try {
   if (/fake stream/i.test(await log.innerText())) {
     throw new Error("flow 5: the failed reply shows provider text");
   }
-  await pick({ agent: otherAgentName, route: "e2e-spare", model: "fake-ok" });
+  await pick({ agent: otherAgentName, model: "fake-ok" });
   const retried = page.waitForRequest(isRetry);
   await retry.click();
   const again = (await retried).postDataJSON();
-  if (again.route !== "e2e-spare" || again.agent_id !== otherAgentId) {
+  if ("route" in again || again.agent_id !== otherAgentId) {
     throw new Error(`flow 5: the retry was posted as ${JSON.stringify(again)}`);
   }
   expectPins(again, "fake-ok", "flow 5 retry");
   await log.getByText(/^fake-ok says: /).waitFor({ timeout: 10_000 });
 
-  // 6. The Model menu groups models under their provider, filters them, and
-  // takes a pick from the keyboard. Auto stays whatever is typed.
+  // 6. The Model or route menu groups models under their provider and routes
+  // under Routes, filters them, and takes a pick from the keyboard. Auto stays
+  // whatever is typed.
   await newChat();
   await pick({});
   await pill.click();
-  await page.getByRole("menuitem", { name: "Model", exact: true }).hover();
+  await page.getByRole("menuitem", { name: "Model or route", exact: true }).hover();
   const providerGroup = page.getByRole("group", { name: "e2e", exact: true });
   await providerGroup.getByRole("menuitemradio", { name: "fake-ok", exact: true }).waitFor();
-  const filter = page.getByLabel("Filter Model", { exact: true });
+  await page.getByRole("group", { name: "Routes", exact: true }).getByRole("menuitemradio", { name: "e2e-main", exact: true }).waitFor();
+  const filter = page.getByLabel("Filter Model or route", { exact: true });
   await filter.fill("fake-slow");
   await providerGroup.getByRole("menuitemradio", { name: "fake-slow", exact: true }).waitFor();
   await page.getByRole("menuitemradio", { name: "Auto", exact: true }).waitFor();

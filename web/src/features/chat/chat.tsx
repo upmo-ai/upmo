@@ -38,6 +38,7 @@ import {
   modelDescription,
   modelLabel,
   pickableAgents,
+  ROUTE_PREFIX,
   savePicks,
   validPicks,
   type Picks,
@@ -304,39 +305,36 @@ export function ChatPage() {
   useEffect(() => {
     savePicks({
       agent: agentsKnown ? picks.agent : remembered.agent,
-      route: routesKnown ? picks.route : remembered.route,
-      model: modelsKnown ? picks.model : remembered.model,
+      // A target is a model or a route, so only both lists loaded can say it is gone.
+      target: routesKnown && modelsKnown ? picks.target : remembered.target,
     });
-  }, [agentsKnown, routesKnown, modelsKnown, picks.agent, picks.route, picks.model, remembered.agent, remembered.route, remembered.model]);
+  }, [agentsKnown, routesKnown, modelsKnown, picks.agent, picks.target, remembered.agent, remembered.target]);
   const agent = agents.find((item) => item.id === picks.agent);
   const pick = (axis: keyof Picks) => (value: string) => setRemembered({ ...remembered, [axis]: value });
   const agentOptions: ComposerOption[] = [
     { value: AUTO, label: "Auto", description: "No agent", pinned: true },
     ...agents.map((item) => ({ value: item.id, label: item.name, description: item.description })),
   ];
-  // The agent's own route and model are the defaults Auto stands for; a pick on the row overrides them.
-  const routeOptions: ComposerOption[] = [
-    {
-      value: AUTO,
-      pinned: true,
-      label: agent?.route ? `Auto (${agent.route})` : "Auto",
-      description: agent?.route ? "The agent's route" : "The agent's route, else the install's",
-    },
-    ...routes.map((item) => ({ value: item.name, label: item.name, description: item.capability })),
-  ];
-  const agentModel = agent?.model_id ? modelLabel(agent.model_provider, agent.model_id) : "";
-  const modelOptions: ComposerOption[] = [
-    {
-      value: AUTO,
-      pinned: true,
-      label: agentModel ? `Auto (${agentModel})` : "Auto",
-      description: agentModel ? "The agent's model" : "The agent's model, else the route's chain",
-    },
+  // Auto names what it uses: the agent's model, else the agent's route, else the saved default or the automatic order.
+  const agentModel = agent?.model_provider && agent.model_id ? modelLabel(agent.model_provider, agent.model_id) : "";
+  const autoTarget: ComposerOption = agentModel
+    ? { value: AUTO, pinned: true, label: `Auto (${agentModel})`, description: "The agent's model" }
+    : agent?.route
+      ? { value: AUTO, pinned: true, label: `Auto (${agent.route})`, description: "The agent's route" }
+      : { value: AUTO, pinned: true, label: "Auto", description: "Your saved default, else the automatic order" };
+  const targetOptions: ComposerOption[] = [
+    autoTarget,
     ...byProvider(models).map((item) => ({
       value: item.value,
       label: item.model,
       group: item.provider,
       description: modelDescription(item),
+    })),
+    ...routes.map((item) => ({
+      value: ROUTE_PREFIX + item.name,
+      label: item.name,
+      group: "Routes",
+      description: item.capability,
     })),
   ];
   // Taken when the button is pressed, so a retry asks on the picks made now.
@@ -922,8 +920,13 @@ export function ChatPage() {
                 label: "Agent, route and model",
                 groups: [
                   { label: "Agent", value: picks.agent, options: agentOptions, onChange: pick("agent"), searchable: true },
-                  { label: "Route", value: picks.route, options: routeOptions, onChange: pick("route"), searchable: true },
-                  { label: "Model", value: picks.model, options: modelOptions, onChange: pick("model"), searchable: true },
+                  {
+                    label: "Model or route",
+                    value: picks.target,
+                    options: targetOptions,
+                    onChange: pick("target"),
+                    searchable: true,
+                  },
                 ],
               }}
               onAttach={() => fileInputRef.current?.click()}
