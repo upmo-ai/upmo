@@ -45,10 +45,10 @@ func (s TaskSandboxes) Claim(ctx context.Context, taskID string, ttl time.Durati
 	return nil
 }
 
-// Fill records the sandbox on a row that is pending or already holds that
-// sandbox, through runtime.fill_task_sandbox: upmo_app may not write
-// sandbox_id itself.
-func (s TaskSandboxes) Fill(ctx context.Context, taskID, sandboxID string, expires time.Time) (bool, error) {
+// Fill records the sandbox on a row of this claim that is pending or already
+// holds that sandbox, through runtime.fill_task_sandbox: upmo_app may not
+// write sandbox_id itself, nor read the hash it matches.
+func (s TaskSandboxes) Fill(ctx context.Context, taskID, sandboxID string, expires time.Time, secretHash []byte) (bool, error) {
 	if s.Pool == nil {
 		return false, errNoDatabase
 	}
@@ -57,8 +57,8 @@ func (s TaskSandboxes) Fill(ctx context.Context, taskID, sandboxID string, expir
 		until = &expires
 	}
 	var filled bool
-	err := s.Pool.QueryRow(ctx, `SELECT runtime.fill_task_sandbox($1::uuid, $2, $3::timestamptz)`,
-		taskID, sandboxID, until).Scan(&filled)
+	err := s.Pool.QueryRow(ctx, `SELECT runtime.fill_task_sandbox($1::uuid, $2, $3::timestamptz, $4::bytea)`,
+		taskID, sandboxID, until, secretHash).Scan(&filled)
 	if err != nil {
 		return false, fmt.Errorf("runtime: fill task sandbox: %w", err)
 	}
@@ -97,4 +97,70 @@ func (s TaskSandboxes) Drop(ctx context.Context, taskID, sandboxID string) error
 		return fmt.Errorf("runtime: drop task sandbox: %w", err)
 	}
 	return nil
+}
+
+// DropClaim deletes the pending row only while it is this claim's, through
+// runtime.drop_task_sandbox_claim: upmo_app may not read the hash.
+func (s TaskSandboxes) DropClaim(ctx context.Context, taskID string, secretHash []byte) error {
+	if s.Pool == nil {
+		return errNoDatabase
+	}
+	if _, err := s.Pool.Exec(ctx, `SELECT runtime.drop_task_sandbox_claim($1::uuid, $2::bytea)`, taskID, secretHash); err != nil {
+		return fmt.Errorf("runtime: drop task sandbox claim: %w", err)
+	}
+	return nil
+}
+
+// MarkReady sets ready_at through runtime.ready_task_sandbox: upmo_app may
+// not write it itself.
+func (s TaskSandboxes) MarkReady(ctx context.Context, taskID, sandboxID string) (bool, error) {
+	if s.Pool == nil {
+		return false, errNoDatabase
+	}
+	var ready bool
+	if err := s.Pool.QueryRow(ctx, `SELECT runtime.ready_task_sandbox($1::uuid, $2)`, taskID, sandboxID).Scan(&ready); err != nil {
+		return false, fmt.Errorf("runtime: mark task sandbox ready: %w", err)
+	}
+	return ready, nil
+}
+
+// State reads the row on the database clock, so every process judges
+// staleness the same way.
+func (s TaskSandboxes) State(ctx context.Context, taskID string) (app.TaskSandboxState, bool, error) {
+	if s.Pool == nil {
+		return app.TaskSandboxState{}, false, errNoDatabase
+	}
+	var st app.TaskSandboxState
+	err := s.Pool.QueryRow(ctx, `
+		SELECT coalesce(sandbox_id, ''), ready_at IS NOT NULL, ready_at IS NULL AND expires_at < now()
+		FROM runtime.task_sandboxes WHERE task_id = $1::uuid`,
+		taskID).Scan(&st.SandboxID, &st.Ready, &st.Stale)
+	if errors.Is(err, pgx.ErrNoRows) {
+		return app.TaskSandboxState{}, false, nil
+	}
+	if err != nil {
+		return app.TaskSandboxState{}, false, fmt.Errorf("runtime: read task sandbox state: %w", err)
+	}
+	return st, true, nil
+}
+
+// DropStale deletes the row only when it never became ready and its expiry
+// has passed, and returns the sandbox id it held.
+func (s TaskSandboxes) DropStale(ctx context.Context, taskID string) (string, bool, error) {
+	if s.Pool == nil {
+		return "", false, errNoDatabase
+	}
+	var id string
+	err := s.Pool.QueryRow(ctx, `
+		DELETE FROM runtime.task_sandboxes
+		WHERE task_id = $1::uuid AND ready_at IS NULL AND expires_at < now()
+		RETURNING coalesce(sandbox_id, '')`,
+		taskID).Scan(&id)
+	if errors.Is(err, pgx.ErrNoRows) {
+		return "", false, nil
+	}
+	if err != nil {
+		return "", false, fmt.Errorf("runtime: drop stale task sandbox: %w", err)
+	}
+	return id, true, nil
 }

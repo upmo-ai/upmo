@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"slices"
 	"strings"
 	"unicode/utf8"
 
@@ -106,7 +107,20 @@ func AcceptVerdict(input SubmitVerdictInput, plan domain.TaskPlan) ([]domain.Che
 	return checks, nil
 }
 
-func StageTools(status domain.Status, flow domain.Flow, locked []domain.Criterion, plan *domain.TaskPlan) ([]agentloop.ToolDef, map[string]agentloop.ToolHandler) {
+// Sandbox tool definitions a Working turn gets from the agent's classes:
+// "shell" gives shell, "file" gives read_file and write_file. The executor
+// runs them in the task sandbox, so they have no direct handler.
+var (
+	shellTool = agentloop.ToolDef{Name: "shell", Description: "run a shell command in the task sandbox; returns Stdout, Stderr and ExitCode", Schema: json.RawMessage(`{"type":"object","properties":{"command":{"type":"string"},"dir":{"type":"string"},"timeout_seconds":{"type":"integer","minimum":1,"maximum":300}},"required":["command"]}`), Category: agentloop.CategorySandbox, Op: agentloop.OpChange}
+	fileTools = []agentloop.ToolDef{
+		{Name: "read_file", Description: "read a file in the task sandbox", Schema: json.RawMessage(`{"type":"object","properties":{"path":{"type":"string"}},"required":["path"]}`), Category: agentloop.CategorySandbox, Op: agentloop.OpRead},
+		{Name: "write_file", Description: "write a file in the task sandbox", Schema: json.RawMessage(`{"type":"object","properties":{"path":{"type":"string"},"content":{"type":"string"}},"required":["path","content"]}`), Category: agentloop.CategorySandbox, Op: agentloop.OpChange},
+	}
+)
+
+// StageTools returns the tools of a turn in status. Only a Working turn
+// gets sandbox tools, from classes; planning and verifying ignore them.
+func StageTools(status domain.Status, flow domain.Flow, locked []domain.Criterion, plan *domain.TaskPlan, classes []string) ([]agentloop.ToolDef, map[string]agentloop.ToolHandler) {
 	called := false
 	guard := func() bool {
 		if called {
@@ -140,6 +154,14 @@ func StageTools(status domain.Status, flow domain.Flow, locked []domain.Criterio
 	defs := []agentloop.ToolDef{
 		{Name: "submit_plan", Description: "submit the task plan", Schema: json.RawMessage(`{"type":"object","properties":{"units":{"type":"array"},"has_impact":{"type":"boolean"}},"required":["units"]}`), Category: agentloop.CategoryDirect, Op: agentloop.OpChange},
 		{Name: "task_done", Description: "submit the completed task result", Schema: json.RawMessage(`{"type":"object","properties":{"summary":{"type":"string"},"detail":{"type":"string"}},"required":["summary"]}`), Category: agentloop.CategoryDirect, Op: agentloop.OpChange},
+	}
+	if status == domain.Working {
+		if slices.Contains(classes, "shell") {
+			defs = append(defs, shellTool)
+		}
+		if slices.Contains(classes, "file") {
+			defs = append(defs, fileTools...)
+		}
 	}
 	handlers := map[string]agentloop.ToolHandler{
 		"submit_plan": func(_ context.Context, _ *agentloop.RunState, call agentloop.ToolCall) (agentloop.ToolResult, error) {

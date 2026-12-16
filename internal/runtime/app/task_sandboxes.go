@@ -56,15 +56,35 @@ type TaskSandboxStore interface {
 	// answers ErrAlreadyHeld when the task already holds a sandbox.
 	Claim(ctx context.Context, taskID string, ttl time.Duration, secretHash []byte) error
 	// Fill records sandboxID on taskID's pending task sandbox, and expires when it
-	// is not zero. It reports false when no pending task sandbox is left, because a
-	// Release dropped it.
-	Fill(ctx context.Context, taskID, sandboxID string, expires time.Time) (bool, error)
+	// is not zero, only while the row is the claim secretHash made. It reports
+	// false when that pending task sandbox is gone, because a Release dropped it.
+	Fill(ctx context.Context, taskID, sandboxID string, expires time.Time, secretHash []byte) (bool, error)
 	// Lookup returns the sandbox id taskID holds, empty while pending, and
 	// whether the task has a sandbox binding at all.
 	Lookup(ctx context.Context, taskID string) (string, bool, error)
 	// Drop forgets taskID's task sandbox if it still holds sandboxID. An empty
 	// sandboxID drops only a pending task sandbox. A task sandbox that is gone is not an error.
 	Drop(ctx context.Context, taskID, sandboxID string) error
+	// DropClaim forgets taskID's pending task sandbox only while it is the
+	// claim secretHash made.
+	DropClaim(ctx context.Context, taskID string, secretHash []byte) error
+	// MarkReady records that taskID's task sandbox, holding sandboxID, has
+	// passed its provisioning. It reports false when the row holds no such sandbox.
+	MarkReady(ctx context.Context, taskID, sandboxID string) (bool, error)
+	// State reads taskID's task sandbox and whether it exists.
+	State(ctx context.Context, taskID string) (TaskSandboxState, bool, error)
+	// DropStale forgets taskID's task sandbox only when it never became ready
+	// and its expiry has passed, and returns the sandbox id it held, if any.
+	DropStale(ctx context.Context, taskID string) (string, bool, error)
+}
+
+// TaskSandboxState is a task sandbox as any process sees it: the sandbox it
+// holds (empty while pending), whether its provisioning passed, and whether
+// it is stale: never ready and past its expiry, so its creator is gone.
+type TaskSandboxState struct {
+	SandboxID string
+	Ready     bool
+	Stale     bool
 }
 
 // TaskSandboxes records which sandbox each task holds in its Store and creates and
@@ -176,11 +196,22 @@ func (s *TaskSandboxes) prepare(ctx context.Context, stop context.CancelFunc, ke
 	if err != nil {
 		s.warn("sandbox provisioning failed", "task", key, "sandbox", id, "phase", rec.Phase, "err", err)
 	}
+	settle, cancel := context.WithTimeout(context.WithoutCancel(ctx), settleTimeout)
+	defer cancel()
+	if err == nil {
+		// Ready is marked before done runs, and a sandbox that cannot be marked fails closed.
+		if ok, merr := s.Store.MarkReady(settle, key, id); merr != nil {
+			err = merr
+		} else if !ok {
+			err = ErrReleased
+		}
+		if err != nil {
+			s.warn("sandbox ready mark failed", "task", key, "sandbox", id, "err", err)
+		}
+	}
 	if done == nil {
 		return
 	}
-	settle, cancel := context.WithTimeout(context.WithoutCancel(ctx), settleTimeout)
-	defer cancel()
 	if derr := done(settle, err); derr != nil {
 		s.warn("sandbox provisioning settle failed", "task", key, "sandbox", id, "err", derr)
 	}
@@ -367,18 +398,18 @@ func (s *TaskSandboxes) Start(ctx context.Context, taskID string, spec Spec) (Sa
 	// The caller may have gone; the task sandbox is still settled.
 	settle := context.WithoutCancel(ctx)
 	if err != nil {
-		return Sandbox{}, errors.Join(err, s.Store.Drop(settle, key, ""))
+		return Sandbox{}, errors.Join(err, s.Store.DropClaim(settle, key, hash[:]))
 	}
 	held, err := domain.NewHold(box.ID)
 	if err != nil {
-		return Sandbox{}, errors.Join(err, s.Store.Drop(settle, key, ""))
+		return Sandbox{}, errors.Join(err, s.Store.DropClaim(settle, key, hash[:]))
 	}
-	filled, err := s.Store.Fill(settle, key, held.Container, box.Expires)
+	filled, err := s.Store.Fill(settle, key, held.Container, box.Expires, hash[:])
 	if err != nil || !filled {
 		// Best effort: a failure is logged and sandboxd reclaims it at its TTL.
 		_ = s.destroy(settle, key, held.Container)
 		if err != nil {
-			return Sandbox{}, errors.Join(err, s.Store.Drop(settle, key, ""))
+			return Sandbox{}, errors.Join(err, s.Store.DropClaim(settle, key, hash[:]))
 		}
 		return Sandbox{}, ErrReleased
 	}
@@ -428,6 +459,37 @@ func (s *TaskSandboxes) Held(ctx context.Context, taskID string) (string, bool, 
 		return "", false, err
 	}
 	return id, true, nil
+}
+
+// State reads taskID's task sandbox as any process sees it, and whether it exists.
+func (s *TaskSandboxes) State(ctx context.Context, taskID string) (TaskSandboxState, bool, error) {
+	if s == nil || s.Store == nil {
+		return TaskSandboxState{}, false, ErrNoTaskSandboxStore
+	}
+	key, ok := taskKey(taskID)
+	if !ok {
+		return TaskSandboxState{}, false, ErrSpec
+	}
+	return s.Store.State(ctx, key)
+}
+
+// DropStale forgets taskID's task sandbox when it never became ready and its
+// expiry has passed, then destroys the sandbox it held, if any. Local
+// progress is forgotten as Release does. A sandbox sandboxd no longer has is gone.
+func (s *TaskSandboxes) DropStale(ctx context.Context, taskID string) error {
+	if !s.Ready() {
+		return ErrSandboxdUnset
+	}
+	key, ok := taskKey(taskID)
+	if !ok {
+		return ErrSpec
+	}
+	s.forget(key, nil)
+	id, dropped, err := s.Store.DropStale(ctx, key)
+	if err != nil || !dropped || id == "" {
+		return err
+	}
+	return s.destroy(ctx, key, id)
 }
 
 // StartEditor starts the code editor beside the sandbox taskID holds.

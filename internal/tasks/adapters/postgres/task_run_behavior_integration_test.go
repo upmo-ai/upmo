@@ -40,10 +40,11 @@ type behaviorAgents struct {
 	denied  bool
 	canUse  bool
 	err     error
+	classes []string
 }
 
 func (a behaviorAgents) GetAgent(context.Context, agentapp.Access, string) (agentapp.Agent, error) {
-	return agentapp.Agent{ID: behaviorAgentID, Name: "Runner", Enabled: a.enabled, Share: agentapp.AgentShare{CanUse: a.canUse || a.enabled && !a.denied}}, a.err
+	return agentapp.Agent{ID: behaviorAgentID, Name: "Runner", Enabled: a.enabled, ToolClasses: a.classes, Share: agentapp.AgentShare{CanUse: a.canUse || a.enabled && !a.denied}}, a.err
 }
 
 func setupRunnerTask(t *testing.T, budget int64, status domain.Status) (*pgxpool.Pool, postgres.Store, taskapp.Task, taskapp.Run, string) {

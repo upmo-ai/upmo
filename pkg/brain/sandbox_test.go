@@ -75,16 +75,16 @@ func TestBrainTaskGatewayWiring(t *testing.T) {
 		{"production without CA", config.Config{Env: config.EnvProduction, GatewayURL: "https://gateway:8443", GatewayKey: key}, "tlscheck: UPMO_TLS_CA_FILE must name a readable PEM CA file"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			if _, err := openTaskRunWorker(tc.cfg, tasks.Store{}, nil, noSavedDefault); err == nil || err.Error() != tc.want {
+			if _, err := openTaskRunWorker(tc.cfg, tasks.Store{}, nil, noSavedDefault, nil); err == nil || err.Error() != tc.want {
 				t.Fatalf("openTaskRunWorker error = %v, want %q", err, tc.want)
 			}
 		})
 	}
 	dev := config.Config{Env: config.EnvDevelopment, GatewayURL: "http://gateway:8082", GatewayKey: key}
-	if worker, err := openTaskRunWorker(dev, tasks.Store{}, nil, noSavedDefault); err != nil || worker == nil {
+	if worker, err := openTaskRunWorker(dev, tasks.Store{}, nil, noSavedDefault, nil); err != nil || worker == nil {
 		t.Fatalf("development worker = %v, %v", worker, err)
 	}
-	if worker, err := openTaskRunWorker(dev, tasks.Store{}, nil, nil); err == nil || err.Error() != "tasks: saved default reader required" || worker != nil {
+	if worker, err := openTaskRunWorker(dev, tasks.Store{}, nil, nil, nil); err == nil || err.Error() != "tasks: saved default reader required" || worker != nil {
 		t.Fatalf("nil saved default reader: worker = %v, err = %v, want %q", worker, err, "tasks: saved default reader required")
 	}
 }
@@ -150,7 +150,7 @@ func TestBrainServiceTLSWiringForwardsCAFile(t *testing.T) {
 			"task gateway",
 			config.Config{Env: config.EnvProduction, GatewayURL: "https://gateway:8443", GatewayKey: gatewayKey},
 			func(cfg config.Config) error {
-				_, err := openTaskRunWorker(cfg, tasks.Store{}, nil, noSavedDefault)
+				_, err := openTaskRunWorker(cfg, tasks.Store{}, nil, noSavedDefault, nil)
 				return err
 			},
 			noCA,

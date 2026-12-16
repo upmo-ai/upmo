@@ -71,6 +71,7 @@ CREATE TABLE tasks.tasks (
   last_gap text NOT NULL DEFAULT '',
   open_key uuid,
   open_digest text,
+  repo text NOT NULL DEFAULT '',
   updated_at timestamptz NOT NULL DEFAULT now(),
   CONSTRAINT tasks_type_check CHECK (object_type = 'task'),
   CONSTRAINT tasks_goal_check CHECK (char_length(goal) BETWEEN 1 AND 200),
@@ -1490,7 +1491,7 @@ REVOKE UPDATE (
   agent_id, agent_version, template_id, source_chat_id, up_to_line_id, dry_run,
   tainted, private_read, runner_owned, claim_token, lease_until, held, reserved, spent,
   pause_reason, passes, flow, plan_approval, plan, plan_digest, stalls, failures, replanned, last_gap,
-  open_key, open_digest
+  open_key, open_digest, repo
 ) ON tasks.tasks FROM upmo_app;
 
 CREATE POLICY tasks_runner_owned_insert ON tasks.tasks

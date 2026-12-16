@@ -33,6 +33,13 @@ type SandboxManager interface {
 	WriteFile(ctx context.Context, seatID, path string, data []byte) error
 }
 
+// SandboxReplacer is optional on a SandboxManager. A manager that replaced
+// the seat during the last call returns the new seat and a note once, else
+// "", "".
+type SandboxReplacer interface {
+	Replaced() (seatID, note string)
+}
+
 // KnowledgeHit is one knowledge search chunk with provenance.
 type KnowledgeHit struct {
 	SourceID  string
@@ -332,6 +339,19 @@ func (e DefaultExecutor) execSandbox(ctx context.Context, run *RunState, call To
 		}
 		run.SeatID = seatID
 	}
+	res, err := e.sandboxCall(ctx, run, call)
+	if replacer, ok := e.Sandbox.(SandboxReplacer); ok {
+		if seat, note := replacer.Replaced(); seat != "" {
+			run.SeatID = seat
+			res.Output = note + "\n" + res.Output
+		}
+	}
+	return res, err
+}
+
+// sandboxCall runs one sandbox tool on run.SeatID. Command output and file
+// contents come from inside the sandbox, so they are untrusted.
+func (e DefaultExecutor) sandboxCall(ctx context.Context, run *RunState, call ToolCall) (ToolResult, error) {
 	switch call.Name {
 	case "read_file":
 		var args struct {
@@ -344,7 +364,7 @@ func (e DefaultExecutor) execSandbox(ctx context.Context, run *RunState, call To
 		if err != nil {
 			return ToolResult{Output: err.Error(), IsError: true}, err
 		}
-		return ToolResult{Output: string(data)}, nil
+		return ToolResult{Output: string(data), Untrusted: true}, nil
 	case "write_file":
 		var args struct {
 			Path    string `json:"path"`
@@ -387,6 +407,6 @@ func (e DefaultExecutor) execSandbox(ctx context.Context, run *RunState, call To
 		if err != nil {
 			return ToolResult{IsError: true}, err
 		}
-		return ToolResult{Output: string(raw)}, nil
+		return ToolResult{Output: string(raw), Untrusted: true}, nil
 	}
 }

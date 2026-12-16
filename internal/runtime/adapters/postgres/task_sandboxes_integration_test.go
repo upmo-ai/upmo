@@ -13,6 +13,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/jackc/pgx/v5/pgconn"
 	"github.com/jackc/pgx/v5/pgxpool"
 
 	"github.com/upmo-ai/upmo/internal/identity"
@@ -74,10 +75,10 @@ func TestSeatClaimFillAndDrop(t *testing.T) {
 	}
 
 	expires := time.Date(2026, 11, 1, 12, 30, 0, 0, time.UTC)
-	if ok, err := book.Fill(ctx, task, "box-1", expires); err != nil || !ok {
+	if ok, err := book.Fill(ctx, task, "box-1", expires, hash); err != nil || !ok {
 		t.Fatalf("fill = %t %v", ok, err)
 	}
-	if ok, err := book.Fill(ctx, task, "box-2", time.Time{}); err != nil || ok {
+	if ok, err := book.Fill(ctx, task, "box-2", time.Time{}, hash); err != nil || ok {
 		t.Fatalf("fill of a held row = %t %v", ok, err)
 	}
 	if id, held, err := book.Lookup(ctx, task); err != nil || !held || id != "box-1" {
@@ -121,11 +122,81 @@ func TestSeatFillAfterADroppedClaimRecordsNothing(t *testing.T) {
 	if err := book.Drop(ctx, task, ""); err != nil {
 		t.Fatal(err)
 	}
-	if ok, err := book.Fill(ctx, task, "box-1", time.Time{}); err != nil || ok {
+	if ok, err := book.Fill(ctx, task, "box-1", time.Time{}, hash); err != nil || ok {
 		t.Fatalf("fill = %t %v", ok, err)
 	}
 	if _, held, err := book.Lookup(ctx, task); err != nil || held {
 		t.Fatalf("held = %t %v", held, err)
+	}
+}
+
+// A claim's hash fences Fill and DropClaim: another claim's hash moves nothing.
+func TestTaskSandboxHashFence(t *testing.T) {
+	owner := up(t)
+	book := postgres.TaskSandboxes{Pool: pgtest.App(t, owner)}
+	ctx := context.Background()
+	other := bytes.Repeat([]byte{0x62}, 32)
+	if err := book.Claim(ctx, task, time.Minute, hash); err != nil {
+		t.Fatal(err)
+	}
+	if ok, err := book.Fill(ctx, task, "box-1", time.Time{}, other); err != nil || ok {
+		t.Fatalf("fill with another hash = %t %v, want false", ok, err)
+	}
+	if id, held, err := book.Lookup(ctx, task); err != nil || !held || id != "" {
+		t.Fatalf("after a foreign fill = %q %t %v, want pending", id, held, err)
+	}
+	if err := book.DropClaim(ctx, task, other); err != nil {
+		t.Fatal(err)
+	}
+	if _, held, err := book.Lookup(ctx, task); err != nil || !held {
+		t.Fatalf("a foreign drop removed the pending row: %t %v", held, err)
+	}
+	if ok, err := book.Fill(ctx, task, "box-1", time.Time{}, hash); err != nil || !ok {
+		t.Fatalf("fill with the claim's hash = %t %v, want true", ok, err)
+	}
+	if err := book.DropClaim(ctx, task, hash); err != nil {
+		t.Fatal(err)
+	}
+	if id, held, err := book.Lookup(ctx, task); err != nil || !held || id != "box-1" {
+		t.Fatalf("DropClaim removed a filled row: %q %t %v", id, held, err)
+	}
+}
+
+// ready_at is set only through ready_task_sandbox, on the sandbox the row holds.
+func TestTaskSandboxReady(t *testing.T) {
+	owner := up(t)
+	pool := pgtest.App(t, owner)
+	book := postgres.TaskSandboxes{Pool: pool}
+	ctx := context.Background()
+	if err := book.Claim(ctx, task, time.Minute, hash); err != nil {
+		t.Fatal(err)
+	}
+	if ok, err := book.MarkReady(ctx, task, "box-1"); err != nil || ok {
+		t.Fatalf("ready on a pending row = %t %v, want false", ok, err)
+	}
+	if ok, err := book.Fill(ctx, task, "box-1", time.Time{}, hash); err != nil || !ok {
+		t.Fatalf("fill = %t %v", ok, err)
+	}
+	if st, held, err := book.State(ctx, task); err != nil || !held || st != (runtime.TaskSandboxState{SandboxID: "box-1"}) {
+		t.Fatalf("state before ready = %+v %t %v", st, held, err)
+	}
+	if ok, err := book.MarkReady(ctx, task, "box-2"); err != nil || ok {
+		t.Fatalf("ready with another sandbox = %t %v, want false", ok, err)
+	}
+	if ok, err := book.MarkReady(ctx, task, "box-1"); err != nil || !ok {
+		t.Fatalf("ready = %t %v, want true", ok, err)
+	}
+	if st, held, err := book.State(ctx, task); err != nil || !held || st != (runtime.TaskSandboxState{SandboxID: "box-1", Ready: true}) {
+		t.Fatalf("state after ready = %+v %t %v", st, held, err)
+	}
+	_, err := pool.Exec(ctx, `UPDATE runtime.task_sandboxes SET ready_at = now() WHERE task_id = $1`, task)
+	var pgErr *pgconn.PgError
+	if !errors.As(err, &pgErr) || pgErr.Code != "42501" {
+		t.Fatalf("upmo_app UPDATE ready_at = %v, want 42501", err)
+	}
+	var ready bool
+	if err := pool.QueryRow(ctx, `SELECT ready_at IS NOT NULL FROM runtime.task_sandboxes WHERE task_id = $1`, task).Scan(&ready); err != nil || !ready {
+		t.Fatalf("upmo_app SELECT ready_at = %t %v", ready, err)
 	}
 }
 
@@ -139,7 +210,7 @@ func TestSeatRefusesABadRow(t *testing.T) {
 	if err := book.Claim(ctx, task, time.Minute, hash); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := book.Fill(ctx, task, " box-1", time.Time{}); err == nil {
+	if _, err := book.Fill(ctx, task, " box-1", time.Time{}, hash); err == nil {
 		t.Fatal("filled an untrimmed sandbox id")
 	}
 }

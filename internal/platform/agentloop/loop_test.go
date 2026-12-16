@@ -325,6 +325,44 @@ func TestLazySandboxProvisionedOnlyWhenSandboxToolCalled(t *testing.T) {
 	}
 }
 
+// replacingSandbox replaces its seat once, on the first call after replace is set.
+type replacingSandbox struct {
+	fakeSandbox
+	replace bool
+}
+
+func (s *replacingSandbox) Replaced() (string, string) {
+	if !s.replace {
+		return "", ""
+	}
+	s.replace = false
+	return "seat-new", "Note: replaced."
+}
+
+func TestSandboxResultsTaintAndCarryTheReplaceNote(t *testing.T) {
+	ctx := context.Background()
+	exec := DefaultExecutor{Sandbox: &fakeSandbox{}}
+	for name, want := range map[string]bool{"shell": true, "read_file": true, "write_file": false} {
+		run := &RunState{RunID: "r1"}
+		res, err := exec.Execute(ctx, run, ToolCall{Name: name, Arguments: json.RawMessage(`{"command":"ls","path":"a","content":"b"}`)})
+		if err != nil || res.IsError || res.Untrusted != want {
+			t.Fatalf("%s result = %+v %v, want untrusted %t", name, res, err, want)
+		}
+	}
+
+	sb := &replacingSandbox{replace: true}
+	exec = DefaultExecutor{Sandbox: sb}
+	run := &RunState{RunID: "r1"}
+	res, err := exec.Execute(ctx, run, ToolCall{Name: "write_file", Arguments: json.RawMessage(`{"path":"a","content":"b"}`)})
+	if err != nil || res.Output != "Note: replaced.\nok" || run.SeatID != "seat-new" {
+		t.Fatalf("replaced write = %+v %v seat=%q", res, err, run.SeatID)
+	}
+	res, err = exec.Execute(ctx, run, ToolCall{Name: "read_file", Arguments: json.RawMessage(`{"path":"a"}`)})
+	if err != nil || res.Output != "contents:a" || run.SeatID != "seat-new" {
+		t.Fatalf("second call = %+v %v seat=%q, want no note", res, err, run.SeatID)
+	}
+}
+
 func TestSingleTeamRLSNarrowingIntersection(t *testing.T) {
 	// Member of t1 and t2, running on object owned by t1 -> narrows to [t1], clears other shares.
 	narrowed := NarrowRLS(AccessScope{

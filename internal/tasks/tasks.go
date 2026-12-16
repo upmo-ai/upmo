@@ -15,6 +15,7 @@ import (
 	"github.com/riverqueue/river"
 
 	"github.com/upmo-ai/upmo/internal/platform/jobs"
+	"github.com/upmo-ai/upmo/internal/runtime"
 	"github.com/upmo-ai/upmo/internal/tasks/adapters/gateway"
 	httpapi "github.com/upmo-ai/upmo/internal/tasks/adapters/http"
 	"github.com/upmo-ai/upmo/internal/tasks/adapters/postgres"
@@ -86,7 +87,8 @@ type SavedChoice = domain.SavedChoice
 type SavedDefaultReader func(ctx context.Context, ownerID string) (*SavedChoice, error)
 
 // OpenRunWorker creates a task runner backed by the signed gateway client.
-func OpenRunWorker(baseURL, serviceKey string, development bool, caFile string, store Store, agentLookup RunAgentLookup, defaultRoute string, savedDefault SavedDefaultReader) (TaskRunner, error) {
+// boxes runs a Working turn's sandbox tools; nil or not ready offers none.
+func OpenRunWorker(baseURL, serviceKey string, development bool, caFile string, store Store, agentLookup RunAgentLookup, defaultRoute string, savedDefault SavedDefaultReader, boxes *runtime.TaskSandboxes) (TaskRunner, error) {
 	client, err := gateway.Open(baseURL, serviceKey, development, caFile)
 	if err != nil {
 		return nil, err
@@ -95,7 +97,7 @@ func OpenRunWorker(baseURL, serviceKey string, development bool, caFile string, 
 		return nil, errors.New("tasks: saved default reader required")
 	}
 	return &postgres.TaskRunWorker{
-		Store: store, Gateway: client, Agents: agentLookup, DefaultRoute: defaultRoute, SavedDefault: savedDefault,
+		Store: store, Gateway: client, Agents: agentLookup, DefaultRoute: defaultRoute, SavedDefault: savedDefault, Sandboxes: boxes,
 	}, nil
 }
 
