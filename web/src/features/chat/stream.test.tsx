@@ -434,7 +434,7 @@ describe("chat stream page", () => {
     vi.stubGlobal("fetch", fetcher);
     renderChat();
     const source = await openStream();
-    await choose("Route", "chat-stream");
+    await choose("Model or route", "chat-stream", "Routes");
 
     const box = (await screen.findByRole("textbox", { name: "Message" })) as HTMLTextAreaElement;
     fireEvent.change(box, { target: { value: "And the venue?" } });
@@ -461,7 +461,7 @@ describe("chat stream page", () => {
     await openStream();
     const pill = screen.getByRole("button", { name: /Agent, route and model:/ });
     fireEvent.click(pill);
-    fireEvent.mouseEnter(await screen.findByRole("menuitem", { name: "Route", hidden: true }));
+    fireEvent.mouseEnter(await screen.findByRole("menuitem", { name: "Model or route", hidden: true }));
     const names = (await screen.findAllByRole("menuitemradio", { hidden: true })).map((item) => item.getAttribute("aria-label"));
     const routeNames = names.filter((name) => ["Auto", ...sampleRoutes.map((item) => item.name)].includes(name ?? ""));
     // Chat and stream routes only: the sample's embed and decide routes cannot answer.
@@ -475,7 +475,7 @@ describe("chat stream page", () => {
     renderChat();
     await openStream();
     fireEvent.click(screen.getByRole("button", { name: /Agent, route and model:/ }));
-    fireEvent.mouseEnter(await screen.findByRole("menuitem", { name: "Route", hidden: true }));
+    fireEvent.mouseEnter(await screen.findByRole("menuitem", { name: "Model or route", hidden: true }));
     const names = (await screen.findAllByRole("menuitemradio", { hidden: true })).map((item) => item.getAttribute("aria-label"));
     expect(names).toContain("Auto");
     expect(names).not.toContain("chat");
@@ -496,7 +496,7 @@ describe("chat stream page", () => {
     // A reason in plain words is all it shows.
     expect(log().textContent).not.toMatch(/error|exception|status \d{3}/i);
 
-    await choose("Route", "chat");
+    await choose("Model or route", "chat", "Routes");
     const retries = within(log()).getAllByRole("button", { name: "Retry" });
     fireEvent.click(retries[retries.length - 1]);
 
@@ -661,6 +661,7 @@ const pickLists = {
     agentRow("a1", "Research"),
     agentRow("a2", "Writer", { route: "chat", model_provider: "anthropic", model_id: "claude-y" }),
     agentRow("a3", "Retired", { enabled: false }),
+    agentRow("a4", "Router", { route: "chat-stream" }),
   ],
   accounts: [account("acc-own", "openai", ["gpt-x"]), account("acc-house", "anthropic", ["claude-y"], "everyone")],
 };
@@ -710,20 +711,34 @@ describe("chat composer picks", () => {
     vi.unstubAllGlobals();
   });
 
-  it("sends the picked agent, route and model pin with a line", async () => {
+  it("sends the picked agent and a route target as the route alone", async () => {
     const { fetcher, calls } = brain(pickLists);
     vi.stubGlobal("fetch", fetcher);
     renderChat();
     await openStream();
     await choose("Agent", "Research");
-    await choose("Route", "chat-stream");
-    await choose("Model", "gpt-x");
+    await choose("Model or route", "chat-stream", "Routes");
 
     await sendLine("And the venue?");
+    await waitFor(() => {
+      expect(sentTo(calls, `/api/chats/${askedId}`)).toEqual([{ body: "And the venue?", agent_id: "a1", route: "chat-stream" }]);
+    });
+  });
 
+  it("replaces a picked route with a picked model and sends the pin alone", async () => {
+    const { fetcher, calls } = brain(pickLists);
+    vi.stubGlobal("fetch", fetcher);
+    renderChat();
+    await openStream();
+    await choose("Agent", "Research");
+    await choose("Model or route", "chat-stream", "Routes");
+    // The list holds one value: the model takes the route's place.
+    await choose("Model or route", "gpt-x");
+
+    await sendLine("And the date?");
     await waitFor(() => {
       expect(sentTo(calls, `/api/chats/${askedId}`)).toEqual([
-        { body: "And the venue?", agent_id: "a1", route: "chat-stream", pin: { account_id: "acc-own", model: "gpt-x" } },
+        { body: "And the date?", agent_id: "a1", pin: { account_id: "acc-own", model: "gpt-x" } },
       ]);
     });
   });
@@ -733,8 +748,8 @@ describe("chat composer picks", () => {
     vi.stubGlobal("fetch", fetcher);
     renderChat();
     await openStream();
-    await choose("Model", "gpt-x");
-    await choose("Model", "Auto");
+    await choose("Model or route", "gpt-x");
+    await choose("Model or route", "Auto");
 
     await sendLine("Just ask");
 
@@ -743,24 +758,29 @@ describe("chat composer picks", () => {
     });
   });
 
-  it("offers enabled agents only, and models with the provider and own accounts first", async () => {
+  it("offers enabled agents only, and models with the provider and own accounts first, then routes", async () => {
     vi.stubGlobal("fetch", brain(pickLists).fetcher);
     renderChat();
     await openStream();
 
     await waitFor(async () => {
-      expect(await groupNames("Agent")).toEqual(["Auto", "Research", "Writer"]);
+      expect(await groupNames("Agent")).toEqual(["Auto", "Research", "Writer", "Router"]);
     });
-    expect(await groupNames("Model")).toEqual(["Auto", "gpt-x", "claude-y"]);
+    expect(await groupNames("Model or route")).toEqual(["Auto", "gpt-x", "claude-y", "chat", "chat-stream"]);
   });
 
-  it("lists models under their provider, with Auto on top and outside any section", async () => {
+  it("lists models under their provider and routes under Routes, with Auto on top and outside any section", async () => {
     vi.stubGlobal("fetch", brain(pickLists).fetcher);
     renderChat();
     await openStream();
 
     await waitFor(async () => {
-      expect(await sections("Model")).toEqual({ "": ["Auto"], openai: ["gpt-x"], anthropic: ["claude-y"] });
+      expect(await sections("Model or route")).toEqual({
+        "": ["Auto"],
+        openai: ["gpt-x"],
+        anthropic: ["claude-y"],
+        Routes: ["chat", "chat-stream"],
+      });
     });
   });
 
@@ -775,7 +795,12 @@ describe("chat composer picks", () => {
     await openStream();
 
     await waitFor(async () => {
-      expect(await sections("Model")).toEqual({ "": ["Auto"], openai: ["gpt-x", "gpt-z"], anthropic: ["claude-y"] });
+      expect(await sections("Model or route")).toEqual({
+        "": ["Auto"],
+        openai: ["gpt-x", "gpt-z"],
+        anthropic: ["claude-y"],
+        Routes: ["chat", "chat-stream"],
+      });
     });
     expect(screen.getAllByRole("group", { name: "openai", hidden: true })).toHaveLength(1);
   });
@@ -786,7 +811,7 @@ describe("chat composer picks", () => {
     vi.stubGlobal("fetch", fetcher);
     renderChat();
     await openStream();
-    await choose("Model", "shared", "anthropic");
+    await choose("Model or route", "shared", "anthropic");
 
     await sendLine("Which one?");
 
@@ -797,8 +822,8 @@ describe("chat composer picks", () => {
 
   it.each([
     ["Agent", "Research"],
-    ["Route", "chat-stream"],
-    ["Model", "gpt-x"],
+    ["Model or route", "chat-stream"],
+    ["Model or route", "gpt-x"],
   ])("filters %s by what is typed and keeps Auto", async (group, option) => {
     vi.stubGlobal("fetch", brain(pickLists).fetcher);
     renderChat();
@@ -815,14 +840,20 @@ describe("chat composer picks", () => {
     });
   });
 
-  it("shows an agent's route and model as the defaults on the Route and Model rows", async () => {
+  it("names what Auto uses: the agent's model, else the agent's route, else plain Auto", async () => {
     const { fetcher, calls } = brain(pickLists);
     vi.stubGlobal("fetch", fetcher);
     renderChat();
     await openStream();
+    await waitFor(async () => {
+      expect(await groupNames("Agent")).toContain("Router");
+    });
+    expect(pillLabel()).toBe("Agent, route and model: Auto · Auto");
+    await choose("Agent", "Router");
+    expect(pillLabel()).toBe("Agent, route and model: Router · Auto (chat-stream)");
     await choose("Agent", "Writer");
-
-    expect(pillLabel()).toBe("Agent, route and model: Writer · Auto (chat) · Auto (anthropic/claude-y)");
+    // Writer has a route and a model: the model is what Auto names.
+    expect(pillLabel()).toBe("Agent, route and model: Writer · Auto (anthropic/claude-y)");
 
     await sendLine("Draft it");
     // The agent's defaults are the brain's to apply: only the agent is named.
@@ -831,22 +862,20 @@ describe("chat composer picks", () => {
     });
   });
 
-  it("lets an explicit model and route beat the agent's", async () => {
+  it("lets an explicit target beat the agent's, and sends only that target", async () => {
     const { fetcher, calls } = brain(pickLists);
     vi.stubGlobal("fetch", fetcher);
     renderChat();
     await openStream();
     await choose("Agent", "Writer");
-    await choose("Model", "gpt-x");
-    await choose("Route", "chat-stream");
+    await choose("Model or route", "gpt-x");
+    await choose("Model or route", "chat-stream", "Routes");
 
-    expect(pillLabel()).toBe("Agent, route and model: Writer · chat-stream · gpt-x");
+    expect(pillLabel()).toBe("Agent, route and model: Writer · chat-stream");
 
     await sendLine("Draft it");
     await waitFor(() => {
-      expect(sentTo(calls, `/api/chats/${askedId}`)).toEqual([
-        { body: "Draft it", agent_id: "a2", route: "chat-stream", pin: { account_id: "acc-own", model: "gpt-x" } },
-      ]);
+      expect(sentTo(calls, `/api/chats/${askedId}`)).toEqual([{ body: "Draft it", agent_id: "a2", route: "chat-stream" }]);
     });
   });
 
@@ -857,10 +886,9 @@ describe("chat composer picks", () => {
     const list = await screen.findByRole("navigation", { name: "Chat list" });
     fireEvent.click(await within(list).findByRole("button", { name: /Summarize the prices/ }));
     await within(log()).findByText("No model could answer.");
-    await choose("Route", "chat");
-    await choose("Model", "gpt-x");
-    await choose("Route", "chat-stream");
-    await choose("Model", "Auto");
+    await choose("Model or route", "chat", "Routes");
+    await choose("Model or route", "gpt-x");
+    await choose("Model or route", "chat-stream", "Routes");
 
     const retries = within(log()).getAllByRole("button", { name: "Retry" });
     fireEvent.click(retries[retries.length - 1]);
@@ -891,7 +919,7 @@ describe("chat composer picks", () => {
     renderChat();
     await openStream();
     await choose("Agent", "Research");
-    await choose("Model", "gpt-x");
+    await choose("Model or route", "gpt-x");
     cleanup();
     FakeEventSource.instances.length = 0;
 
@@ -899,14 +927,14 @@ describe("chat composer picks", () => {
     await openStream();
 
     await waitFor(() => {
-      expect(pillLabel()).toBe("Agent, route and model: Research · Auto · gpt-x");
+      expect(pillLabel()).toBe("Agent, route and model: Research · gpt-x");
     });
   });
 
   it("falls back to Auto for a remembered pick that no longer exists", async () => {
     localStorage.setItem(
       "upmo.chat.picks",
-      JSON.stringify({ agent: "gone", route: "gone", model: "acc-gone/gpt-x" }),
+      JSON.stringify({ agent: "gone", target: "route:gone" }),
     );
     const { fetcher, calls } = brain(pickLists);
     vi.stubGlobal("fetch", fetcher);
@@ -914,16 +942,16 @@ describe("chat composer picks", () => {
     await openStream();
     await groupNames("Agent");
 
-    expect(pillLabel()).toBe("Agent, route and model: Auto · Auto · Auto");
+    expect(pillLabel()).toBe("Agent, route and model: Auto · Auto");
     await sendLine("Hello");
     await waitFor(() => {
       expect(sentTo(calls, `/api/chats/${askedId}`)).toEqual([{ body: "Hello" }]);
     });
-    expect(JSON.parse(localStorage.getItem("upmo.chat.picks") ?? "null")).toEqual({ agent: "auto", route: "auto", model: "auto" });
+    expect(JSON.parse(localStorage.getItem("upmo.chat.picks") ?? "null")).toEqual({ agent: "auto", target: "auto" });
   });
 
   it.each([500, 401])("keeps the remembered picks in storage when the lists fail with %i", async (status) => {
-    const kept = JSON.stringify({ agent: "a1", route: "chat", model: "acc-own/gpt-x" });
+    const kept = JSON.stringify({ agent: "a1", target: "route:chat" });
     localStorage.setItem("upmo.chat.picks", kept);
     const { fetcher, calls } = brain({ ...pickLists, listsFail: status });
     vi.stubGlobal("fetch", fetcher);
@@ -948,8 +976,7 @@ describe("chat composer picks", () => {
     await openStream();
 
     expect(await groupNames("Agent")).toEqual(["Auto"]);
-    expect(await groupNames("Route")).toEqual(["Auto"]);
-    expect(await groupNames("Model")).toEqual(["Auto"]);
+    expect(await groupNames("Model or route")).toEqual(["Auto"]);
   });
 
   describe("UPM-471 hold card", () => {

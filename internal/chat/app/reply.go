@@ -1123,10 +1123,11 @@ func (w *replyWorker) savedAccess(ctx context.Context, live *liveAccess, claim C
 	return w.deps.Tools.CheckStartTask(ctx, narrowChatAccess(current, claim.Scope), claim.Scope)
 }
 
-// route is where every round of this reply goes: the route and the pin
-// settled between the composer's picks and the agent's defaults, and the
-// cacheable standing rules, workspace header, agent instructions, and private
-// profile as the system text.
+// route is where every round of this reply goes: the route and the pin of
+// the first level that sets anything, used whole (the composer's picks, else
+// the agent's defaults, else the saved default, else the install route), and
+// the cacheable standing rules, workspace header, agent instructions, and
+// private profile as the system text.
 func (w *replyWorker) route(args ReplyJobArgs, agent *Agent, personal *domain.PersonalDefault, claim Claim, profile string) (TurnRoute, string) {
 	picked := picksOf(args)
 	install := ""

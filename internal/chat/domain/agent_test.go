@@ -108,35 +108,46 @@ func TestAgentModelNeedsProviderAndModelOrNeither(t *testing.T) {
 	}
 }
 
-func TestResolveSettlesTheRouteAndTheModelEachOnItsOwn(t *testing.T) {
+func TestResolveUsesTheFirstLevelThatSetsAnythingWhole(t *testing.T) {
 	agent := &Defaults{Route: "deep", ModelProvider: "OpenAI", ModelID: "gpt-x"}
 	routeOnly := &Defaults{Route: "deep"}
 	modelOnly := &Defaults{ModelProvider: "OpenAI", ModelID: "gpt-x"}
-	const account = "018f3b2c-7a10-7c4a-8e11-111111111111"
+	const acct = "018f3b2c-7a10-7c4a-8e11-111111111111"
+	pin := Picked{PinAccount: acct, PinModel: "gpt-y"}
+	ownModel := &PersonalDefault{AccountID: acct, ModelID: "own-1"}
+	ownRoute := &PersonalDefault{RouteID: "r1"}
 	for _, tc := range []struct {
-		name    string
-		picked  Picked
-		agent   *Defaults
-		install string
-		want    Resolved
+		name     string
+		picked   Picked
+		agent    *Defaults
+		personal *PersonalDefault
+		want     Resolved
 	}{
-		{"nothing at all", Picked{}, nil, "chat", Resolved{Route: "chat", Default: true}},
-		{"composer route over agent route", Picked{Route: "fast"}, agent, "chat",
-			Resolved{Route: "fast", PinProvider: "OpenAI", PinModel: "gpt-x"}},
-		{"agent route over install", Picked{}, routeOnly, "chat", Resolved{Route: "deep"}},
-		{"install route when neither", Picked{}, modelOnly, "chat",
-			Resolved{Route: "chat", PinProvider: "OpenAI", PinModel: "gpt-x", Default: true}},
-		{"composer pin over agent model", Picked{PinAccount: account, PinModel: "gpt-y"}, agent, "chat",
-			Resolved{Route: "deep", PinAccount: account, PinModel: "gpt-y"}},
-		{"agent model when the composer pinned none", Picked{Route: "fast"}, modelOnly, "chat",
-			Resolved{Route: "fast", PinProvider: "OpenAI", PinModel: "gpt-x"}},
-		{"composer pin without an agent", Picked{PinAccount: account, PinModel: "gpt-y"}, nil, "chat",
-			Resolved{Route: "chat", PinAccount: account, PinModel: "gpt-y", Default: true}},
-		{"no pin leaves the chain alone", Picked{Route: "fast"}, routeOnly, "chat", Resolved{Route: "fast"}},
-		{"half an agent model is none", Picked{}, &Defaults{ModelProvider: "OpenAI"}, "chat", Resolved{Route: "chat", Default: true}},
+		{"1 nothing at all", Picked{}, nil, nil, Resolved{Route: "chat", Default: true}},
+		{"2 composer route drops the agent", Picked{Route: "fast"}, agent, nil, Resolved{Route: "fast"}},
+		{"3 composer route drops the agent model", Picked{Route: "fast"}, modelOnly, nil, Resolved{Route: "fast"}},
+		{"4 composer pin drops the agent route", pin, agent, nil,
+			Resolved{Route: "chat", Default: true, PinAccount: acct, PinModel: "gpt-y"}},
+		{"5 composer pin without an agent", pin, nil, nil,
+			Resolved{Route: "chat", Default: true, PinAccount: acct, PinModel: "gpt-y"}},
+		{"6 composer route and pin", Picked{Route: "fast", PinAccount: acct, PinModel: "gpt-y"}, agent, nil,
+			Resolved{Route: "fast", PinAccount: acct, PinModel: "gpt-y"}},
+		{"7 agent route and model", Picked{}, agent, nil,
+			Resolved{Route: "deep", PinProvider: "OpenAI", PinModel: "gpt-x"}},
+		{"8 agent route only", Picked{}, routeOnly, nil, Resolved{Route: "deep"}},
+		{"9 agent model only", Picked{}, modelOnly, nil,
+			Resolved{Route: "chat", Default: true, PinProvider: "OpenAI", PinModel: "gpt-x"}},
+		{"10 half an agent model is none", Picked{}, &Defaults{ModelProvider: "OpenAI"}, ownModel,
+			Resolved{Route: "chat", Default: true}},
+		{"11 saved model", Picked{}, nil, ownModel,
+			Resolved{Route: "chat", Default: true, Stored: true, PinAccount: acct, PinModel: "own-1"}},
+		{"12 saved route", Picked{}, nil, ownRoute,
+			Resolved{Route: "chat", Default: true, Stored: true, RouteID: "r1"}},
+		{"13 composer route beats the saved default", Picked{Route: "fast"}, nil, ownModel, Resolved{Route: "fast"}},
+		{"14 agent route beats the saved default", Picked{}, routeOnly, ownModel, Resolved{Route: "deep"}},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			if got := Resolve(tc.picked, tc.agent, nil, tc.install); got != tc.want {
+			if got := Resolve(tc.picked, tc.agent, tc.personal, "chat"); got != tc.want {
 				t.Fatalf("Resolve = %+v, want %+v", got, tc.want)
 			}
 		})

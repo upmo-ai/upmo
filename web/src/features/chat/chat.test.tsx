@@ -76,7 +76,7 @@ describe("Chat page", () => {
 
     const composer = screen.getByRole("form", { name: "Chat composer" });
     expect(within(composer).getByRole("textbox", { name: "Message" })).toBeTruthy();
-    expect(within(composer).getByRole("button", { name: /Agent, route and model: Auto · Auto · Auto/ })).toBeTruthy();
+    expect(within(composer).getByRole("button", { name: /Agent, route and model: Auto · Auto$/ })).toBeTruthy();
     expect(within(composer).getByRole("button", { name: "Attach file" })).toBeTruthy();
     expect(within(composer).getByRole("button", { name: "Dictate" })).toBeTruthy();
     expect(within(composer).getByRole("button", { name: "Send" })).toBeTruthy();
@@ -124,7 +124,7 @@ describe("Chat page", () => {
     expect(screen.getByRole("button", { name: "Send" }).getAttribute("aria-disabled")).toBe("true");
   });
 
-  it("uses the label of a chosen Agent, Route and Model, not its value", async () => {
+  it("uses the label of a chosen Agent and Model or route, not its value", async () => {
     renderChat();
     await screen.findByRole("textbox", { name: "Message" });
 
@@ -137,14 +137,11 @@ describe("Chat page", () => {
     }
 
     await choose("Agent", "Research");
-    await choose("Route", "chat-stream");
-    await choose("Model", "claude-3-7-sonnet");
+    await choose("Model or route", "claude-3-7-sonnet");
 
     const pill = screen.getByRole("button", { name: /Agent, route and model:/ });
-    expect(pill.getAttribute("aria-label")).toBe(
-      "Agent, route and model: Research · chat-stream · claude-3-7-sonnet",
-    );
-    expect(pill.textContent).toContain("Research · chat-stream · claude-3-7-sonnet");
+    expect(pill.getAttribute("aria-label")).toBe("Agent, route and model: Research · claude-3-7-sonnet");
+    expect(pill.textContent).toContain("Research · claude-3-7-sonnet");
     expect(pill.textContent).not.toContain("provider-anthropic");
   });
 
@@ -995,7 +992,7 @@ describe("UPM-201 chat list at phone width", () => {
 
 
 describe("UPM-261 composer toolbar", () => {
-  it("UPM-261 shows no tools pill and keeps the agent, route and model pickers and the keyboard hint", async () => {
+  it("UPM-261 shows no tools pill and keeps the agent and model-or-route pickers and the keyboard hint", async () => {
     renderChat();
     const composer = await screen.findByRole("form", { name: "Chat composer" });
 
@@ -1004,7 +1001,7 @@ describe("UPM-261 composer toolbar", () => {
     expect(screen.getByText(/to send/)).toBeTruthy();
 
     fireEvent.click(within(composer).getByRole("button", { name: /Agent, route and model:/ }));
-    const model = await screen.findByRole("menuitem", { name: "Model", hidden: true });
+    const model = await screen.findByRole("menuitem", { name: "Model or route", hidden: true });
     expect(model.hasAttribute("disabled")).toBe(false);
   });
 });
@@ -1115,7 +1112,7 @@ describe("UPM-265 nothing usable", () => {
 
     const pill = screen.getByRole("button", { name: /Agent, route and model:/ });
     fireEvent.click(pill);
-    const model = await screen.findByRole("menuitem", { name: "Model", hidden: true });
+    const model = await screen.findByRole("menuitem", { name: "Model or route", hidden: true });
     fireEvent.mouseEnter(model);
     // Only the models of the account that still works are offered.
     expect(await screen.findByRole("menuitemradio", { name: "claude-3-7-sonnet", hidden: true })).toBeTruthy();

@@ -910,7 +910,8 @@ func TestStaleStoredChoiceFallsBack(t *testing.T) {
 
 // TestPersonalChoiceAppliesOnlyToEmptyPicks: the saved model serves only a
 // reply with no picks. A composer route or pin, an agent route or model,
-// and the composer route with an agent model each keep their own target.
+// each keep their own target; a composer route with an agent model uses the
+// composer route alone.
 // After the clear, a reply with no picks is automatic again.
 func TestPersonalChoiceAppliesOnlyToEmptyPicks(t *testing.T) {
 	e := newDefaultsEnv(t)
@@ -939,7 +940,7 @@ func TestPersonalChoiceAppliesOnlyToEmptyPicks(t *testing.T) {
 		{"composer pin", `{"body":"hi","pin":{"account_id":"` + defWorkspace + `","model":"workspace-1"}}`, served{state: "done", model: "workspace-1", rows: 1, position: 0, account: defWorkspace, user: defMember, lineModel: "workspace-1"}},
 		{"agent route", `{"body":"hi","agent_id":"` + agents["Route agent"] + `"}`, served{state: "done", model: "team-1", rows: 1, position: 1, account: defTeam, user: defMember, lineModel: "team-1"}},
 		{"agent model", `{"body":"hi","agent_id":"` + agents["Team model agent"] + `"}`, served{state: "done", model: "team-1", rows: 1, position: 0, account: defTeam, user: defMember, lineModel: "team-1"}},
-		{"composer route and agent model", `{"body":"hi","route":"alt","agent_id":"` + agents["Workspace model agent"] + `"}`, served{state: "done", model: "workspace-1", rows: 1, position: 0, account: defWorkspace, user: defMember, lineModel: "workspace-1"}},
+		{"composer route and agent model", `{"body":"hi","route":"alt","agent_id":"` + agents["Workspace model agent"] + `"}`, served{state: "done", model: "team-1", rows: 1, position: 1, account: defTeam, user: defMember, lineModel: "team-1"}},
 	} {
 		if got := e.replyWith(t, tc.body); got != tc.want {
 			t.Fatalf("%s = %+v, want %+v", tc.name, got, tc.want)

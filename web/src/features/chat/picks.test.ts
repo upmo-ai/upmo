@@ -2,7 +2,17 @@ import { describe, expect, it } from "vitest";
 
 import type { AgentProfile, ProviderAccount } from "../../app/api";
 import type { GatewayRoute } from "../models/types";
-import { autoPicks, chatRoutes, modelChoices, modelDescription, pickableAgents, validPicks } from "./picks";
+import {
+  AUTO,
+  autoPicks,
+  chatPicks,
+  chatRoutes,
+  loadPicks,
+  modelChoices,
+  modelDescription,
+  pickableAgents,
+  validPicks,
+} from "./picks";
 
 const account = (id: string, provider: string, over: Partial<ProviderAccount> = {}): ProviderAccount => ({
   id,
@@ -93,13 +103,34 @@ describe("UPM-265 picker filters", () => {
       account("a3", "openai", { can_use: false }),
     ]);
     // The page hands the filtered lists over, exactly as the pickers show them.
-    const picks = validPicks(
-      { agent: "broken", route: "dead", model: "a2/m1" },
-      pickableAgents(agents),
-      chatRoutes(routes),
-      models,
-    );
-    expect(picks).toEqual(autoPicks);
+    const valid = (target: string) => validPicks({ agent: "broken", target }, pickableAgents(agents), chatRoutes(routes), models);
+    // A removed model, a removed route, an unknown prefix and an empty target are Auto.
+    for (const target of ["a2/m1", "route:dead", "route:gone", "model:a1/m1", "chat", ""]) {
+      expect(valid(target)).toEqual(autoPicks);
+    }
+    // A model or a route still offered stays.
+    expect(valid("a1/m1")).toEqual({ agent: AUTO, target: "a1/m1" });
+    expect(valid("route:chat")).toEqual({ agent: AUTO, target: "route:chat" });
+  });
+});
+
+describe("UPM-478 one target", () => {
+  const models = modelChoices([account("a1", "openai")]);
+
+  it("sends a route target as the route alone and a model target as the pin alone", () => {
+    expect(chatPicks({ agent: "ag", target: "route:e2e-main" }, models)).toEqual({ agent_id: "ag", route: "e2e-main" });
+    expect(chatPicks({ agent: AUTO, target: "a1/m1" }, models)).toEqual({ pin: { account_id: "a1", model: "m1" } });
+    expect(chatPicks(autoPicks, models)).toEqual({});
+  });
+
+  it("reads a stored target that is absent, null, empty or not a string as Auto", () => {
+    for (const stored of [{ agent: "ag" }, { agent: "ag", target: null }, { agent: "ag", target: "" }, { agent: "ag", target: 7 }]) {
+      localStorage.setItem("upmo.chat.picks", JSON.stringify(stored));
+      expect(loadPicks()).toEqual({ agent: "ag", target: AUTO });
+    }
+    localStorage.setItem("upmo.chat.picks", JSON.stringify({ agent: "ag", target: "route:fast" }));
+    expect(loadPicks()).toEqual({ agent: "ag", target: "route:fast" });
+    localStorage.clear();
   });
 });
 

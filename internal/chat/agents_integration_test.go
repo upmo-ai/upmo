@@ -169,3 +169,57 @@ func TestAReplyWithAnAgentThatIsNotAvailableFailsPlainlyAndAsksNoModel(t *testin
 		t.Fatalf("deltas left behind = %+v", left)
 	}
 }
+
+func TestARetryWithoutPicksResolvesTheStoredRouteAloneOverTheAgent(t *testing.T) {
+	ctx := context.Background()
+	r := newRig(t, app.ReplyConfig{})
+	r.stub.reply(func(n int, s *frames) {
+		if n == 1 {
+			s.fail("transient", "m1")
+			return
+		}
+		s.delta("ok")
+		s.done("m1", 1, 1, nil)
+	})
+	chatID := r.open()
+	agent := r.agent(ownerAccess, agents.AgentFields{
+		Name: "Research", DefaultRoute: "deep",
+		DefaultModelProvider: "OpenAI", DefaultModelID: "gpt-x", Enabled: true,
+	})
+
+	r.sayWith(chatID, app.Picks{AgentID: agent.ID, Route: "fast"})
+	r.completed(r.lastJob())
+	failed := r.lines(chatID)[1]
+	if failed.Status != domain.StatusFailed {
+		t.Fatalf("first reply = %+v, want failed", failed)
+	}
+
+	if err := app.Retry(ctx, r.store, ownerAccess, chatID, failed.ID, nil); err != nil {
+		t.Fatal(err)
+	}
+	if err := r.run(r.lastJob(), 1); err != nil {
+		t.Fatal(err)
+	}
+	r.completed(r.lastJob())
+
+	branched, err := app.Branch(ctx, r.store, ownerAccess, chatID, failed.ID, true, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := r.run(r.lastJob(), 1); err != nil {
+		t.Fatal(err)
+	}
+
+	calls := r.stub.seen()
+	if len(calls) != 3 {
+		t.Fatalf("calls = %+v", calls)
+	}
+	for i, name := range []string{"say", "retry", "branch"} {
+		if call := calls[i]; call.Route != "fast" || call.DefaultRoute || call.Pin != nil {
+			t.Fatalf("%s: route %q default %v pin %+v, want the stored route fast alone", name, call.Route, call.DefaultRoute, call.Pin)
+		}
+	}
+	if got := r.lines(branched.ID); got[len(got)-1].Status != domain.StatusDone {
+		t.Fatalf("branch lines = %+v", got)
+	}
+}

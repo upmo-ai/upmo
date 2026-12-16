@@ -265,9 +265,11 @@ export type ModelPricing = {
 export type ProviderUses = { routes: string[]; agents: string[]; automations: string[] };
 
 /**
- * What the composer sends with a line or a retry, as the chat API takes it. A
- * field left out is Auto: the agent's choice, else the install's. The pin is
- * one provider account and a model id, and is tried before the route's chain.
+ * What the composer sends with a line or a retry, as the chat API takes it.
+ * The composer sends a route or a pin, never both. A reply uses one level
+ * whole: these picks, else the agent's route and model, else the person's
+ * saved default, else the automatic order. The pin is one provider account and
+ * a model id, and is tried before the route's chain.
  */
 export type ChatPicks = {
   agent_id?: string;

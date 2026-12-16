@@ -138,35 +138,37 @@ type PersonalDefault struct {
 	ModelID   string
 }
 
-// Resolve settles each axis on its own. The route is the composer's, else the
-// agent's, else the install's default. The model is the composer's pin, else
-// the agent's model, else none, which leaves the route's chain alone. agent
-// is nil for a reply with no agent. personal is the person's saved default:
-// it applies whole, and only when the composer and the agent set nothing.
+// Resolve uses one level whole: the composer's pick, else the agent's
+// defaults, else the person's saved default, else the install's default. The
+// first level that sets a route or a model wins; nothing from a lower level is
+// mixed in. Inside that level the model is the pin and the route its fallback;
+// a level with no route uses the install's default. agent is nil for a reply
+// with no agent. personal applies only when the composer and the agent set
+// nothing.
 func Resolve(picked Picked, agent *Defaults, personal *PersonalDefault, install string) Resolved {
-	var out Resolved
-	if personal != nil && Eligible(picked, agent) {
-		out.Route, out.Default, out.Stored = install, true, true
+	out := Resolved{Route: install, Default: true}
+	switch {
+	case picked.Route != "" || picked.PinModel != "":
+		if picked.Route != "" {
+			out.Route, out.Default = picked.Route, false
+		}
+		if picked.PinModel != "" {
+			out.PinAccount, out.PinModel = picked.PinAccount, picked.PinModel
+		}
+	case agent != nil && (agent.Route != "" || (agent.ModelProvider != "" && agent.ModelID != "")):
+		if agent.Route != "" {
+			out.Route, out.Default = agent.Route, false
+		}
+		if agent.ModelProvider != "" && agent.ModelID != "" {
+			out.PinProvider, out.PinModel = agent.ModelProvider, agent.ModelID
+		}
+	case personal != nil && Eligible(picked, agent):
+		out.Stored = true
 		if personal.RouteID != "" {
 			out.RouteID = personal.RouteID
 		} else {
 			out.PinAccount, out.PinModel = personal.AccountID, personal.ModelID
 		}
-		return out
-	}
-	switch {
-	case picked.Route != "":
-		out.Route = picked.Route
-	case agent != nil && agent.Route != "":
-		out.Route = agent.Route
-	default:
-		out.Route, out.Default = install, true
-	}
-	switch {
-	case picked.PinModel != "":
-		out.PinAccount, out.PinModel = picked.PinAccount, picked.PinModel
-	case agent != nil && agent.ModelProvider != "" && agent.ModelID != "":
-		out.PinProvider, out.PinModel = agent.ModelProvider, agent.ModelID
 	}
 	return out
 }
