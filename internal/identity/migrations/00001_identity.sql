@@ -877,7 +877,7 @@ BEGIN
   JOIN identity.roles AS role ON role.id = person.role_id
   WHERE person.id = target_user_id
     AND person.disabled_at IS NULL
-  FOR NO KEY UPDATE OF person;
+  FOR NO KEY UPDATE OF person FOR SHARE OF role;
 
   IF NOT FOUND THEN
     RAISE EXCEPTION 'identity: no such member' USING ERRCODE = 'P0002';
@@ -886,7 +886,8 @@ BEGIN
   SELECT COALESCE(role.key, ''), identity.role_permissions(role.key, role.permissions)
   INTO v_next_role_key, v_next_perms
   FROM identity.roles AS role
-  WHERE role.id = target_role_id;
+  WHERE role.id = target_role_id
+  FOR SHARE;
 
   IF NOT FOUND THEN
     RAISE EXCEPTION 'identity: no such role' USING ERRCODE = 'P0002';

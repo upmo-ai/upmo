@@ -40,7 +40,7 @@ func (w SweepWorker) Work(ctx context.Context, job *river.Job[app.SweepJobArgs])
 	if !hasPermission(joined, "task:edit") {
 		return w.failQueuedLostAccess(ctx, userID)
 	}
-	if w.Store.Enqueuer == nil {
+	if w.Store.Enqueuer == nil || w.Store.RunnerReady == nil || !w.Store.RunnerReady() {
 		return app.ErrRunnerUnavailable
 	}
 	_, err = app.Sweep(ctx, w.Store, app.Access{
@@ -62,6 +62,9 @@ func (s Store) listQueuedRunnerTasks(ctx context.Context, userID string) ([]queu
 		return nil, err
 	}
 	defer func() { _ = tx.Rollback(ctx) }()
+	if err := lockOwnerAdmission(ctx, tx, userID); err != nil {
+		return nil, err
+	}
 
 	rows, err := tx.Query(ctx, `
 		SELECT task.id::text, run.id::text

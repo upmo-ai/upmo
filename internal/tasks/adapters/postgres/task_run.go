@@ -245,7 +245,7 @@ func (w TaskRunWorker) RunTaskTurn(ctx context.Context, job *river.Job[app.RunJo
 			cleanup, cancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
 			err := w.Store.PauseLimitRunner(cleanup, access, args.TaskID, claim.Token)
 			cancel()
-			if err != nil && !errors.Is(err, app.ErrFenced) {
+			if err != nil {
 				return river.JobSnooze(app.SnoozeBase)
 			}
 			return nil
@@ -340,11 +340,7 @@ func (w TaskRunWorker) snoozeOrFail(ctx context.Context, access app.Access, args
 func (w TaskRunWorker) failAndRelease(ctx context.Context, access app.Access, taskID, token, cause string) error {
 	cleanup, cancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
 	defer cancel()
-	err := w.fail(cleanup, access, taskID, token, cause)
-	if err != nil {
-		if errors.Is(err, app.ErrFenced) {
-			return nil
-		}
+	if err := w.fail(cleanup, access, taskID, token, cause); err != nil {
 		return river.JobSnooze(app.SnoozeBase)
 	}
 	return nil

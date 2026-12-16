@@ -83,9 +83,15 @@ func finishReleasedRunsTx(ctx context.Context, tx pgx.Tx, taskID string, release
 	if err := tx.QueryRow(ctx, `SELECT owner_user_id::text FROM tasks.tasks WHERE id = $1::uuid`, taskID).Scan(&ownerID); err != nil {
 		return fmt.Errorf("tasks: read owner for sweep: %w", err)
 	}
+	return EnqueueSweepTx(ctx, tx, ownerID)
+}
+
+// EnqueueSweepTx enqueues one task_sweep job for userID inside tx and wakes the
+// task_run queue when tx commits.
+func EnqueueSweepTx(ctx context.Context, tx pgx.Tx, userID string) error {
 	encoded, err := json.Marshal(struct {
 		UserID string `json:"user_id"`
-	}{UserID: ownerID})
+	}{UserID: userID})
 	if err != nil {
 		return fmt.Errorf("tasks: encode sweep job: %w", err)
 	}
@@ -96,6 +102,30 @@ func finishReleasedRunsTx(ctx context.Context, tx pgx.Tx, taskID string, release
 	}
 	if _, err := tx.Exec(ctx, `SELECT pg_notify('platform.river_insert', '{"queue":"task_run"}')`); err != nil {
 		return fmt.Errorf("tasks: notify task sweep: %w", err)
+	}
+	return nil
+}
+
+// requireLiveAccessTx returns app.ErrAccess unless userID is joined, not
+// disabled, and holds every permission in perms. Callers hold the owner
+// admission lock, so a revocation sweep that listed runs before this read is
+// seen here.
+func requireLiveAccessTx(ctx context.Context, tx pgx.Tx, userID string, perms ...string) error {
+	var ok bool
+	if err := tx.QueryRow(ctx, `
+		SELECT EXISTS (
+			SELECT 1
+			FROM identity.users AS u
+			JOIN identity.roles AS r ON r.id = u.role_id
+			WHERE u.id = $1::uuid
+			  AND u.joined_at IS NOT NULL
+			  AND u.disabled_at IS NULL
+			  AND identity.role_permissions(r.key, r.permissions) @> $2::text[]
+		)`, userID, perms).Scan(&ok); err != nil {
+		return fmt.Errorf("tasks: recheck access: %w", err)
+	}
+	if !ok {
+		return app.ErrAccess
 	}
 	return nil
 }
@@ -111,6 +141,9 @@ func readmitConfirmedTx(ctx context.Context, tx pgx.Tx, s Store, ownerID, taskID
 }
 
 func readmitRunTx(ctx context.Context, tx pgx.Tx, s Store, ownerID, taskID string, confirmBusy bool) error {
+	if err := requireLiveAccessTx(ctx, tx, ownerID, "task:edit"); err != nil {
+		return err
+	}
 	var hasLive bool
 	if err := tx.QueryRow(ctx, `
 		SELECT EXISTS (
