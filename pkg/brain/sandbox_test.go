@@ -80,6 +80,13 @@ func TestBrainTaskGatewayWiring(t *testing.T) {
 			}
 		})
 	}
+	dev := config.Config{Env: config.EnvDevelopment, GatewayURL: "http://gateway:8082", GatewayKey: key}
+	if worker, err := openTaskRunWorker(dev, tasks.Store{}, nil, noSavedDefault); err != nil || worker == nil {
+		t.Fatalf("development worker = %v, %v", worker, err)
+	}
+	if worker, err := openTaskRunWorker(dev, tasks.Store{}, nil, nil); err == nil || err.Error() != "tasks: saved default reader required" || worker != nil {
+		t.Fatalf("nil saved default reader: worker = %v, err = %v, want %q", worker, err, "tasks: saved default reader required")
+	}
 }
 
 // Brain passes the environment and UPMO_TLS_CA_FILE to the sandboxd and

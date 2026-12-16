@@ -33,6 +33,7 @@ import (
 	"github.com/upmo-ai/upmo/internal/identity"
 	"github.com/upmo-ai/upmo/internal/platform/brainops"
 	"github.com/upmo-ai/upmo/internal/platform/svcsig"
+	"github.com/upmo-ai/upmo/internal/tasks"
 	"github.com/upmo-ai/upmo/internal/testutil/pgtest"
 )
 
@@ -1424,4 +1425,33 @@ func TestSummarizeDefaultIsSeparateFromChat(t *testing.T) {
 		t.Fatalf("events after the refused audit = %q", got)
 	}
 	e.exec(t, `DROP TRIGGER refuse_default_audit ON audit.pending`)
+}
+
+// TestTaskSavedDefaultReadsTheOwnersChatRow: the reader brain gives the task
+// worker reads, through row security as the app role, the owner's chat
+// default only: never the summarize row, never another person's row.
+func TestTaskSavedDefaultReadsTheOwnersChatRow(t *testing.T) {
+	e := newDefaultsEnv(t)
+	read := ownerSavedDefault(chat.NewStore(e.brain.deps.App, nil))
+	requireSaved := func(name, owner string, want *tasks.SavedChoice) {
+		t.Helper()
+		got, err := read(e.ctx, owner)
+		if err != nil {
+			t.Fatalf("%s: %v", name, err)
+		}
+		if (got == nil) != (want == nil) || (got != nil && *got != *want) {
+			t.Fatalf("%s = %+v, want %+v", name, got, want)
+		}
+	}
+	requireAnswer(t, "PUT member summarize", e.do(t, http.MethodPut, "/api/chat/default/summarize", `{"route_id":"`+defRoute+`"}`), http.StatusOK, `{"role":"summarize","route_id":"`+defRoute+`"}`)
+	requireSaved("member with only a summarize default", defMember, nil)
+
+	requireAnswer(t, "PUT member chat", e.do(t, http.MethodPut, "/api/chat/default", `{"account_id":"`+defOwn+`","model_id":"own-1"}`), http.StatusOK, `{"role":"chat","account_id":"`+defOwn+`","model_id":"own-1"}`)
+	requireSaved("member", defMember, &tasks.SavedChoice{AccountID: defOwn, ModelID: "own-1"})
+	requireSaved("manager with no default", defManager, nil)
+
+	manager := e.send(t, http.MethodPut, "/api/chat/default", `{"route_id":"`+defTheirsRoute+`"}`, e.cookies[defManager], "")
+	requireAnswer(t, "PUT manager chat", manager, http.StatusOK, `{"role":"chat","route_id":"`+defTheirsRoute+`"}`)
+	requireSaved("manager", defManager, &tasks.SavedChoice{RouteID: defTheirsRoute})
+	requireSaved("member after the manager saved", defMember, &tasks.SavedChoice{AccountID: defOwn, ModelID: "own-1"})
 }

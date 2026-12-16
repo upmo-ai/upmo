@@ -583,6 +583,55 @@ func TestStoredRouteUsesID(t *testing.T) {
 	}
 }
 
+// asTask makes a chat body a task's turn, under its run claim when claim is
+// set.
+func asTask(body string, claim bool) string {
+	task := `"source":"task"`
+	if claim {
+		task += `,"claim_token":"00000000-0000-4000-8000-0000000008ff"`
+	}
+	return strings.Replace(body, `"source":"chat"`, task, 1)
+}
+
+// TestTaskStoredChoiceNeedsTheClaim: a task's turn under its run claim gets
+// a saved choice by the same rules as chat. Its own saved route runs; a
+// saved model on an account the owner may not use and another person's
+// route are skipped and the installed route serves the call, so account 15
+// is never called. The same requests without the claim token are refused
+// with 400 before any call.
+func TestTaskStoredChoiceNeedsTheClaim(t *testing.T) {
+	w := newStoredWorld(t)
+	w.route(t, stTheirs, stManager, "private", "theirs", "chat", [][2]string{{stOther, "other-1"}})
+	w.exec(t, `UPDATE gateway.provider_accounts SET visibility = 'private' WHERE id = $1::uuid`, stOther)
+
+	requireStored(t, "task's own saved route", w.send(t, httpapi.PathChatStream, asTask(storedRouteBody(stRoute), true)), storedCall{
+		status: http.StatusOK,
+		frames: "delta from own-1; done own-1",
+		calls:  "k11/own-1",
+		ledger: []string{"mine 11/own-1@1 user 01 "},
+	})
+	requireStored(t, "task's own saved model", w.send(t, httpapi.PathChatStream, asTask(storedModelBody(stOwn, "own-1"), true)), storedCall{
+		status: http.StatusOK,
+		frames: "delta from own-1; done own-1",
+		calls:  "k11/own-1",
+		ledger: []string{"chat 11/own-1@0 user 01 "},
+	})
+	for _, tc := range []struct{ name, body string }{
+		{"saved model on an account the owner may not use", storedModelBody(stOther, "other-1")},
+		{"another person's saved route", storedRouteBody(stTheirs)},
+	} {
+		requireStored(t, "task: "+tc.name, w.send(t, httpapi.PathChatStream, asTask(tc.body, true)), staleToInstall)
+	}
+
+	for _, tc := range []struct{ name, body, want string }{
+		{"saved route", asTask(storedRouteBody(stRoute), false), "Use a valid stored chat choice.\n"},
+		{"saved model on an account the owner may not use", asTask(storedModelBody(stOther, "other-1"), false), "Use a valid stored chat choice.\n"},
+		{"default route", fmt.Sprintf(`{"route":"chat","prompt":"hi","source":"task","user_id":%q,"default_route":true}`, stMember), "Use a valid task default route call.\n"},
+	} {
+		requireStored(t, "task without a claim: "+tc.name, w.send(t, httpapi.PathChatStream, tc.body), storedCall{status: http.StatusBadRequest, frames: tc.want})
+	}
+}
+
 // TestStaleStoredChoiceFallsBack: a saved model on an account revoked after
 // the save, on an account that is gone or on a retired model, and a saved
 // route that does not exist, are each skipped with one model_access notice
