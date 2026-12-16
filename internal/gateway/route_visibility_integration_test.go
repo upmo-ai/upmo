@@ -6,14 +6,20 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"io"
 	"net/http"
 	"net/http/httptest"
 	"reflect"
+	"strings"
+	"sync"
 	"testing"
+	"time"
 
+	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgxpool"
 
+	"github.com/upmo-ai/upmo/internal/gateway/adapters/postgres"
 	"github.com/upmo-ai/upmo/internal/gateway/app"
 	"github.com/upmo-ai/upmo/internal/gateway/domain"
 	"github.com/upmo-ai/upmo/internal/identity"
@@ -883,5 +889,429 @@ func TestRouteListHidesStepsOfAccountsTheReaderCannotSee(t *testing.T) {
 		if bytes.Contains(raw, []byte(secret)) {
 			t.Errorf("list body for P's owner contains %s: %s", secret, raw)
 		}
+	}
+}
+
+// hiddenRoute is scenario B: visOwner shares an account with everyone that
+// lists models, visMember makes a private route walking them in order (weight
+// 2, retry 3, needs tools), then visOwner makes the account private. It
+// returns the account, the route and its link ids in position order.
+func (w *routeVisWorld) hiddenRoute(name string, models ...string) (acct, route string, links []string) {
+	w.t.Helper()
+	code, raw := w.call(visOwner, http.MethodPost, "/api/providers", map[string]any{
+		"provider":   "custom",
+		"name":       "Shared for " + name,
+		"adapter":    "openai_compat",
+		"plan_kind":  "local",
+		"base_url":   "http://127.0.0.1:11434",
+		"models":     models,
+		"visibility": "everyone",
+	})
+	if code != http.StatusCreated {
+		w.t.Fatalf("create account = %d %s", code, raw)
+	}
+	acct = decode[struct {
+		ID string `json:"id"`
+	}](w.t, raw).ID
+	hops := []map[string]any{}
+	for _, m := range models {
+		hops = append(hops, map[string]any{"account_id": acct, "model": m, "weight": 2, "retry": 3, "required_capabilities": []string{"tools"}})
+	}
+	code, raw = w.call(visMember, http.MethodPost, "/api/gateway/routes", map[string]any{
+		"name": name, "capability": "chat", "hops": hops,
+	})
+	if code != http.StatusCreated {
+		w.t.Fatalf("create route = %d %s", code, raw)
+	}
+	route = decode[app.ListedRoute](w.t, raw).ID
+	if code, raw := w.call(visOwner, http.MethodPut, "/api/providers/"+acct, map[string]any{"visibility": "private"}); code != http.StatusOK {
+		w.t.Fatalf("make account private = %d %s", code, raw)
+	}
+	for _, row := range w.linkRows(route) {
+		links = append(links, strings.SplitN(row, "|", 2)[0])
+	}
+	return acct, route, links
+}
+
+// linkRows reads a route's links as superuser, one "id|position|account|model|
+// weight|retry|capabilities" line each, in position order.
+func (w *routeVisWorld) linkRows(route string) []string {
+	w.t.Helper()
+	rows, err := w.owner.Query(context.Background(), `
+		SELECT concat_ws('|', id, position, provider_account_id, model, weight, retry_budget, required_capabilities::text)
+		FROM gateway.route_links WHERE route_id = $1::uuid ORDER BY position`, route)
+	if err != nil {
+		w.t.Fatal(err)
+	}
+	out, err := pgx.CollectRows(rows, pgx.RowTo[string])
+	if err != nil {
+		w.t.Fatal(err)
+	}
+	return out
+}
+
+func (w *routeVisWorld) patchHops(user, route string, hops ...map[string]any) (int, []byte) {
+	w.t.Helper()
+	return w.call(user, http.MethodPatch, "/api/gateway/routes/"+route, map[string]any{"hops": hops})
+}
+
+const acct487V = "60000000-0000-7000-8000-0000000000a1"
+
+// keepHiddenStep is test 2's edit: visMember keeps the hidden step of their
+// route at position 2 and puts a step on their own account at 1.
+func keepHiddenStep(t *testing.T) (w *routeVisWorld, acctS, routeP, linkS string, raw []byte) {
+	t.Helper()
+	w = newRouteVisWorld(t)
+	w.seedAccount(acct487V, "ref_487_v", visMember, "private", "m-v")
+	acctS, routeP, links := w.hiddenRoute("p-keep", "m-s")
+	linkS = links[0]
+	code, raw := w.patchHops(visMember, routeP,
+		map[string]any{"link_id": linkS, "position": 2},
+		map[string]any{"account_id": acct487V, "model": "m-v", "position": 1})
+	if code != http.StatusOK {
+		t.Fatalf("PATCH keeping the hidden step = %d %s, want 200", code, raw)
+	}
+	return w, acctS, routeP, linkS, raw
+}
+
+func TestRoutePatchKeepsHiddenStepsByLinkID(t *testing.T) {
+	w, acctS, routeP, linkS, raw := keepHiddenStep(t)
+	rows := w.linkRows(routeP)
+	if len(rows) != 2 {
+		t.Fatalf("rows = %v", rows)
+	}
+	if want := linkS + "|2|" + acctS + "|m-s|2|3|{tools}"; rows[1] != want {
+		t.Errorf("kept row = %q, want %q", rows[1], want)
+	}
+	if _, rest, _ := strings.Cut(rows[0], "|"); rest != "1|"+acct487V+"|m-v|1|1|{}" {
+		t.Errorf("new row = %q", rows[0])
+	}
+	// The answer masks the kept step as the list does.
+	if bytes.Contains(raw, []byte(acctS)) || bytes.Contains(raw, []byte(`"m-s"`)) {
+		t.Errorf("PATCH body names the hidden step: %s", raw)
+	}
+	got := decode[app.ListedRoute](t, raw)
+	if want := (app.ListedHop{Position: 2, Weight: 2, Retry: 3, LinkID: linkS, Unavailable: true}); len(got.Hops) != 2 || !reflect.DeepEqual(got.Hops[1], want) {
+		t.Errorf("PATCH hops = %+v, want step 2 %+v", got.Hops, want)
+	}
+}
+
+func TestRouteAuditNeverRecordsHiddenStep(t *testing.T) {
+	w, acctS, routeP, _, _ := keepHiddenStep(t)
+	var events []string
+	rows, err := w.owner.Query(context.Background(), `
+		SELECT p::text FROM audit.pending AS p WHERE target_id = $1 AND action = $2`, routeP, string(audit.RouteUpdate))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if events, err = pgx.CollectRows(rows, pgx.RowTo[string]); err != nil {
+		t.Fatal(err)
+	}
+	if len(events) != 1 || !strings.Contains(events[0], "hops") {
+		t.Fatalf("route.update events = %v, want one naming hops", events)
+	}
+	for _, secret := range []string{acctS, "m-s"} {
+		if strings.Contains(events[0], secret) {
+			t.Errorf("audit row names %q: %s", secret, events[0])
+		}
+	}
+}
+
+func TestRoutePatchKeepsTwoHiddenSteps(t *testing.T) {
+	w := newRouteVisWorld(t)
+	_, routeP, links := w.hiddenRoute("p-two", "m-s1", "m-s2")
+	before := w.linkRows(routeP)
+	code, raw := w.patchHops(visMember, routeP,
+		map[string]any{"link_id": links[0], "position": 1},
+		map[string]any{"link_id": links[1], "position": 2})
+	if code != http.StatusOK {
+		t.Fatalf("PATCH keeping two hidden steps = %d %s, want 200", code, raw)
+	}
+	if after := w.linkRows(routeP); !reflect.DeepEqual(after, before) {
+		t.Fatalf("rows = %v, want %v", after, before)
+	}
+}
+
+func TestRoutePatchKeepingStepsIsRetrySafe(t *testing.T) {
+	w := newRouteVisWorld(t)
+	_, routeP, links := w.hiddenRoute("p-retry", "m-s1", "m-s2")
+	before := w.linkRows(routeP)
+	// Swap the two steps, twice: the second send finds the first's rows.
+	want := []string{
+		strings.Replace(before[1], "|2|", "|1|", 1),
+		strings.Replace(before[0], "|1|", "|2|", 1),
+	}
+	for i := range 2 {
+		code, raw := w.patchHops(visMember, routeP,
+			map[string]any{"link_id": links[0], "position": 2},
+			map[string]any{"link_id": links[1], "position": 1})
+		if code != http.StatusOK {
+			t.Fatalf("send %d = %d %s, want 200", i+1, code, raw)
+		}
+		if got := w.linkRows(routeP); !reflect.DeepEqual(got, want) {
+			t.Fatalf("send %d rows = %v, want %v", i+1, got, want)
+		}
+	}
+}
+
+func TestRoutePatchRefusesForeignOrBadLinkIDs(t *testing.T) {
+	w := newRouteVisWorld(t)
+	_, routeP, links := w.hiddenRoute("p-refuse", "m-s")
+	linkS := links[0]
+	otherLink := func(route string) string {
+		t.Helper()
+		var id string
+		if err := w.owner.QueryRow(context.Background(), `SELECT id::text FROM gateway.route_links WHERE route_id = $1::uuid`, route).Scan(&id); err != nil {
+			t.Fatal(err)
+		}
+		return id
+	}
+	// The member sees their own other route; the stranger's private route is
+	// out of their row security.
+	visible, unseen := otherLink(w.own["member"]), otherLink(w.shared["private"])
+	if n, err := w.tryAs(visMember, "", `SELECT 1 FROM gateway.route_links WHERE id = $1::uuid`, unseen); err != nil || n != 0 {
+		t.Fatalf("member sees the stranger's link: %d, %v", n, err)
+	}
+	before := w.linkRows(routeP)
+	refused := func(name, want string, hops ...map[string]any) []byte {
+		t.Helper()
+		code, raw := w.patchHops(visMember, routeP, hops...)
+		if code != http.StatusUnprocessableEntity || message(t, raw) != want {
+			t.Errorf("%s = %d %s, want 422 %q", name, code, raw, want)
+		}
+		if after := w.linkRows(routeP); !reflect.DeepEqual(after, before) {
+			t.Errorf("%s changed rows to %v, want %v", name, after, before)
+		}
+		return raw
+	}
+	var bodies [][]byte
+	for _, c := range []struct {
+		name string
+		hops []map[string]any
+	}{
+		{"a link of another route", []map[string]any{{"link_id": visible, "position": 1}}},
+		{"a link the member cannot see", []map[string]any{{"link_id": unseen, "position": 1}}},
+		{"a random uuid", []map[string]any{{"link_id": "71000000-0000-7000-8000-0000000000ff", "position": 1}}},
+		{"not a uuid", []map[string]any{{"link_id": "not-a-uuid", "position": 1}}},
+		{"the same link twice", []map[string]any{{"link_id": linkS, "position": 1}, {"link_id": linkS, "position": 2}}},
+	} {
+		bodies = append(bodies, refused(c.name, "Choose steps from this route.", c.hops...))
+	}
+	for i, b := range bodies {
+		if !bytes.Equal(b, bodies[0]) {
+			t.Errorf("refusal %d body %s differs from %s", i, b, bodies[0])
+		}
+	}
+	for _, extra := range []map[string]any{
+		{"model": "x"},
+		{"model": ""},
+		{"account_id": nil},
+		{"weight": 0},
+		{"required_capabilities": []string{}},
+	} {
+		hop := map[string]any{"link_id": linkS, "position": 1}
+		for k, v := range extra {
+			hop[k] = v
+		}
+		raw, _ := json.Marshal(extra)
+		refused("kept step with "+string(raw), "A kept step takes only its position.", hop)
+	}
+}
+
+func TestRouteCreateRefusesLinkIDs(t *testing.T) {
+	w := newRouteVisWorld(t)
+	code, raw := w.call(visMember, http.MethodPost, "/api/gateway/routes", map[string]any{
+		"name":       "new-with-link",
+		"capability": "chat",
+		"hops":       []map[string]any{{"link_id": "71000000-0000-7000-8000-0000000000ff", "position": 1}},
+	})
+	if code != http.StatusUnprocessableEntity || message(t, raw) != "A new route has no steps to keep." {
+		t.Fatalf("POST with a link_id = %d %s", code, raw)
+	}
+	var n int
+	if err := w.owner.QueryRow(context.Background(), `SELECT count(*) FROM gateway.routes WHERE name = 'new-with-link'`).Scan(&n); err != nil || n != 0 {
+		t.Fatalf("routes named new-with-link = %d, %v", n, err)
+	}
+}
+
+// sharedRouteOnPrivateAccount is an admin's route shared with everyone whose
+// one step is on an account that went private behind the API's back (the API
+// refuses that while a shared route uses it).
+func sharedRouteOnPrivateAccount(t *testing.T) (w *routeVisWorld, route, link string) {
+	t.Helper()
+	w = newRouteVisWorld(t)
+	const acct = "60000000-0000-7000-8000-0000000000b1"
+	w.seedAccount(acct, "ref_487_x", visOwner, "everyone", "m-x")
+	code, raw := w.call(visAdmin, http.MethodPost, "/api/gateway/routes", map[string]any{
+		"name": "shared-keep", "capability": "chat", "visibility": "everyone",
+		"hops": []map[string]any{{"account_id": acct, "model": "m-x"}},
+	})
+	if code != http.StatusCreated {
+		t.Fatalf("create shared route = %d %s", code, raw)
+	}
+	route = decode[app.ListedRoute](t, raw).ID
+	w.exec(`UPDATE gateway.provider_accounts SET visibility = 'private' WHERE id = $1::uuid`, acct)
+	link = strings.SplitN(w.linkRows(route)[0], "|", 2)[0]
+	return w, route, link
+}
+
+func TestSharedRoutePatchStillRefusesPrivateKeptStep(t *testing.T) {
+	w, route, link := sharedRouteOnPrivateAccount(t)
+	code, raw := w.patchHops(visAdmin, route, map[string]any{"link_id": link, "position": 1})
+	if code != http.StatusUnprocessableEntity || message(t, raw) != "A shared route cannot use a private provider account." {
+		t.Fatalf("PATCH keeping a private step on a shared route = %d %s", code, raw)
+	}
+}
+
+func TestRoutePatchRefusalRollsBack(t *testing.T) {
+	w, route, link := sharedRouteOnPrivateAccount(t)
+	state := func() string {
+		t.Helper()
+		var s string
+		if err := w.owner.QueryRow(context.Background(), `SELECT concat_ws('|', name, visibility, team_ids::text) FROM gateway.routes WHERE id = $1::uuid`, route).Scan(&s); err != nil {
+			t.Fatal(err)
+		}
+		return s
+	}
+	before, beforeLinks := state(), w.linkRows(route)
+	code, raw := w.call(visAdmin, http.MethodPatch, "/api/gateway/routes/"+route, map[string]any{
+		"name": "shared-keep-renamed",
+		"hops": []map[string]any{{"link_id": link, "position": 2}},
+	})
+	if code != http.StatusUnprocessableEntity || message(t, raw) != "A shared route cannot use a private provider account." {
+		t.Fatalf("PATCH = %d %s", code, raw)
+	}
+	if got := state(); got != before {
+		t.Errorf("route = %q, want %q", got, before)
+	}
+	if got := w.linkRows(route); !reflect.DeepEqual(got, beforeLinks) {
+		t.Errorf("links = %v, want %v", got, beforeLinks)
+	}
+}
+
+func TestRoutePatchesOfOneRouteSerialize(t *testing.T) {
+	w := newRouteVisWorld(t)
+	_, routeP, links := w.hiddenRoute("p-lock", "m-s1", "m-s2")
+	ctx := context.Background()
+	tx, err := w.owner.Begin(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = tx.Rollback(ctx) }()
+	if _, err := tx.Exec(ctx, `SELECT id FROM gateway.routes WHERE id = $1::uuid FOR UPDATE`, routeP); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := tx.Exec(ctx, `DELETE FROM gateway.route_links WHERE id = $1::uuid`, links[1]); err != nil {
+		t.Fatal(err)
+	}
+	type answer struct {
+		code int
+		raw  []byte
+	}
+	done := make(chan answer, 1)
+	body, err := json.Marshal(map[string]any{"hops": []map[string]any{
+		{"link_id": links[0], "position": 1},
+		{"link_id": links[1], "position": 2},
+	}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	go func() {
+		req := httptest.NewRequest(http.MethodPatch, "/api/gateway/routes/"+routeP, bytes.NewReader(body))
+		req.Header.Set("X-Test-User", visMember)
+		rec := httptest.NewRecorder()
+		w.handler.ServeHTTP(rec, req)
+		done <- answer{rec.Code, rec.Body.Bytes()}
+	}()
+	select {
+	case got := <-done:
+		t.Fatalf("PATCH returned while the route was locked: %d %s", got.code, got.raw)
+	case <-time.After(300 * time.Millisecond):
+	}
+	if err := tx.Commit(ctx); err != nil {
+		t.Fatal(err)
+	}
+	got := <-done
+	if got.code != http.StatusUnprocessableEntity || message(t, got.raw) != "Choose steps from this route." {
+		t.Fatalf("PATCH after the lock = %d %s, want 422", got.code, got.raw)
+	}
+	if rows := w.linkRows(routeP); len(rows) != 1 || !strings.HasPrefix(rows[0], links[0]+"|1|") {
+		t.Fatalf("rows = %v, want only %s at 1", rows, links[0])
+	}
+}
+
+// streamByKey answers every stream call, except one on the failing key.
+type streamByKey struct {
+	fail string
+	mu   sync.Mutex
+	keys []string
+}
+
+func (s *streamByKey) ChatStream(_ context.Context, attempt app.Attempt, _ domain.Request, emit func(string) error) (domain.Usage, domain.FailureClass, error) {
+	s.mu.Lock()
+	s.keys = append(s.keys, attempt.Secret+"/"+attempt.Model)
+	s.mu.Unlock()
+	if attempt.Secret == s.fail {
+		return domain.Usage{}, domain.ClassTransient, errors.New("boom")
+	}
+	if err := emit("ok"); err != nil {
+		return domain.Usage{}, domain.ClassCanceled, err
+	}
+	return domain.Usage{Arrived: true, Input: 1, Output: 1}, domain.ClassOK, nil
+}
+
+func TestDispatchStillWalksEveryStepAfterMasking(t *testing.T) {
+	w := newRouteVisWorld(t)
+	const (
+		acctE = "60000000-0000-7000-8000-0000000000c1"
+		acctT = "60000000-0000-7000-8000-0000000000c2"
+		route = "70000000-0000-7000-8000-0000000000c1"
+	)
+	w.seedAccount(acctE, "ref_487_de", visAdmin, "everyone", "m-e")
+	w.seedAccount(acctT, "ref_487_dt", visAdmin, "team", "m-team")
+	w.exec(`INSERT INTO identity.team_members (team_id, user_id) VALUES ($1::uuid, $2::uuid)`, visTeam, visMember)
+	w.exec(`
+		INSERT INTO gateway.routes (id, name, capability, decision, owner_user_id, visibility, team_ids)
+		VALUES ($1::uuid, 'r-dispatch', 'chat', '', $2::uuid, 'everyone', '{}')`, route, visAdmin)
+	w.exec(`
+		INSERT INTO gateway.route_links (route_id, position, provider_account_id, model, weight, retry_budget)
+		VALUES ($1::uuid, 1, $2::uuid, 'm-e', 1, 0), ($1::uuid, 2, $3::uuid, 'm-team', 1, 0)`, route, acctE, acctT)
+	// The member off the team sees step 2 masked, as the list shows it.
+	if hops := w.listFor(visStranger)[route].Hops; len(hops) != 2 || !hops[1].Unavailable {
+		t.Fatalf("off-team hops = %+v", hops)
+	}
+
+	store := postgres.Store{Pool: pgtest.Login(t, w.owner, "upmo_gateway")}
+	rec := &streamByKey{fail: "key-e"}
+	dispatch := app.Dispatch{
+		Routes:  store,
+		Teams:   store,
+		Secrets: staticSecrets{"ref_487_de": "key-e", "ref_487_dt": "key-t"},
+		Stream:  map[string]app.StreamChatter{"fake": rec},
+	}
+	in := domain.Input{Messages: []domain.Message{{Role: domain.RoleUser, Text: "hi"}}}
+	call := func(user string) (*collectSink, error) {
+		rec.keys = nil
+		sink := &collectSink{}
+		err := dispatch.ChatStreamCall(context.Background(), "r-dispatch", "", domain.Principal{User: user, Source: domain.SourceChat}, in, 0, sink)
+		return sink, err
+	}
+
+	sink, err := call(visMember)
+	if err != nil || sink.done == nil || sink.text.String() != "ok" {
+		t.Fatalf("member on the team: err %v, done %+v, fail %+v", err, sink.done, sink.fail)
+	}
+	// A team account comes before an everyone account for its members
+	// (LinksForUser), so T answers first; the masked list changes nothing.
+	if want := []string{"key-t/m-team"}; !reflect.DeepEqual(rec.keys, want) {
+		t.Fatalf("member on the team tried %v, want %v", rec.keys, want)
+	}
+
+	sink, err = call(visStranger)
+	if err == nil && sink.fail == nil {
+		t.Fatalf("member off the team: the call succeeded: %+v", sink.done)
+	}
+	if want := []string{"key-e/m-e"}; !reflect.DeepEqual(rec.keys, want) {
+		t.Fatalf("member off the team tried %v, want %v", rec.keys, want)
 	}
 }

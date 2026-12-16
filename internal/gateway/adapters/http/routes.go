@@ -49,12 +49,44 @@ func (h RoutesHandler) MountRoutes(mux *http.ServeMux, guard func(http.Handler) 
 }
 
 type routeHopBody struct {
+	LinkID               string   `json:"link_id"`
 	Position             *int     `json:"position"`
 	AccountID            string   `json:"account_id"`
 	Model                string   `json:"model"`
 	Weight               *int     `json:"weight"`
 	Retry                *int     `json:"retry"`
 	RequiredCapabilities []string `json:"required_capabilities"`
+	// more is set when the item names any key besides link_id and position,
+	// even as null, "", 0 or [].
+	more bool
+}
+
+func (b *routeHopBody) UnmarshalJSON(raw []byte) error {
+	type plain routeHopBody
+	var keys map[string]json.RawMessage
+	if err := json.Unmarshal(raw, &keys); err != nil {
+		return err
+	}
+	if err := json.Unmarshal(raw, (*plain)(b)); err != nil {
+		return err
+	}
+	for k := range keys {
+		if k != "link_id" && k != "position" {
+			b.more = true
+		}
+	}
+	return nil
+}
+
+// keptStepsOnlyPosition refuses a kept step that names anything but its
+// position: presence decides, so an empty value counts.
+func keptStepsOnlyPosition(in []routeHopBody) error {
+	for _, h := range in {
+		if h.LinkID != "" && h.more {
+			return domain.Invalid("A kept step takes only its position.")
+		}
+	}
+	return nil
 }
 
 func toNewRouteHops(in []routeHopBody) []app.NewRouteHop {
@@ -64,6 +96,7 @@ func toNewRouteHops(in []routeHopBody) []app.NewRouteHop {
 	out := make([]app.NewRouteHop, 0, len(in))
 	for _, h := range in {
 		out = append(out, app.NewRouteHop{
+			LinkID:               h.LinkID,
 			Position:             h.Position,
 			AccountID:            h.AccountID,
 			Model:                h.Model,
@@ -211,6 +244,10 @@ func (h RoutesHandler) update(w http.ResponseWriter, r *http.Request) {
 	}
 	var hops *[]app.NewRouteHop
 	if body.Hops != nil {
+		if err := keptStepsOnlyPosition(*body.Hops); err != nil {
+			h.refuse(w, err)
+			return
+		}
 		converted := toNewRouteHops(*body.Hops)
 		hops = &converted
 	}

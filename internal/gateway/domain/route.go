@@ -40,6 +40,9 @@ var routeNamePattern = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$`)
 
 // RouteHop is one hop to save on a route.
 type RouteHop struct {
+	// LinkID names a stored step of the route to keep as it is: only its
+	// Position may be set with it. Empty means a new step.
+	LinkID               string
 	Position             int
 	AccountID            string
 	Adapter              string
@@ -84,7 +87,9 @@ func CleanRouteCapability(capability, decision string) (Capability, Decision, er
 // CleanRouteHops validates a route's hop chain: 1 to MaxRouteHops hops, unique
 // positive positions, valid account UUIDs and models, non-negative retries,
 // positive weights, known required capabilities, and no duplicate
-// (account_id, model) cycles. Returned hops are sorted by Position.
+// (account_id, model) cycles. A kept hop (LinkID set) is checked for its
+// position and link id only; the store resolves it and checks the pairs again.
+// Returned hops are sorted by Position.
 func CleanRouteHops(hops []RouteHop) ([]RouteHop, error) {
 	if len(hops) == 0 {
 		return nil, Invalid("Add at least one hop.")
@@ -98,6 +103,7 @@ func CleanRouteHops(hops []RouteHop) ([]RouteHop, error) {
 	}
 	seenPos := make(map[int]bool, len(hops))
 	seenPair := make(map[hopKey]bool, len(hops))
+	seenLink := make(map[string]bool, len(hops))
 	out := make([]RouteHop, 0, len(hops))
 	for _, h := range hops {
 		if h.Position < 1 {
@@ -107,6 +113,19 @@ func CleanRouteHops(hops []RouteHop) ([]RouteHop, error) {
 			return nil, Invalid("Each hop must have a unique position.")
 		}
 		seenPos[h.Position] = true
+
+		if h.LinkID != "" {
+			if h.AccountID != "" || h.Model != "" || h.Weight != 0 || h.Retry != 0 || h.RequiredCapabilities != nil {
+				return nil, Invalid("A kept step takes only its position.")
+			}
+			link := strings.ToLower(strings.TrimSpace(h.LinkID))
+			if !accountID.MatchString(link) || seenLink[link] {
+				return nil, Invalid("Choose steps from this route.")
+			}
+			seenLink[link] = true
+			out = append(out, RouteHop{LinkID: link, Position: h.Position})
+			continue
+		}
 
 		acct := strings.ToLower(strings.TrimSpace(h.AccountID))
 		if !accountID.MatchString(acct) {
