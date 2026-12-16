@@ -20,6 +20,10 @@ export interface RouteHop {
   retry: number;
   /** The account the hop calls, when the brain names one. */
   account_id?: string;
+  /** The stored step; names no account. */
+  link_id: string;
+  /** The person cannot see the step's account, so it has no model or adapter. */
+  unavailable: boolean;
 }
 
 export interface GatewayRoute {

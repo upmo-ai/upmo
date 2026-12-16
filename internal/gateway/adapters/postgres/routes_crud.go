@@ -153,9 +153,16 @@ func getRoute(ctx context.Context, q querier, id string) (app.ListedRoute, error
 	return item, nil
 }
 
+// routeHopsOf runs under the reader's row security, so the account join is
+// empty for an account they cannot see: that step is masked, never dropped.
 func routeHopsOf(ctx context.Context, q querier, ids []string) (map[string][]app.ListedHop, error) {
 	rows, err := q.Query(ctx, `
-		SELECT l.route_id::text, l.position, COALESCE(a.adapter, ''), l.model, l.weight, l.retry_budget, l.provider_account_id::text, l.required_capabilities
+		SELECT l.route_id::text, l.id::text, l.position, COALESCE(a.adapter, ''),
+			CASE WHEN a.id IS NULL THEN '' ELSE l.model END,
+			l.weight, l.retry_budget,
+			CASE WHEN a.id IS NULL THEN '' ELSE l.provider_account_id::text END,
+			CASE WHEN a.id IS NULL THEN '{}'::text[] ELSE l.required_capabilities END,
+			a.id IS NULL
 		FROM gateway.route_links AS l
 		LEFT JOIN gateway.provider_accounts AS a ON a.id = l.provider_account_id
 		WHERE l.route_id = ANY($1::uuid[])
@@ -166,10 +173,11 @@ func routeHopsOf(ctx context.Context, q querier, ids []string) (map[string][]app
 	defer rows.Close()
 	out := map[string][]app.ListedHop{}
 	for rows.Next() {
-		var routeID, adapter, model, accountID string
+		var routeID, linkID, adapter, model, accountID string
 		var pos, weight, retry int
 		var need []string
-		if err := rows.Scan(&routeID, &pos, &adapter, &model, &weight, &retry, &accountID, &need); err != nil {
+		var unavailable bool
+		if err := rows.Scan(&routeID, &linkID, &pos, &adapter, &model, &weight, &retry, &accountID, &need, &unavailable); err != nil {
 			return nil, err
 		}
 		out[routeID] = append(out[routeID], app.ListedHop{
@@ -180,6 +188,8 @@ func routeHopsOf(ctx context.Context, q querier, ids []string) (map[string][]app
 			Retry:                retry,
 			AccountID:            accountID,
 			RequiredCapabilities: need,
+			LinkID:               linkID,
+			Unavailable:          unavailable,
 		})
 	}
 	return out, rows.Err()

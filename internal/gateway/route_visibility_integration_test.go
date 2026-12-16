@@ -9,6 +9,7 @@ import (
 	"io"
 	"net/http"
 	"net/http/httptest"
+	"reflect"
 	"testing"
 
 	"github.com/jackc/pgx/v5/pgxpool"
@@ -722,4 +723,165 @@ func TestSharedRouteAccountVisibilityBlindSpots(t *testing.T) {
 			t.Fatalf("PATCH share error = %q", got)
 		}
 	})
+}
+
+// seedAccount adds a connected account that lists one model, as superuser.
+func (w *routeVisWorld) seedAccount(id, ref, owner, vis, model string) {
+	w.t.Helper()
+	teams := "{}"
+	if vis == "team" {
+		teams = "{" + visTeam + "}"
+	}
+	w.exec(`
+		INSERT INTO gateway.provider_accounts
+			(id, owner_user_id, name, adapter, credential_ref, plan_kind, house, provider, visibility, team_ids, status)
+		VALUES ($1::uuid, $2::uuid, $3, 'fake', $3, 'metered', false, 'fake', $4, $5::uuid[], 'Connected')`,
+		id, owner, ref, vis, teams)
+	w.exec(`INSERT INTO gateway.provider_models (account_id, model, position) VALUES ($1::uuid, $2, 1)`, id, model)
+	w.exec(`INSERT INTO gateway.credentials (ref, ciphertext, nonce, key_id, wrapped_key, wrap_nonce) VALUES ($1, decode('00', 'hex'), decode('000000000000000000000000', 'hex'), 'k', decode('00', 'hex'), decode('000000000000000000000000', 'hex'))`, ref)
+}
+
+func TestRouteListHidesStepsOfAccountsTheReaderCannotSee(t *testing.T) {
+	w := newRouteVisWorld(t)
+	const (
+		acctE     = "60000000-0000-7000-8000-000000000001"
+		acctT     = "60000000-0000-7000-8000-000000000002"
+		routeR    = "70000000-0000-7000-8000-000000000001"
+		routeR2   = "70000000-0000-7000-8000-000000000002"
+		linkE     = "71000000-0000-7000-8000-000000000001"
+		linkT     = "71000000-0000-7000-8000-000000000002"
+		linkOnlyT = "71000000-0000-7000-8000-000000000003"
+	)
+	// Scenario A: a team account T on visTeam (an admin may not create one for a
+	// team they are not on, so it is seeded), and a route shared with everyone
+	// that walks an everyone account E and then T.
+	w.seedAccount(acctE, "ref_487_e", visAdmin, "everyone", "m-e")
+	w.seedAccount(acctT, "ref_487_t", visAdmin, "team", "m-team")
+	w.exec(`INSERT INTO identity.team_members (team_id, user_id) VALUES ($1::uuid, $2::uuid)`, visTeam, visMember)
+	w.exec(`
+		INSERT INTO gateway.routes (id, name, capability, decision, owner_user_id, visibility, team_ids)
+		VALUES ($1::uuid, 'r-mixed', 'chat', '', $3::uuid, 'everyone', '{}'),
+		       ($2::uuid, 'r-team-only', 'chat', '', $3::uuid, 'everyone', '{}')`, routeR, routeR2, visAdmin)
+	w.exec(`
+		INSERT INTO gateway.route_links (id, route_id, position, provider_account_id, model, weight, retry_budget, required_capabilities)
+		VALUES ($1::uuid, $4::uuid, 1, $6::uuid, 'm-e', 1, 1, '{}'),
+		       ($2::uuid, $4::uuid, 2, $7::uuid, 'm-team', 2, 3, '{tools}'),
+		       ($3::uuid, $5::uuid, 1, $7::uuid, 'm-team', 1, 1, '{}')`,
+		linkE, linkT, linkOnlyT, routeR, routeR2, acctE, acctT)
+
+	stepE := app.ListedHop{Position: 1, Adapter: "fake", Model: "m-e", Weight: 1, Retry: 1, AccountID: acctE, LinkID: linkE}
+	stepT := app.ListedHop{Position: 2, Adapter: "fake", Model: "m-team", Weight: 2, Retry: 3, AccountID: acctT, RequiredCapabilities: []string{"tools"}, LinkID: linkT}
+	masked := app.ListedHop{Position: 2, Weight: 2, Retry: 3, LinkID: linkT, Unavailable: true}
+	hopsOf := func(user, route string) ([]app.ListedHop, bool) {
+		t.Helper()
+		got, ok := w.listFor(user)[route]
+		if !ok {
+			t.Fatalf("%s does not see route %s", user, route)
+		}
+		return got.Hops, got.Usable
+	}
+	for _, c := range []struct {
+		who  string
+		user string
+		want []app.ListedHop
+	}{
+		{"member on the team", visMember, []app.ListedHop{stepE, stepT}},
+		{"member off the team", visStranger, []app.ListedHop{stepE, masked}},
+		// An admin manages team accounts, so sees T without being on the team.
+		{"admin off the team", visAdmin, []app.ListedHop{stepE, stepT}},
+	} {
+		hops, usable := hopsOf(c.user, routeR)
+		if !reflect.DeepEqual(hops, c.want) {
+			t.Errorf("%s: hops = %+v, want %+v", c.who, hops, c.want)
+		}
+		if !usable {
+			t.Errorf("%s: r-mixed usable = false, want true (step 1)", c.who)
+		}
+	}
+	if _, usable := hopsOf(visStranger, routeR2); usable {
+		t.Error("member off the team: r-team-only usable = true, want false")
+	}
+	if _, usable := hopsOf(visMember, routeR2); !usable {
+		t.Error("member on the team: r-team-only usable = false, want true")
+	}
+
+	// The raw body names neither T nor its model, and the masked step has no
+	// account or capabilities key.
+	code, raw := w.call(visStranger, http.MethodGet, "/api/gateway/routes", nil)
+	if code != http.StatusOK {
+		t.Fatalf("list = %d %s", code, raw)
+	}
+	for _, secret := range []string{acctT, "m-team"} {
+		if bytes.Contains(raw, []byte(secret)) {
+			t.Errorf("list body for member off the team contains %q: %s", secret, raw)
+		}
+	}
+	var rows []struct {
+		ID   string                       `json:"id"`
+		Hops []map[string]json.RawMessage `json:"hops"`
+	}
+	if err := json.Unmarshal(raw, &rows); err != nil {
+		t.Fatal(err)
+	}
+	for _, r := range rows {
+		if r.ID != routeR {
+			continue
+		}
+		hop := r.Hops[1]
+		for _, key := range []string{"account_id", "required_capabilities"} {
+			if _, ok := hop[key]; ok {
+				t.Errorf("masked step carries %q: %s", key, raw)
+			}
+		}
+		if string(hop["link_id"]) != `"`+linkT+`"` || string(hop["unavailable"]) != "true" || string(hop["model"]) != `""` {
+			t.Errorf("masked step = %v", hop)
+		}
+	}
+
+	// Scenario B: an account shared with everyone, used on a member's private
+	// route, then made private by its owner.
+	code, raw = w.call(visOwner, http.MethodPost, "/api/providers", map[string]any{
+		"provider":   "custom",
+		"name":       "Owner Shared S",
+		"adapter":    "openai_compat",
+		"plan_kind":  "local",
+		"base_url":   "http://127.0.0.1:11434",
+		"models":     []string{"m-s"},
+		"visibility": "everyone",
+	})
+	if code != http.StatusCreated {
+		t.Fatalf("create account S = %d %s", code, raw)
+	}
+	acctS := decode[struct {
+		ID string `json:"id"`
+	}](t, raw).ID
+	code, raw = w.call(visMember, http.MethodPost, "/api/gateway/routes", map[string]any{
+		"name":       "p-hidden",
+		"capability": "chat",
+		"hops":       []map[string]any{{"account_id": acctS, "model": "m-s"}},
+	})
+	if code != http.StatusCreated {
+		t.Fatalf("create route P = %d %s", code, raw)
+	}
+	routeP := decode[app.ListedRoute](t, raw)
+	if code, raw := w.call(visOwner, http.MethodPut, "/api/providers/"+acctS, map[string]any{"visibility": "private"}); code != http.StatusOK {
+		t.Fatalf("make S private = %d %s", code, raw)
+	}
+	var linkS string
+	if err := w.owner.QueryRow(context.Background(), `SELECT id::text FROM gateway.route_links WHERE route_id = $1::uuid`, routeP.ID).Scan(&linkS); err != nil {
+		t.Fatal(err)
+	}
+	hops, _ := hopsOf(visMember, routeP.ID)
+	if want := []app.ListedHop{{Position: 1, Weight: 1, Retry: 1, LinkID: linkS, Unavailable: true}}; !reflect.DeepEqual(hops, want) {
+		t.Errorf("P hops for its owner = %+v, want %+v", hops, want)
+	}
+	code, raw = w.call(visMember, http.MethodGet, "/api/gateway/routes", nil)
+	if code != http.StatusOK {
+		t.Fatalf("list = %d %s", code, raw)
+	}
+	for _, secret := range []string{acctS, `"m-s"`} {
+		if bytes.Contains(raw, []byte(secret)) {
+			t.Errorf("list body for P's owner contains %s: %s", secret, raw)
+		}
+	}
 }

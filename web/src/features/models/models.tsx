@@ -87,7 +87,7 @@ function HopsCell({
                 <Table.Tr key={hop.position}>
                   <Table.Num>{hop.position}</Table.Num>
                   <Table.Mono>{hop.adapter}</Table.Mono>
-                  <Table.Mono>{hop.model}</Table.Mono>
+                  {hop.unavailable ? <Table.Td>Unavailable step</Table.Td> : <Table.Mono>{hop.model}</Table.Mono>}
                   <Table.Num>{hop.weight}</Table.Num>
                   <Table.Num>{hop.retry}</Table.Num>
                 </Table.Tr>

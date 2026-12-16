@@ -10,9 +10,9 @@ export const sampleRoutes: GatewayRoute[] = [
     usable: true,
     can_use: true,
     hops: [
-      { position: 1, adapter: "anthropic", model: "claude-3-7-sonnet", weight: 3, retry: 1 },
-      { position: 2, adapter: "openai_compat", model: "gpt-4.1", weight: 1, retry: 1 },
-      { position: 3, adapter: "ollama", model: "llama3.3:70b", weight: 1, retry: 0 },
+      { position: 1, adapter: "anthropic", model: "claude-3-7-sonnet", weight: 3, retry: 1, link_id: "sample-link-1", unavailable: false },
+      { position: 2, adapter: "openai_compat", model: "gpt-4.1", weight: 1, retry: 1, link_id: "sample-link-2", unavailable: false },
+      { position: 3, adapter: "ollama", model: "llama3.3:70b", weight: 1, retry: 0, link_id: "sample-link-3", unavailable: false },
     ],
   },
   {
@@ -22,8 +22,8 @@ export const sampleRoutes: GatewayRoute[] = [
     decision: "",
     usable: true,
     hops: [
-      { position: 1, adapter: "anthropic", model: "claude-3-7-sonnet", weight: 1, retry: 1 },
-      { position: 2, adapter: "openai_compat", model: "gpt-4.1", weight: 1, retry: 1 },
+      { position: 1, adapter: "anthropic", model: "claude-3-7-sonnet", weight: 1, retry: 1, link_id: "sample-link-4", unavailable: false },
+      { position: 2, adapter: "openai_compat", model: "gpt-4.1", weight: 1, retry: 1, link_id: "sample-link-5", unavailable: false },
     ],
   },
   {
@@ -32,7 +32,7 @@ export const sampleRoutes: GatewayRoute[] = [
     capability: "embed",
     decision: "",
     usable: true,
-    hops: [{ position: 1, adapter: "openai_compat", model: "text-embedding-3-small", weight: 1, retry: 2 }],
+    hops: [{ position: 1, adapter: "openai_compat", model: "text-embedding-3-small", weight: 1, retry: 2, link_id: "sample-link-6", unavailable: false }],
   },
   {
     name: "agent-dispatch",
@@ -41,8 +41,8 @@ export const sampleRoutes: GatewayRoute[] = [
     decision: "choice",
     usable: true,
     hops: [
-      { position: 1, adapter: "anthropic", model: "claude-3-5-haiku", weight: 1, retry: 1 },
-      { position: 2, adapter: "openai_compat", model: "gpt-4.1-mini", weight: 1, retry: 1 },
+      { position: 1, adapter: "anthropic", model: "claude-3-5-haiku", weight: 1, retry: 1, link_id: "sample-link-7", unavailable: false },
+      { position: 2, adapter: "openai_compat", model: "gpt-4.1-mini", weight: 1, retry: 1, link_id: "sample-link-8", unavailable: false },
     ],
   },
   {
@@ -51,7 +51,7 @@ export const sampleRoutes: GatewayRoute[] = [
     capability: "decide",
     decision: "choice",
     usable: true,
-    hops: [{ position: 1, adapter: "anthropic", model: "claude-3-5-haiku", weight: 1, retry: 1 }],
+    hops: [{ position: 1, adapter: "anthropic", model: "claude-3-5-haiku", weight: 1, retry: 1, link_id: "sample-link-9", unavailable: false }],
   },
   {
     name: "result-confidence",
@@ -60,8 +60,8 @@ export const sampleRoutes: GatewayRoute[] = [
     decision: "yesno",
     usable: true,
     hops: [
-      { position: 1, adapter: "openai_compat", model: "gpt-4.1-mini", weight: 2, retry: 1 },
-      { position: 2, adapter: "ollama", model: "deepseek-r1:14b", weight: 1, retry: 0 },
+      { position: 1, adapter: "openai_compat", model: "gpt-4.1-mini", weight: 2, retry: 1, link_id: "sample-link-10", unavailable: false },
+      { position: 2, adapter: "ollama", model: "deepseek-r1:14b", weight: 1, retry: 0, link_id: "sample-link-11", unavailable: false },
     ],
   },
   {
@@ -70,7 +70,7 @@ export const sampleRoutes: GatewayRoute[] = [
     capability: "decide",
     decision: "yesno",
     usable: true,
-    hops: [{ position: 1, adapter: "anthropic", model: "claude-3-5-haiku", weight: 1, retry: 1 }],
+    hops: [{ position: 1, adapter: "anthropic", model: "claude-3-5-haiku", weight: 1, retry: 1, link_id: "sample-link-12", unavailable: false }],
   },
   {
     name: "model-tier",
@@ -78,7 +78,7 @@ export const sampleRoutes: GatewayRoute[] = [
     capability: "decide",
     decision: "choice",
     usable: true,
-    hops: [{ position: 1, adapter: "openai_compat", model: "gpt-4.1-mini", weight: 1, retry: 1 }],
+    hops: [{ position: 1, adapter: "openai_compat", model: "gpt-4.1-mini", weight: 1, retry: 1, link_id: "sample-link-13", unavailable: false }],
   },
   {
     name: "memory-check",
@@ -86,6 +86,6 @@ export const sampleRoutes: GatewayRoute[] = [
     capability: "decide",
     decision: "yesno",
     usable: true,
-    hops: [{ position: 1, adapter: "ollama", model: "llama3.3:70b", weight: 1, retry: 0 }],
+    hops: [{ position: 1, adapter: "ollama", model: "llama3.3:70b", weight: 1, retry: 0, link_id: "sample-link-14", unavailable: false }],
   },
 ];
