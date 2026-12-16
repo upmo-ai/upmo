@@ -298,6 +298,15 @@
   font-size: 13px;
 }
 
+.chat-hold-call + .chat-hold-call {
+  margin-top: var(--space-2);
+}
+
+.chat-hold-preview {
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+}
+
 .chat-thinking {
   color: var(--ink-muted);
 }

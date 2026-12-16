@@ -43,7 +43,13 @@ func newStreamRig(t *testing.T, cfg chat.StreamConfig, reply app.ReplyConfig) *s
 // rig's store and hears of no notifications. A nil wrap is newStreamRig.
 func newStreamRigRows(t *testing.T, cfg chat.StreamConfig, reply app.ReplyConfig, wrap func(app.StreamRows) app.StreamRows) *streamRig {
 	t.Helper()
-	r := &streamRig{rig: newRig(t, reply), metrics: metrics.NewRegistry(), gone: map[string]bool{}}
+	return mountStream(t, newRig(t, reply), cfg, wrap)
+}
+
+// mountStream is the stream route, a hub and a listener over base.
+func mountStream(t *testing.T, base *rig, cfg chat.StreamConfig, wrap func(app.StreamRows) app.StreamRows) *streamRig {
+	t.Helper()
+	r := &streamRig{rig: base, metrics: metrics.NewRegistry(), gone: map[string]bool{}}
 	if wrap == nil {
 		r.hub = chat.NewStreamHub(r.pool, r.owner.Config().ConnConfig, nil, cfg)
 	} else {
@@ -662,6 +668,141 @@ func TestStreamMasksPicksPerViewerInBothReaderOrders(t *testing.T) {
 				t.Fatalf("%d streams still open", r.hub.Open())
 			}
 			time.Sleep(10 * time.Millisecond)
+		}
+	}
+}
+
+func TestStreamSendsAnEmptyHoldEventToEveryViewerOfAHeldReply(t *testing.T) {
+	for _, order := range [][2]string{{"owner", "other"}, {"other", "owner"}} {
+		t.Run(order[0]+" first", func(t *testing.T) {
+			base, _ := newToolsRigWith(t, app.ReplyConfig{FlushBytes: 5})
+			seedToolsIdentity(t, base)
+			r := mountStream(t, base, quiet(), nil)
+			ctx := context.Background()
+			owner := chat.Access{UserID: ownerUser, Allow: "chat:create,chat:view,chat:edit,task:create,task:view,task:edit", Teams: "{" + toolsTeamA + "}"}
+			r.setAccess(ownerUser, owner)
+			chatID := r.open()
+			if _, err := r.owner.Exec(ctx, `INSERT INTO identity.shares (object_type, object_id, user_id, level, granted_by) VALUES ('chat', $1::uuid, $2::uuid, 'editor', $3::uuid)`, chatID, otherUser, ownerUser); err != nil {
+				t.Fatal(err)
+			}
+			other := chat.Access{UserID: otherUser, Allow: "chat:view,chat:edit", SharedView: "{" + chatID + "}", SharedEdit: "{" + chatID + "}"}
+			r.setAccess(otherUser, other)
+			if err := app.Say(ctx, r.store, owner, chatID, "open a task", app.Picks{}); err != nil {
+				t.Fatal(err)
+			}
+			r.stub.reply(func(_ int, s *frames) {
+				s.delta("Checking first")
+				s.doneCalls("m1", 1, 1, nil, stubTool{ID: "c1", Name: "open_task", Args: `{"goal":"Prepare Q4 deck"}`})
+			})
+			streams := map[string]*sse{}
+			for _, user := range order {
+				streams[user] = r.stream(user, chatID, nil, "")
+			}
+			job := r.lastJob()
+			if err := r.run(job, 1); err != nil {
+				t.Fatal(err)
+			}
+			if row := r.runRow(job.Args.ReplyID); row.State != "waiting" {
+				t.Fatalf("run = %+v", row)
+			}
+			reply := job.Args.ReplyID
+			got := r.deltas(chatID)
+			want := []deltaRow{
+				{LineID: reply, Seq: 0, Kind: "text", Body: ""},
+				{LineID: reply, Seq: 1, Kind: "text", Body: "Checking first"},
+				{LineID: reply, Seq: 2, Kind: "hold", Body: ""},
+			}
+			if len(got) != len(want) {
+				t.Fatalf("deltas = %+v", got)
+			}
+			for i := range want {
+				want[i].ID = got[i].ID
+			}
+			if !reflect.DeepEqual(got, want) {
+				t.Fatalf("deltas = %+v, want %+v", got, want)
+			}
+			holdRowID := got[2].ID
+			for _, user := range order {
+				s := streams[user]
+				s.expectDelta(reply, 0, "")
+				s.expectDelta(reply, 1, "Checking first")
+				if f := s.expect(); f.event != "hold" || f.id != holdRowID || f.data != "{}" {
+					t.Fatalf("%s: frame = %s, want hold %s {}", user, f, holdRowID)
+				}
+				s.expectQuiet(100 * time.Millisecond)
+			}
+			get := func(access chat.Access) string {
+				t.Helper()
+				rec := httptest.NewRecorder()
+				r.httpMux(access).ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/api/chats/"+chatID, nil))
+				if rec.Code != http.StatusOK {
+					t.Fatalf("GET chat = %d %s", rec.Code, rec.Body.String())
+				}
+				return rec.Body.String()
+			}
+			if body := get(owner); !strings.Contains(body, `"tool_name":"open_task"`) {
+				t.Fatalf("author view = %s", body)
+			}
+			if body := get(other); !strings.Contains(body, `"hold":null`) {
+				t.Fatalf("other view = %s", body)
+			}
+		})
+	}
+}
+
+func TestAHoldRoundThatRollsBackLeavesNoHoldEvent(t *testing.T) {
+	base, _ := newToolsRigWith(t, app.ReplyConfig{FlushBytes: 5})
+	seedToolsIdentity(t, base)
+	r := mountStream(t, base, quiet(), nil)
+	ctx := context.Background()
+	owner := chat.Access{UserID: ownerUser, Allow: "chat:create,chat:view,chat:edit,task:create,task:view,task:edit", Teams: "{" + toolsTeamA + "}"}
+	r.setAccess(ownerUser, owner)
+	chatID := r.open()
+	if err := app.Say(ctx, r.store, owner, chatID, "open a task", app.Picks{}); err != nil {
+		t.Fatal(err)
+	}
+	// A pending hold for another line makes the round's hold insert hit
+	// holds_one_pending, so the round's transaction rolls back.
+	if _, err := r.owner.Exec(ctx, `
+		INSERT INTO chat.holds (chat_id, line_id, user_id, reason, action, preview, state, hold_turn_seq, calls)
+		VALUES ($1::uuid, uuidv7(), $2::uuid, 'ask', 'open_task', 'preview', 'pending', 1, ARRAY['{}'::jsonb])`,
+		chatID, ownerUser); err != nil {
+		t.Fatal(err)
+	}
+	r.stub.reply(func(_ int, s *frames) {
+		s.delta("Checking first")
+		s.doneCalls("m1", 1, 1, nil, stubTool{ID: "c1", Name: "open_task", Args: `{"goal":"Prepare Q4 deck"}`})
+	})
+	s := r.stream("owner", chatID, nil, "")
+	job := r.lastJob()
+	_ = r.run(job, 1)
+	if row := r.runRow(job.Args.ReplyID); row.State == "waiting" {
+		t.Fatalf("run = %+v, want the round rolled back", row)
+	}
+	var pending int
+	if err := r.owner.QueryRow(ctx, `SELECT count(*) FROM chat.holds WHERE chat_id = $1::uuid AND state = 'pending'`, chatID).Scan(&pending); err != nil {
+		t.Fatal(err)
+	}
+	if pending != 1 {
+		t.Fatalf("pending holds = %d, want only the seeded one", pending)
+	}
+	for _, d := range r.deltas(chatID) {
+		if d.Kind == "hold" {
+			t.Fatalf("deltas has a hold row %+v", d)
+		}
+	}
+	deadline := time.After(time.Second)
+	for {
+		select {
+		case f, ok := <-s.frames:
+			if !ok {
+				t.Fatal("the stream ended")
+			}
+			if f.event == "hold" {
+				t.Fatalf("stream got %s after a rolled-back hold round", f)
+			}
+		case <-deadline:
+			return
 		}
 	}
 }

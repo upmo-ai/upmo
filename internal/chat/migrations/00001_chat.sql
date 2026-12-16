@@ -339,7 +339,9 @@ GRANT EXECUTE ON FUNCTION chat.advance_chat_exposure(uuid, boolean, boolean) TO 
 -- before it. A reply writes its deltas while it streams and deletes them in
 -- the transaction that stores its line. line_id is the run id (chat.runs.id).
 -- A text row with seq 0 and no text, written once by the round-1 claim, marks
--- the reply as started. seq goes on across the rounds of one reply.
+-- the reply as started. seq goes on across the rounds of one reply. A hold row,
+-- written in the transaction that stores the hold, marks a reply that waits
+-- for approval; its body is empty.
 CREATE TABLE chat.deltas (
   id uuid PRIMARY KEY DEFAULT uuidv7(),
   chat_id uuid NOT NULL REFERENCES chat.chats (id) ON DELETE CASCADE,
@@ -348,7 +350,7 @@ CREATE TABLE chat.deltas (
   kind text NOT NULL DEFAULT 'text',
   body text NOT NULL,
   at timestamptz NOT NULL DEFAULT now(),
-  CONSTRAINT deltas_kind_check CHECK (kind IN ('text', 'status')),
+  CONSTRAINT deltas_kind_check CHECK (kind IN ('text', 'status', 'hold')),
   CONSTRAINT deltas_line_seq_key UNIQUE (line_id, seq)
 );
 

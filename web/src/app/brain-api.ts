@@ -76,7 +76,7 @@ import {
   type ArtifactKind,
   type ArtifactRecord,
 } from "../features/artifacts/types";
-import type { Chat, ChatAttachment, ChatLine, ChatSummary, LineRole } from "../features/chat/types";
+import type { Chat, ChatAttachment, ChatHold, ChatHoldCall, ChatLine, ChatSummary, LineRole } from "../features/chat/types";
 import { routeCapabilities, type GatewayRoute, type RouteCapability, type RouteDecision, type RouteHop } from "../features/models/types";
 import { adapterKey } from "../features/providers/rules";
 import type { ListedProvider } from "../features/providers/sharing";
@@ -448,6 +448,41 @@ export function toGatewayRoute(value: unknown): GatewayRoute {
   };
 }
 
+const holdUUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+
+function filled(value: unknown): value is string {
+  return typeof value === "string" && value !== "";
+}
+
+/**
+ * The pending hold of a chat, or undefined unless it is whole: a malformed hold
+ * shows no card rather than failing the chat read.
+ */
+export function toChatHold(value: unknown): ChatHold | undefined {
+  if (!isRecord(value)) return undefined;
+  const source = value;
+  if (typeof source.id !== "string" || !holdUUID.test(source.id)) return undefined;
+  if (typeof source.line_id !== "string" || !holdUUID.test(source.line_id)) return undefined;
+  if (!filled(source.action)) return undefined;
+  if (!Array.isArray(source.calls)) return undefined;
+  const calls: ChatHoldCall[] = [];
+  for (const item of source.calls) {
+    if (!isRecord(item)) return undefined;
+    const { call_id, tool_name, action, preview, untrusted_origin } = item;
+    if (!filled(call_id) || !filled(tool_name) || !filled(action) || !filled(preview)) return undefined;
+    if (typeof untrusted_origin !== "boolean") return undefined;
+    calls.push({ call_id, tool_name, action, preview, untrusted_origin });
+  }
+  if (calls.length === 0) return undefined;
+  return {
+    id: source.id,
+    line_id: source.line_id,
+    action: source.action,
+    can_allow_for_chat: source.can_allow_for_chat === true,
+    calls,
+  };
+}
+
 /** A chat in full, as GET /api/chats/{id} sends it: lines oldest first. */
 export function toChat(value: unknown): Chat {
   const source = record(value, "chat");
@@ -457,6 +492,8 @@ export function toChat(value: unknown): Chat {
   if (typeof source.can_edit === "boolean") chat.can_edit = source.can_edit;
   if (typeof source.can_delete === "boolean") chat.can_delete = source.can_delete;
   if (typeof source.title === "string") chat.title = source.title;
+  const hold = toChatHold(source.hold);
+  if (hold) chat.hold = hold;
   return chat;
 }
 
@@ -1459,6 +1496,17 @@ export function createBrainApi(stub: ApiClient = createStubApi()): ApiClient {
       async stop(id) {
         if ((await chosen()) === "stub") return stub.chats.stop(id);
         await call(`${chatPath(id)}/stop`, { method: "POST" });
+      },
+      async approveHold(id, holdId, allowForChat) {
+        if ((await chosen()) === "stub") return stub.chats.approveHold(id, holdId, allowForChat);
+        await call(
+          `${chatPath(id)}/holds/${encodeURIComponent(holdId)}/approve`,
+          allowForChat ? { method: "POST", body: { allow_for_chat: true } } : { method: "POST" },
+        );
+      },
+      async denyHold(id, holdId) {
+        if ((await chosen()) === "stub") return stub.chats.denyHold(id, holdId);
+        await call(`${chatPath(id)}/holds/${encodeURIComponent(holdId)}/deny`, { method: "POST" });
       },
       async branch(id, upToLineId, opts) {
         if ((await chosen()) === "stub") return stub.chats.branch(id, upToLineId, opts);
