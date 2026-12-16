@@ -429,8 +429,8 @@ export function EditRoutePage() {
   }
   return (
     <Stack gap="xl" className="models-page">
-      <RouteForm key={route.id} route={{ ...route, id: route.id }} choices={modelChoices(providers.data ?? [])} />
-      <ShareBlock key={route.id} route={{ ...route, id: route.id }} />
+      <RouteForm key={`form-${route.id}`} route={{ ...route, id: route.id }} choices={modelChoices(providers.data ?? [])} />
+      <ShareBlock key={`share-${route.id}`} route={{ ...route, id: route.id }} />
     </Stack>
   );
 }

@@ -380,6 +380,11 @@ describe("UPM-477 route form", () => {
     const first = clientWith([clone(mine)]);
     renderAt("/settings/models/routes/route-mine/edit", first.client);
     expect(await screen.findByRole("button", { name: "Save" })).toBeTruthy();
+    // The block renders nothing either way until the answer lands, so let the "no" arrive and render first.
+    await waitFor(() => expect(vi.mocked(fetch)).toHaveBeenCalledWith("/api/providers/sharing", expect.anything()));
+    await act(async () => {
+      await new Promise((resolve) => setTimeout(resolve, 20));
+    });
     expect(screen.queryByRole("button", { name: "Save sharing" })).toBeNull();
     for (const option of ["Only me", "Teams", "Everyone"]) {
       expect(screen.queryByRole("radio", { name: option })).toBeNull();
