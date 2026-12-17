@@ -18,6 +18,7 @@
 --   ...0006  Reconcile the accounts           Done, with a {summary, detail} result
 --   ...0007  Draft the October summary        Working
 --   ...0008  Draft the renewal notice         Needs approval, one pending approval
+--   ...0009  Confirm the invoice currency     Needs approval, one pending question
 --
 -- The e2e person's own provider accounts are cleared as well (not seeded), so
 -- the providers check always starts from an empty list.
@@ -191,6 +192,14 @@ SELECT pg_temp.step('e2e00000-0000-7000-8000-000000000008', 'plan', 'Preparing',
 SELECT pg_temp.step('e2e00000-0000-7000-8000-000000000008', 'advance', 'Planning', 'Working', now() - interval '28 minutes');
 SELECT pg_temp.step('e2e00000-0000-7000-8000-000000000008', 'pause', 'Working', 'Needs approval', now() - interval '27 minutes');
 
+-- 0009: Needs approval, held from Working by an ask_person question, so the
+-- answer returns it to Working.
+SELECT pg_temp.open_task('e2e00000-0000-7000-8000-000000000009', :'ada'::uuid, NULL,
+  'Confirm the invoice currency', 3000000, 300000, now() - interval '25 minutes');
+SELECT pg_temp.step('e2e00000-0000-7000-8000-000000000009', 'plan', 'Preparing', 'Planning', now() - interval '24 minutes');
+SELECT pg_temp.step('e2e00000-0000-7000-8000-000000000009', 'advance', 'Planning', 'Working', now() - interval '23 minutes');
+SELECT pg_temp.step('e2e00000-0000-7000-8000-000000000009', 'hold', 'Working', 'Needs approval', now() - interval '22 minutes');
+
 -- One pending approval for each waiting task, the way the brain's run asks:
 -- owned by the one who decides, with the action the card shows. The decide_once
 -- trigger only guards updates, so a pending insert needs no tricks.
@@ -199,6 +208,14 @@ INSERT INTO tasks.approvals (id, task_id, user_id, tool, reason, action, created
     'smtp', 'ask', 'Email the October supplier statements to ap@supplier.example', now() - interval '46 minutes'),
   ('e2e00000-0000-7000-8000-00000000a008', 'e2e00000-0000-7000-8000-000000000008', :'ada'::uuid,
     'smtp', 'ask', 'Send the renewal notice to billing@registrar.example', now() - interval '26 minutes');
+
+-- The question carries its full text as the preview and came from content the
+-- task read, so the card shows the warning.
+INSERT INTO tasks.approvals (id, task_id, user_id, tool, reason, action, preview, from_status, untrusted_origin, created_at) VALUES
+  ('e2e00000-0000-7000-8000-00000000a009', 'e2e00000-0000-7000-8000-000000000009', :'ada'::uuid,
+    'ask_person', 'question', 'Which currency should the October invoices use?',
+    'Which currency should the October invoices use?' || E'\n' || 'The supplier quotes in EUR and USD.',
+    'Working', true, now() - interval '20 minutes');
 
 -- The bell's notifications: finished and failed are about seeded tasks, a
 -- proposal is about no task (the table's CHECK says so), and none is dismissed.

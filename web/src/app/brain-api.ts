@@ -282,6 +282,8 @@ export function toApproval(value: unknown): Approval {
     action: text(source, "action"),
     reason: source.reason === undefined ? "" : text(source, "reason"),
     state: stateOf(source),
+    preview: source.preview === undefined ? "" : text(source, "preview"),
+    untrustedOrigin: source.untrusted_origin === undefined ? false : flag(source, "untrusted_origin"),
   };
 }
 
@@ -1401,9 +1403,10 @@ export function createBrainApi(stub: ApiClient = createStubApi()): ApiClient {
         if ((await chosen()) === "stub") return stub.approvals.list();
         return list(await call("/api/approvals"), "approvals").map(toApproval);
       },
-      async approve(id) {
-        if ((await chosen()) === "stub") return stub.approvals.approve(id);
-        return toApproval(await call(decisionPath(id, "approve"), { method: "POST" }));
+      async approve(id, answer) {
+        if ((await chosen()) === "stub") return stub.approvals.approve(id, answer);
+        const init: WriteRequest = answer === undefined ? { method: "POST" } : { method: "POST", body: { answer } };
+        return toApproval(await call(decisionPath(id, "approve"), init));
       },
       async deny(id) {
         if ((await chosen()) === "stub") return stub.approvals.deny(id);

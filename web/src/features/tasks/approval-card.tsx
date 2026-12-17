@@ -1,6 +1,6 @@
-import { VisuallyHidden } from "@mantine/core";
-import { ApprovalCard as UpmoApprovalCard } from "@upmo-ai/components";
-import { useEffect, useRef, useState } from "react";
+import { Group, Text, VisuallyHidden } from "@mantine/core";
+import { ApprovalCard as UpmoApprovalCard, Button, Icon, Textarea } from "@upmo-ai/components";
+import { useEffect, useId, useRef, useState } from "react";
 
 import {
   APPROVALS_KEY,
@@ -14,7 +14,15 @@ function approvalAction({ action, reason }: Approval) {
   return reason === "plan" ? `Approve the plan: ${action}` : action;
 }
 
+/** The longest answer the brain takes, in runes (domain.ChatRunes). */
+const ANSWER_LIMIT = 4000;
+
 export function ApprovalCard({ approval }: { approval: Approval }) {
+  if (approval.reason === "question") return <QuestionCard approval={approval} />;
+  return <DecisionCard approval={approval} />;
+}
+
+function DecisionCard({ approval }: { approval: Approval }) {
   const api = useApi();
   const approve = useWrite(
     () => api.approvals.approve(approval.id),
@@ -32,6 +40,68 @@ export function ApprovalCard({ approval }: { approval: Approval }) {
       onApprove={() => approve.mutate()}
       onDeny={() => deny.mutate()}
     />
+  );
+}
+
+/**
+ * A question the task asked its owner. Built from house parts, not the house
+ * ApprovalCard, because that card cannot disable its approve button while the
+ * answer is empty. Same look and the same labeled group.
+ */
+function QuestionCard({ approval }: { approval: Approval }) {
+  const api = useApi();
+  const titleId = useId();
+  const [answer, setAnswer] = useState("");
+  const send = useWrite(
+    (text: string) => api.approvals.approve(approval.id, text),
+    [APPROVALS_KEY, TASKS_KEY],
+  );
+  const decline = useWrite(
+    () => api.approvals.deny(approval.id),
+    [APPROVALS_KEY, TASKS_KEY],
+  );
+  const busy = send.isPending || decline.isPending;
+  const trimmed = answer.trim();
+
+  return (
+    <div className="upmo-approval upmo-tone-attention" role="group" aria-labelledby={titleId}>
+      <span className="upmo-approval__icon" aria-hidden="true">
+        <Icon concept="action.approve" size={16} />
+      </span>
+      <div className="upmo-approval__body">
+        <div className="upmo-approval__title" id={titleId}>
+          {approvalAction(approval)}
+        </div>
+        <div className="upmo-approval__extra">
+          <div className="chat-hold-preview">{approval.preview}</div>
+          {approval.untrustedOrigin === true ? (
+            <Text size="sm" className="chat-hold-warning">
+              This came from content the task read. Check it before you answer.
+            </Text>
+          ) : null}
+          <Textarea
+            label="Your answer"
+            maxLength={ANSWER_LIMIT}
+            value={answer}
+            onChange={(event) => setAnswer(event.currentTarget.value)}
+          />
+        </div>
+        <Group gap="xs" mt="xs">
+          <Button
+            type="button"
+            size="sm"
+            loading={send.isPending}
+            disabled={busy || trimmed === ""}
+            onClick={() => send.mutate(trimmed)}
+          >
+            Send answer
+          </Button>
+          <Button type="button" size="sm" variant="default" disabled={busy} onClick={() => decline.mutate()}>
+            Decline
+          </Button>
+        </Group>
+      </div>
+    </div>
   );
 }
 

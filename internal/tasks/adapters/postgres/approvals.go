@@ -179,8 +179,13 @@ func (s Store) DecideWithInput(ctx context.Context, access app.Access, approvalI
 		return app.Approval{}, domain.ErrChat
 	}
 	var reAdmitting bool
-	if stepNext, _, stepErr := domain.Step(domain.Status(taskStatus), stepInput); stepErr == nil {
+	stepNext, _, stepErr := domain.Step(domain.Status(taskStatus), stepInput)
+	if stepErr == nil {
 		reAdmitting = isReAdmittingEdge(lockedRunnerOwned, domain.Status(taskStatus), stepNext)
+	}
+	// A refused answer or note must not reach the answer UPDATE, whose CHECK would make it a 500.
+	if errors.Is(stepErr, domain.ErrChat) {
+		return app.Approval{}, stepErr
 	}
 	if reAdmitting {
 		if lockedOwner != access.UserID {

@@ -24,14 +24,21 @@ const titles = {
   parent: "Close the books for October",
   done: "Reconcile the accounts",
   draft: "Draft the October summary",
+  question: "Confirm the invoice currency",
 };
 const seeded = Object.keys(titles).length;
 
-// The actions of the two seeded approvals; the card is named by its action.
+// The actions of the three seeded approvals; the card is named by its action.
 const actions = {
   email: "Email the October supplier statements to ap@supplier.example",
   renewal: "Send the renewal notice to billing@registrar.example",
+  question: "Which currency should the October invoices use?",
 };
+
+// The full question the seeded question approval shows, and the warning for a
+// question that came from content the task read.
+const questionPreview = `${actions.question}\nThe supplier quotes in EUR and USD.`;
+const questionWarning = "This came from content the task read. Check it before you answer.";
 
 function pageUrl(path) {
   return new URL(path, url).href;
@@ -191,14 +198,14 @@ async function taskFlow(page, { checkBadges, theme }) {
   for (const title of [titles.mail, titles.plan, titles.parent, titles.draft]) {
     await page.getByRole("link", { name: title }).waitFor();
   }
-  for (const waiting of [titles.approval, titles.deny]) {
+  for (const waiting of [titles.approval, titles.deny, titles.question]) {
     if ((await page.getByRole("link", { name: waiting }).count()) !== 0) {
       throw new Error("the Underway filter kept a task that needs approval");
     }
   }
   await chooseFilter(page, "Needs approval");
-  await settleText(page.getByTestId("task-count"), "2 tasks");
-  for (const waiting of [titles.approval, titles.deny]) {
+  await settleText(page.getByTestId("task-count"), "3 tasks");
+  for (const waiting of [titles.approval, titles.deny, titles.question]) {
     await page.getByRole("link", { name: waiting }).waitFor();
   }
   await chooseFilter(page, "Done");
@@ -314,8 +321,9 @@ async function changeFlow(page) {
   await settleText(page.getByTestId("task-count"), "4 tasks");
 }
 
-// Decides the two seeded approvals. An approval resumes its task, a denial
-// resumes the other and leaves a chat line for the agent; both must survive a
+// Decides the three seeded approvals. An approval resumes its task, a denial
+// resumes the other and leaves a chat line for the agent, and an answer returns
+// the question's task to Working; each must survive a
 // reload, which is the brain keeping them. It runs after the read only flows,
 // because nothing waits on these tasks afterwards.
 async function approvalFlow(page) {
@@ -355,6 +363,25 @@ async function approvalFlow(page) {
     .getByRole("list", { name: "Messages" })
     .getByText("The action was refused. Find another way.")
     .waitFor();
+
+  await openTask(page, titles.question);
+  await settleText(headerStatus(page), "Needs approval");
+  const question = page.getByRole("group", { name: actions.question });
+  await question.waitFor();
+  const shown = (await question.locator(".chat-hold-preview").innerText()).trim();
+  if (shown !== questionPreview) throw new Error(`question preview is ${JSON.stringify(shown)}`);
+  await question.getByText(questionWarning, { exact: true }).waitFor();
+  const send = question.getByRole("button", { name: "Send answer" });
+  if (!(await send.isDisabled())) throw new Error("Send answer was enabled with no answer");
+  await question.getByRole("textbox", { name: "Your answer" }).fill("Use EUR");
+  await send.click();
+  await settleText(headerStatus(page), "Working");
+  await question.waitFor({ state: "detached" });
+
+  await page.reload();
+  await page.getByRole("heading", { level: 1, name: titles.question }).waitFor();
+  await settleText(headerStatus(page), "Working");
+  await page.getByRole("group", { name: actions.question }).waitFor({ state: "detached" });
 }
 
 // A task that names a repository needs the brain's sandbox service, and the

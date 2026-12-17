@@ -168,8 +168,53 @@ describe("toApproval", () => {
       action: sent.action,
       reason: "plan",
       state: "pending",
+      preview: "",
+      untrustedOrigin: false,
     });
     expect(toApproval({ ...sent, state: "denied" }).state).toBe("denied");
+  });
+
+  it("UPM-432 maps preview and untrusted_origin, with defaults when absent", () => {
+    const question = {
+      ...sent,
+      reason: "question",
+      preview: "Which currency?\nThe supplier quotes EUR and USD.",
+      untrusted_origin: true,
+    };
+    const approval = toApproval(question);
+    expect(approval.preview).toBe("Which currency?\nThe supplier quotes EUR and USD.");
+    expect(approval.untrustedOrigin).toBe(true);
+    expect(toApproval({ ...question, untrusted_origin: false }).untrustedOrigin).toBe(false);
+    expect(toApproval(sent).preview).toBe("");
+    expect(toApproval(sent).untrustedOrigin).toBe(false);
+    expect(() => toApproval({ ...question, untrusted_origin: "yes" })).toThrow("no untrusted_origin");
+    expect(() => toApproval({ ...question, preview: 7 })).toThrow("no preview");
+  });
+
+  it("UPM-432 approve posts the answer only when there is one", async () => {
+    const requests: Array<{ path: string; method?: string; body: BodyInit | null | undefined }> = [];
+    const decided = { ...sent, reason: "question", state: "approved", preview: "Which currency?", untrusted_origin: false };
+    vi.stubGlobal(
+      "fetch",
+      vi.fn<typeof fetch>(async (input: RequestInfo | URL, init?: RequestInit) => {
+        const path = String(input);
+        requests.push({ path, method: init?.method, body: init?.body });
+        if (path === "/api/tasks") return Response.json([]);
+        return Response.json(decided);
+      }),
+    );
+    try {
+      const api = createBrainApi(createStubApi());
+      await api.approvals.approve("a-question", "Use EUR");
+      await api.approvals.approve("a-plan");
+      const posts = requests.filter((r) => r.path.startsWith("/api/approvals/"));
+      expect(posts).toEqual([
+        { path: "/api/approvals/a-question/approve", method: "POST", body: '{"answer":"Use EUR"}' },
+        { path: "/api/approvals/a-plan/approve", method: "POST", body: undefined },
+      ]);
+    } finally {
+      vi.unstubAllGlobals();
+    }
   });
 
   it("uses an empty reason when absent and preserves other reason strings", () => {

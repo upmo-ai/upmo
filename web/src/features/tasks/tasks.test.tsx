@@ -1078,6 +1078,8 @@ describe("tasks", () => {
       action: "Send 3 replies",
       reason,
       state: "pending" as const,
+      preview: "",
+      untrustedOrigin: false,
     };
     const { rerender } = render(<ApprovalAnnouncer pending={undefined} />, { wrapper: AppProviders });
     const region = screen.getByRole("status");
@@ -1096,6 +1098,8 @@ describe("tasks", () => {
       action: "Send 3 replies",
       reason: "ask",
       state: "pending" as const,
+      preview: "",
+      untrustedOrigin: false,
     };
     render(<ApprovalAnnouncer pending={[approval]} />, { wrapper: AppProviders });
     expect(screen.getByRole("status").textContent).toBe("");
