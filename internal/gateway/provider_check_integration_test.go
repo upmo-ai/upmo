@@ -719,7 +719,7 @@ func TestFeature_UPM364_TwoMissesRetireModelAndNotifyInUseRecipients(t *testing.
 	if domain.UsableRoute(domain.UsableRouteView{Name: "r", Capability: domain.CapChat, Hops: []domain.UsableHop{{AccountID: acct.ID, Model: "m-route"}}}, listed) {
 		t.Fatal("UsableRoute accepted retired hop")
 	}
-	if _, ok, err := r.store.PinAccount(ctx, r.memUID, acct.ID, "m-route"); err != nil || ok {
+	if _, ok, err := r.store.PinAccount(ctx, r.memUID, nil, acct.ID, "m-route"); err != nil || ok {
 		t.Fatalf("PinAccount accepted retired model: ok=%v err=%v", ok, err)
 	}
 	if _, ok, err := r.store.PinProvider(ctx, r.memUID, nil, "openai", "m-agent"); err != nil || ok {
@@ -781,7 +781,7 @@ func TestFeature_UPM364_TwoMissesRetireModelAndNotifyInUseRecipients(t *testing.
 	if misses != 0 || retired {
 		t.Fatalf("after reappearance: misses=%d retired=%v, want 0, false", misses, retired)
 	}
-	if _, ok, err := r.store.PinAccount(ctx, r.memUID, acct.ID, "m-route"); err != nil || !ok {
+	if _, ok, err := r.store.PinAccount(ctx, r.memUID, nil, acct.ID, "m-route"); err != nil || !ok {
 		t.Fatalf("PinAccount after reappearance = (%v, %v), want true", ok, err)
 	}
 	var causes []string

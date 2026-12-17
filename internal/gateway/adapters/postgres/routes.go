@@ -46,14 +46,29 @@ func accountReach(alias string) string {
 // caller settles what the person may do with them. A person that is not a
 // UUID is on no team.
 func (s Store) TeamsOf(ctx context.Context, user string) ([]string, error) {
+	return teamsIn(ctx, s.Pool, user)
+}
+
+// teamsIn is TeamsOf on q, so a lookup can read the teams in its own
+// transaction.
+func teamsIn(ctx context.Context, q querier, user string) ([]string, error) {
 	if _, err := uuid.Parse(user); err != nil {
 		return nil, nil
 	}
 	out := []string{}
-	if err := s.Pool.QueryRow(ctx, `SELECT identity.teams_of($1::uuid)::text[]`, user).Scan(&out); err != nil {
+	if err := q.QueryRow(ctx, `SELECT identity.teams_of($1::uuid)::text[]`, user).Scan(&out); err != nil {
 		return nil, fmt.Errorf("gateway: teams of a person: %w", err)
 	}
 	return out, nil
+}
+
+// setCaller sets the person and the teams row security reads, for the rest
+// of tx only. The teams are the list the Go filter uses, so the rows a role
+// with row security sees match the ones the gateway reaches. A team id that
+// is not a UUID fails the cast before anything is set.
+func setCaller(ctx context.Context, tx pgx.Tx, user string, teams []string) error {
+	_, err := tx.Exec(ctx, `SELECT set_config('upmo.user_id', $1, true), set_config('upmo.teams', $2::uuid[]::text, true)`, user, uuidList(teams))
+	return err
 }
 
 // ByName loads one shared or installed route and its links in position order.
@@ -89,40 +104,63 @@ func (s Store) ByNameFor(ctx context.Context, name string, who domain.Principal)
 	}
 	var routeID, cap, decision string
 	var r domain.Route
-	var err error
 	if _, parseErr := uuid.Parse(who.User); parseErr != nil {
 		// Synthetic test/debug callers (e.g. chatstream_integration_test using
 		// UserID: "u") pass non-UUID user IDs; resolve only installed or
 		// everyone routes rather than failing uuid casts.
-		err = s.Pool.QueryRow(ctx, `
+		err := s.Pool.QueryRow(ctx, `
 			SELECT id::text, name, capability, decision
 			FROM gateway.routes
 			WHERE name = $1
 			  AND (installed OR visibility = 'everyone')
 			ORDER BY installed DESC, id
 			LIMIT 1`, name).Scan(&routeID, &r.Name, &cap, &decision)
-	} else {
-		teams, terr := s.routeTeams(ctx, who)
-		if terr != nil {
-			return domain.Route{}, terr
-		}
-		err = s.Pool.QueryRow(ctx, `
-			SELECT id::text, name, capability, decision
-			FROM gateway.routes
-			WHERE name = $1
-			  AND (installed OR identity.can_use($2::uuid, COALESCE($3::uuid[], '{}'), owner_user_id, visibility, team_ids))
-			ORDER BY installed DESC, (visibility <> 'private') DESC, id
-			LIMIT 1`, name, who.User, teams).Scan(&routeID, &r.Name, &cap, &decision)
-	}
-	if err != nil {
 		if errors.Is(err, pgx.ErrNoRows) {
 			return domain.Route{}, domain.WithRouteError(domain.ErrNoRoute, fmt.Sprintf("gateway: no route %q", name))
 		}
+		if err != nil {
+			return domain.Route{}, err
+		}
+		r.Capability = domain.Capability(cap)
+		r.Decision = domain.Decision(decision)
+		return s.loadRouteLinks(ctx, routeID, r, who)
+	}
+	// The teams, the caller settings, the route and its hops share one transaction.
+	// Read committed, as loadRouteLinks: a route deleted mid-request is not served.
+	tx, err := s.Pool.Begin(ctx)
+	if err != nil {
+		return domain.Route{}, err
+	}
+	defer func() { _ = tx.Rollback(ctx) }()
+	teams, err := s.routeTeams(ctx, tx, who)
+	if err != nil {
+		return domain.Route{}, err
+	}
+	if err := setCaller(ctx, tx, who.User, teams); err != nil {
+		return domain.Route{}, err
+	}
+	err = tx.QueryRow(ctx, `
+		SELECT id::text, name, capability, decision
+		FROM gateway.routes
+		WHERE name = $1
+		  AND (installed OR identity.can_use($2::uuid, COALESCE($3::uuid[], '{}'), owner_user_id, visibility, team_ids))
+		ORDER BY installed DESC, (visibility <> 'private') DESC, id
+		LIMIT 1`, name, who.User, teams).Scan(&routeID, &r.Name, &cap, &decision)
+	if errors.Is(err, pgx.ErrNoRows) {
+		return domain.Route{}, domain.WithRouteError(domain.ErrNoRoute, fmt.Sprintf("gateway: no route %q", name))
+	}
+	if err != nil {
 		return domain.Route{}, err
 	}
 	r.Capability = domain.Capability(cap)
 	r.Decision = domain.Decision(decision)
-	return s.loadRouteLinks(ctx, routeID, r, who)
+	if r, err = s.routeLinksIn(ctx, tx, routeID, r, who, false); err != nil {
+		return domain.Route{}, err
+	}
+	if err := tx.Commit(ctx); err != nil {
+		return domain.Route{}, err
+	}
+	return r, nil
 }
 
 // ByIDFor loads one route by id for a person, who must be a UUID: an
@@ -140,15 +178,18 @@ func (s Store) ByIDFor(ctx context.Context, id string, who domain.Principal) (do
 	if _, err := uuid.Parse(id); err != nil {
 		return domain.Route{}, missing
 	}
-	teams, err := s.routeTeams(ctx, who)
-	if err != nil {
-		return domain.Route{}, err
-	}
 	tx, err := s.Pool.BeginTx(ctx, pgx.TxOptions{IsoLevel: pgx.RepeatableRead})
 	if err != nil {
 		return domain.Route{}, err
 	}
 	defer func() { _ = tx.Rollback(ctx) }()
+	teams, err := s.routeTeams(ctx, tx, who)
+	if err != nil {
+		return domain.Route{}, err
+	}
+	if err := setCaller(ctx, tx, who.User, teams); err != nil {
+		return domain.Route{}, err
+	}
 	var routeID, cap, decision string
 	var hasLinks bool
 	var r domain.Route
@@ -180,13 +221,13 @@ func (s Store) ByIDFor(ctx context.Context, id string, who domain.Principal) (do
 }
 
 // routeTeams is the teams a person's route lookup may use: who.TeamIDs, else
-// the teams they are on, narrowed to who.TeamID when they are on it and to
-// none when they are not.
-func (s Store) routeTeams(ctx context.Context, who domain.Principal) ([]string, error) {
+// the teams they are on (read through q), narrowed to who.TeamID when they
+// are on it and to none when they are not.
+func (s Store) routeTeams(ctx context.Context, q querier, who domain.Principal) ([]string, error) {
 	teams := who.TeamIDs
 	if teams == nil {
 		var err error
-		if teams, err = s.TeamsOf(ctx, who.User); err != nil {
+		if teams, err = teamsIn(ctx, q, who.User); err != nil {
 			return nil, err
 		}
 	}
@@ -220,7 +261,7 @@ func (s Store) loadRouteLinks(ctx context.Context, routeID string, r domain.Rout
 
 // routeLinksIn loads the hops of route r in tx. A hop whose model its account
 // retired is left out; with listed, so is one whose account does not list
-// its model at all.
+// its model at all. For a person, the caller has set them on tx already.
 func (s Store) routeLinksIn(ctx context.Context, tx pgx.Tx, routeID string, r domain.Route, who domain.Principal, listed bool) (domain.Route, error) {
 	model := `NOT EXISTS (
 			SELECT 1 FROM gateway.provider_models AS pm
@@ -239,9 +280,6 @@ func (s Store) routeLinksIn(ctx context.Context, tx pgx.Tx, routeID string, r do
 	disabled := "NOT account.enabled"
 	args := []any{routeID}
 	if _, err := uuid.Parse(who.User); err == nil {
-		if _, err := tx.Exec(ctx, `SELECT set_config('upmo.user_id', $1, true)`, who.User); err != nil {
-			return domain.Route{}, err
-		}
 		disabled += ` OR (account.visibility = 'private'
 			AND account.owner_user_id = $2::uuid
 			AND NOT identity.member_providers_allowed())`
@@ -299,8 +337,12 @@ func (s Store) routeLinksIn(ctx context.Context, tx pgx.Tx, routeID string, r do
 // PinAccount loads the provider account a pin names. It reads as the table
 // owner like ByName, so the caller decides whether the person may use the
 // account, from the teams it is shared with. ok is false when there is no
-// such account, or it does not list the model, as PinProvider requires.
-func (s Store) PinAccount(ctx context.Context, user, id, model string) (domain.Account, bool, error) {
+// such account, or it does not list the model, as PinProvider requires. The
+// person, who is on teams, is set for row security as PinProvider does.
+func (s Store) PinAccount(ctx context.Context, user string, teams []string, id, model string) (domain.Account, bool, error) {
+	if teams == nil {
+		teams = []string{}
+	}
 	if _, err := uuid.Parse(user); err != nil {
 		return domain.Account{}, false, nil
 	}
@@ -309,7 +351,7 @@ func (s Store) PinAccount(ctx context.Context, user, id, model string) (domain.A
 		return domain.Account{}, false, err
 	}
 	defer func() { _ = tx.Rollback(ctx) }()
-	if _, err := tx.Exec(ctx, `SELECT set_config('upmo.user_id', $1, true)`, user); err != nil {
+	if err := setCaller(ctx, tx, user, teams); err != nil {
 		return domain.Account{}, false, err
 	}
 	var a domain.Account
@@ -351,7 +393,7 @@ func (s Store) PinProvider(ctx context.Context, user string, teams []string, pro
 		return domain.Account{}, false, err
 	}
 	defer func() { _ = tx.Rollback(ctx) }()
-	if _, err := tx.Exec(ctx, `SELECT set_config('upmo.user_id', $1, true)`, user); err != nil {
+	if err := setCaller(ctx, tx, user, teams); err != nil {
 		return domain.Account{}, false, err
 	}
 	var a domain.Account
@@ -403,7 +445,7 @@ func (s Store) ChatAccounts(ctx context.Context, user string, teams []string) ([
 		return nil, err
 	}
 	defer func() { _ = tx.Rollback(ctx) }()
-	if _, err := tx.Exec(ctx, `SELECT set_config('upmo.user_id', $1, true)`, user); err != nil {
+	if err := setCaller(ctx, tx, user, teams); err != nil {
 		return nil, err
 	}
 	rows, err := tx.Query(ctx, `

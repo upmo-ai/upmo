@@ -885,7 +885,7 @@ func TestStoredChoiceRequiresGatewayDependencies(t *testing.T) {
 // downPins is a pin account store whose every lookup fails.
 type downPins struct{}
 
-func (downPins) PinAccount(context.Context, string, string, string) (domain.Account, bool, error) {
+func (downPins) PinAccount(context.Context, string, []string, string, string) (domain.Account, bool, error) {
 	return domain.Account{}, false, errors.New("pin lookup down")
 }
 
