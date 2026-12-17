@@ -2312,13 +2312,13 @@ func TestFeature_UPM365_MemberPolicyOffRefusesRoutesAndDirectInsert(t *testing.T
 		t.Fatalf("settings manager route links = %+v, %v", links, err)
 	}
 	store := postgres.Store{Pool: r.owner}
-	if _, ok, err := store.PinAccount(context.Background(), bob, admin.ID, "m1"); err != nil || !ok {
+	if _, ok, err := store.PinAccount(context.Background(), bob, nil, admin.ID, "m1"); err != nil || !ok {
 		t.Fatalf("settings manager account pin = %v, %v", ok, err)
 	}
 	if _, ok, err := store.PinProvider(context.Background(), bob, nil, "openai", "m1"); err != nil || !ok {
 		t.Fatalf("settings manager provider pin = %v, %v", ok, err)
 	}
-	if _, ok, err := store.PinAccount(context.Background(), ada, made.ID, "m1"); err != nil || ok {
+	if _, ok, err := store.PinAccount(context.Background(), ada, nil, made.ID, "m1"); err != nil || ok {
 		t.Fatalf("member account pin with policy off = %v, %v", ok, err)
 	}
 	if _, ok, err := store.PinProvider(context.Background(), ada, nil, "openai", "m1"); err != nil || ok {
@@ -2436,7 +2436,7 @@ func TestFeature_UPM365_DisabledAccountIsSkippedAndRestored(t *testing.T) {
 		t.Fatalf("disabled dispatch links = %+v, %v", got, err)
 	}
 	store := postgres.Store{Pool: r.owner}
-	if _, ok, err := store.PinAccount(context.Background(), ada, made.ID, "m1"); err != nil || ok {
+	if _, ok, err := store.PinAccount(context.Background(), ada, nil, made.ID, "m1"); err != nil || ok {
 		t.Fatalf("disabled account pin = %v, %v", ok, err)
 	}
 	if _, ok, err := store.PinProvider(context.Background(), ada, nil, "openai", "m-only-disabled"); err != nil || ok {

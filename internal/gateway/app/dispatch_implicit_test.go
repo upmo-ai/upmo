@@ -42,9 +42,9 @@ type countPins struct {
 	calls int
 }
 
-func (p *countPins) PinAccount(ctx context.Context, user, id, model string) (domain.Account, bool, error) {
+func (p *countPins) PinAccount(ctx context.Context, user string, teams []string, id, model string) (domain.Account, bool, error) {
 	p.calls++
-	return p.memPins.PinAccount(ctx, user, id, model)
+	return p.memPins.PinAccount(ctx, user, teams, id, model)
 }
 
 func (p *countPins) PinProvider(ctx context.Context, user string, teams []string, provider, model string) (domain.Account, bool, error) {

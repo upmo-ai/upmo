@@ -186,8 +186,8 @@ type Teams interface {
 // there is no such account or it does not list the model.
 type PinAccounts interface {
 	// PinAccount loads the account with the teams it is shared with, so the
-	// caller can judge whether the person may use it.
-	PinAccount(ctx context.Context, user, id, model string) (account domain.Account, ok bool, err error)
+	// caller can judge whether the person, who is on teams, may use it.
+	PinAccount(ctx context.Context, user string, teams []string, id, model string) (account domain.Account, ok bool, err error)
 	// PinProvider resolves a provider name and a model for one person, who
 	// is on teams: their own account of that provider that lists the model,
 	// else one shared with a team of theirs, else a workspace one. ok is
@@ -1742,7 +1742,7 @@ func (d Dispatch) pinAccount(ctx context.Context, who domain.Principal, teams []
 	if pin.Provider != "" {
 		account, found, err = d.Pins.PinProvider(ctx, who.User, teams, pin.Provider, pin.Model)
 	} else {
-		account, found, err = d.Pins.PinAccount(ctx, who.User, pin.AccountID, pin.Model)
+		account, found, err = d.Pins.PinAccount(ctx, who.User, teams, pin.AccountID, pin.Model)
 	}
 	if err != nil || !found {
 		return domain.Account{}, false, domain.ReachNone, "", err

@@ -7,6 +7,8 @@ import (
 	"errors"
 	"testing"
 
+	"github.com/jackc/pgx/v5/pgxpool"
+
 	"github.com/upmo-ai/upmo/internal/gateway/domain"
 	"github.com/upmo-ai/upmo/internal/testutil/pgtest"
 )
@@ -160,30 +162,171 @@ func TestResolveTaskModelNarrowsTeamsToTheTaskTeam(t *testing.T) {
 		}
 		return id
 	}
-	const betaWindow, alphaWindow = 61111, 62222
+	const betaWindow, alphaWindow, alpha2Window = 61111, 62222, 63333
 	betaAccount := addAccount("a_beta", beta, "metered", "beta_model", betaWindow)
-	addAccount("b_alpha", alpha, "subscription", "alpha_model", alphaWindow)
+	alphaAccount := addAccount("b_alpha", alpha, "subscription", "alpha_model", alphaWindow)
+	// A second Alpha account; it sorts after b_alpha, so it never leads.
+	alpha2Account := addAccount("c_alpha", alpha, "metered", "alpha2_model", alpha2Window)
+	addRoute := func(name, account, model string) string {
+		var id string
+		if err := pool.QueryRow(ctx, `INSERT INTO gateway.routes (name,capability,installed) VALUES ($1,'chat',true) RETURNING id::text`, name).Scan(&id); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := pool.Exec(ctx, `INSERT INTO gateway.route_links (route_id,position,provider_account_id,model) VALUES ($1::uuid,1,$2::uuid,$3)`, id, account, model); err != nil {
+			t.Fatal(err)
+		}
+		return id
+	}
+	alphaRoute := addRoute("alpha_route", alphaAccount, "alpha_model")
+	addRoute("beta_route", betaAccount, "beta_model")
+	app := pgtest.App(t, pool)
 
 	both := []string{alpha, beta}
 	savedPin := TaskModelChoice{Route: "chat", Default: true, Stored: true, PinAccount: betaAccount, PinModel: "beta_model"}
-	for _, tc := range []struct {
+	type taskCase struct {
 		name   string
 		teamID string
 		choice TaskModelChoice
 		plan   string
 		window int
-	}{
-		{"no task team takes the whole order", "", TaskModelChoice{Route: "chat", Default: true}, "metered", betaWindow},
-		{"a task on Alpha is priced from Alpha", alpha, TaskModelChoice{Route: "chat", Default: true}, "subscription", alphaWindow},
-		{"a saved pin on Beta serves a task with no team", "", savedPin, "metered", betaWindow},
-		{"a saved pin on Beta is skipped by a task on Alpha", alpha, savedPin, "subscription", alphaWindow},
-	} {
-		got, err := ResolveTaskModel(ctx, pool, owner, both, tc.teamID, tc.choice)
+	}
+	routeOnAlpha := taskCase{"an installed route to the Alpha account on an Alpha task", alpha, TaskModelChoice{Route: "alpha_route"}, "subscription", alphaWindow}
+	savedRoute := taskCase{"a saved route to the Alpha account, no task team", "", TaskModelChoice{Route: "chat", Default: true, Stored: true, RouteID: alphaRoute}, "subscription", alphaWindow}
+	savedAlphaPin := taskCase{"a saved pin on the second Alpha account on an Alpha task", alpha, TaskModelChoice{Route: "chat", Default: true, Stored: true, PinAccount: alpha2Account, PinModel: "alpha2_model"}, "metered", alpha2Window}
+	agentAlphaPin := taskCase{"an agent pin to the second Alpha model on an Alpha task", alpha, TaskModelChoice{Route: "chat", Default: true, PinProvider: "openai", PinModel: "alpha2_model"}, "metered", alpha2Window}
+	implicitAlpha := taskCase{"a task on Alpha is priced from Alpha", alpha, TaskModelChoice{Route: "chat", Default: true}, "subscription", alphaWindow}
+	check := func(p *pgxpool.Pool, tc taskCase) {
+		t.Helper()
+		got, err := ResolveTaskModel(ctx, p, owner, both, tc.teamID, tc.choice)
 		if err != nil || got.PlanKind != tc.plan || got.ContextWindow != tc.window {
 			t.Fatalf("%s: meta = %+v, err = %v, want plan %q window %d", tc.name, got, err, tc.plan, tc.window)
 		}
 	}
-	if _, err := ResolveTaskModel(ctx, pool, owner, both, outside, TaskModelChoice{Route: "chat", Default: true}); !errors.Is(err, ErrTaskModelUnavailable) {
+	for _, tc := range []taskCase{
+		{"no task team takes the whole order", "", TaskModelChoice{Route: "chat", Default: true}, "metered", betaWindow},
+		implicitAlpha,
+		{"a saved pin on Beta serves a task with no team", "", savedPin, "metered", betaWindow},
+		{"a saved pin on Beta is skipped by a task on Alpha", alpha, savedPin, "subscription", alphaWindow},
+		routeOnAlpha,
+		savedRoute,
+		savedAlphaPin,
+		agentAlphaPin,
+		{"an agent pin to the Beta model is skipped by an Alpha task", alpha, TaskModelChoice{Route: "chat", Default: true, PinProvider: "openai", PinModel: "beta_model"}, "subscription", alphaWindow},
+	} {
+		check(app, tc)
+	}
+	if _, err := ResolveTaskModel(ctx, app, owner, both, outside, TaskModelChoice{Route: "chat", Default: true}); !errors.Is(err, ErrTaskModelUnavailable) {
 		t.Fatalf("task on a team the owner is not on: err = %v, want ErrTaskModelUnavailable", err)
+	}
+	if _, err := ResolveTaskModel(ctx, app, owner, both, alpha, TaskModelChoice{Route: "beta_route"}); !errors.Is(err, ErrTaskModelUnavailable) || !errors.Is(err, domain.ErrNoLink) {
+		t.Fatalf("an installed route to the Beta account on an Alpha task: err = %v, want ErrTaskModelUnavailable + ErrNoLink", err)
+	}
+
+	// The settings end with each call: one pooled connection, read after
+	// every store path, holds no person and no teams.
+	cfg := app.Config()
+	cfg.MaxConns = 1
+	one, err := pgxpool.NewWithConfig(ctx, cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(one.Close)
+	var pid int
+	if err := one.QueryRow(ctx, `SELECT pg_backend_pid()`).Scan(&pid); err != nil {
+		t.Fatal(err)
+	}
+	for _, tc := range []taskCase{savedAlphaPin, agentAlphaPin, routeOnAlpha, savedRoute, implicitAlpha} {
+		check(one, tc)
+		var gotPid int
+		var role, teams, user string
+		if err := one.QueryRow(ctx, `SELECT pg_backend_pid(), current_user, COALESCE(current_setting('upmo.teams', true), ''), COALESCE(current_setting('upmo.user_id', true), '')`).Scan(&gotPid, &role, &teams, &user); err != nil {
+			t.Fatal(err)
+		}
+		if gotPid != pid || role != "upmo_app" || teams != "" || user != "" {
+			t.Fatalf("after %s: pid %d role %q teams %q user %q, want pid %d role upmo_app and no settings", tc.name, gotPid, role, teams, user, pid)
+		}
+	}
+}
+
+// TestResolveTaskModelSeesTheOwnersOwnRoutes: on upmo_app the estimate
+// prices a person's own route that is not installed, by name and by id, and
+// never another person's private route.
+func TestResolveTaskModelSeesTheOwnersOwnRoutes(t *testing.T) {
+	ctx := context.Background()
+	pool := pgtest.New(t)
+	migrateWithIdentity(t, pool)
+	app := pgtest.App(t, pool)
+
+	addUser := func(name, role string) string {
+		var id string
+		if err := pool.QueryRow(ctx, `
+			INSERT INTO identity.users (email, email_hash, email_hash_key_id, name, role_id, joined_at)
+			VALUES ($1, sha256(convert_to($1, 'UTF8')), 'k1', $2, (SELECT id FROM identity.roles WHERE key = $3), now())
+			RETURNING id::text`, name+"@example.com", name, role).Scan(&id); err != nil {
+			t.Fatal(err)
+		}
+		return id
+	}
+	_ = addUser("route-founder", "owner")
+	member := addUser("route-member", "member")
+	other := addUser("route-other", "member")
+
+	addAccount := func(name, plan, model string, window int) string {
+		var id string
+		if err := pool.QueryRow(ctx, `
+			INSERT INTO gateway.provider_accounts (owner_user_id,visibility,team_ids,name,provider,adapter,credential_ref,plan_kind,house,status)
+			VALUES ($1::uuid,'everyone','{}'::uuid[],$2,'openai','fake',$3,$4,false,'Connected') RETURNING id::text`,
+			member, name, "own_route_"+name, plan).Scan(&id); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := pool.Exec(ctx, `INSERT INTO gateway.provider_models (account_id,model,position) VALUES ($1::uuid,$2,1)`, id, model); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := pool.Exec(ctx, `INSERT INTO gateway.prices(vendor,model,version,context_window) VALUES('openai',$1,'test',$2)`, model, window); err != nil {
+			t.Fatal(err)
+		}
+		return id
+	}
+	const defaultWindow, routeWindow = 65555, 64444
+	addAccount("a_default", "subscription", "default_model", defaultWindow)
+	routeAccount := addAccount("z_route", "metered", "route_model", routeWindow)
+	addRoute := func(name, owner string) string {
+		var id string
+		if err := pool.QueryRow(ctx, `
+			INSERT INTO gateway.routes (name, capability, owner_user_id, visibility, team_ids, installed)
+			VALUES ($1, 'chat', $2::uuid, 'private', '{}'::uuid[], false)
+			RETURNING id::text`, name, owner).Scan(&id); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := pool.Exec(ctx, `INSERT INTO gateway.route_links (route_id,position,provider_account_id,model) VALUES ($1::uuid,1,$2::uuid,'route_model')`, id, routeAccount); err != nil {
+			t.Fatal(err)
+		}
+		return id
+	}
+	ownRoute := addRoute("own_route", member)
+	otherRoute := addRoute("other_route", other)
+
+	for _, tc := range []struct {
+		name   string
+		choice TaskModelChoice
+		plan   string
+		window int
+	}{
+		{"own non-installed route by name", TaskModelChoice{Route: "own_route"}, "metered", routeWindow},
+		{"own non-installed route by id", TaskModelChoice{Route: "chat", Default: true, Stored: true, RouteID: ownRoute}, "metered", routeWindow},
+		{"another person's private route by id is stale", TaskModelChoice{Route: "chat", Default: true, Stored: true, RouteID: otherRoute}, "subscription", defaultWindow},
+	} {
+		got, err := ResolveTaskModel(ctx, app, member, nil, "", tc.choice)
+		if err != nil || got.PlanKind != tc.plan || got.ContextWindow != tc.window {
+			t.Fatalf("%s: meta = %+v, err = %v, want plan %q window %d", tc.name, got, err, tc.plan, tc.window)
+		}
+	}
+	for _, tc := range []struct{ name, user, route string }{
+		{"another person's private route by name", member, "other_route"},
+		{"a non-UUID person keeps the installed-only path", "not-a-uuid", "own_route"},
+	} {
+		if _, err := ResolveTaskModel(ctx, app, tc.user, nil, "", TaskModelChoice{Route: tc.route}); !errors.Is(err, ErrTaskModelUnavailable) || !errors.Is(err, domain.ErrNoRoute) {
+			t.Fatalf("%s: err = %v, want ErrTaskModelUnavailable + ErrNoRoute", tc.name, err)
+		}
 	}
 }

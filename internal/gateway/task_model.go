@@ -102,7 +102,7 @@ func ResolveTaskModel(ctx context.Context, pool *pgxpool.Pool, userID string, te
 		}
 	case choice.Stored && choice.PinAccount != "":
 		// The owner's saved model, on an account.
-		account, ok, err := store.PinAccount(ctx, userID, choice.PinAccount, choice.PinModel)
+		account, ok, err := store.PinAccount(ctx, userID, teams, choice.PinAccount, choice.PinModel)
 		if err != nil {
 			return TaskModelMeta{}, err
 		}
