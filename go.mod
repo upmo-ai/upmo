@@ -19,7 +19,7 @@ require (
 	go.yaml.in/yaml/v3 v3.0.6
 	golang.org/x/crypto v0.60.0
 	golang.org/x/image v0.48.0
-	golang.org/x/text v0.44.0
+	golang.org/x/text v0.45.0
 	golang.org/x/tools v0.53.0
 	k8s.io/api v0.37.3
 	k8s.io/apimachinery v0.37.3
