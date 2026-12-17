@@ -197,6 +197,13 @@ func SeparateOrigin(app, editor string) error { return domain.SeparateOrigin(app
 // MaxFile is the largest file ReadFile returns or WriteFile copies.
 const MaxFile = app.MaxFile
 
+// The work dirs in a sandbox: ScratchDir for a task with no repo, RepoDir
+// for the clone of a task's repository.
+const (
+	ScratchDir = app.ScratchDir
+	RepoDir    = app.RepoDir
+)
+
 // Tiers, platforms, runtimes and verdicts.
 const (
 	TierContainer      = domain.TierContainer

@@ -234,6 +234,9 @@ func normalizeCriterion(n int, crit Criterion) (Criterion, error) {
 		if target == "" {
 			return Criterion{}, ErrPlan
 		}
+		if crit.Kind == CheckExists && !WorkspacePathOK(target) {
+			return Criterion{}, ErrPlan
+		}
 	case CheckCitation, CheckRule:
 	default:
 		return Criterion{}, ErrPlan
@@ -256,6 +259,15 @@ func normalizeCriterion(n int, crit Criterion) (Criterion, error) {
 	}
 	next.Digest = CheckDigest(next, "")
 	return next, nil
+}
+
+// WorkspacePathOK reports whether an exists target names a path inside the
+// task workspace: non-empty, no NUL, not absolute, and no ".." segment.
+func WorkspacePathOK(target string) bool {
+	if target == "" || strings.ContainsRune(target, 0) || strings.HasPrefix(target, "/") {
+		return false
+	}
+	return !slices.Contains(strings.Split(target, "/"), "..")
 }
 
 func keepLocked(units []Unit, locked []Criterion) error {

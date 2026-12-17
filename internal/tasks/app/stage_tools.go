@@ -34,7 +34,10 @@ type VerdictInput struct {
 	Reason    string         `json:"reason"`
 }
 
-func AcceptSubmitPlan(input SubmitPlanInput, flow domain.Flow, locked []domain.Criterion) (domain.TaskPlan, string, error) {
+// AcceptSubmitPlan validates a model plan. canRun reports that the task can
+// run exists and command checks (the agent has shell and sandboxd is Ready);
+// without it a model may plan only rule and citation criteria.
+func AcceptSubmitPlan(input SubmitPlanInput, flow domain.Flow, locked []domain.Criterion, canRun bool) (domain.TaskPlan, string, error) {
 	used := make([]bool, len(locked))
 	for i := range input.Units {
 		input.Units[i].Title = trustfence.NeutralizeSlot(input.Units[i].Title)
@@ -54,7 +57,7 @@ func AcceptSubmitPlan(input SubmitPlanInput, flow domain.Flow, locked []domain.C
 					break
 				}
 			}
-			if criterion.Source == domain.SourceModel && criterion.Kind != domain.CheckRule && criterion.Kind != domain.CheckCitation {
+			if criterion.Source == domain.SourceModel && !ModelJudged(criterion.Kind) && !canRun {
 				return domain.TaskPlan{}, "", domain.ErrPlan
 			}
 		}
@@ -66,6 +69,15 @@ func AcceptTaskDone(input TaskDoneInput) (domain.Result, error) {
 	return domain.AcceptResult(trustfence.NeutralizeSlot(input.Summary), trustfence.NeutralizeSlot(input.Detail))
 }
 
+// ModelJudged reports whether the verifier model judges a criterion kind:
+// rule and citation. Core runs exists and command criteria in the sandbox.
+func ModelJudged(kind domain.CheckKind) bool {
+	return kind == domain.CheckRule || kind == domain.CheckCitation
+}
+
+// AcceptVerdict takes one verdict for each rule and citation criterion of
+// plan. A verdict for any other pair, exists and command included, refuses
+// the whole verdict.
 func AcceptVerdict(input SubmitVerdictInput, plan domain.TaskPlan) ([]domain.Check, error) {
 	type pair struct{ unit, criterion int }
 	verdicts := make(map[pair]VerdictInput, len(input.Verdicts))
@@ -86,6 +98,9 @@ func AcceptVerdict(input SubmitVerdictInput, plan domain.TaskPlan) ([]domain.Che
 	checks := make([]domain.Check, 0, len(input.Verdicts))
 	for _, unit := range plan.Units {
 		for _, criterion := range unit.Criteria {
+			if !ModelJudged(criterion.Kind) {
+				continue
+			}
 			item, ok := verdicts[pair{unit.Unit, criterion.Criterion}]
 			if !ok {
 				return nil, domain.ErrPlan
@@ -175,7 +190,7 @@ func StageTools(status domain.Status, flow domain.Flow, locked []domain.Criterio
 			if err := json.Unmarshal(call.Arguments, &input); err != nil {
 				return agentloop.ToolResult{Output: "invalid plan", IsError: true}, nil
 			}
-			if _, _, err := AcceptSubmitPlan(input, flow, locked); err != nil {
+			if _, _, err := AcceptSubmitPlan(input, flow, locked, slices.Contains(classes, "shell")); err != nil {
 				return agentloop.ToolResult{Output: "invalid plan", IsError: true}, nil
 			}
 			return agentloop.ToolResult{Output: "plan accepted"}, nil

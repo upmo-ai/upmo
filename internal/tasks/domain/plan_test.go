@@ -88,6 +88,38 @@ func TestAcceptPlanEnforcesUnitAndCriteriaLimitsAndSourceHierarchy(t *testing.T)
 	}
 }
 
+func TestExistsTargetRules(t *testing.T) {
+	rule := Criterion{Text: "Rule holds", Kind: CheckRule}
+	plan := func(c Criterion) ([]Unit, []Criterion) {
+		var locked []Criterion
+		if c.Source != SourceModel {
+			locked = []Criterion{c}
+		}
+		return []Unit{{Title: "Files", Criteria: []Criterion{c, rule}}}, locked
+	}
+	for _, source := range []CriterionSource{SourceModel, SourcePerson, SourceTemplate} {
+		for target, want := range map[string]string{
+			"report.csv": "report.csv", " out/report.csv ": "out/report.csv", "a..b": "a..b", "./x": "./x", "-n": "-n",
+		} {
+			units, locked := plan(Criterion{Text: "File exists", Kind: CheckExists, Source: source, Target: target})
+			got, _, err := AcceptPlan(FlowStandard, units, locked)
+			if err != nil || got.Units[0].Criteria[0].Target != want {
+				t.Fatalf("%s exists %q = %+v %v, want target %q", source, target, got, err, want)
+			}
+		}
+		for _, target := range []string{"/etc/passwd", "..", "../x", "a/../b", "a/..", "a\x00b"} {
+			units, locked := plan(Criterion{Text: "File exists", Kind: CheckExists, Source: source, Target: target})
+			if _, _, err := AcceptPlan(FlowStandard, units, locked); !errors.Is(err, ErrPlan) {
+				t.Fatalf("%s exists %q = %v, want ErrPlan", source, target, err)
+			}
+		}
+		units, locked := plan(Criterion{Text: "Checks pass", Kind: CheckCommand, Source: source, Target: "cd .. && make check"})
+		if _, _, err := AcceptPlan(FlowStandard, units, locked); err != nil {
+			t.Fatalf("%s command with .. = %v", source, err)
+		}
+	}
+}
+
 func TestDueSkipsStandingPassesAndOrdersCheapestFirst(t *testing.T) {
 	plan, _, err := AcceptPlan(FlowStandard, []Unit{
 		{Title: "One", Criteria: []Criterion{
