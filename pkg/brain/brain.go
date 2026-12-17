@@ -736,6 +736,12 @@ func New(ctx context.Context, cfg Config, opts ...Option) (*App, error) {
 	sweepStore := tasks.NewStore(pool, runner, lazy)
 	sweepStore.RunnerReady = func() bool { return ideps.taskWorkerRegistered }
 	tasks.AddSweepWorker(workers, sweepStore)
+	// The task worker runs sandbox tools through the same TaskSandboxes the routes use.
+	boxes, err := taskSandboxes(internal, pool, log)
+	if err != nil {
+		cleanupPools()
+		return nil, err
+	}
 	if cfg.GatewayURL != "" && cfg.GatewayKey != "" {
 		embedRoute := cfg.EmbedRoute
 		if embedRoute == "" {
@@ -803,7 +809,7 @@ func New(ctx context.Context, cfg Config, opts ...Option) (*App, error) {
 			cleanupPools()
 			return nil, fmt.Errorf("brain: chat reply worker: %w", err)
 		}
-		taskWorker, err := openTaskRunWorker(internal, tasks.NewStore(pool, runner, lazy), agentStore, ownerSavedDefault(chat.NewStore(pool, nil)))
+		taskWorker, err := openTaskRunWorker(internal, tasks.NewStore(pool, runner, lazy), agentStore, ownerSavedDefault(chat.NewStore(pool, nil)), boxes)
 		if err != nil {
 			cleanupPools()
 			return nil, fmt.Errorf("brain: task gateway: %w", err)
@@ -837,13 +843,6 @@ func New(ctx context.Context, cfg Config, opts ...Option) (*App, error) {
 		return nil, err
 	}
 	deps.Jobs = work
-
-	boxes, err := taskSandboxes(internal, pool, log)
-	if err != nil {
-		_ = work.Stop(ctx)
-		cleanupPools()
-		return nil, err
-	}
 
 	// The stream LISTEN connections log in as upmo_app too.
 	var listenConn *pgx.ConnConfig
@@ -1351,8 +1350,8 @@ func openConverter(cfg config.Config) (knowledge.Converter, error) {
 	return converter, nil
 }
 
-func openTaskRunWorker(cfg config.Config, store tasks.Store, agents tasks.RunAgentLookup, savedDefault tasks.SavedDefaultReader) (tasks.TaskRunner, error) {
-	return tasks.OpenRunWorker(cfg.GatewayURL, cfg.GatewayKey, cfg.Env == config.EnvDevelopment, cfg.TLSCAFile, store, agents, cfg.ChatRoute, savedDefault)
+func openTaskRunWorker(cfg config.Config, store tasks.Store, agents tasks.RunAgentLookup, savedDefault tasks.SavedDefaultReader, boxes *runtime.TaskSandboxes) (tasks.TaskRunner, error) {
+	return tasks.OpenRunWorker(cfg.GatewayURL, cfg.GatewayKey, cfg.Env == config.EnvDevelopment, cfg.TLSCAFile, store, agents, cfg.ChatRoute, savedDefault, boxes)
 }
 
 // ownerSavedDefault reads a task owner's saved chat default under their own

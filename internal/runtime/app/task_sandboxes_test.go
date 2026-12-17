@@ -136,8 +136,7 @@ func TestTaskSandboxesProvisionCreatesForShellAndRepo(t *testing.T) {
 	}
 }
 
-func TestTaskSandboxesProvisionPhaseFailureKeepsTheBindingForRelease(t *testing.T) {
-	ctx := context.Background()
+func TestTaskSandboxesProvisionPhaseFailureDestroysItsOwnSandbox(t *testing.T) {
 	p := &fakeProvider{run: func(cmd Command) (Exit, string, error) {
 		if slices.Contains(cmd.Args, "clone") {
 			return Exit{Code: 128}, "fatal: unable to access the repository", nil
@@ -155,21 +154,42 @@ func TestTaskSandboxesProvisionPhaseFailureKeepsTheBindingForRelease(t *testing.
 	if !called || !errors.As(err, &phase) || phase.Phase != domain.PhaseClone || !errors.Is(err, ErrProvisionFailed) || !errors.Is(err, ErrCommand) {
 		t.Fatalf("done = %t %v", called, err)
 	}
-	if rec, ok := s.Progress(task); !ok || rec.Phase != domain.PhaseFailed {
-		t.Fatalf("progress = %+v %t", rec, ok)
-	}
-	// The caller fails the task and releases; until then the task sandbox is held.
-	if id, ok := held(t, s, task); !ok || id != "box-1" || len(p.destroyedIDs()) != 0 {
-		t.Fatalf("held = %q %t destroyed = %v", id, ok, p.destroyedIDs())
-	}
-	if err := s.Release(ctx, task); err != nil {
-		t.Fatal(err)
-	}
+	// Before done ran, the failed sandbox was destroyed and its row dropped.
 	if !slices.Equal(p.destroyedIDs(), []string{"box-1"}) || book.size() != 0 {
 		t.Fatalf("destroyed = %v rows = %d", p.destroyedIDs(), book.size())
 	}
 	if _, ok := s.Progress(task); ok {
-		t.Fatal("progress kept after release")
+		t.Fatal("progress kept after a failed phase")
+	}
+}
+
+// Ready is marked in the store before done(nil) runs, and never after a failed phase.
+func TestTaskSandboxesProvisionMarksReady(t *testing.T) {
+	p := &fakeProvider{}
+	s, book := newTaskSandboxes(p)
+	readyAtDone := make(chan bool, 1)
+	needed, err := s.Provision(context.Background(), task, "", []domain.Class{domain.ClassShell}, func(_ context.Context, err error) error {
+		readyAtDone <- err == nil && book.isReady(task)
+		return nil
+	})
+	settle(t, s)
+	if err != nil || !needed || !<-readyAtDone {
+		t.Fatalf("provision = %t %v, want ready marked before done(nil)", needed, err)
+	}
+
+	failing := &fakeProvider{run: func(cmd Command) (Exit, string, error) {
+		if slices.Contains(cmd.Args, "clone") {
+			return Exit{Code: 128}, "fatal", nil
+		}
+		return Exit{}, "", nil
+	}}
+	s, book = newTaskSandboxes(failing)
+	o, _, err := provisioned(t, s, "org/name", nil)
+	if called, got := o.result(); err != nil || !called || got == nil {
+		t.Fatalf("failed phase done = %t %v %v", called, got, err)
+	}
+	if book.isReady(task) {
+		t.Fatal("ready marked after a failed phase")
 	}
 }
 
@@ -342,8 +362,8 @@ func TestTaskSandboxesProvisionSurvivesAPanic(t *testing.T) {
 				if !errors.Is(err, ErrProvisionFailed) {
 					t.Fatalf("done = %v", err)
 				}
-				if rec, ok := s.Progress(task); !ok || rec.Phase != domain.PhaseFailed {
-					t.Fatalf("progress = %+v %t", rec, ok)
+				if _, ok := s.Progress(task); ok {
+					t.Fatal("progress kept after a failed phase")
 				}
 			}
 		})
@@ -421,7 +441,7 @@ func TestTaskSandboxesStartEditorCallsProvider(t *testing.T) {
 	if err := book.Claim(context.Background(), task, SandboxTTL, make([]byte, 32)); err != nil {
 		t.Fatal(err)
 	}
-	if ok, err := book.Fill(context.Background(), task, "box-1", time.Now().Add(SandboxTTL)); err != nil || !ok {
+	if ok, err := book.Fill(context.Background(), task, "box-1", time.Now().Add(SandboxTTL), make([]byte, 32)); err != nil || !ok {
 		t.Fatalf("fill = %t %v", ok, err)
 	}
 	ep, err := s.StartEditor(context.Background(), task, "Working")
@@ -620,19 +640,34 @@ func TestTaskSandboxesDestroyFailureKeepsTheBinding(t *testing.T) {
 	}
 }
 
-// fakeStore is a TaskSandboxStore in memory. An empty sandbox id is a pending task sandbox.
+// fakeStore is a TaskSandboxStore in memory with the runtime schema's rules:
+// Fill and DropClaim match the claim's hash, MarkReady needs the sandbox,
+// and a row never ready and past its expiry is stale. An empty sandbox id
+// is a pending task sandbox.
 type fakeStore struct {
 	mu       sync.Mutex
 	rows     map[string]string
 	ttl      map[string]time.Duration
 	expires  map[string]time.Time
+	hash     map[string][]byte
+	lapse    map[string]time.Time
+	ready    map[string]bool
 	claimErr error
 	fillErr  error
 }
 
 var _ TaskSandboxStore = (*fakeStore)(nil)
 
-func (b *fakeStore) Claim(_ context.Context, taskID string, ttl time.Duration, _ []byte) error {
+func (b *fakeStore) init() {
+	if b.rows == nil {
+		b.rows = map[string]string{}
+	}
+	if b.ttl == nil {
+		b.ttl, b.expires, b.hash, b.lapse, b.ready = map[string]time.Duration{}, map[string]time.Time{}, map[string][]byte{}, map[string]time.Time{}, map[string]bool{}
+	}
+}
+
+func (b *fakeStore) Claim(_ context.Context, taskID string, ttl time.Duration, secretHash []byte) error {
 	b.mu.Lock()
 	defer b.mu.Unlock()
 	if b.claimErr != nil {
@@ -641,29 +676,96 @@ func (b *fakeStore) Claim(_ context.Context, taskID string, ttl time.Duration, _
 	if _, taken := b.rows[taskID]; taken {
 		return ErrAlreadyHeld
 	}
-	if b.rows == nil {
-		b.rows, b.ttl, b.expires = map[string]string{}, map[string]time.Duration{}, map[string]time.Time{}
-	}
+	b.init()
 	b.rows[taskID] = ""
 	b.ttl[taskID] = ttl
+	b.hash[taskID] = slices.Clone(secretHash)
+	b.lapse[taskID] = time.Now().Add(ttl)
+	delete(b.ready, taskID)
 	return nil
 }
 
-func (b *fakeStore) Fill(_ context.Context, taskID, sandboxID string, expires time.Time) (bool, error) {
+func (b *fakeStore) Fill(_ context.Context, taskID, sandboxID string, expires time.Time, secretHash []byte) (bool, error) {
 	b.mu.Lock()
 	defer b.mu.Unlock()
 	if b.fillErr != nil {
 		return false, b.fillErr
 	}
+	b.init()
 	id, ok := b.rows[taskID]
-	if !ok || id != "" {
+	if !ok || id != "" || !slices.Equal(b.hash[taskID], secretHash) {
 		return false, nil
 	}
 	b.rows[taskID] = sandboxID
 	if !expires.IsZero() {
 		b.expires[taskID] = expires
+		b.lapse[taskID] = expires
 	}
 	return true, nil
+}
+
+func (b *fakeStore) DropClaim(_ context.Context, taskID string, secretHash []byte) error {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	if id, ok := b.rows[taskID]; ok && id == "" && slices.Equal(b.hash[taskID], secretHash) {
+		delete(b.rows, taskID)
+	}
+	return nil
+}
+
+func (b *fakeStore) DropHeld(_ context.Context, taskID, sandboxID string) (bool, error) {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	if id, ok := b.rows[taskID]; ok && id != "" && id == sandboxID {
+		delete(b.rows, taskID)
+		return true, nil
+	}
+	return false, nil
+}
+
+func (b *fakeStore) MarkReady(_ context.Context, taskID, sandboxID string) (bool, error) {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	b.init()
+	if id, ok := b.rows[taskID]; !ok || id == "" || id != sandboxID {
+		return false, nil
+	}
+	b.ready[taskID] = true
+	return true, nil
+}
+
+func (b *fakeStore) State(_ context.Context, taskID string) (TaskSandboxState, bool, error) {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	id, ok := b.rows[taskID]
+	if !ok {
+		return TaskSandboxState{}, false, nil
+	}
+	return TaskSandboxState{SandboxID: id, Ready: b.ready[taskID], Stale: b.stale(taskID)}, true, nil
+}
+
+func (b *fakeStore) DropStale(_ context.Context, taskID string) (string, bool, error) {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	id, ok := b.rows[taskID]
+	if !ok || !b.stale(taskID) {
+		return "", false, nil
+	}
+	delete(b.rows, taskID)
+	return id, true, nil
+}
+
+// stale reports a row never ready and past its expiry. A row a test put in
+// rows directly has no expiry and never lapses.
+func (b *fakeStore) stale(taskID string) bool {
+	lapse, ok := b.lapse[taskID]
+	return ok && !b.ready[taskID] && lapse.Before(time.Now())
+}
+
+func (b *fakeStore) isReady(taskID string) bool {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	return b.ready[taskID]
 }
 
 func (b *fakeStore) Lookup(_ context.Context, taskID string) (string, bool, error) {

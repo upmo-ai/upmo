@@ -19,6 +19,7 @@ import (
 	"github.com/upmo-ai/upmo/internal/platform/agentloop"
 	"github.com/upmo-ai/upmo/internal/platform/audit"
 	"github.com/upmo-ai/upmo/internal/platform/trustfence"
+	"github.com/upmo-ai/upmo/internal/runtime"
 	taskgateway "github.com/upmo-ai/upmo/internal/tasks/adapters/gateway"
 	"github.com/upmo-ai/upmo/internal/tasks/app"
 	"github.com/upmo-ai/upmo/internal/tasks/domain"
@@ -43,6 +44,8 @@ type TaskRunWorker struct {
 	// none saved. A nil func is none saved too: OpenRunWorker never leaves it
 	// nil.
 	SavedDefault func(ctx context.Context, ownerID string) (*domain.SavedChoice, error)
+	// Sandboxes runs a Working turn's sandbox tools. Nil or not Ready offers none.
+	Sandboxes *runtime.TaskSandboxes
 }
 
 // installRoute is the install's chat route, "chat" when none is set.
@@ -54,17 +57,54 @@ func (w TaskRunWorker) installRoute() string {
 }
 
 type taskRunSnapshot struct {
-	AgentID, TeamID, Goal, Flow, PlanApproval, Status, Visibility string
-	Budget, Spent, Held                                           int64
-	Plan, Result                                                  []byte
-	Tainted, Paused                                               bool
+	AgentID, TeamID, Goal, Flow, PlanApproval, Status, Visibility, Repo string
+	Budget, Spent, Held                                                 int64
+	Plan, Result                                                        []byte
+	Tainted, Paused                                                     bool
 }
 
+// RunTaskTurn runs one turn, then releases the task sandbox when the turn
+// left the task Done, Failed or ended.
 func (w TaskRunWorker) RunTaskTurn(ctx context.Context, job *river.Job[app.RunJobArgs]) error {
 	args := job.Args
 	if _, err := uuid.Parse(args.TaskID); err != nil || len(args.TaskID) != 36 || !uuidNotEmpty(args.RunID) || !uuidNotEmpty(args.UserID) || args.Seq < 1 {
 		return river.JobCancel(app.ErrNotRunnable)
 	}
+	err := w.runTaskTurn(ctx, args)
+	w.releaseEndedSandbox(ctx, args)
+	return err
+}
+
+// releaseEndedSandbox releases the task sandbox once the task is Done,
+// Failed or ended. Budget and limit pauses keep it; sandboxd reclaims it at
+// its TTL and a later turn re-creates it. A failure is logged.
+func (w TaskRunWorker) releaseEndedSandbox(ctx context.Context, args app.RunJobArgs) {
+	if !w.Sandboxes.Ready() {
+		return
+	}
+	cleanup, cancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
+	defer cancel()
+	tx, err := w.Store.beginRunner(cleanup, app.Access{UserID: args.UserID, Allow: "task:edit"})
+	if err != nil {
+		slog.Warn("tasks: release task sandbox", "task_id", args.TaskID, "error", err)
+		return
+	}
+	var status, reason string
+	err = tx.QueryRow(cleanup, `SELECT status, COALESCE(pause_reason, '') FROM tasks.tasks WHERE id = $1::uuid`, args.TaskID).Scan(&status, &reason)
+	_ = tx.Rollback(cleanup)
+	if err != nil {
+		slog.Warn("tasks: release task sandbox", "task_id", args.TaskID, "error", err)
+		return
+	}
+	if status != string(domain.Done) && status != string(domain.Failed) && reason != "ended" {
+		return
+	}
+	if err := w.Sandboxes.Release(cleanup, args.TaskID); err != nil {
+		slog.Warn("tasks: release task sandbox", "task_id", args.TaskID, "error", err)
+	}
+}
+
+func (w TaskRunWorker) runTaskTurn(ctx context.Context, args app.RunJobArgs) error {
 	access := app.Access{UserID: args.UserID, Allow: "task:edit"}
 	claim, err := w.Store.ClaimRun(ctx, access, args.TaskID, args.RunID, args.Seq)
 	if errors.Is(err, app.ErrBusy) {
@@ -161,7 +201,11 @@ func (w TaskRunWorker) RunTaskTurn(ctx context.Context, job *river.Job[app.RunJo
 	if claim.Status == domain.Verifying && (plan == nil || !planHasCriteria(*plan) || len(snapshot.Result) == 0) {
 		return w.failAndRelease(ctx, access, args.TaskID, claim.Token, domain.CauseUnknown)
 	}
-	tools, handlers := app.StageTools(claim.Status, domain.Flow(snapshot.Flow), locked, plan)
+	var classes []string
+	if w.Sandboxes.Ready() {
+		classes = agent.ToolClasses
+	}
+	tools, handlers := app.StageTools(claim.Status, domain.Flow(snapshot.Flow), locked, plan, classes)
 	var history []agentloop.Message
 	system := "You are executing a task. Use submit_plan while planning or task_done when the work is complete."
 	if claim.Status == domain.Verifying {
@@ -220,8 +264,15 @@ func (w TaskRunWorker) RunTaskTurn(ctx context.Context, job *river.Job[app.RunJo
 		Catalog: agentloop.NewToolCatalog(tools, nil), Seq: claim.MsgSeq,
 	}
 	reserveModel := reserveBeforeCall{model: model.Bind(), store: w.Store, access: access, taskID: args.TaskID, token: claim.Token, meta: meta}
+	executor := agentloop.DefaultExecutor{Direct: handlers}
+	if boxClasses := sandboxClasses(tools); len(boxClasses) > 0 {
+		executor.Sandbox = &TaskSandboxManager{
+			Boxes: w.Sandboxes, Repo: snapshot.Repo, Classes: boxClasses,
+			Live: func(ctx context.Context) error { return w.Store.CheckClaim(ctx, access, args.TaskID, claim.Token) },
+		}
+	}
 	engine := agentloop.Engine{
-		Model: reserveModel, Executor: agentloop.DefaultExecutor{Direct: handlers}, TurnStore: turnStore,
+		Model: reserveModel, Executor: executor, TurnStore: turnStore,
 		WritePolicy:   taskStageWritePolicy{},
 		ContextWindow: meta.ContextWindow, MaxToolCallsPerRound: 1,
 		FallbackCostMicroUSD: taskFallbackCost(meta, system, history, tools),
@@ -415,8 +466,8 @@ func (w TaskRunWorker) loadTask(ctx context.Context, access app.Access, args app
 	scope := agentloop.AccessScope{UserID: args.UserID, Allow: access.Allow, UserTeams: teams, ObjectID: args.TaskID}
 	var out taskRunSnapshot
 	err := w.Store.NarrowedTx(ctx, scope, func(tx pgx.Tx) error {
-		err := tx.QueryRow(ctx, `SELECT COALESCE(agent_id::text,''), COALESCE(visibility_team_id::text,''), goal, flow, plan_approval, status, budget, spent, held, plan, result, tainted, paused, visibility FROM tasks.tasks WHERE id=$1::uuid`, args.TaskID).Scan(
-			&out.AgentID, &out.TeamID, &out.Goal, &out.Flow, &out.PlanApproval, &out.Status, &out.Budget, &out.Spent, &out.Held, &out.Plan, &out.Result, &out.Tainted, &out.Paused, &out.Visibility)
+		err := tx.QueryRow(ctx, `SELECT COALESCE(agent_id::text,''), COALESCE(visibility_team_id::text,''), goal, flow, plan_approval, status, budget, spent, held, plan, result, tainted, paused, visibility, repo FROM tasks.tasks WHERE id=$1::uuid`, args.TaskID).Scan(
+			&out.AgentID, &out.TeamID, &out.Goal, &out.Flow, &out.PlanApproval, &out.Status, &out.Budget, &out.Spent, &out.Held, &out.Plan, &out.Result, &out.Tainted, &out.Paused, &out.Visibility, &out.Repo)
 		if err != nil {
 			return err
 		}

@@ -400,7 +400,7 @@ func TestRunnerOwnedControlsAreOwnerOnly(t *testing.T) {
 	if err := owner.QueryRow(ctx, `SELECT id::text FROM tasks.runs WHERE task_id = $1::uuid AND state IN ('queued', 'admitted')`, adminResume.ID).Scan(&adminResumeRunID); err != nil {
 		t.Fatalf("admin resume run = %v", err)
 	}
-	if _, err := app.EndTask(ctx, store, adminAccess, adminResume.ID); err != nil {
+	if _, err := app.EndTask(ctx, store, nil, adminAccess, adminResume.ID); err != nil {
 		t.Fatalf("admin owner EndTask after Resume = %v", err)
 	}
 	adminRuns := make([]app.Run, 0, 3)

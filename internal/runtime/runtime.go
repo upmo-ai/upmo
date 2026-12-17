@@ -60,6 +60,7 @@ type (
 type (
 	TaskSandboxes    = app.TaskSandboxes
 	TaskSandboxStore = app.TaskSandboxStore
+	TaskSandboxState = app.TaskSandboxState
 	Done             = app.Done
 	Class            = domain.Class
 )

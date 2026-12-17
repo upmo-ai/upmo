@@ -40,10 +40,11 @@ type behaviorAgents struct {
 	denied  bool
 	canUse  bool
 	err     error
+	classes []string
 }
 
 func (a behaviorAgents) GetAgent(context.Context, agentapp.Access, string) (agentapp.Agent, error) {
-	return agentapp.Agent{ID: behaviorAgentID, Name: "Runner", Enabled: a.enabled, Share: agentapp.AgentShare{CanUse: a.canUse || a.enabled && !a.denied}}, a.err
+	return agentapp.Agent{ID: behaviorAgentID, Name: "Runner", Enabled: a.enabled, ToolClasses: a.classes, Share: agentapp.AgentShare{CanUse: a.canUse || a.enabled && !a.denied}}, a.err
 }
 
 func setupRunnerTask(t *testing.T, budget int64, status domain.Status) (*pgxpool.Pool, postgres.Store, taskapp.Task, taskapp.Run, string) {
@@ -711,7 +712,7 @@ func TestVerifierWakeQueuesNewRunAndKeepsGoalForRework(t *testing.T) {
 	ctx := context.Background()
 	owner, store, task, oldRun, _ := setupRunnerTask(t, domain.DefaultBudget, domain.Working)
 	prepareVerifierFixture(t, owner, store, task, true, true)
-	if _, err := taskapp.EndTask(ctx, store, ownerAccess, task.ID); err != nil {
+	if _, err := taskapp.EndTask(ctx, store, nil, ownerAccess, task.ID); err != nil {
 		t.Fatal(err)
 	}
 	var release taskapp.Run
@@ -736,7 +737,7 @@ func TestVerifierWakeQueuesNewRunAndKeepsGoalForRework(t *testing.T) {
 	if got := taskInt(t, owner, `SELECT count(*) FROM tasks.run_history WHERE run_id=$1::uuid`, runID); got != 0 {
 		t.Fatalf("new run has %d history rows before verifier turn", got)
 	}
-	if _, err := taskapp.EndTask(ctx, store, ownerAccess, release.TaskID); err != nil {
+	if _, err := taskapp.EndTask(ctx, store, nil, ownerAccess, release.TaskID); err != nil {
 		t.Fatal(err)
 	}
 	sweep := postgres.SweepWorker{Store: store}

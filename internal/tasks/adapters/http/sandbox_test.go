@@ -2,42 +2,23 @@ package httpapi
 
 import (
 	"context"
-	"encoding/base64"
 	"encoding/json"
 	"net/http"
 	"net/http/httptest"
 	"slices"
 	"strings"
-	"sync"
 	"testing"
 	"time"
 
-	"github.com/upmo-ai/upmo/internal/platform/svcsig"
 	"github.com/upmo-ai/upmo/internal/runtime"
 	"github.com/upmo-ai/upmo/internal/tasks/app"
 	"github.com/upmo-ai/upmo/internal/tasks/domain"
+	"github.com/upmo-ai/upmo/internal/testutil/sandboxdfake"
 	"github.com/upmo-ai/upmo/internal/testutil/tasksandbox"
 )
 
-// fakeSandboxd answers Create, Destroy, Exec and the file calls behind the
-// service HMAC for the sandboxd audience, as cmd/sandboxd does, and records
-// what it was asked. Every command exits 0 unless failOn names one of its
-// arguments, which then exits 128.
-type fakeSandboxd struct {
-	mu       sync.Mutex
-	calls    []string
-	created  []map[string]any
-	destroys []string
-	execs    [][]string
-	files    map[string][]byte
-	refuse   int
-	failOn   string
-	// gate, when set, holds every Exec until it is closed, after closing
-	// entered on the first, so a phase is slow for as long as a test needs.
-	gate    chan struct{}
-	entered chan struct{}
-	once    sync.Once
-}
+// fakeSandboxd is sandboxd at its wire, as cmd/sandboxd answers it.
+type fakeSandboxd = sandboxdfake.Fake
 
 // provisionCalls is what a sandbox without a repository is provisioned
 // with: the marker, the toolchain check, the probe and the marker read back.
@@ -49,113 +30,9 @@ var provisionCalls = []string{
 	"/upmo.sandboxd.v1.Runtime/ReadFile",
 }
 
-func (f *fakeSandboxd) serve(t *testing.T, secret string) *httptest.Server {
-	t.Helper()
-	derived, err := svcsig.ParseAudienceKey(secret, svcsig.AudienceSandboxd)
-	if err != nil {
-		t.Fatal(err)
-	}
-	inner := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		if f.gate != nil && r.URL.Path == "/upmo.sandboxd.v1.Runtime/Exec" {
-			f.once.Do(func() { close(f.entered) })
-			<-f.gate
-		}
-		f.mu.Lock()
-		defer f.mu.Unlock()
-		f.calls = append(f.calls, r.URL.Path)
-		switch r.URL.Path {
-		case "/upmo.sandboxd.v1.Runtime/Create":
-			if f.refuse != 0 {
-				w.WriteHeader(f.refuse)
-				_, _ = w.Write([]byte("{}"))
-				return
-			}
-			var body map[string]any
-			if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
-				t.Errorf("create body: %v", err)
-			}
-			f.created = append(f.created, body)
-			_ = json.NewEncoder(w).Encode(map[string]any{
-				"id":      "box-1",
-				"tier":    "container",
-				"shape":   map[string]any{"scratch": "scratch", "cpu": 1, "burst": 2, "pids": 256, "exec_seconds": 900},
-				"expires": time.Now().Add(time.Hour).UTC(),
-			})
-		case "/upmo.sandboxd.v1.Runtime/Destroy":
-			var body map[string]string
-			if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
-				t.Errorf("destroy body: %v", err)
-			}
-			f.destroys = append(f.destroys, body["id"])
-			_, _ = w.Write([]byte("{}"))
-		case "/upmo.sandboxd.v1.Runtime/Exec":
-			var body struct {
-				ID   string   `json:"id"`
-				Args []string `json:"args"`
-			}
-			if err := json.NewDecoder(r.Body).Decode(&body); err != nil || body.ID != "box-1" {
-				t.Errorf("exec body: %+v %v", body, err)
-			}
-			f.execs = append(f.execs, body.Args)
-			code := 0
-			w.Header().Set("Content-Type", "application/x-ndjson")
-			enc := json.NewEncoder(w)
-			if f.failOn != "" && slices.Contains(body.Args, f.failOn) {
-				code = 128
-				_ = enc.Encode(map[string]any{"type": "output", "stream": "stderr", "data": []byte("fatal: no network")})
-			}
-			_ = enc.Encode(map[string]any{"type": "exit", "code": code})
-		case "/upmo.sandboxd.v1.Runtime/WriteFile":
-			var body struct {
-				ID   string `json:"id"`
-				Path string `json:"path"`
-				Data []byte `json:"data"`
-			}
-			if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
-				t.Errorf("write body: %v", err)
-			}
-			if f.files == nil {
-				f.files = map[string][]byte{}
-			}
-			f.files[body.Path] = body.Data
-			_, _ = w.Write([]byte("{}"))
-		case "/upmo.sandboxd.v1.Runtime/ReadFile":
-			var body struct {
-				Path string `json:"path"`
-			}
-			if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
-				t.Errorf("read body: %v", err)
-			}
-			data, ok := f.files[body.Path]
-			if !ok {
-				w.Header().Set("Upmo-Error", "no_file")
-				w.WriteHeader(http.StatusNotFound)
-				_, _ = w.Write([]byte("{}"))
-				return
-			}
-			_ = json.NewEncoder(w).Encode(map[string]any{"data": data})
-		default:
-			http.NotFound(w, r)
-		}
-	})
-	h, err := svcsig.Handler([][]byte{derived}, svcsig.AudienceSandboxd, 1<<20, inner)
-	if err != nil {
-		t.Fatal(err)
-	}
-	srv := httptest.NewServer(h)
-	t.Cleanup(srv.Close)
-	return srv
-}
-
-func (f *fakeSandboxd) seen() ([]string, []map[string]any, []string) {
-	f.mu.Lock()
-	defer f.mu.Unlock()
-	return slices.Clone(f.calls), slices.Clone(f.created), slices.Clone(f.destroys)
-}
-
 func taskBoxes(t *testing.T, f *fakeSandboxd, key string) *runtime.TaskSandboxes {
 	t.Helper()
-	srv := f.serve(t, testKey('s'))
+	srv := f.Serve(t, testKey('s'))
 	provider, err := runtime.Open(srv.URL, key, true, "")
 	if err != nil {
 		t.Fatal(err)
@@ -213,7 +90,7 @@ func TestOpenWithRepoCreatesASignedSandboxAndFailDestroysIt(t *testing.T) {
 		t.Fatalf("open status = %d body %s", rec.Code, rec.Body.String())
 	}
 	settle(t, boxes)
-	calls, created, _ := sd.seen()
+	calls, created, _ := sd.Seen()
 	wantCalls := []string{
 		"/upmo.sandboxd.v1.Runtime/Create",
 		"/upmo.sandboxd.v1.Runtime/Exec", // clone
@@ -240,7 +117,7 @@ func TestOpenWithRepoCreatesASignedSandboxAndFailDestroysIt(t *testing.T) {
 	if rec.Code != http.StatusOK {
 		t.Fatalf("fail status = %d body %s", rec.Code, rec.Body.String())
 	}
-	_, _, destroys := sd.seen()
+	_, _, destroys := sd.Seen()
 	if !slices.Equal(destroys, []string{"box-1"}) {
 		t.Fatalf("destroys = %v", destroys)
 	}
@@ -262,7 +139,7 @@ func TestOpenWithAShellProvisionsWithoutAClone(t *testing.T) {
 		t.Fatalf("body = %v %v", got, err)
 	}
 	settle(t, boxes)
-	if calls, _, _ := sd.seen(); !slices.Equal(calls, provisionCalls) {
+	if calls, _, _ := sd.Seen(); !slices.Equal(calls, provisionCalls) {
 		t.Fatalf("calls = %v", calls)
 	}
 	if progress, ok := boxes.Progress(taskID); !ok || progress.Phase != runtime.PhaseReady {
@@ -271,7 +148,7 @@ func TestOpenWithAShellProvisionsWithoutAClone(t *testing.T) {
 }
 
 func TestOpenAnswersBeforeASlowCloneFinishes(t *testing.T) {
-	sd := &fakeSandboxd{gate: make(chan struct{}), entered: make(chan struct{})}
+	sd := &fakeSandboxd{Gate: make(chan struct{}), Entered: make(chan struct{})}
 	boxes := taskBoxes(t, sd, testKey('s'))
 	book := &fakeBook{openID: taskID}
 	h := sandboxHandler(book, boxes)
@@ -282,10 +159,10 @@ func TestOpenAnswersBeforeASlowCloneFinishes(t *testing.T) {
 	select {
 	case rec = <-answered:
 	case <-time.After(5 * time.Second):
-		close(sd.gate)
+		close(sd.Gate)
 		t.Fatal("open waited on the clone")
 	}
-	<-sd.entered
+	<-sd.Entered
 	// The clone is still running in sandboxd; Open has already answered.
 	var got map[string]string
 	if err := json.Unmarshal(rec.Body.Bytes(), &got); err != nil || rec.Code != http.StatusCreated || got["status"] != string(domain.Preparing) {
@@ -298,7 +175,7 @@ func TestOpenAnswersBeforeASlowCloneFinishes(t *testing.T) {
 		t.Fatalf("held while cloning = %q %t", id, ok)
 	}
 
-	close(sd.gate)
+	close(sd.Gate)
 	settle(t, boxes)
 	if progress, ok := boxes.Progress(taskID); !ok || progress.Phase != runtime.PhaseReady {
 		t.Fatalf("progress = %+v %t", progress, ok)
@@ -309,7 +186,7 @@ func TestOpenAnswersBeforeASlowCloneFinishes(t *testing.T) {
 }
 
 func TestOpenWhenACloneFailsFailsTheTaskAndDestroysTheSandbox(t *testing.T) {
-	sd := &fakeSandboxd{failOn: "clone"}
+	sd := &fakeSandboxd{FailOn: "clone"}
 	boxes := taskBoxes(t, sd, testKey('s'))
 	book := &fakeBook{openID: taskID}
 	rec := post(sandboxHandler(book, boxes), "/api/tasks", `{"goal":"Fix the build","repo":"org/name"}`)
@@ -328,7 +205,7 @@ func TestOpenWhenACloneFailsFailsTheTaskAndDestroysTheSandbox(t *testing.T) {
 	if len(book.inputs) != 2 || book.inputs[1].Kind != domain.Fail {
 		t.Fatalf("inputs = %v", book.inputs)
 	}
-	calls, _, destroys := sd.seen()
+	calls, _, destroys := sd.Seen()
 	if !slices.Equal(destroys, []string{"box-1"}) || slices.Contains(calls, "/upmo.sandboxd.v1.Runtime/WriteFile") {
 		t.Fatalf("calls = %v destroys = %v", calls, destroys)
 	}
@@ -347,7 +224,7 @@ func TestOpenWithARepoItCannotCloneIsRefused(t *testing.T) {
 	if rec.Code != http.StatusBadRequest || book.calls != 0 || !strings.Contains(rec.Body.String(), "owner/name") {
 		t.Fatalf("status = %d calls = %d body %s", rec.Code, book.calls, rec.Body.String())
 	}
-	if calls, _, _ := sd.seen(); len(calls) != 0 {
+	if calls, _, _ := sd.Seen(); len(calls) != 0 {
 		t.Fatalf("sandboxd called: %v", calls)
 	}
 }
@@ -360,7 +237,7 @@ func TestOpenWithoutASandboxNeedDoesNotCallSandboxd(t *testing.T) {
 	if rec.Code != http.StatusCreated {
 		t.Fatalf("status = %d body %s", rec.Code, rec.Body.String())
 	}
-	if calls, _, _ := sd.seen(); len(calls) != 0 {
+	if calls, _, _ := sd.Seen(); len(calls) != 0 {
 		t.Fatalf("sandboxd called: %v", calls)
 	}
 }
@@ -394,7 +271,7 @@ func TestOpenNeedingASandboxWithSandboxdUnsetIsRefused(t *testing.T) {
 }
 
 func TestOpenWhenCreateFailsReturnsTheFailedTask(t *testing.T) {
-	sd := &fakeSandboxd{refuse: http.StatusConflict}
+	sd := &fakeSandboxd{Refuse: http.StatusConflict}
 	book := &fakeBook{openID: taskID}
 	boxes := taskBoxes(t, sd, testKey('s'))
 	rec := post(sandboxHandler(book, boxes), "/api/tasks", `{"goal":"Fix the build","repo":"org/name"}`)
@@ -423,15 +300,9 @@ func TestOpenWithTheWrongServiceKeyFailsTheTask(t *testing.T) {
 	if rec.Code != http.StatusServiceUnavailable {
 		t.Fatalf("status = %d body %s", rec.Code, rec.Body.String())
 	}
-	if calls, _, _ := sd.seen(); len(calls) != 0 {
+	if calls, _, _ := sd.Seen(); len(calls) != 0 {
 		t.Fatalf("unsigned call reached sandboxd: %v", calls)
 	}
 }
 
-func testKey(b byte) string {
-	raw := make([]byte, 32)
-	for i := range raw {
-		raw[i] = b
-	}
-	return svcsig.KeyPrefix + "sandboxd_" + base64.RawStdEncoding.EncodeToString(raw)
-}
+var testKey = sandboxdfake.Key

@@ -238,8 +238,8 @@ func TestBrainSeatsProvisionOverDocker(t *testing.T) {
 			t.Fatalf("provision = %v", err)
 		}
 		t.Logf("clone failed as expected: %v", err)
-		if rec, ok := boxes.Progress(task); !ok || rec.Phase != runtime.PhaseFailed {
-			t.Fatalf("progress = %+v %t", rec, ok)
+		if _, ok := boxes.Progress(task); ok {
+			t.Fatal("progress kept after a failed phase")
 		}
 	})
 }

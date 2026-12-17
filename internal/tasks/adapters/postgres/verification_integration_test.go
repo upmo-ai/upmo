@@ -112,7 +112,7 @@ func TestRunnerCannotMarkDoneWithoutResult(t *testing.T) {
 	ctx := context.Background()
 	owner, store, task, _, _ := setupRunnerTask(t, domain.DefaultBudget, domain.Working)
 	prepareVerifierFixture(t, owner, store, task, false, false)
-	if _, err := app.EndTask(ctx, store, ownerAccess, task.ID); err != nil {
+	if _, err := app.EndTask(ctx, store, nil, ownerAccess, task.ID); err != nil {
 		t.Fatal(err)
 	}
 	scope := agentloop.AccessScope{UserID: ownerUser, Allow: ownerAccess.Allow, ObjectID: task.ID}

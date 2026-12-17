@@ -470,7 +470,7 @@ func (h Handler) end(w http.ResponseWriter, r *http.Request) {
 		refuse(w, app.ErrGone)
 		return
 	}
-	task, err := app.EndTask(r.Context(), book, access, r.PathValue("id"))
+	task, err := app.EndTask(r.Context(), book, h.Sandboxes, access, r.PathValue("id"))
 	if refuse(w, err) {
 		return
 	}
