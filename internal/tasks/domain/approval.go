@@ -33,6 +33,9 @@ const (
 
 const DeniedToolResult = "denied by a person"
 
+// DeclinedToolResult is the ask_person result when the owner declines to answer.
+const DeclinedToolResult = "the task owner declined to answer"
+
 const (
 	// ToolBytes is the longest tool name an approval accepts, in bytes.
 	ToolBytes = 64

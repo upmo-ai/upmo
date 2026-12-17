@@ -642,9 +642,10 @@ export interface ApiClient {
     /**
      * POST /api/approvals/{id}/approve. Resumes the task and answers the
      * approval with its new state. 409 when it was decided already or the task
-     * no longer waits.
+     * no longer waits. answer is required for reason question and refused
+     * for every other reason.
      */
-    approve(id: string): Promise<Approval>;
+    approve(id: string, answer?: string): Promise<Approval>;
     /** POST /api/approvals/{id}/deny, with the same refusals as approve. */
     deny(id: string): Promise<Approval>;
   };
@@ -1277,6 +1278,8 @@ const approvalFixtures: Approval[] = [
     action: "Send the daily finance digest",
     reason: "plan",
     state: "pending",
+    preview: "",
+    untrustedOrigin: false,
   },
 ];
 

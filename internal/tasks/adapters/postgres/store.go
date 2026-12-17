@@ -909,6 +909,12 @@ func budgetOrDefault(amount int64) int64 {
 }
 
 func stepLocked(ctx context.Context, tx pgx.Tx, callerID, actor, taskID string, input domain.Input, fence bool) (app.Task, domain.Effect, error) {
+	return stepLockedAs(ctx, tx, callerID, actor, taskID, input, fence, false)
+}
+
+// stepLockedAs is stepLocked; decided is true only inside the locked approval
+// decision, the one place a question decision may pass the runner-owned refusal.
+func stepLockedAs(ctx context.Context, tx pgx.Tx, callerID, actor, taskID string, input domain.Input, fence, decided bool) (app.Task, domain.Effect, error) {
 	if !validTaskActor(actor) {
 		return app.Task{}, domain.Effect{}, fmt.Errorf("tasks: invalid task event actor %q", actor)
 	}
@@ -928,8 +934,11 @@ func stepLocked(ctx context.Context, tx pgx.Tx, callerID, actor, taskID string, 
 	if runnerOwned && input.Kind == domain.Resume && ownerID != callerID {
 		return app.Task{}, domain.Effect{}, app.ErrAccess
 	}
-	planDecision := (input.Kind == domain.Approve || input.Kind == domain.Deny) && input.Reason == domain.ReasonPlan
-	if runnerOwned && isManualRunnerRefused(input.Kind) && !planDecision {
+	decision := input.Kind == domain.Approve || input.Kind == domain.Deny
+	planDecision := decision && input.Reason == domain.ReasonPlan
+	// Only the locked approval decision passes a question.
+	exempt := planDecision || (decided && decision && input.Reason == domain.ReasonQuestion)
+	if runnerOwned && isManualRunnerRefused(input.Kind) && !exempt {
 		return app.Task{}, domain.Effect{}, app.ErrRunnerOwned
 	}
 	if input.Kind == domain.Resume {

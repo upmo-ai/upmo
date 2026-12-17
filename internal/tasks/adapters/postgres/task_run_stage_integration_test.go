@@ -7,6 +7,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"net/http"
 	"strings"
 	"testing"
@@ -479,4 +480,205 @@ func runSettleJobs(t *testing.T, owner *pgxpool.Pool, store postgres.Store, task
 		time.Sleep(25 * time.Millisecond)
 	}
 	t.Fatalf("timed out waiting for settle worker on task %s", taskID)
+}
+
+func TestTaskRunAskPersonRoundTrip(t *testing.T) {
+	ctx := context.Background()
+	const ask = `{"done":{"model":"fake","input_tokens":10,"output_tokens":2,"cost_micro_usd":100,"tool_calls":[{"id":"ask-1","name":"ask_person","arguments":{"question":"Which currency?\nThe supplier quotes EUR and USD."}}]}}`
+	const plan = `{"done":{"model":"fake","input_tokens":10,"output_tokens":2,"cost_micro_usd":100,"tool_calls":[{"id":"plan-1","name":"submit_plan","arguments":{"units":[{"unit":1,"title":"Plan","criteria":[{"criterion":1,"text":"Review source data","kind":"rule"}]}]}}]}}`
+
+	type toolMessage struct {
+		Role     string `json:"role"`
+		Text     string `json:"text"`
+		ToolName string `json:"tool_name"`
+		ToolID   string `json:"tool_id"`
+	}
+	askResults := func(t *testing.T, owner *pgxpool.Pool, runID string) []toolMessage {
+		t.Helper()
+		var raw []byte
+		if err := owner.QueryRow(ctx, `SELECT history FROM tasks.run_history WHERE run_id=$1::uuid`, runID).Scan(&raw); err != nil {
+			t.Fatal(err)
+		}
+		var messages []toolMessage
+		if err := json.Unmarshal(raw, &messages); err != nil {
+			t.Fatal(err)
+		}
+		var out []toolMessage
+		for _, message := range messages {
+			if message.Role == "tool" && message.ToolName == "ask_person" {
+				out = append(out, message)
+			}
+		}
+		return out
+	}
+	// askTurn runs one ask_person turn and returns the pending question approval id.
+	askTurn := func(t *testing.T, owner *pgxpool.Pool, store postgres.Store, task taskapp.Task, run taskapp.Run, from domain.Status, tainted bool) string {
+		t.Helper()
+		worker, closeServer := taskRunnerForReply(t, store, ask)
+		defer closeServer()
+		if err := worker.RunTaskTurn(ctx, taskJob(task, run, 1, time.Now())); err != nil {
+			t.Fatal(err)
+		}
+		if got := taskStatus(t, owner, task.ID); got != string(domain.NeedsApproval) {
+			t.Fatalf("status=%s, want Needs approval", got)
+		}
+		var id, tool, reason, action, preview, fromStatus, state, call string
+		var untrusted bool
+		var count int
+		if err := owner.QueryRow(ctx, `SELECT count(*) OVER (), id::text, tool, reason, action, preview, from_status, state, calls[1]::text, untrusted_origin FROM tasks.approvals WHERE task_id=$1::uuid`, task.ID).Scan(&count, &id, &tool, &reason, &action, &preview, &fromStatus, &state, &call, &untrusted); err != nil {
+			t.Fatal(err)
+		}
+		if count != 1 || tool != "ask_person" || reason != "question" || action != "Which currency?" || preview != "Which currency?\nThe supplier quotes EUR and USD." || fromStatus != string(from) || state != "pending" || untrusted != tainted {
+			t.Fatalf("approval count=%d tool=%q reason=%q action=%q preview=%q from=%q state=%q untrusted=%t", count, tool, reason, action, preview, fromStatus, state, untrusted)
+		}
+		if call != `{"call_id": "ask-1", "tool_name": "ask_person"}` {
+			t.Fatalf("calls[1]=%s", call)
+		}
+		var runState string
+		if err := owner.QueryRow(ctx, `SELECT state FROM tasks.runs WHERE id=$1::uuid`, run.ID).Scan(&runState); err != nil || runState != string(domain.RunEnded) {
+			t.Fatalf("old run state=%q err=%v, want ended", runState, err)
+		}
+		if got := taskInt(t, owner, `SELECT count(*) FROM platform.river_job WHERE kind='task_run' AND args->>'task_id'=$1 AND args->>'seq'='2'`, task.ID); got != 0 {
+			t.Fatalf("seq 2=%d, want 0", got)
+		}
+		if got := askResults(t, owner, run.ID); len(got) != 1 || got[0].ToolID != "ask-1" || got[0].Text != "waiting for the task owner's answer" {
+			t.Fatalf("ask results=%+v", got)
+		}
+		return id
+	}
+	// decide sets the runner up, decides, and returns the new admitted run.
+	decide := func(t *testing.T, owner *pgxpool.Pool, store *postgres.Store, task taskapp.Task, oldRun taskapp.Run, approvalID string, kind domain.Kind, answer string) taskapp.Run {
+		t.Helper()
+		workers := river.NewWorkers()
+		taskapp.AddRunWorker(workers, wakeTestRunner{})
+		enqueuer, err := jobs.Open(owner, jobs.WithWorkers(workers))
+		if err != nil {
+			t.Fatal(err)
+		}
+		store.Enqueuer = enqueuer
+		store.RunnerReady = func() bool { return true }
+		chats := taskInt(t, owner, `SELECT count(*) FROM tasks.chat_events WHERE task_id=$1::uuid`, task.ID)
+		if _, err := taskapp.DecideApproval(ctx, *store, ownerAccess, approvalID, kind, answer); err != nil {
+			t.Fatal(err)
+		}
+		if got := taskInt(t, owner, `SELECT count(*) FROM tasks.chat_events WHERE task_id=$1::uuid`, task.ID); got != chats {
+			t.Fatalf("chat events=%d, want %d", got, chats)
+		}
+		var newRunID string
+		if err := owner.QueryRow(ctx, `SELECT id::text FROM tasks.runs WHERE task_id=$1::uuid AND state='admitted'`, task.ID).Scan(&newRunID); err != nil {
+			t.Fatalf("new admitted run: %v", err)
+		}
+		if newRunID == oldRun.ID {
+			t.Fatalf("decision reused run %s", newRunID)
+		}
+		if got := taskInt(t, owner, `SELECT count(*) FROM platform.river_job WHERE kind='task_run' AND args->>'run_id'=$1 AND args->>'seq'='1'`, newRunID); got != 1 {
+			t.Fatalf("new run seq 1=%d, want 1", got)
+		}
+		return taskapp.Run{ID: newRunID, TaskID: task.ID, State: domain.RunAdmitted}
+	}
+
+	t.Run("planning answer returns to Planning", func(t *testing.T) {
+		owner, store, task, run, _ := setupRunnerTask(t, domain.DefaultBudget, domain.Planning)
+		approvalID := askTurn(t, owner, store, task, run, domain.Planning, false)
+		newRun := decide(t, owner, &store, task, run, approvalID, domain.Approve, "  Use EUR  ")
+		if got := taskStatus(t, owner, task.ID); got != string(domain.Planning) {
+			t.Fatalf("status=%s, want Planning", got)
+		}
+		if got := taskText(t, owner, `SELECT answer FROM tasks.approvals WHERE id=$1::uuid`, approvalID); got != "Use EUR" {
+			t.Fatalf("answer=%q, want Use EUR", got)
+		}
+
+		var prompt []byte
+		client, closeServer := openTaskGateway(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			prompt, _ = io.ReadAll(r.Body)
+			w.Header().Set("Content-Type", "application/x-ndjson")
+			_, _ = fmt.Fprintln(w, plan)
+		}))
+		defer closeServer()
+		worker, closeUnused := taskRunnerForReply(t, store, plan)
+		closeUnused()
+		worker.Gateway = client
+		if err := worker.RunTaskTurn(ctx, taskJob(task, newRun, 1, time.Now())); err != nil {
+			t.Fatal(err)
+		}
+		if !strings.Contains(string(prompt), "The task owner answered: Use EUR") || strings.Contains(string(prompt), "waiting for the task owner's answer") {
+			t.Fatalf("model prompt does not carry the answer: %s", prompt)
+		}
+		if got := askResults(t, owner, newRun.ID); len(got) != 1 || got[0].ToolID != "ask-1" || got[0].Text != "The task owner answered: Use EUR" {
+			t.Fatalf("new run ask results=%+v", got)
+		}
+		if got := taskStatus(t, owner, task.ID); got != string(domain.Working) {
+			t.Fatalf("status after plan=%s, want Working", got)
+		}
+
+		third, closeThird := taskRunnerForReply(t, store, plan)
+		defer closeThird()
+		if err := third.RunTaskTurn(ctx, taskJob(task, newRun, 2, time.Now())); err != nil {
+			t.Fatal(err)
+		}
+		if got := askResults(t, owner, newRun.ID); len(got) != 1 || got[0].ToolID != "ask-1" || got[0].Text != "The task owner answered: Use EUR" {
+			t.Fatalf("third turn ask results=%+v", got)
+		}
+	})
+
+	t.Run("working decline returns to Working", func(t *testing.T) {
+		owner, store, task, run, _ := setupRunnerTask(t, domain.DefaultBudget, domain.Working)
+		approvalID := askTurn(t, owner, store, task, run, domain.Working, false)
+		newRun := decide(t, owner, &store, task, run, approvalID, domain.Deny, "")
+		if got := taskStatus(t, owner, task.ID); got != string(domain.Working) {
+			t.Fatalf("status=%s, want Working", got)
+		}
+		if got := taskText(t, owner, `SELECT answer FROM tasks.approvals WHERE id=$1::uuid`, approvalID); got != "" {
+			t.Fatalf("answer=%q, want empty", got)
+		}
+		if got := taskText(t, owner, `SELECT cause FROM tasks.tasks WHERE id=$1::uuid`, task.ID); got != "" {
+			t.Fatalf("cause=%q, want empty", got)
+		}
+		worker, closeServer := taskRunnerForReply(t, store, `{"done":{"model":"fake","input_tokens":10,"output_tokens":2,"cost_micro_usd":100,"tool_calls":[{"id":"done-1","name":"task_done","arguments":{"summary":"done","detail":"finished"}}]}}`)
+		defer closeServer()
+		if err := worker.RunTaskTurn(ctx, taskJob(task, newRun, 1, time.Now())); err != nil {
+			t.Fatal(err)
+		}
+		if got := askResults(t, owner, newRun.ID); len(got) != 1 || got[0].ToolID != "ask-1" || got[0].Text != "the task owner declined to answer" {
+			t.Fatalf("new run ask results=%+v", got)
+		}
+	})
+
+	t.Run("tainted question is marked", func(t *testing.T) {
+		owner, store, task, run, _ := setupRunnerTask(t, domain.DefaultBudget, domain.Working)
+		seed, err := owner.Begin(ctx)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, err := seed.Exec(ctx, `SET LOCAL session_replication_role='replica'`); err != nil {
+			_ = seed.Rollback(ctx)
+			t.Fatal(err)
+		}
+		if _, err := seed.Exec(ctx, `UPDATE tasks.tasks SET tainted=true WHERE id=$1::uuid`, task.ID); err != nil {
+			_ = seed.Rollback(ctx)
+			t.Fatal(err)
+		}
+		if err := seed.Commit(ctx); err != nil {
+			t.Fatal(err)
+		}
+		askTurn(t, owner, store, task, run, domain.Working, true)
+	})
+
+	t.Run("invalid question opens nothing", func(t *testing.T) {
+		owner, store, task, run, _ := setupRunnerTask(t, domain.DefaultBudget, domain.Working)
+		worker, closeServer := taskRunnerForReply(t, store, `{"done":{"model":"fake","input_tokens":10,"output_tokens":2,"cost_micro_usd":100,"tool_calls":[{"id":"ask-1","name":"ask_person","arguments":{"question":"  "}}]}}`)
+		defer closeServer()
+		if err := worker.RunTaskTurn(ctx, taskJob(task, run, 1, time.Now())); err != nil {
+			t.Fatal(err)
+		}
+		if got := taskStatus(t, owner, task.ID); got != string(domain.Working) {
+			t.Fatalf("status=%s, want Working", got)
+		}
+		if got := taskInt(t, owner, `SELECT count(*) FROM tasks.approvals WHERE task_id=$1::uuid`, task.ID); got != 0 {
+			t.Fatalf("approvals=%d, want 0", got)
+		}
+		if got := askResults(t, owner, run.ID); len(got) != 1 || got[0].Text != "invalid question" {
+			t.Fatalf("ask results=%+v", got)
+		}
+	})
 }

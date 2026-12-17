@@ -13,22 +13,26 @@ import (
 var ErrNoApproval = errors.New("tasks: no such approval")
 
 // Approval is one stored approval as the person who decides it sees it. Title
-// is the goal of its task.
+// is the goal of its task. Preview is the full question of a question
+// approval, and UntrustedOrigin marks one asked after reading untrusted content.
 type Approval struct {
-	ID     string
-	TaskID string
-	Title  string
-	Action string
-	Reason string
-	State  domain.ApprovalState
+	ID              string
+	TaskID          string
+	Title           string
+	Action          string
+	Reason          string
+	State           domain.ApprovalState
+	Preview         string
+	UntrustedOrigin bool
 }
 
 // ApprovalBook stores approvals. Request pauses a task and stores a pending
-// approval in one transaction. Decide resumes it in one transaction under a
-// row lock. Neither runs a timer or decides on its own.
+// approval in one transaction. DecideWithInput resumes it in one transaction
+// under a row lock; body is the question answer or the plan note. Neither runs
+// a timer or decides on its own.
 type ApprovalBook interface {
 	Request(ctx context.Context, access Access, taskID string, ask domain.Ask) (Approval, error)
-	Decide(ctx context.Context, access Access, approvalID string, kind domain.Kind) (Approval, error)
+	DecideWithInput(ctx context.Context, access Access, approvalID string, kind domain.Kind, body string) (Approval, error)
 	Approvals(ctx context.Context, access Access) ([]Approval, error)
 }
 
@@ -53,8 +57,9 @@ func RequestApproval(ctx context.Context, book ApprovalBook, access Access, task
 }
 
 // DecideApproval approves or denies a pending approval and resumes its task.
-// Kind is domain.Approve or domain.Deny.
-func DecideApproval(ctx context.Context, book ApprovalBook, access Access, approvalID string, kind domain.Kind) (Approval, error) {
+// Kind is domain.Approve or domain.Deny. body is the answer of a question
+// approval, and empty for every other approve.
+func DecideApproval(ctx context.Context, book ApprovalBook, access Access, approvalID string, kind domain.Kind, body string) (Approval, error) {
 	if _, err := uuid.Parse(access.UserID); err != nil || access.Allow == "" {
 		return Approval{}, ErrAccess
 	}
@@ -64,7 +69,7 @@ func DecideApproval(ctx context.Context, book ApprovalBook, access Access, appro
 	if _, err := uuid.Parse(approvalID); err != nil {
 		return Approval{}, ErrNoApproval
 	}
-	return book.Decide(ctx, access, approvalID, kind)
+	return book.DecideWithInput(ctx, access, approvalID, kind, body)
 }
 
 // ListApprovals returns this person's approvals: pending first, then the most

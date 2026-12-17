@@ -625,10 +625,10 @@ describe("app shell", () => {
           return [];
         },
         async approve(id) {
-          return { id, taskId: id, title: "", action: "", reason: "ask", state: "approved" };
+          return { id, taskId: id, title: "", action: "", reason: "ask", state: "approved", preview: "", untrustedOrigin: false };
         },
         async deny(id) {
-          return { id, taskId: id, title: "", action: "", reason: "ask", state: "denied" };
+          return { id, taskId: id, title: "", action: "", reason: "ask", state: "denied", preview: "", untrustedOrigin: false };
         },
       },
       ...identityStub(),
@@ -809,8 +809,8 @@ describe("app shell", () => {
         ...stub.approvals,
         async list() {
           return [
-            { id: "a-1", taskId: "t-1", title: "Approve one", action: "Send", reason: "ask", state: "pending" },
-            { id: "a-2", taskId: "t-2", title: "Approve two", action: "Send", reason: "ask", state: "pending" },
+            { id: "a-1", taskId: "t-1", title: "Approve one", action: "Send", reason: "ask", state: "pending", preview: "", untrustedOrigin: false },
+            { id: "a-2", taskId: "t-2", title: "Approve two", action: "Send", reason: "ask", state: "pending", preview: "", untrustedOrigin: false },
           ];
         },
       },
@@ -1038,12 +1038,14 @@ describe("app shell", () => {
               action: "Send",
               reason: "ask",
               state: pending ? "pending" : "approved",
+              preview: "",
+              untrustedOrigin: false,
             },
           ];
         },
         async approve(id) {
           pending = false;
-          return { id, taskId: "task-digest", title: "Approve the plan", action: "Send", reason: "ask", state: "approved" };
+          return { id, taskId: "task-digest", title: "Approve the plan", action: "Send", reason: "ask", state: "approved", preview: "", untrustedOrigin: false };
         },
       },
     };
@@ -1083,6 +1085,63 @@ describe("app shell", () => {
     expect(plain.textContent).toBe("");
     expect(screen.queryByRole("button", { name: /unread/ })).toBeNull();
     expect(screen.queryByRole("list", { name: "Notifications", hidden: true })).toBeNull();
+  });
+
+  it("UPM-432 sends a question to its task page instead of approving it", async () => {
+    const stub = createStubApi();
+    const decided: string[] = [];
+    const client: ApiClient = {
+      ...stub,
+      async listNotifications() {
+        return [];
+      },
+      approvals: {
+        async list() {
+          return [
+            {
+              id: "approval-question",
+              taskId: "aster-digest",
+              title: "Confirm the invoice currency",
+              action: "Which currency?",
+              reason: "question",
+              state: "pending",
+              preview: "Which currency?",
+              untrustedOrigin: false,
+            },
+          ];
+        },
+        async approve(id) {
+          decided.push(`approve ${id}`);
+          throw new Error("the bell must not approve a question");
+        },
+        async deny(id) {
+          decided.push(`deny ${id}`);
+          throw new Error("the bell must not deny a question");
+        },
+      },
+    };
+    const history = createMemoryHistory({ initialEntries: ["/"] });
+    render(
+      <AppProviders>
+        <App history={history} client={client} />
+      </AppProviders>,
+    );
+    const bell = await screen.findByRole("button", { name: "Notifications, 1 unread" });
+    act(() => {
+      bell.click();
+    });
+    const dialog = await screen.findByRole("dialog", { name: /^Notifications/ });
+    const row = within(dialog)
+      .getAllByRole("listitem", { hidden: true })
+      .find((item) => item.textContent?.includes("Confirm the invoice currency"));
+    if (!row) throw new Error("no row for the question");
+    expect(within(row).queryByRole("button", { name: "Approve", hidden: true })).toBeNull();
+    act(() => {
+      within(row).getByRole("button", { name: "Answer", hidden: true }).click();
+    });
+    await waitFor(() => expect(history.location.pathname).toBe("/tasks/aster-digest"));
+    await screen.findByRole("group", { name: "Which currency?" });
+    expect(decided).toEqual([]);
   });
 
   it("returns focus to the bell and announces the empty state after the last dismissal", async () => {

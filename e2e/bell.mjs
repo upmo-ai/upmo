@@ -11,12 +11,14 @@ if (!url) {
   throw new Error("WEB_URL is not set");
 }
 
-// What e2e/seed-tasks.sql puts in the e2e person's bell: the two pending
-// approvals on top (named by their tasks' goals) and four notifications, none
+// What e2e/seed-tasks.sql puts in the e2e person's bell: the three pending
+// approvals on top (named by their tasks' goals; the question sends the owner
+// to its task to answer) and four notifications, none
 // dismissed. The focus handling with the sample data is covered by the web
 // tests; this one reads the live brain, which e2e/flows.mjs then decides on,
 // so nothing here approves.
 const seeded = [
+  ["Confirm the invoice currency", "Needs your approval", "Answer"],
   ["Draft the renewal notice", "Needs your approval", "Approve"],
   ["Email the supplier statements", "Needs your approval", "Approve"],
   ["Renew the domain before Friday?", "Question", "Dismiss"],

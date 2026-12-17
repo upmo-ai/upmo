@@ -9,7 +9,7 @@ import (
 const (
 	// ParentCanceled is the cause stored when a parent cancel fails a child.
 	ParentCanceled = "parent_canceled"
-	// CauseCanceled is a question the person refused.
+	// CauseCanceled is a stored cause no step produces now.
 	CauseCanceled = "canceled"
 	// CauseAccess is a task that lost the access it needed.
 	CauseAccess = "access"

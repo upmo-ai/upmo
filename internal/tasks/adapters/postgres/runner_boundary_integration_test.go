@@ -235,7 +235,7 @@ func TestRunnerOwnedManualTransitionsRefused(t *testing.T) {
 	evBefore, chatBefore = countEvents(approvalOwned.ID)
 
 	for _, kind := range []domain.Kind{domain.Approve, domain.Deny} {
-		if _, err := app.DecideApproval(ctx, store, ownerAccess, pending.ID, kind); !errors.Is(err, app.ErrRunnerOwned) {
+		if _, err := app.DecideApproval(ctx, store, ownerAccess, pending.ID, kind, ""); !errors.Is(err, app.ErrRunnerOwned) {
 			t.Fatalf("DecideApproval(%s) on runner_owned task = %v, want ErrRunnerOwned", kind, err)
 		}
 		if _, err := store.Transition(ctx, ownerAccess, approvalOwned.ID, domain.Input{Kind: kind}); !errors.Is(err, app.ErrRunnerOwned) {
@@ -771,4 +771,41 @@ func TestReservedBudgetCheck(t *testing.T) {
 			t.Fatalf("MaxInt64 spent with reserved=1 = %v", err)
 		}
 	})
+}
+
+func TestRunnerApprovalInsertNeedsOwner(t *testing.T) {
+	owner := up(t)
+	store := postgres.Store{Pool: pgtest.App(t, owner), Runner: pgtest.Runner(t, owner)}
+	ctx := context.Background()
+	task := reach(t, store, "Runner question insert", domain.Working)
+	runner := pgtest.Runner(t, owner)
+
+	insert := func(setting, addressed string) error {
+		t.Helper()
+		tx, err := runner.Begin(ctx)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer func() { _ = tx.Rollback(ctx) }()
+		if _, err := tx.Exec(ctx, `SELECT set_config('upmo.user_id', $1, true)`, setting); err != nil {
+			t.Fatal(err)
+		}
+		_, err = tx.Exec(ctx, `
+			INSERT INTO tasks.approvals (task_id, user_id, tool, reason, action, preview, from_status, calls, untrusted_origin)
+			VALUES ($1::uuid, $2::uuid, 'ask_person', 'question', 'Which currency?', 'Which currency?', 'Working', ARRAY['{"call_id":"ask-1","tool_name":"ask_person"}'::jsonb], false)`,
+			task.ID, addressed)
+		return err
+	}
+	if err := insert(otherUser, otherUser); sqlState(err) != "42501" {
+		t.Fatalf("runner insert as another user = %v (code %s), want 42501", err, sqlState(err))
+	}
+	if err := insert(ownerUser, otherUser); sqlState(err) != "42501" {
+		t.Fatalf("runner insert addressed to another user = %v (code %s), want 42501", err, sqlState(err))
+	}
+	if err := insert(ownerUser, ownerUser); err != nil {
+		t.Fatalf("runner insert for the owner = %v", err)
+	}
+	if got := taskInt(t, owner, `SELECT count(*) FROM tasks.approvals WHERE task_id = $1::uuid`, task.ID); got != 0 {
+		t.Fatalf("approvals after rolled-back inserts = %d, want 0", got)
+	}
 }

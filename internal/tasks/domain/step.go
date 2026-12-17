@@ -205,10 +205,11 @@ func holdTask(status Status, input Input) (Status, Effect, error) {
 	if err := underway(status); err != nil {
 		return status, Effect{}, err
 	}
-	if status != Working && status != Verifying {
+	reason := strings.TrimSpace(input.Reason)
+	// Only a question holds from Planning.
+	if status != Working && status != Verifying && (status != Planning || reason != ReasonQuestion) {
 		return status, Effect{}, ErrInput
 	}
-	reason := strings.TrimSpace(input.Reason)
 	if reason != "" && !holdReason(status, reason) {
 		return status, Effect{}, ErrInput
 	}
@@ -219,7 +220,10 @@ func holdReason(status Status, reason string) bool {
 	switch reason {
 	case ReasonStalled, ReasonFailing, ReasonReviewLimit, ReasonUnknown:
 		return status == Working || status == Verifying
-	case ReasonAsk, ReasonExpired, ReasonQuestion, ReasonTrifecta, ReasonWriteguard:
+	case ReasonQuestion:
+		// A question returns to its from-status, so it never holds from Verifying.
+		return status == Planning || status == Working
+	case ReasonAsk, ReasonExpired, ReasonTrifecta, ReasonWriteguard:
 		// A batch hold leaves Verifying with reason ask.
 		return status == Working || status == Verifying
 	default:
@@ -242,11 +246,15 @@ func approveTask(status Status, input Input) (Status, Effect, error) {
 	case ReasonPlan:
 		return Working, Effect{Kind: Approve, From: NeedsApproval, To: Working, Reason: ReasonPlan}, nil
 	case ReasonQuestion:
+		target, err := questionTarget(input.From)
+		if err != nil {
+			return status, Effect{}, err
+		}
 		answer := strings.TrimSpace(input.Body)
 		if answer == "" || utf8.RuneCountInString(answer) > ChatRunes {
 			return status, Effect{}, ErrChat
 		}
-		return Working, Effect{Kind: Approve, From: NeedsApproval, To: Working, Reason: ReasonQuestion, Body: answer}, nil
+		return target, Effect{Kind: Approve, From: NeedsApproval, To: target, Reason: ReasonQuestion, Body: answer}, nil
 	case ReasonStalled, ReasonFailing, ReasonReviewLimit, ReasonUnknown:
 		target := input.From
 		if target == "" {
@@ -282,7 +290,11 @@ func denyTask(status Status, input Input) (Status, Effect, error) {
 		}
 		return Planning, Effect{Kind: Deny, From: NeedsApproval, To: Planning, Reason: ReasonPlan, Body: note}, nil
 	case ReasonQuestion:
-		return Failed, Effect{Kind: Deny, From: NeedsApproval, To: Failed, Reason: ReasonQuestion, Cause: CauseCanceled}, nil
+		target, err := questionTarget(input.From)
+		if err != nil {
+			return status, Effect{}, err
+		}
+		return target, Effect{Kind: Deny, From: NeedsApproval, To: target, Reason: ReasonQuestion, Body: DeclinedToolResult}, nil
 	case ReasonStalled, ReasonFailing, ReasonReviewLimit, ReasonUnknown:
 		return Failed, Effect{Kind: Deny, From: NeedsApproval, To: Failed, Reason: reason, Cause: reason}, nil
 	case ReasonAsk, ReasonExpired, ReasonTrifecta, ReasonWriteguard:
@@ -290,6 +302,18 @@ func denyTask(status Status, input Input) (Status, Effect, error) {
 	default:
 		return status, Effect{}, ErrInput
 	}
+}
+
+// questionTarget is the status a question decision returns to: its stored
+// from-status, Planning or Working. Empty means Working.
+func questionTarget(from Status) (Status, error) {
+	if from == "" {
+		return Working, nil
+	}
+	if from != Planning && from != Working {
+		return "", ErrInput
+	}
+	return from, nil
 }
 
 // edge moves from one status to another for kind, and refuses any other start.

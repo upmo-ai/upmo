@@ -778,14 +778,22 @@ func TestApprovalReasonRoutingSharedViewerSelectAndEditorDecide(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	var chatBefore int
+	if err := owner.QueryRow(ctx, `SELECT count(*) FROM tasks.chat_events WHERE task_id = $1`, refused.ID).Scan(&chatBefore); err != nil {
+		t.Fatal(err)
+	}
 	if _, err := store.DecideWithInput(ctx, ownerAccess, denied.ID, domain.Deny, ""); err != nil {
 		t.Fatal(err)
 	}
-	if got := taskStatus(t, owner, refused.ID); got != string(domain.Failed) {
+	if got := taskStatus(t, owner, refused.ID); got != string(domain.Working) {
 		t.Fatalf("denied question = %s", got)
 	}
-	if got := taskText(t, owner, `SELECT cause FROM tasks.tasks WHERE id = $1`, refused.ID); got != domain.CauseCanceled {
+	if got := taskText(t, owner, `SELECT cause FROM tasks.tasks WHERE id = $1`, refused.ID); got != "" {
 		t.Fatalf("cause = %s", got)
+	}
+	var deniedChat int
+	if err := owner.QueryRow(ctx, `SELECT count(*) FROM tasks.chat_events WHERE task_id = $1`, refused.ID).Scan(&deniedChat); err != nil || deniedChat != chatBefore {
+		t.Fatalf("denied question chat = %d %v", deniedChat, err)
 	}
 
 	stalled := reach(t, store, "Stall the books", domain.Verifying)

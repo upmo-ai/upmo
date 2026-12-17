@@ -1,6 +1,6 @@
 import { VisuallyHidden } from "@mantine/core";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
-import { Link } from "@tanstack/react-router";
+import { Link, useNavigate } from "@tanstack/react-router";
 import { Button, EmptyState, Icon, NotificationBell, NotificationItem } from "@upmo-ai/components";
 import type { IconConcept } from "@upmo-ai/icons";
 import { useEffect, useMemo, useRef, useState } from "react";
@@ -44,6 +44,7 @@ function ordered(items: AppNotification[]) {
 export function NotificationsBell() {
   const api = useApi();
   const queryClient = useQueryClient();
+  const navigate = useNavigate();
   // One more than is shown, so a full page tells the bell that more exist.
   const notifications = useQuery({
     queryKey: notificationsQueryKey(),
@@ -94,6 +95,11 @@ export function NotificationsBell() {
   const pendingApprovals = useMemo(
     () => (approvals.data ?? []).filter((item) => item.state === "pending"),
     [approvals.data],
+  );
+  // A question needs a typed answer, so its row sends the owner to the task page.
+  const questions = useMemo(
+    () => new Set(pendingApprovals.filter((item) => item.reason === "question").map((item) => item.id)),
+    [pendingApprovals],
   );
   const items = useMemo(() => {
     if (notifications.data === undefined || approvals.data === undefined) return [];
@@ -160,6 +166,7 @@ export function NotificationsBell() {
         {items.map((item, index) => {
           const copy = kindCopy[item.kind];
           const isApproval = item.kind === "approval";
+          const isQuestion = isApproval && questions.has(item.id);
           return (
             <NotificationItem
               key={item.id}
@@ -190,6 +197,11 @@ export function NotificationsBell() {
                     else actions.current.delete(item.id);
                   }}
                   onClick={() => {
+                    if (isQuestion && item.taskId) {
+                      setOpened(false);
+                      void navigate({ to: "/tasks/$taskId", params: { taskId: item.taskId } });
+                      return;
+                    }
                     pressed.current = { id: item.id, index };
                     // Settling the last row closes the popover, so its focus
                     // trap lets go once focus is on the bell.
@@ -202,7 +214,7 @@ export function NotificationsBell() {
                     else dismissNote.mutate(item.id, settle);
                   }}
                 >
-                  {isApproval ? "Approve" : "Dismiss"}
+                  {isQuestion ? "Answer" : isApproval ? "Approve" : "Dismiss"}
                 </Button>
               }
             />

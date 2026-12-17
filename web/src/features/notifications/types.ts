@@ -23,4 +23,8 @@ export interface Approval {
   action: string;
   reason: string;
   state: ApprovalState;
+  /** The full question for reason question; empty for other reasons. */
+  preview: string;
+  /** True when the approval came from content the task read. */
+  untrustedOrigin: boolean;
 }

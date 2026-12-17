@@ -1,6 +1,10 @@
 package httpapi
 
 import (
+	"bytes"
+	"encoding/json"
+	"errors"
+	"io"
 	"net/http"
 
 	"github.com/upmo-ai/upmo/internal/tasks/app"
@@ -8,23 +12,31 @@ import (
 )
 
 // approvalJSON is an approval as the person who decides it sees it.
+// Preview is the full question of a question approval.
 type approvalJSON struct {
-	ID     string `json:"id"`
-	TaskID string `json:"task_id"`
-	Title  string `json:"title"`
-	Action string `json:"action"`
-	Reason string `json:"reason"`
-	State  string `json:"state"`
+	ID              string `json:"id"`
+	TaskID          string `json:"task_id"`
+	Title           string `json:"title"`
+	Action          string `json:"action"`
+	Reason          string `json:"reason"`
+	State           string `json:"state"`
+	Preview         string `json:"preview"`
+	UntrustedOrigin bool   `json:"untrusted_origin"`
 }
+
+// maxApprovalBody is the largest approve body: one answer of 4000 runes fits.
+const maxApprovalBody = 16 << 10
 
 func approvalBody(approval app.Approval) approvalJSON {
 	return approvalJSON{
-		ID:     approval.ID,
-		TaskID: approval.TaskID,
-		Title:  approval.Title,
-		Action: approval.Action,
-		Reason: approval.Reason,
-		State:  string(approval.State),
+		ID:              approval.ID,
+		TaskID:          approval.TaskID,
+		Title:           approval.Title,
+		Action:          approval.Action,
+		Reason:          approval.Reason,
+		State:           string(approval.State),
+		Preview:         approval.Preview,
+		UntrustedOrigin: approval.UntrustedOrigin,
 	}
 }
 
@@ -65,7 +77,34 @@ func (h Handler) decide(w http.ResponseWriter, r *http.Request, kind domain.Kind
 		writeError(w, http.StatusInternalServerError, "task")
 		return
 	}
-	approval, err := app.DecideApproval(r.Context(), h.Approvals, access, r.PathValue("id"), kind)
+	var answer string
+	if kind == domain.Approve {
+		var input struct {
+			Answer string `json:"answer"`
+		}
+		raw, err := io.ReadAll(http.MaxBytesReader(w, r.Body, maxApprovalBody))
+		var tooBig *http.MaxBytesError
+		if errors.As(err, &tooBig) {
+			writeError(w, http.StatusRequestEntityTooLarge, "That request is too large.")
+			return
+		}
+		if err == nil {
+			// The body is empty or exactly one JSON value: a second value or trailing data is refused.
+			dec := json.NewDecoder(bytes.NewReader(raw))
+			switch err = dec.Decode(&input); {
+			case errors.Is(err, io.EOF):
+				err = nil
+			case err == nil && !errors.Is(dec.Decode(&json.RawMessage{}), io.EOF):
+				err = errors.New("trailing data")
+			}
+		}
+		if err != nil {
+			writeError(w, http.StatusBadRequest, "the approval input was refused")
+			return
+		}
+		answer = input.Answer
+	}
+	approval, err := app.DecideApproval(r.Context(), h.Approvals, access, r.PathValue("id"), kind, answer)
 	if refuse(w, err) {
 		return
 	}

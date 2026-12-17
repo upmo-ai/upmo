@@ -78,12 +78,12 @@ func TestStageToolsSandboxDefs(t *testing.T) {
 		classes []string
 		want    []string
 	}{
-		"working shell":     {domain.Working, []string{"shell"}, []string{"submit_plan", "task_done", "shell"}},
-		"working file":      {domain.Working, []string{"file"}, []string{"submit_plan", "task_done", "read_file", "write_file"}},
-		"working both":      {domain.Working, both, []string{"submit_plan", "task_done", "shell", "read_file", "write_file"}},
-		"working none":      {domain.Working, nil, []string{"submit_plan", "task_done"}},
-		"working connector": {domain.Working, []string{"connector"}, []string{"submit_plan", "task_done"}},
-		"planning both":     {domain.Planning, both, []string{"submit_plan", "task_done"}},
+		"working shell":     {domain.Working, []string{"shell"}, []string{"submit_plan", "task_done", "ask_person", "shell"}},
+		"working file":      {domain.Working, []string{"file"}, []string{"submit_plan", "task_done", "ask_person", "read_file", "write_file"}},
+		"working both":      {domain.Working, both, []string{"submit_plan", "task_done", "ask_person", "shell", "read_file", "write_file"}},
+		"working none":      {domain.Working, nil, []string{"submit_plan", "task_done", "ask_person"}},
+		"working connector": {domain.Working, []string{"connector"}, []string{"submit_plan", "task_done", "ask_person"}},
+		"planning both":     {domain.Planning, both, []string{"submit_plan", "task_done", "ask_person"}},
 		"verifying both":    {domain.Verifying, both, []string{"submit_verdict"}},
 	} {
 		t.Run(name, func(t *testing.T) {
@@ -110,7 +110,7 @@ func TestStageToolsSandboxDefs(t *testing.T) {
 		"read_file":  {agentloop.OpRead, "read a file in the task sandbox", `{"type":"object","properties":{"path":{"type":"string"}},"required":["path"]}`},
 		"write_file": {agentloop.OpChange, "write a file in the task sandbox", `{"type":"object","properties":{"path":{"type":"string"},"content":{"type":"string","maxLength":65536}},"required":["path","content"]}`},
 	}
-	for _, def := range defs[2:] {
+	for _, def := range defs[3:] {
 		w := want[def.Name]
 		if def.Op != w.op || def.Description != w.desc || string(def.Schema) != w.schema {
 			t.Fatalf("%s def = %+v", def.Name, def)
@@ -208,5 +208,63 @@ func TestAcceptVerdictRuleAndCitationOnly(t *testing.T) {
 		if _, err := AcceptVerdict(input, existsOnly); !errors.Is(err, domain.ErrPlan) {
 			t.Fatalf("exists-only plan verdict %+v err=%v, want ErrPlan", input, err)
 		}
+	}
+}
+
+func TestAskPersonTool(t *testing.T) {
+	for _, status := range []domain.Status{domain.Planning, domain.Working} {
+		defs, _ := StageTools(status, domain.FlowLight, nil, nil, nil)
+		if len(defs) != 3 {
+			t.Fatalf("%s defs = %+v", status, defs)
+		}
+		def := defs[2]
+		if def.Name != "ask_person" || def.Description != "ask the task owner one question and wait for the answer" ||
+			string(def.Schema) != `{"type":"object","properties":{"question":{"type":"string","maxLength":4000}},"required":["question"]}` ||
+			def.Category != agentloop.CategoryDirect || def.Op != agentloop.OpChange {
+			t.Fatalf("%s ask_person def = %+v", status, def)
+		}
+	}
+	plan := domain.TaskPlan{Units: []domain.Unit{{Unit: 1, Criteria: []domain.Criterion{{Criterion: 1, Kind: domain.CheckRule}}}}}
+	defs, handlers := StageTools(domain.Verifying, domain.FlowLight, nil, &plan, nil)
+	if len(defs) != 1 || handlers["ask_person"] != nil {
+		t.Fatalf("verifying offers ask_person: %+v", defs)
+	}
+	ask := func(status domain.Status, arguments string) agentloop.ToolResult {
+		t.Helper()
+		_, handlers := StageTools(status, domain.FlowLight, nil, nil, nil)
+		out, err := handlers["ask_person"](t.Context(), &agentloop.RunState{}, agentloop.ToolCall{ID: "ask-1", Name: "ask_person", Arguments: json.RawMessage(arguments)})
+		if err != nil {
+			t.Fatal(err)
+		}
+		return out
+	}
+	for _, status := range []domain.Status{domain.Planning, domain.Working} {
+		if out := ask(status, `{"question":"Is it EUR?"}`); out.IsError || out.Output != "waiting for the task owner's answer" {
+			t.Fatalf("%s valid question = %+v", status, out)
+		}
+	}
+	if AskPersonPlaceholder != "waiting for the task owner's answer" {
+		t.Fatalf("placeholder = %q", AskPersonPlaceholder)
+	}
+	long, _ := json.Marshal(map[string]string{"question": strings.Repeat("é", 4001)})
+	atCap, _ := json.Marshal(map[string]string{"question": strings.Repeat("é", 4000)})
+	if out := ask(domain.Working, string(atCap)); out.IsError {
+		t.Fatalf("4000-rune question = %+v", out)
+	}
+	for _, arguments := range []string{`{"question":"   "}`, string(long), `{"question":5}`, `{}`, `not json`} {
+		if out := ask(domain.Working, arguments); !out.IsError || out.Output != "invalid question" {
+			t.Fatalf("question %.40q = %+v", arguments, out)
+		}
+	}
+	if out := ask(domain.Preparing, `{"question":"Is it EUR?"}`); !out.IsError || out.Output != "ask_person is only available while planning or working" {
+		t.Fatalf("preparing question = %+v", out)
+	}
+	_, once := StageTools(domain.Planning, domain.FlowLight, nil, nil, nil)
+	if _, err := once["submit_plan"](t.Context(), &agentloop.RunState{}, agentloop.ToolCall{Arguments: json.RawMessage(`{"units":[]}`)}); err != nil {
+		t.Fatal(err)
+	}
+	second, err := once["ask_person"](t.Context(), &agentloop.RunState{}, agentloop.ToolCall{Arguments: json.RawMessage(`{"question":"Is it EUR?"}`)})
+	if err != nil || !second.IsError || second.Output != "only one stage tool call is allowed per turn" {
+		t.Fatalf("second stage tool = %+v %v", second, err)
 	}
 }

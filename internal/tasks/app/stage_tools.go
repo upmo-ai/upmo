@@ -169,6 +169,7 @@ func StageTools(status domain.Status, flow domain.Flow, locked []domain.Criterio
 	defs := []agentloop.ToolDef{
 		{Name: "submit_plan", Description: "submit the task plan", Schema: json.RawMessage(`{"type":"object","properties":{"units":{"type":"array"},"has_impact":{"type":"boolean"}},"required":["units"]}`), Category: agentloop.CategoryDirect, Op: agentloop.OpChange},
 		{Name: "task_done", Description: "submit the completed task result", Schema: json.RawMessage(`{"type":"object","properties":{"summary":{"type":"string"},"detail":{"type":"string"}},"required":["summary"]}`), Category: agentloop.CategoryDirect, Op: agentloop.OpChange},
+		askPersonTool,
 	}
 	if status == domain.Working {
 		if slices.Contains(classes, "shell") {
@@ -211,6 +212,40 @@ func StageTools(status domain.Status, flow domain.Flow, locked []domain.Criterio
 			}
 			return agentloop.ToolResult{Output: "task completed"}, nil
 		},
+		"ask_person": func(_ context.Context, _ *agentloop.RunState, call agentloop.ToolCall) (agentloop.ToolResult, error) {
+			if !guard() {
+				return agentloop.ToolResult{Output: "only one stage tool call is allowed per turn", IsError: true}, nil
+			}
+			if status != domain.Planning && status != domain.Working {
+				return agentloop.ToolResult{Output: "ask_person is only available while planning or working", IsError: true}, nil
+			}
+			if _, ok := AskPersonQuestion(call.Arguments); !ok {
+				return agentloop.ToolResult{Output: "invalid question", IsError: true}, nil
+			}
+			return agentloop.ToolResult{Output: AskPersonPlaceholder}, nil
+		},
 	}
 	return defs, handlers
+}
+
+// AskPersonPlaceholder is the ask_person result until the owner decides.
+// The next run swaps it for the answer.
+const AskPersonPlaceholder = "waiting for the task owner's answer"
+
+var askPersonTool = agentloop.ToolDef{Name: "ask_person", Description: "ask the task owner one question and wait for the answer", Schema: json.RawMessage(`{"type":"object","properties":{"question":{"type":"string","maxLength":4000}},"required":["question"]}`), Category: agentloop.CategoryDirect, Op: agentloop.OpChange}
+
+// AskPersonQuestion reads the trimmed question of an ask_person call: a
+// JSON string of 1 to domain.ChatRunes runes.
+func AskPersonQuestion(arguments json.RawMessage) (string, bool) {
+	var input struct {
+		Question *string `json:"question"`
+	}
+	if err := json.Unmarshal(arguments, &input); err != nil || input.Question == nil {
+		return "", false
+	}
+	question := strings.TrimSpace(*input.Question)
+	if question == "" || utf8.RuneCountInString(question) > domain.ChatRunes {
+		return "", false
+	}
+	return question, true
 }

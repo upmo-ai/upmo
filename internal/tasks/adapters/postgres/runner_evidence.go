@@ -101,6 +101,56 @@ func (s Store) LoadHistory(ctx context.Context, access app.Access, taskID, runID
 	return msgs, nil
 }
 
+// AskDecision reads the newest decided ask_person question of the task as
+// the owner on the runner pool: the asking call id, the state (approved or
+// denied) and the answer. No decided question returns empty strings.
+func (s Store) AskDecision(ctx context.Context, access app.Access, taskID string) (callID, state, answer string, err error) {
+	if _, err := uuid.Parse(access.UserID); err != nil {
+		return "", "", "", app.ErrAccess
+	}
+	if _, err := uuid.Parse(taskID); err != nil {
+		return "", "", "", app.ErrTask
+	}
+	tx, err := s.beginRunner(ctx, access)
+	if err != nil {
+		return "", "", "", err
+	}
+	defer func() { _ = tx.Rollback(ctx) }()
+	err = tx.QueryRow(ctx, `
+		SELECT COALESCE(approval.calls[1]->>'call_id', ''), approval.state, approval.answer
+		FROM tasks.approvals AS approval
+		WHERE approval.task_id = $1::uuid
+		  AND approval.tool = 'ask_person' AND approval.reason = 'question'
+		  AND approval.state IN ('approved', 'denied')
+		ORDER BY approval.decided_at DESC, approval.id DESC
+		LIMIT 1`, taskID).Scan(&callID, &state, &answer)
+	if errors.Is(err, pgx.ErrNoRows) {
+		return "", "", "", nil
+	}
+	if err != nil {
+		return "", "", "", fmt.Errorf("tasks: ask decision: %w", err)
+	}
+	if err := tx.Commit(ctx); err != nil {
+		return "", "", "", err
+	}
+	return callID, state, answer, nil
+}
+
+// answerAsk swaps the placeholder result of the ask_person call callID for
+// text. A result that is no longer the placeholder stays, so it swaps once.
+func answerAsk(history []agentloop.Message, callID, text string) []agentloop.Message {
+	if callID == "" {
+		return history
+	}
+	for i := range history {
+		message := &history[i]
+		if message.Role == agentloop.RoleTool && message.ToolName == "ask_person" && message.ToolID == callID && message.Text == app.AskPersonPlaceholder {
+			message.Text = text
+		}
+	}
+	return history
+}
+
 // SaveHistoryTx replaces the stored runner message history for (taskID, runID)
 // inside the caller's runner transaction, fenced by a live claim token.
 func (s Store) SaveHistoryTx(ctx context.Context, tx pgx.Tx, taskID, runID, token string, history []agentloop.Message) error {

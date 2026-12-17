@@ -26,12 +26,14 @@ const askAction = "Send the March invoice to Sam"
 
 // approvalJSON is the wire shape of one approval.
 type approvalJSON struct {
-	ID     string `json:"id"`
-	TaskID string `json:"task_id"`
-	Title  string `json:"title"`
-	Action string `json:"action"`
-	Reason string `json:"reason"`
-	State  string `json:"state"`
+	ID              string `json:"id"`
+	TaskID          string `json:"task_id"`
+	Title           string `json:"title"`
+	Action          string `json:"action"`
+	Reason          string `json:"reason"`
+	State           string `json:"state"`
+	Preview         string `json:"preview"`
+	UntrustedOrigin bool   `json:"untrusted_origin"`
 }
 
 // request pauses a Working task through the use case and returns the approval.
@@ -211,7 +213,9 @@ func TestApproveResumesTheTask(t *testing.T) {
 	approval := request(t, store, task.ID)
 	h := approvalServer(store, map[string]app.Access{"owner": ownerAccess})
 
-	code, body := send(h, "owner", http.MethodPost, "/api/approvals/"+approval.ID+"/approve")
+	// The web app approves a non-question with no body at all.
+	code, raw := sendBody(h, "owner", "/api/approvals/"+approval.ID+"/approve", ``)
+	body := []byte(raw)
 	if code != http.StatusOK {
 		t.Fatalf("approve = %d %s", code, body)
 	}
@@ -221,7 +225,7 @@ func TestApproveResumesTheTask(t *testing.T) {
 		t.Fatalf("approve = %+v, want %+v", got, want)
 	}
 	var keys map[string]json.RawMessage
-	if err := json.Unmarshal(body, &keys); err != nil || len(keys) != 6 {
+	if err := json.Unmarshal(body, &keys); err != nil || len(keys) != 8 {
 		t.Fatalf("keys = %v %v", keys, err)
 	}
 
@@ -277,7 +281,7 @@ func TestApproveAddsNoChatLine(t *testing.T) {
 	store := postgres.Store{Pool: pgtest.App(t, owner)}
 	task := reach(t, store, "File the receipts", domain.Working)
 	approval := request(t, store, task.ID)
-	if _, err := app.DecideApproval(context.Background(), store, ownerAccess, approval.ID, domain.Approve); err != nil {
+	if _, err := app.DecideApproval(context.Background(), store, ownerAccess, approval.ID, domain.Approve, ""); err != nil {
 		t.Fatal(err)
 	}
 	var chats int
@@ -742,7 +746,7 @@ func TestListShowsPendingFirstThenTheMostRecentDecidedAndCapsAtFifty(t *testing.
 	// Two tasks ask and one is approved, then older decided rows fill the rest.
 	decided := reach(t, store, "Decided first", domain.Working)
 	decidedApproval := request(t, store, decided.ID)
-	if _, err := app.DecideApproval(ctx, store, ownerAccess, decidedApproval.ID, domain.Approve); err != nil {
+	if _, err := app.DecideApproval(ctx, store, ownerAccess, decidedApproval.ID, domain.Approve, ""); err != nil {
 		t.Fatal(err)
 	}
 	older := reach(t, store, "Asked first", domain.Working)
@@ -780,9 +784,9 @@ func TestListShowsPendingFirstThenTheMostRecentDecidedAndCapsAtFifty(t *testing.
 		}
 	}
 	want := []approvalJSON{
-		{newerApproval.ID, newer.ID, "Asked last", askAction, "ask", "pending"},
-		{olderApproval.ID, older.ID, "Asked first", askAction, "ask", "pending"},
-		{decidedApproval.ID, decided.ID, "Decided first", askAction, "ask", "approved"},
+		{newerApproval.ID, newer.ID, "Asked last", askAction, "ask", "pending", "", false},
+		{olderApproval.ID, older.ID, "Asked first", askAction, "ask", "pending", "", false},
+		{decidedApproval.ID, decided.ID, "Decided first", askAction, "ask", "approved", "", false},
 	}
 	for i, item := range want {
 		if got[i] != item {
@@ -896,5 +900,115 @@ func TestAppRoleMayOnlySettleItsOwnApprovals(t *testing.T) {
 	}
 	if n, err := as(ownerUser, ownerAccess.Allow, settle, approval.ID); err != nil || n != 1 {
 		t.Errorf("the owner settling their own: %d rows, %v", n, err)
+	}
+}
+
+// sendBody posts raw as the request body.
+func sendBody(h http.Handler, as, path, raw string) (int, string) {
+	req := httptest.NewRequest(http.MethodPost, path, strings.NewReader(raw))
+	req.Header.Set("X-As", as)
+	rec := httptest.NewRecorder()
+	h.ServeHTTP(rec, req)
+	return rec.Code, strings.TrimSpace(rec.Body.String())
+}
+
+func TestApproveQuestionOverHTTP(t *testing.T) {
+	owner := up(t)
+	store := postgres.Store{Pool: pgtest.App(t, owner)}
+	ctx := context.Background()
+	h := approvalServer(store, map[string]app.Access{"owner": ownerAccess})
+
+	asking := reach(t, store, "Confirm the invoice currency", domain.Working)
+	question, err := app.RequestApproval(ctx, store, ownerAccess, asking.ID, "ask_person", domain.ReasonQuestion, "Which currency?")
+	if err != nil {
+		t.Fatal(err)
+	}
+	const preview = "Which currency?\nThe supplier quotes EUR and USD."
+	if _, err := owner.Exec(ctx, `UPDATE tasks.approvals SET preview = $2 WHERE id = $1`, question.ID, preview); err != nil {
+		t.Fatal(err)
+	}
+	other := reach(t, store, "File the receipts", domain.Working)
+	ask := request(t, store, other.ID)
+	// A tainted row, to see untrusted_origin in the list.
+	if _, err := owner.Exec(ctx, `UPDATE tasks.approvals SET untrusted_origin = true WHERE id = $1`, ask.ID); err != nil {
+		t.Fatal(err)
+	}
+
+	approvePath := "/api/approvals/" + question.ID + "/approve"
+	refused := `{"error":"the task input was refused"}`
+	for _, raw := range []string{`{}`, ``, `{"answer":"   "}`, `{"answer":"` + strings.Repeat("a", 4001) + `"}`} {
+		if code, body := sendBody(h, "owner", approvePath, raw); code != http.StatusBadRequest || body != refused {
+			t.Fatalf("approve question with %.20q = %d %s", raw, code, body)
+		}
+	}
+	if code, body := sendBody(h, "owner", "/api/approvals/"+ask.ID+"/approve", `{"answer":"x"}`); code != http.StatusBadRequest || body != refused {
+		t.Fatalf("approve ask with an answer = %d %s", code, body)
+	}
+	if _, pending := approvalRows(t, owner, other.ID); pending != 1 {
+		t.Fatalf("ask approval pending = %d after a refused answer", pending)
+	}
+	if code, body := sendBody(h, "owner", approvePath, `{"answer":"`+strings.Repeat("a", 17000)+`"}`); code != http.StatusRequestEntityTooLarge || body != `{"error":"That request is too large."}` {
+		t.Fatalf("approve with 17 KiB = %d %s", code, body)
+	}
+	// One small valid answer must not smuggle a body past the cap or carry a second value.
+	if code, body := sendBody(h, "owner", approvePath, `{"answer":"x"}`+strings.Repeat(" ", 17<<10)); code != http.StatusRequestEntityTooLarge || body != `{"error":"That request is too large."}` {
+		t.Fatalf("approve with an answer and 17 KiB of spaces = %d %s", code, body)
+	}
+	for _, raw := range []string{`{"answer":"x"}{"answer":"y"}`, `{"answer":"x"} {"answer":"y"}`, `{"answer":"x"} trailing`} {
+		if code, body := sendBody(h, "owner", approvePath, raw); code != http.StatusBadRequest || body != `{"error":"the approval input was refused"}` {
+			t.Fatalf("approve with %q = %d %s", raw, code, body)
+		}
+	}
+	if code, body := sendBody(h, "owner", approvePath, `not json`); code != http.StatusBadRequest || body != `{"error":"the approval input was refused"}` {
+		t.Fatalf("approve with no JSON = %d %s", code, body)
+	}
+	if _, pending := approvalRows(t, owner, asking.ID); pending != 1 {
+		t.Fatalf("question pending = %d after refusals", pending)
+	}
+	if got := taskStatus(t, owner, asking.ID); got != string(domain.NeedsApproval) {
+		t.Fatalf("task is %s after refusals", got)
+	}
+
+	// The list carries the full question and the taint mark.
+	code, raw := send(h, "owner", http.MethodGet, "/api/approvals")
+	if code != http.StatusOK {
+		t.Fatalf("list = %d %s", code, raw)
+	}
+	listed := map[string]approvalJSON{}
+	for _, item := range decode[[]approvalJSON](t, raw) {
+		listed[item.ID] = item
+	}
+	if got := listed[question.ID]; got.Preview != preview || got.UntrustedOrigin || got.Reason != domain.ReasonQuestion {
+		t.Fatalf("listed question = %+v", got)
+	}
+	if got := listed[ask.ID]; got.Preview != "" || !got.UntrustedOrigin {
+		t.Fatalf("listed ask = %+v", got)
+	}
+
+	code, body := sendBody(h, "owner", approvePath, ` {"answer":"  Use EUR  ","extra":1} `)
+	if code != http.StatusOK {
+		t.Fatalf("approve question = %d %s", code, body)
+	}
+	got := decode[approvalJSON](t, []byte(body))
+	want := approvalJSON{
+		ID: question.ID, TaskID: asking.ID, Title: "Confirm the invoice currency", Action: "Which currency?",
+		Reason: domain.ReasonQuestion, State: "approved", Preview: preview, UntrustedOrigin: false,
+	}
+	if got != want {
+		t.Fatalf("approve = %+v, want %+v", got, want)
+	}
+	var keys map[string]json.RawMessage
+	if err := json.Unmarshal([]byte(body), &keys); err != nil || len(keys) != 8 {
+		t.Fatalf("keys = %v %v", keys, err)
+	}
+	var answer string
+	if err := owner.QueryRow(ctx, `SELECT answer FROM tasks.approvals WHERE id = $1`, question.ID).Scan(&answer); err != nil || answer != "Use EUR" {
+		t.Fatalf("stored answer = %q %v", answer, err)
+	}
+	if got := taskStatus(t, owner, asking.ID); got != string(domain.Working) {
+		t.Fatalf("task is %s after the answer", got)
+	}
+	if code, body := sendBody(h, "owner", approvePath, `{"answer":"Use USD"}`); code != http.StatusConflict || body != `{"error":"the approval was already decided"}` {
+		t.Fatalf("second approve = %d %s", code, body)
 	}
 }
