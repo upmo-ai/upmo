@@ -109,12 +109,7 @@ func shellJoin(args []string) string {
 }
 
 func shellQuote(s string) string {
-	if s == "" {
-		return "''"
-	}
-	if !strings.ContainsAny(s, " \t\r\n'\"\\$`!") {
-		return s
-	}
+	// Always quote: any unquoted metacharacter (&, |, ;, >, ...) would run as shell.
 	return "'" + strings.ReplaceAll(s, "'", "'\\''") + "'"
 }
 

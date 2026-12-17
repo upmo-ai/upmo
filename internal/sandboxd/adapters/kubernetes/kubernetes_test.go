@@ -411,6 +411,45 @@ func TestExecStreamsOutput(t *testing.T) {
 	}
 }
 
+func TestExecDirQuotesEveryArg(t *testing.T) {
+	d, fake := testDriver(t, time.Now)
+	ctx := context.Background()
+	box, err := d.Create(ctx, spec())
+	if err != nil {
+		t.Fatal(err)
+	}
+	args := []string{"sh", "-c", "test -e \"./$1\"", "exists", "x&touch pwned"}
+	if _, err := d.Exec(ctx, box.ID, runtime.Command{Dir: "/scratch", Args: args}, nil); err != nil {
+		t.Fatal(err)
+	}
+	fake.mu.Lock()
+	calls := slices.Clone(fake.execCalls)
+	fake.mu.Unlock()
+	want := []string{"sh", "-c", `cd '/scratch' && exec 'timeout' '-s' 'KILL' '900' 'sh' '-c' 'test -e "./$1"' 'exists' 'x&touch pwned'`}
+	if len(calls) != 1 || !slices.Equal(calls[0], want) {
+		t.Fatalf("exec calls = %q, want [%q]", calls, want)
+	}
+	script := calls[0][2]
+	if !strings.HasPrefix(script, "cd '/scratch' && exec ") || !strings.HasSuffix(script, "'exists' 'x&touch pwned'") {
+		t.Fatalf("script = %q", script)
+	}
+}
+
+func TestShellQuote(t *testing.T) {
+	cases := map[string]string{
+		"a":       "'a'",
+		"":        "''",
+		"x&y":     "'x&y'",
+		"a'b":     `'a'\''b'`,
+		"a;b|c>d": "'a;b|c>d'",
+	}
+	for in, want := range cases {
+		if got := shellQuote(in); got != want {
+			t.Errorf("shellQuote(%q) = %q, want %q", in, got, want)
+		}
+	}
+}
+
 func TestPauseBlocksExec(t *testing.T) {
 	d, fake := testDriver(t, time.Now)
 	ctx := context.Background()
