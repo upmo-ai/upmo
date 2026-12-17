@@ -43,11 +43,16 @@ func (w SweepWorker) Work(ctx context.Context, job *river.Job[app.SweepJobArgs])
 	if w.Store.Enqueuer == nil || w.Store.RunnerReady == nil || !w.Store.RunnerReady() {
 		return app.ErrRunnerUnavailable
 	}
-	_, err = app.Sweep(ctx, w.Store, app.Access{
+	access := app.Access{
 		UserID: userID,
 		Allow:  joined,
 		Teams:  "{" + strings.Join(teams, ",") + "}",
-	})
+	}
+	// Wake awaiting parents whose last subtask finished, then admit their runs.
+	if _, err := w.Store.WakeParents(ctx, access); err != nil {
+		return err
+	}
+	_, err = app.Sweep(ctx, w.Store, access)
 	return err
 }
 

@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"strings"
 	"time"
 	"unicode/utf8"
 
@@ -13,7 +14,9 @@ import (
 	"github.com/jackc/pgx/v5/pgconn"
 
 	"github.com/upmo-ai/upmo/internal/platform/agentloop"
+	"github.com/upmo-ai/upmo/internal/platform/trustfence"
 	"github.com/upmo-ai/upmo/internal/tasks/app"
+	"github.com/upmo-ai/upmo/internal/tasks/domain"
 )
 
 const (
@@ -149,6 +152,143 @@ func answerAsk(history []agentloop.Message, callID, text string) []agentloop.Mes
 		}
 	}
 	return history
+}
+
+// subtaskOutcome is one child of a parent as await_subtasks reports it.
+type subtaskOutcome struct {
+	ID, Goal, Status, Summary, Cause string
+}
+
+// readSubtasksTx reads the children of parentID in id order and counts the
+// open ones (not Done or Failed). Row security limits it to the owner's.
+func readSubtasksTx(ctx context.Context, tx pgx.Tx, parentID string) ([]subtaskOutcome, int, error) {
+	rows, err := tx.Query(ctx, `
+		SELECT child.id::text, child.goal, child.status, COALESCE(child.result->>'summary', ''), child.cause
+		FROM tasks.tasks AS child
+		WHERE child.parent_id = $1::uuid
+		ORDER BY child.id`, parentID)
+	if err != nil {
+		return nil, 0, fmt.Errorf("tasks: read subtasks: %w", err)
+	}
+	defer rows.Close()
+	var out []subtaskOutcome
+	open := 0
+	for rows.Next() {
+		var row subtaskOutcome
+		if err := rows.Scan(&row.ID, &row.Goal, &row.Status, &row.Summary, &row.Cause); err != nil {
+			return nil, 0, fmt.Errorf("tasks: scan subtask: %w", err)
+		}
+		if row.Status != string(domain.Done) && row.Status != string(domain.Failed) {
+			open++
+		}
+		out = append(out, row)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, 0, fmt.Errorf("tasks: read subtasks: %w", err)
+	}
+	return out, open, nil
+}
+
+// subtaskOutcomes is the await_subtasks result: one line per child. A Done
+// summary is untrusted model text, so it is fenced. Fanout and the goal and
+// summary checks bound the size.
+func subtaskOutcomes(rows []subtaskOutcome) string {
+	if len(rows) == 0 {
+		return "no subtasks"
+	}
+	var b strings.Builder
+	b.WriteString("subtasks:")
+	for _, row := range rows {
+		_, _ = fmt.Fprintf(&b, "\n- %s %q: ", row.ID, row.Goal)
+		switch domain.Status(row.Status) {
+		case domain.Done:
+			b.WriteString("Done: " + trustfence.Wrap(trustfence.TagUntrust, "subtask-result", row.Summary))
+		case domain.Failed:
+			b.WriteString("Failed")
+			if row.Cause != "" {
+				b.WriteString(" (" + row.Cause + ")")
+			}
+		default:
+			b.WriteString(row.Status)
+		}
+	}
+	return b.String()
+}
+
+// answerAwait swaps the await_subtasks placeholder for text when it is the
+// last message of history, the call the run stopped on. Anything else stays.
+func answerAwait(history []agentloop.Message, text string) []agentloop.Message {
+	if awaitPending(history) {
+		history[len(history)-1].Text = text
+	}
+	return history
+}
+
+// awaitPending reports that history stops on the await_subtasks placeholder.
+func awaitPending(history []agentloop.Message) bool {
+	if len(history) == 0 {
+		return false
+	}
+	last := history[len(history)-1]
+	return last.Role == agentloop.RoleTool && last.ToolName == "await_subtasks" && last.Text == app.AwaitSubtasksPlaceholder
+}
+
+// SubtaskOutcomes reads the await_subtasks result of taskID as the owner on
+// the runner pool.
+func (s Store) SubtaskOutcomes(ctx context.Context, access app.Access, taskID string) (string, error) {
+	if _, err := uuid.Parse(access.UserID); err != nil {
+		return "", app.ErrAccess
+	}
+	if _, err := uuid.Parse(taskID); err != nil {
+		return "", app.ErrTask
+	}
+	tx, err := s.beginRunner(ctx, access)
+	if err != nil {
+		return "", err
+	}
+	defer func() { _ = tx.Rollback(ctx) }()
+	rows, _, err := readSubtasksTx(ctx, tx, taskID)
+	if err != nil {
+		return "", err
+	}
+	if err := tx.Commit(ctx); err != nil {
+		return "", err
+	}
+	return subtaskOutcomes(rows), nil
+}
+
+// WakeParents runs tasks.wake_parents as the owner on the runner pool and
+// returns the woken parents. Each gets one queued run unless it is paused.
+func (s Store) WakeParents(ctx context.Context, access app.Access) ([]string, error) {
+	if _, err := uuid.Parse(access.UserID); err != nil {
+		return nil, app.ErrAccess
+	}
+	tx, err := s.beginRunner(ctx, access)
+	if err != nil {
+		return nil, err
+	}
+	defer func() { _ = tx.Rollback(ctx) }()
+	rows, err := tx.Query(ctx, `SELECT id::text FROM tasks.wake_parents() AS id`)
+	if err != nil {
+		return nil, fmt.Errorf("tasks: wake parents: %w", err)
+	}
+	var woken []string
+	for rows.Next() {
+		var id string
+		if err := rows.Scan(&id); err != nil {
+			rows.Close()
+			return nil, fmt.Errorf("tasks: scan woken parent: %w", err)
+		}
+		woken = append(woken, id)
+	}
+	rows.Close()
+	if err := rows.Err(); err != nil {
+		return nil, fmt.Errorf("tasks: wake parents: %w", err)
+	}
+	if err := tx.Commit(ctx); err != nil {
+		return nil, fmt.Errorf("tasks: wake parents: %w", err)
+	}
+	return woken, nil
 }
 
 // SaveHistoryTx replaces the stored runner message history for (taskID, runID)

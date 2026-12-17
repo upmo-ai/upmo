@@ -13,6 +13,8 @@ const (
 	RunQueued   RunState = "queued"
 	RunAdmitted RunState = "admitted"
 	RunEnded    RunState = "ended"
+	// RunAwaiting is read model only; no run is in this state.
+	RunAwaiting RunState = "awaiting"
 )
 
 type RunKind string

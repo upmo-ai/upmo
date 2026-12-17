@@ -54,16 +54,16 @@ func (s Store) ClaimRun(ctx context.Context, access app.Access, taskID, runID st
 	defer func() { _ = tx.Rollback(ctx) }()
 
 	var ownerID, status, claimToken string
-	var runnerOwned, paused, tainted, privateRead, leaseLive bool
+	var runnerOwned, paused, awaiting, tainted, privateRead, leaseLive bool
 	var budget, held, spent int64
 	err = tx.QueryRow(ctx, `
-		SELECT owner_user_id::text, runner_owned, status, paused, tainted, private_read,
+		SELECT owner_user_id::text, runner_owned, status, paused, awaiting, tainted, private_read,
 		       COALESCE(claim_token::text, ''), COALESCE(lease_until >= now(), false),
 		       budget, held, spent
 		FROM tasks.tasks
 		WHERE id = $1::uuid
 		FOR UPDATE`, taskID).Scan(
-		&ownerID, &runnerOwned, &status, &paused, &tainted, &privateRead,
+		&ownerID, &runnerOwned, &status, &paused, &awaiting, &tainted, &privateRead,
 		&claimToken, &leaseLive, &budget, &held, &spent,
 	)
 	if errors.Is(err, pgx.ErrNoRows) {
@@ -98,7 +98,7 @@ func (s Store) ClaimRun(ctx context.Context, access app.Access, taskID, runID st
 	if !runnerOwned ||
 		domain.RunState(runState) != domain.RunAdmitted ||
 		!isRunnerActiveStatus(domain.Status(status)) ||
-		paused {
+		paused || awaiting {
 		return ClaimState{}, app.ErrNotRunnable
 	}
 
