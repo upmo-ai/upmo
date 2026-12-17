@@ -26,12 +26,14 @@ const askAction = "Send the March invoice to Sam"
 
 // approvalJSON is the wire shape of one approval.
 type approvalJSON struct {
-	ID     string `json:"id"`
-	TaskID string `json:"task_id"`
-	Title  string `json:"title"`
-	Action string `json:"action"`
-	Reason string `json:"reason"`
-	State  string `json:"state"`
+	ID              string `json:"id"`
+	TaskID          string `json:"task_id"`
+	Title           string `json:"title"`
+	Action          string `json:"action"`
+	Reason          string `json:"reason"`
+	State           string `json:"state"`
+	Preview         string `json:"preview"`
+	UntrustedOrigin bool   `json:"untrusted_origin"`
 }
 
 // request pauses a Working task through the use case and returns the approval.
@@ -221,7 +223,7 @@ func TestApproveResumesTheTask(t *testing.T) {
 		t.Fatalf("approve = %+v, want %+v", got, want)
 	}
 	var keys map[string]json.RawMessage
-	if err := json.Unmarshal(body, &keys); err != nil || len(keys) != 6 {
+	if err := json.Unmarshal(body, &keys); err != nil || len(keys) != 8 {
 		t.Fatalf("keys = %v %v", keys, err)
 	}
 
@@ -277,7 +279,7 @@ func TestApproveAddsNoChatLine(t *testing.T) {
 	store := postgres.Store{Pool: pgtest.App(t, owner)}
 	task := reach(t, store, "File the receipts", domain.Working)
 	approval := request(t, store, task.ID)
-	if _, err := app.DecideApproval(context.Background(), store, ownerAccess, approval.ID, domain.Approve); err != nil {
+	if _, err := app.DecideApproval(context.Background(), store, ownerAccess, approval.ID, domain.Approve, ""); err != nil {
 		t.Fatal(err)
 	}
 	var chats int
@@ -742,7 +744,7 @@ func TestListShowsPendingFirstThenTheMostRecentDecidedAndCapsAtFifty(t *testing.
 	// Two tasks ask and one is approved, then older decided rows fill the rest.
 	decided := reach(t, store, "Decided first", domain.Working)
 	decidedApproval := request(t, store, decided.ID)
-	if _, err := app.DecideApproval(ctx, store, ownerAccess, decidedApproval.ID, domain.Approve); err != nil {
+	if _, err := app.DecideApproval(ctx, store, ownerAccess, decidedApproval.ID, domain.Approve, ""); err != nil {
 		t.Fatal(err)
 	}
 	older := reach(t, store, "Asked first", domain.Working)
@@ -780,9 +782,9 @@ func TestListShowsPendingFirstThenTheMostRecentDecidedAndCapsAtFifty(t *testing.
 		}
 	}
 	want := []approvalJSON{
-		{newerApproval.ID, newer.ID, "Asked last", askAction, "ask", "pending"},
-		{olderApproval.ID, older.ID, "Asked first", askAction, "ask", "pending"},
-		{decidedApproval.ID, decided.ID, "Decided first", askAction, "ask", "approved"},
+		{newerApproval.ID, newer.ID, "Asked last", askAction, "ask", "pending", "", false},
+		{olderApproval.ID, older.ID, "Asked first", askAction, "ask", "pending", "", false},
+		{decidedApproval.ID, decided.ID, "Decided first", askAction, "ask", "approved", "", false},
 	}
 	for i, item := range want {
 		if got[i] != item {

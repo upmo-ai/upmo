@@ -247,6 +247,16 @@ func (w TaskRunWorker) runTaskTurn(ctx context.Context, args app.RunJobArgs) err
 		if len(history) == 0 {
 			history = []agentloop.Message{{Role: agentloop.RoleUser, Text: snapshot.Goal}}
 		}
+		callID, state, answer, err := w.Store.AskDecision(ctx, access, args.TaskID)
+		if err != nil {
+			return w.snoozeOrFail(ctx, access, args, claim.Token, true)
+		}
+		switch domain.ApprovalState(state) {
+		case domain.ApprovalApproved:
+			history = answerAsk(history, callID, "The task owner answered: "+answer)
+		case domain.ApprovalDenied:
+			history = answerAsk(history, callID, domain.DeclinedToolResult)
+		}
 	}
 	var paidCost int64
 	model := taskgateway.Turns{Client: w.Gateway, TaskID: args.TaskID, ClaimToken: claim.Token, AgentID: agent.ID, TeamID: snapshot.TeamID, LastCost: &paidCost}

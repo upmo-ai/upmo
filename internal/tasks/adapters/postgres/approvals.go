@@ -136,20 +136,19 @@ func (s Store) DecideWithInput(ctx context.Context, access app.Access, approvalI
 	}
 
 	approval := app.Approval{ID: approvalID, TaskID: taskID}
-	var state, fromStatus, answer string
+	var state, fromStatus string
 	err = tx.QueryRow(ctx, `
-		SELECT approval.state, approval.action, approval.reason, approval.from_status, approval.answer, task.goal
+		SELECT approval.state, approval.action, approval.reason, approval.from_status, approval.preview, approval.untrusted_origin, task.goal
 		FROM tasks.approvals AS approval
 		JOIN tasks.tasks AS task ON task.id = approval.task_id
 		WHERE approval.id = $1::uuid
-		FOR UPDATE OF approval`, approvalID).Scan(&state, &approval.Action, &approval.Reason, &fromStatus, &answer, &approval.Title)
+		FOR UPDATE OF approval`, approvalID).Scan(&state, &approval.Action, &approval.Reason, &fromStatus, &approval.Preview, &approval.UntrustedOrigin, &approval.Title)
 	if errors.Is(err, pgx.ErrNoRows) {
 		return app.Approval{}, app.ErrNoApproval
 	}
 	if err != nil {
 		return app.Approval{}, fmt.Errorf("tasks: lock approval: %w", err)
 	}
-	_ = answer
 	var lockedOwner, taskStatus string
 	var lockedRunnerOwned bool
 	err = tx.QueryRow(ctx, `
@@ -169,9 +168,15 @@ func (s Store) DecideWithInput(ctx context.Context, access app.Access, approvalI
 	stepInput := domain.Input{
 		Kind: kind, Reason: approval.Reason, From: domain.Status(fromStatus), Body: body,
 	}
-	planDecision := (kind == domain.Approve || kind == domain.Deny) && approval.Reason == domain.ReasonPlan
-	if lockedRunnerOwned && isManualRunnerRefused(kind) && !planDecision {
+	decision := kind == domain.Approve || kind == domain.Deny
+	planDecision := decision && approval.Reason == domain.ReasonPlan
+	questionDecision := decision && approval.Reason == domain.ReasonQuestion
+	if lockedRunnerOwned && isManualRunnerRefused(kind) && !planDecision && !questionDecision {
 		return app.Approval{}, app.ErrRunnerOwned
+	}
+	// Only a question takes an answer.
+	if kind == domain.Approve && approval.Reason != domain.ReasonQuestion && strings.TrimSpace(body) != "" {
+		return app.Approval{}, domain.ErrChat
 	}
 	var reAdmitting bool
 	if stepNext, _, stepErr := domain.Step(domain.Status(taskStatus), stepInput); stepErr == nil {
@@ -195,7 +200,7 @@ func (s Store) DecideWithInput(ctx context.Context, access app.Access, approvalI
 		UPDATE tasks.approvals
 		SET state = $2, decided_at = now(), answer = $3
 		WHERE id = $1::uuid`
-		answerArgs = append(answerArgs, body)
+		answerArgs = append(answerArgs, strings.TrimSpace(body))
 	}
 	tag, err := tx.Exec(ctx, answerSQL, answerArgs...)
 	var pgErr *pgconn.PgError
@@ -213,7 +218,7 @@ func (s Store) DecideWithInput(ctx context.Context, access app.Access, approvalI
 	if tag.RowsAffected() != 1 {
 		return app.Approval{}, app.ErrNoApproval
 	}
-	if _, _, err := stepLocked(ctx, tx, access.UserID, "person", taskID, stepInput, true); err != nil {
+	if _, _, err := stepLockedAs(ctx, tx, access.UserID, "person", taskID, stepInput, true, true); err != nil {
 		return app.Approval{}, err
 	}
 	if reAdmitting {
@@ -285,7 +290,8 @@ func (s Store) Approvals(ctx context.Context, access app.Access) ([]app.Approval
 	defer func() { _ = tx.Rollback(ctx) }()
 
 	rows, err := tx.Query(ctx, `
-		SELECT approval.id::text, approval.task_id::text, task.goal, approval.action, approval.reason, approval.state
+		SELECT approval.id::text, approval.task_id::text, task.goal, approval.action, approval.reason, approval.state,
+		       approval.preview, approval.untrusted_origin
 		FROM tasks.approvals AS approval
 		JOIN tasks.tasks AS task ON task.id = approval.task_id
 		WHERE approval.user_id = $2::uuid
@@ -303,7 +309,7 @@ func (s Store) Approvals(ctx context.Context, access app.Access) ([]app.Approval
 	for rows.Next() {
 		var approval app.Approval
 		var state string
-		if err := rows.Scan(&approval.ID, &approval.TaskID, &approval.Title, &approval.Action, &approval.Reason, &state); err != nil {
+		if err := rows.Scan(&approval.ID, &approval.TaskID, &approval.Title, &approval.Action, &approval.Reason, &state, &approval.Preview, &approval.UntrustedOrigin); err != nil {
 			return nil, fmt.Errorf("tasks: approvals: %w", err)
 		}
 		approval.State = domain.ApprovalState(state)

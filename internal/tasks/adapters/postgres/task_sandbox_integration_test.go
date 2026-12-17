@@ -314,7 +314,7 @@ func noSandboxCalls(t *testing.T, r *sandboxRig) {
 
 func TestTaskRunSandboxToolsByClassAndStage(t *testing.T) {
 	// The catalog always offers retrieve_output and find_tool first, then the rest by name.
-	base := []string{"retrieve_output", "find_tool", "submit_plan", "task_done"}
+	base := []string{"retrieve_output", "find_tool", "ask_person", "submit_plan", "task_done"}
 	both := []string{"shell", "file"}
 	for _, c := range []struct {
 		name    string
@@ -323,9 +323,9 @@ func TestTaskRunSandboxToolsByClassAndStage(t *testing.T) {
 		boxes   string
 		want    []string
 	}{
-		{name: "working shell", status: domain.Working, classes: []string{"shell"}, want: []string{"retrieve_output", "find_tool", "shell", "submit_plan", "task_done"}},
-		{name: "working file", status: domain.Working, classes: []string{"file"}, want: []string{"retrieve_output", "find_tool", "read_file", "submit_plan", "task_done", "write_file"}},
-		{name: "working both", status: domain.Working, classes: both, want: []string{"retrieve_output", "find_tool", "read_file", "shell", "submit_plan", "task_done", "write_file"}},
+		{name: "working shell", status: domain.Working, classes: []string{"shell"}, want: []string{"retrieve_output", "find_tool", "ask_person", "shell", "submit_plan", "task_done"}},
+		{name: "working file", status: domain.Working, classes: []string{"file"}, want: []string{"retrieve_output", "find_tool", "ask_person", "read_file", "submit_plan", "task_done", "write_file"}},
+		{name: "working both", status: domain.Working, classes: both, want: []string{"retrieve_output", "find_tool", "ask_person", "read_file", "shell", "submit_plan", "task_done", "write_file"}},
 		{name: "working none", status: domain.Working, want: base},
 		{name: "working connector", status: domain.Working, classes: []string{"connector"}, want: base},
 		{name: "planning both", status: domain.Planning, classes: both, want: base},

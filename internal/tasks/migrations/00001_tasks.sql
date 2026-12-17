@@ -141,9 +141,9 @@ CREATE TABLE tasks.task_events (
     OR (input = 'rework' AND from_status = 'Verifying' AND to_status = 'Working')
     OR (input = 'replan' AND from_status = 'Working' AND to_status = 'Planning')
     OR (input = 'pause' AND from_status = 'Working' AND to_status = 'Needs approval')
-    OR (input = 'hold' AND from_status IN ('Working', 'Verifying') AND to_status = 'Needs approval')
+    OR (input = 'hold' AND from_status IN ('Planning', 'Working', 'Verifying') AND to_status = 'Needs approval')
     OR (input = 'resume' AND from_status = 'Needs approval' AND to_status = 'Working')
-    OR (input = 'approve' AND from_status = 'Needs approval' AND to_status IN ('Working', 'Verifying'))
+    OR (input = 'approve' AND from_status = 'Needs approval' AND to_status IN ('Planning', 'Working', 'Verifying'))
     OR (input = 'deny' AND from_status = 'Needs approval' AND to_status IN ('Working', 'Planning', 'Failed'))
     OR (input = 'fail' AND to_status = 'Failed' AND from_status IN ('Preparing', 'Planning', 'Working', 'Verifying', 'Needs approval'))
     OR (input = 'pass' AND from_status = 'Verifying' AND to_status = 'Done')
@@ -2476,6 +2476,7 @@ CREATE POLICY approvals_runner ON tasks.approvals
     SELECT 1 FROM tasks.tasks AS task
     WHERE task.id = task_id
       AND task.owner_user_id = NULLIF(current_setting('upmo.user_id', true), '')::uuid
+      AND user_id = task.owner_user_id
   ));
 
 CREATE POLICY runs_runner_select ON tasks.runs

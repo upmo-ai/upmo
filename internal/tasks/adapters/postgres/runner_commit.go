@@ -522,7 +522,7 @@ func applyRunnerStageTools(ctx context.Context, tx pgx.Tx, commit agentloop.Turn
 			continue
 		}
 		for _, call := range msg.ToolCalls {
-			if !results[call.ID] || (call.Name != "submit_plan" && call.Name != "task_done") {
+			if !results[call.ID] || (call.Name != "submit_plan" && call.Name != "task_done" && call.Name != "ask_person") {
 				continue
 			}
 			if applied {
@@ -602,6 +602,39 @@ func applyRunnerStageTools(ctx context.Context, tx pgx.Tx, commit agentloop.Turn
 				if err := applyRunnerTransition(ctx, tx, commit.ObjectID, userID, "worker", status, domain.Advance); err != nil {
 					return err
 				}
+			case "ask_person":
+				if status != domain.Planning && status != domain.Working {
+					continue
+				}
+				question, ok := app.AskPersonQuestion(call.Arguments)
+				if !ok {
+					return fmt.Errorf("tasks: parse ask_person tool: %w", domain.ErrChat)
+				}
+				firstLine, _, _ := strings.Cut(question, "\n")
+				ask, err := domain.NewAsk("ask_person", domain.ReasonQuestion, truncateRunes(strings.TrimSpace(firstLine), domain.ActionRunes))
+				if err != nil {
+					return fmt.Errorf("tasks: ask_person action: %w", err)
+				}
+				actor := "worker"
+				if status == domain.Planning {
+					actor = "planner"
+				}
+				if err := applyRunnerStep(ctx, tx, commit.ObjectID, actor, status, domain.Input{Kind: domain.Hold, Reason: domain.ReasonQuestion}); err != nil {
+					return err
+				}
+				callRef, err := json.Marshal(struct {
+					CallID   string `json:"call_id"`
+					ToolName string `json:"tool_name"`
+				}{call.ID, "ask_person"})
+				if err != nil {
+					return fmt.Errorf("tasks: encode ask_person call: %w", err)
+				}
+				if _, err := tx.Exec(ctx, `
+					INSERT INTO tasks.approvals (task_id, user_id, tool, reason, action, preview, from_status, calls, untrusted_origin)
+					VALUES ($1::uuid, $2::uuid, 'ask_person', 'question', $3, $4, $5, ARRAY[$6::jsonb], $7)`,
+					commit.ObjectID, userID, ask.Action, question, string(status), string(callRef), tainted); err != nil {
+					return fmt.Errorf("tasks: request ask_person approval: %w", err)
+				}
 			}
 		}
 	}
@@ -609,7 +642,11 @@ func applyRunnerStageTools(ctx context.Context, tx pgx.Tx, commit agentloop.Turn
 }
 
 func applyRunnerTransition(ctx context.Context, tx pgx.Tx, taskID, userID, actor string, status domain.Status, kind domain.Kind) error {
-	next, effect, err := domain.Step(status, domain.Input{Kind: kind})
+	return applyRunnerStep(ctx, tx, taskID, actor, status, domain.Input{Kind: kind})
+}
+
+func applyRunnerStep(ctx context.Context, tx pgx.Tx, taskID, actor string, status domain.Status, input domain.Input) error {
+	next, effect, err := domain.Step(status, input)
 	if err != nil {
 		return err
 	}

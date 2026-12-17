@@ -211,12 +211,12 @@ func TestStepVerificationEdgesAndDeterministicApproveDenyRouting(t *testing.T) {
 	if _, _, err := Step(NeedsApproval, Input{Kind: Approve, Reason: ReasonQuestion}); !errors.Is(err, ErrChat) {
 		t.Fatalf("empty answer = %v", err)
 	}
-	status, effect, err = Step(NeedsApproval, Input{Kind: Approve, Reason: ReasonQuestion, Body: "Use EUR"})
+	status, effect, err = Step(NeedsApproval, Input{Kind: Approve, Reason: ReasonQuestion, Body: "Use EUR", From: Working})
 	if err != nil || status != Working || effect.Body != "Use EUR" {
 		t.Fatalf("approve question = %s %+v %v", status, effect, err)
 	}
-	status, effect, err = Step(NeedsApproval, Input{Kind: Deny, Reason: ReasonQuestion})
-	if err != nil || status != Failed || effect.Cause != CauseCanceled {
+	status, effect, err = Step(NeedsApproval, Input{Kind: Deny, Reason: ReasonQuestion, From: Working})
+	if err != nil || status != Working || effect.Body != DeclinedToolResult || effect.Cause != "" {
 		t.Fatalf("deny question = %s %+v %v", status, effect, err)
 	}
 	for _, reason := range []string{ReasonStalled, ReasonFailing, ReasonReviewLimit, ReasonUnknown} {
@@ -238,6 +238,56 @@ func TestStepVerificationEdgesAndDeterministicApproveDenyRouting(t *testing.T) {
 		if err != nil || status != Working || effect.Body != DeniedToolResult {
 			t.Fatalf("deny %s = %s %+v %v", reason, status, effect, err)
 		}
+	}
+}
+
+func TestQuestionDecisionReturnsToFromStatus(t *testing.T) {
+	for _, from := range []Status{Planning, Working} {
+		status, effect, err := Step(from, Input{Kind: Hold, Reason: ReasonQuestion})
+		if err != nil || status != NeedsApproval || effect.From != from || effect.Reason != ReasonQuestion {
+			t.Fatalf("hold question from %s = %s %+v %v", from, status, effect, err)
+		}
+	}
+	if _, _, err := Step(Verifying, Input{Kind: Hold, Reason: ReasonQuestion}); !errors.Is(err, ErrInput) {
+		t.Fatalf("hold question from Verifying = %v", err)
+	}
+	if _, _, err := Step(Planning, Input{Kind: Hold, Reason: ReasonAsk}); !errors.Is(err, ErrInput) {
+		t.Fatalf("hold ask from Planning = %v", err)
+	}
+	if _, _, err := Step(Planning, Input{Kind: Hold}); !errors.Is(err, ErrInput) {
+		t.Fatalf("bare hold from Planning = %v", err)
+	}
+	if status, _, err := Step(Verifying, Input{Kind: Hold, Reason: ReasonAsk}); err != nil || status != NeedsApproval {
+		t.Fatalf("hold ask from Verifying = %s %v", status, err)
+	}
+
+	for _, tc := range []struct{ from, want Status }{{Planning, Planning}, {Working, Working}, {"", Working}} {
+		status, effect, err := Step(NeedsApproval, Input{Kind: Approve, Reason: ReasonQuestion, Body: "  Use EUR  ", From: tc.from})
+		if err != nil || status != tc.want || effect.To != tc.want || effect.Body != "Use EUR" {
+			t.Fatalf("approve question from %q = %s %+v %v", tc.from, status, effect, err)
+		}
+	}
+	if _, _, err := Step(NeedsApproval, Input{Kind: Approve, Reason: ReasonQuestion, Body: "Use EUR", From: Verifying}); !errors.Is(err, ErrInput) {
+		t.Fatalf("approve question from Verifying = %v", err)
+	}
+	if _, _, err := Step(NeedsApproval, Input{Kind: Approve, Reason: ReasonQuestion, Body: "   ", From: Working}); !errors.Is(err, ErrChat) {
+		t.Fatalf("blank answer = %v", err)
+	}
+	if _, _, err := Step(NeedsApproval, Input{Kind: Approve, Reason: ReasonQuestion, Body: strings.Repeat("a", 4001), From: Working}); !errors.Is(err, ErrChat) {
+		t.Fatalf("4001-rune answer = %v", err)
+	}
+	if status, _, err := Step(NeedsApproval, Input{Kind: Approve, Reason: ReasonQuestion, Body: strings.Repeat("é", 4000), From: Working}); err != nil || status != Working {
+		t.Fatalf("4000-rune answer = %s %v", status, err)
+	}
+
+	for _, from := range []Status{Planning, Working} {
+		status, effect, err := Step(NeedsApproval, Input{Kind: Deny, Reason: ReasonQuestion, From: from})
+		if err != nil || status != from || effect.To != from || effect.Body != "the task owner declined to answer" || effect.Cause != "" {
+			t.Fatalf("deny question from %s = %s %+v %v", from, status, effect, err)
+		}
+	}
+	if _, _, err := Step(NeedsApproval, Input{Kind: Deny, Reason: ReasonQuestion, From: Verifying}); !errors.Is(err, ErrInput) {
+		t.Fatalf("deny question from Verifying = %v", err)
 	}
 }
 

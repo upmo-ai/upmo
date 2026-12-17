@@ -1601,6 +1601,151 @@ func TestReadmitOnDecideAndTransition(t *testing.T) {
 		}
 	})
 
+	// questionPending opens a runner-owned task in from with an admitted run,
+	// then asks one question through Request.
+	questionPending := func(t *testing.T, owner *pgxpool.Pool, store postgres.Store, from domain.Status) (taskapp.Task, taskapp.Run, string) {
+		t.Helper()
+		task := reach(t, store, "Question task", from)
+		markTaskRunnerOwned(t, owner, task.ID)
+		if _, err := owner.Exec(ctx, `UPDATE tasks.tasks SET plan_approval = 'never', flow = 'light', agent_id = $2::uuid WHERE id = $1::uuid`, task.ID, behaviorAgentID); err != nil {
+			t.Fatal(err)
+		}
+		run, err := taskapp.Admit(ctx, store, ownerAccess, task.ID, "")
+		if err != nil {
+			t.Fatal(err)
+		}
+		approval, err := store.Request(ctx, ownerAccess, task.ID, domain.Ask{Tool: "ask_person", Reason: domain.ReasonQuestion, Action: "Which currency?"})
+		if err != nil {
+			t.Fatalf("Request question: %v", err)
+		}
+		if got := taskStatus(t, owner, task.ID); got != string(domain.NeedsApproval) {
+			t.Fatalf("status after question = %q, want Needs approval", got)
+		}
+		return task, run, approval.ID
+	}
+
+	t.Run("question approve on runner-owned re-admits to from_status", func(t *testing.T) {
+		owner := up(t)
+		store, _, stop := openRunnerSweepRig(t, owner)
+		defer stop()
+		task, oldRun, approvalID := questionPending(t, owner, store, domain.Planning)
+
+		decided, err := store.DecideWithInput(ctx, ownerAccess, approvalID, domain.Approve, "Use EUR")
+		if err != nil || decided.State != domain.ApprovalApproved {
+			t.Fatalf("DecideWithInput approve question = %+v, %v", decided, err)
+		}
+		if got := taskStatus(t, owner, task.ID); got != string(domain.Planning) {
+			t.Fatalf("status = %q, want Planning", got)
+		}
+		if got := approvalState(t, owner, approvalID); got != string(domain.ApprovalApproved) {
+			t.Fatalf("approval state = %q, want approved", got)
+		}
+		if got := taskText(t, owner, `SELECT answer FROM tasks.approvals WHERE id = $1::uuid`, approvalID); got != "Use EUR" {
+			t.Fatalf("answer = %q, want Use EUR", got)
+		}
+		var newRunID string
+		if err := owner.QueryRow(ctx, `SELECT id::text FROM tasks.runs WHERE task_id = $1::uuid AND state = 'admitted'`, task.ID).Scan(&newRunID); err != nil {
+			t.Fatalf("new admitted run: %v", err)
+		}
+		if newRunID == oldRun.ID {
+			t.Fatalf("reused old run id %s", newRunID)
+		}
+		if jobsCount := taskInt(t, owner, `SELECT count(*) FROM platform.river_job WHERE kind = 'task_run' AND args->>'run_id' = $1 AND args->>'seq' = '1'`, newRunID); jobsCount != 1 {
+			t.Fatalf("task_run seq 1 jobs = %d, want 1", jobsCount)
+		}
+	})
+
+	t.Run("bare Transition approve question returns ErrRunnerOwned", func(t *testing.T) {
+		owner := up(t)
+		store, _, stop := openRunnerSweepRig(t, owner)
+		defer stop()
+		task, _, approvalID := questionPending(t, owner, store, domain.Working)
+		events := taskInt(t, owner, `SELECT count(*) FROM tasks.task_events WHERE task_id = $1::uuid`, task.ID)
+
+		for _, kind := range []domain.Kind{domain.Approve, domain.Deny} {
+			if _, err := store.Transition(ctx, ownerAccess, task.ID, domain.Input{Kind: kind, Reason: domain.ReasonQuestion, Body: "x"}); !errors.Is(err, taskapp.ErrRunnerOwned) {
+				t.Fatalf("Transition(%s, question) = %v, want ErrRunnerOwned", kind, err)
+			}
+		}
+		if got := approvalState(t, owner, approvalID); got != string(domain.ApprovalPending) {
+			t.Fatalf("approval state = %q, want pending", got)
+		}
+		if got := taskStatus(t, owner, task.ID); got != string(domain.NeedsApproval) {
+			t.Fatalf("status = %q, want Needs approval", got)
+		}
+		if got := taskInt(t, owner, `SELECT count(*) FROM tasks.task_events WHERE task_id = $1::uuid`, task.ID); got != events {
+			t.Fatalf("task_events = %d, want %d", got, events)
+		}
+	})
+
+	t.Run("writeguard approve on runner-owned returns ErrRunnerOwned", func(t *testing.T) {
+		owner := up(t)
+		store, _, stop := openRunnerSweepRig(t, owner)
+		defer stop()
+		task := createRunnerWorkingTask(t, owner, store, "Writeguard approve")
+		if _, err := taskapp.Admit(ctx, store, ownerAccess, task.ID, ""); err != nil {
+			t.Fatal(err)
+		}
+		approval, err := store.Request(ctx, ownerAccess, task.ID, domain.Ask{Tool: "bash", Reason: domain.ReasonWriteguard, Action: "Write the file"})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, err := store.DecideWithInput(ctx, ownerAccess, approval.ID, domain.Approve, ""); !errors.Is(err, taskapp.ErrRunnerOwned) {
+			t.Fatalf("writeguard approve = %v, want ErrRunnerOwned", err)
+		}
+		if got := approvalState(t, owner, approval.ID); got != string(domain.ApprovalPending) {
+			t.Fatalf("approval state = %q, want pending", got)
+		}
+	})
+
+	t.Run("only the owner answers a runner-owned question", func(t *testing.T) {
+		owner := up(t)
+		store, _, stop := openRunnerSweepRig(t, owner)
+		defer stop()
+		task, _, approvalID := questionPending(t, owner, store, domain.Working)
+		events := taskInt(t, owner, `SELECT count(*) FROM tasks.task_events WHERE task_id = $1::uuid`, task.ID)
+		editor := taskapp.Access{
+			UserID: otherUser, Allow: "task:view,task:edit",
+			SharedView: "{" + task.ID + "}", SharedEdit: "{" + task.ID + "}",
+		}
+		for _, kind := range []domain.Kind{domain.Approve, domain.Deny} {
+			if _, err := store.DecideWithInput(ctx, editor, approvalID, kind, "Use EUR"); !errors.Is(err, taskapp.ErrApprovalOwner) {
+				t.Fatalf("editor %s question = %v, want ErrApprovalOwner", kind, err)
+			}
+		}
+		if got := approvalState(t, owner, approvalID); got != string(domain.ApprovalPending) {
+			t.Fatalf("approval state = %q, want pending", got)
+		}
+		if got := taskText(t, owner, `SELECT answer FROM tasks.approvals WHERE id = $1::uuid`, approvalID); got != "" {
+			t.Fatalf("answer = %q, want empty", got)
+		}
+		if got := taskStatus(t, owner, task.ID); got != string(domain.NeedsApproval) {
+			t.Fatalf("status = %q, want Needs approval", got)
+		}
+		if got := taskInt(t, owner, `SELECT count(*) FROM tasks.task_events WHERE task_id = $1::uuid`, task.ID); got != events {
+			t.Fatalf("task_events = %d, want %d", got, events)
+		}
+	})
+
+	t.Run("second question decide is ErrDecided", func(t *testing.T) {
+		owner := up(t)
+		store, _, stop := openRunnerSweepRig(t, owner)
+		defer stop()
+		task, _, approvalID := questionPending(t, owner, store, domain.Working)
+		if _, err := store.DecideWithInput(ctx, ownerAccess, approvalID, domain.Approve, "Use EUR"); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := store.DecideWithInput(ctx, ownerAccess, approvalID, domain.Deny, ""); !errors.Is(err, domain.ErrDecided) {
+			t.Fatalf("second decide = %v, want ErrDecided", err)
+		}
+		if got := approvalState(t, owner, approvalID); got != string(domain.ApprovalApproved) {
+			t.Fatalf("approval state = %q, want approved", got)
+		}
+		if got := taskStatus(t, owner, task.ID); got != string(domain.Working) {
+			t.Fatalf("status = %q, want Working", got)
+		}
+	})
+
 	for _, entry := range []string{"Decide", "Transition"} {
 		t.Run("lock order "+entry+" takes advisory lock before task row lock", func(t *testing.T) {
 			owner := up(t)
