@@ -12,8 +12,8 @@ importers:
   .:
     dependencies:
       '@fontsource/familjen-grotesk':
-        specifier: 5.3.0
-        version: 5.3.0
+        specifier: 5.3.1
+        version: 5.3.1
       '@fontsource/fira-code':
         specifier: 5.3.0
         version: 5.3.0
@@ -161,8 +161,8 @@ packages:
   '@floating-ui/utils@0.2.12':
     resolution: {integrity: sha512-HpCo8tmWzLVad5s2d19EhAz5zqrrQ6s69qd6moPMQvkOuSwDT1YgRfWSVuc4ennqrgv3OHppiOGMQ7oC13yIww==}
 
-  '@fontsource/familjen-grotesk@5.3.0':
-    resolution: {integrity: sha512-Kh6DXwAtw+kyvCSpiOI3wss/LvOJtJJRl9NTf9YpYpmcpsZ5BGQLTF9nVm9TUmnpLTe4z3iyAcvnLfsQgQR0lg==}
+  '@fontsource/familjen-grotesk@5.3.1':
+    resolution: {integrity: sha512-m89bd+kcczZU6IYjamEyjqSOfawIF4E3X0lnhcKsWCVRJRM1O90pBZW82fs9Ck8fq1oV7k7BtGwoD8TeK5tk7w==}
 
   '@fontsource/fira-code@5.3.0':
     resolution: {integrity: sha512-EJL968RJRkakubAj/coU8pSUaeTE5UNoRjtzAr6kGiSZ3jWuN8/AKWHwym/PFUaQL1q7IL/H+EXs4358YhrTBQ==}
@@ -1347,7 +1347,7 @@ snapshots:
 
   '@floating-ui/utils@0.2.12': {}
 
-  '@fontsource/familjen-grotesk@5.3.0': {}
+  '@fontsource/familjen-grotesk@5.3.1': {}
 
   '@fontsource/fira-code@5.3.0': {}
 
