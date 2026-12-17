@@ -86,28 +86,6 @@ func TestVerifierDigestBinding(t *testing.T) {
 	}
 }
 
-func TestVerifierPassesPersonCriterionWithWhitespace(t *testing.T) {
-	ctx := context.Background()
-	owner, store, task, run, _ := setupRunnerTask(t, domain.DefaultBudget, domain.Working)
-	plan, digest, err := domain.AcceptPlan(domain.FlowLight, []domain.Unit{{Unit: 1, Title: "Plan", Criteria: []domain.Criterion{{
-		Criterion: 1, Text: "Report exists", Kind: domain.CheckExists, Source: domain.SourcePerson, Target: "report.csv",
-	}}}}, nil)
-	if err != nil {
-		t.Fatal(err)
-	}
-	criterion := &plan.Units[0].Criteria[0]
-	criterion.Text = " \t\n\v\f\r\u0085\u00a0Report exists\u00a0\u0085\r\f\v\n\t "
-	criterion.Target = " \t\n\v\f\r\u0085\u00a0report.csv\u00a0\u0085\r\f\v\n\t "
-	if err := store.SavePlan(ctx, ownerAccess, task.ID, plan, digest); err != nil {
-		t.Fatal(err)
-	}
-	prepareVerifierFixture(t, owner, store, task, false, true)
-	scriptVerifierTurns(t, store, task, run)("submit_verdict", verifierTestPass, 100)
-	if got := taskStatus(t, owner, task.ID); got != string(domain.Done) {
-		t.Fatalf("status=%s, want Done for passing person criterion with whitespace", got)
-	}
-}
-
 func TestRunnerCannotMarkDoneWithoutResult(t *testing.T) {
 	ctx := context.Background()
 	owner, store, task, _, _ := setupRunnerTask(t, domain.DefaultBudget, domain.Working)

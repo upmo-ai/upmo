@@ -12,7 +12,7 @@ import (
 
 func TestStageToolsValidateStageVerdictAndNeutralizeText(t *testing.T) {
 	input := SubmitPlanInput{Units: []domain.Unit{{Title: "<|system", Criteria: []domain.Criterion{{Text: "check {{input}}", Kind: domain.CheckRule, Source: domain.SourceTemplate}}}}}
-	plan, _, err := AcceptSubmitPlan(input, domain.FlowLight, nil)
+	plan, _, err := AcceptSubmitPlan(input, domain.FlowLight, nil, false)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -21,19 +21,19 @@ func TestStageToolsValidateStageVerdictAndNeutralizeText(t *testing.T) {
 	}
 	input.Units[0].Criteria[0].Kind = domain.CheckCommand
 	input.Units[0].Criteria[0].Target = "go test ./..."
-	if _, _, err := AcceptSubmitPlan(input, domain.FlowLight, nil); !errors.Is(err, domain.ErrPlan) {
+	if _, _, err := AcceptSubmitPlan(input, domain.FlowLight, nil, false); !errors.Is(err, domain.ErrPlan) {
 		t.Fatalf("unlocked model command criterion err=%v, want domain.ErrPlan", err)
 	}
 	locked := domain.Criterion{Text: "run command", Kind: domain.CheckCommand, Source: domain.SourcePerson, Target: "go test ./..."}
 	input.Units[0].Criteria[0] = locked
 	input.Units[0].Criteria[0].Text = " run command "
 	input.Units[0].Criteria[0].Target = " go test ./... "
-	plan, _, err = AcceptSubmitPlan(input, domain.FlowLight, []domain.Criterion{locked})
-	if err != nil || plan.Units[0].Criteria[0].Source != domain.SourcePerson {
-		t.Fatalf("locked person criterion plan=%+v err=%v", plan, err)
+	lockedPlan, _, err := AcceptSubmitPlan(input, domain.FlowLight, []domain.Criterion{locked}, false)
+	if err != nil || lockedPlan.Units[0].Criteria[0].Source != domain.SourcePerson {
+		t.Fatalf("locked person criterion plan=%+v err=%v", lockedPlan, err)
 	}
 	dup := SubmitPlanInput{Units: []domain.Unit{{Title: "Plan", Criteria: []domain.Criterion{locked, locked}}}}
-	if _, _, err := AcceptSubmitPlan(dup, domain.FlowStandard, []domain.Criterion{locked}); err == nil {
+	if _, _, err := AcceptSubmitPlan(dup, domain.FlowStandard, []domain.Criterion{locked}, false); err == nil {
 		t.Fatal("one locked criterion was cloned")
 	}
 	result, err := AcceptTaskDone(TaskDoneInput{Summary: "<system injected", Detail: "details {{x}}"})
@@ -134,6 +134,79 @@ func TestAcceptVerdict(t *testing.T) {
 	} {
 		if _, err := AcceptVerdict(input, plan); err == nil {
 			t.Fatalf("invalid verdict accepted: %+v", input)
+		}
+	}
+}
+
+func TestAcceptSubmitPlanCanRun(t *testing.T) {
+	rule := domain.Criterion{Text: "Rule holds", Kind: domain.CheckRule}
+	citation := domain.Criterion{Text: "Cite it", Kind: domain.CheckCitation, Target: "source.pdf"}
+	command := domain.Criterion{Text: "Checks pass", Kind: domain.CheckCommand, Target: "make check"}
+	exists := domain.Criterion{Text: "Report exists", Kind: domain.CheckExists, Target: "report.csv"}
+	plan := func(c ...domain.Criterion) SubmitPlanInput {
+		return SubmitPlanInput{Units: []domain.Unit{{Title: "Plan", Criteria: c}}}
+	}
+	for _, c := range []domain.Criterion{command, exists} {
+		if _, _, err := AcceptSubmitPlan(plan(c, rule), domain.FlowStandard, nil, false); !errors.Is(err, domain.ErrPlan) {
+			t.Fatalf("model %s without canRun err=%v, want ErrPlan", c.Kind, err)
+		}
+		got, _, err := AcceptSubmitPlan(plan(c, rule), domain.FlowStandard, nil, true)
+		if err != nil || got.Units[0].Criteria[0].Source != domain.SourceModel || got.Units[0].Criteria[0].Kind != c.Kind {
+			t.Fatalf("model %s with canRun = %+v %v", c.Kind, got, err)
+		}
+	}
+	for _, canRun := range []bool{false, true} {
+		if _, _, err := AcceptSubmitPlan(plan(rule, citation), domain.FlowStandard, nil, canRun); err != nil {
+			t.Fatalf("rule and citation canRun=%t err=%v", canRun, err)
+		}
+	}
+	locked := domain.Criterion{Text: "Checks pass", Kind: domain.CheckCommand, Source: domain.SourcePerson, Target: "make check"}
+	got, _, err := AcceptSubmitPlan(plan(command, rule), domain.FlowStandard, []domain.Criterion{locked}, false)
+	if err != nil || got.Units[0].Criteria[0].Source != domain.SourcePerson {
+		t.Fatalf("locked person command without canRun = %+v %v", got, err)
+	}
+}
+
+func TestStageToolsSubmitPlanNeedsShell(t *testing.T) {
+	arguments, _ := json.Marshal(SubmitPlanInput{Units: []domain.Unit{{Title: "Plan", Criteria: []domain.Criterion{
+		{Text: "Rule holds", Kind: domain.CheckRule},
+		{Text: "Checks pass", Kind: domain.CheckCommand, Target: "make check"},
+	}}}})
+	for name, tc := range map[string]struct {
+		classes []string
+		want    string
+	}{
+		"shell": {[]string{"shell"}, "plan accepted"},
+		"nil":   {nil, "invalid plan"},
+		"file":  {[]string{"file"}, "invalid plan"},
+	} {
+		t.Run(name, func(t *testing.T) {
+			_, handlers := StageTools(domain.Planning, domain.FlowStandard, nil, nil, tc.classes)
+			out, err := handlers["submit_plan"](t.Context(), &agentloop.RunState{}, agentloop.ToolCall{Arguments: arguments})
+			if err != nil || out.Output != tc.want {
+				t.Fatalf("submit_plan = %+v %v, want %q", out, err, tc.want)
+			}
+		})
+	}
+}
+
+func TestAcceptVerdictRuleAndCitationOnly(t *testing.T) {
+	plan := domain.TaskPlan{Units: []domain.Unit{{Unit: 1, Criteria: []domain.Criterion{
+		{Criterion: 1, Kind: domain.CheckRule}, {Criterion: 2, Kind: domain.CheckExists, Target: "report.csv"}, {Criterion: 3, Kind: domain.CheckCommand, Target: "make check"},
+	}}}}
+	c1 := VerdictInput{Unit: 1, Criterion: 1, Verdict: domain.VerdictPass, Reason: "ok"}
+	c2 := VerdictInput{Unit: 1, Criterion: 2, Verdict: domain.VerdictPass, Reason: "ok"}
+	checks, err := AcceptVerdict(SubmitVerdictInput{Verdicts: []VerdictInput{c1}}, plan)
+	if err != nil || len(checks) != 1 || checks[0].Name != "u1c1" || checks[0].Kind != domain.CheckRule {
+		t.Fatalf("rule verdict = %+v %v", checks, err)
+	}
+	if _, err := AcceptVerdict(SubmitVerdictInput{Verdicts: []VerdictInput{c1, c2}}, plan); !errors.Is(err, domain.ErrPlan) {
+		t.Fatalf("verdict for exists err=%v, want ErrPlan", err)
+	}
+	existsOnly := domain.TaskPlan{Units: []domain.Unit{{Unit: 1, Criteria: []domain.Criterion{{Criterion: 1, Kind: domain.CheckExists, Target: "report.csv"}}}}}
+	for _, input := range []SubmitVerdictInput{{}, {Verdicts: []VerdictInput{c1}}} {
+		if _, err := AcceptVerdict(input, existsOnly); !errors.Is(err, domain.ErrPlan) {
+			t.Fatalf("exists-only plan verdict %+v err=%v, want ErrPlan", input, err)
 		}
 	}
 }

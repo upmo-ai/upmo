@@ -64,6 +64,7 @@ type Fake struct {
 type Exec struct {
 	ID      string
 	Args    []string
+	Dir     string
 	Timeout time.Duration
 }
 
@@ -111,6 +112,7 @@ func (f *Fake) serve(t testing.TB, w http.ResponseWriter, r *http.Request) {
 	var body struct {
 		ID        string   `json:"id"`
 		Args      []string `json:"args"`
+		Dir       string   `json:"dir"`
 		TimeoutMS int64    `json:"timeout_ms"`
 		Path      string   `json:"path"`
 		Data      []byte   `json:"data"`
@@ -160,7 +162,7 @@ func (f *Fake) serve(t testing.TB, w http.ResponseWriter, r *http.Request) {
 		delete(f.live, body.ID)
 		_, _ = w.Write([]byte("{}"))
 	case PathExec:
-		f.execs = append(f.execs, Exec{ID: body.ID, Args: body.Args, Timeout: time.Duration(body.TimeoutMS) * time.Millisecond})
+		f.execs = append(f.execs, Exec{ID: body.ID, Args: body.Args, Dir: body.Dir, Timeout: time.Duration(body.TimeoutMS) * time.Millisecond})
 		w.Header().Set("Content-Type", "application/x-ndjson")
 		enc := json.NewEncoder(w)
 		if f.Reply != nil {

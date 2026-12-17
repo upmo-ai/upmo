@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"log/slog"
 	"math"
+	"slices"
 	"strings"
 	"time"
 
@@ -224,6 +225,9 @@ func (w TaskRunWorker) runTaskTurn(ctx context.Context, args app.RunJobArgs) err
 		prompt.WriteString(snapshot.Goal)
 		for _, unit := range plan.Units {
 			for _, criterion := range unit.Criteria {
+				if !app.ModelJudged(criterion.Kind) {
+					continue
+				}
 				_, _ = fmt.Fprintf(&prompt, "\nu%dc%d [%s] %s", unit.Unit, criterion.Criterion, criterion.Kind, criterion.Text)
 				if criterion.Target != "" {
 					_, _ = fmt.Fprintf(&prompt, " (target: %s)", criterion.Target)
@@ -255,7 +259,27 @@ func (w TaskRunWorker) runTaskTurn(ctx context.Context, args app.RunJobArgs) err
 	model.ModelMeta.Stored = meta.Stored
 	model.ModelMeta.ContextWindow = meta.ContextWindow
 	modelAccess := agentloop.AccessScope{UserID: args.UserID, Allow: access.Allow, UserTeams: teams, ObjectID: args.TaskID, ObjectVisibility: agentloop.Visibility(snapshot.Visibility), VisibilityTeamID: snapshot.TeamID}
-	turnStore := TaskTurnStore{Store: w.Store, Scope: modelAccess, ClaimToken: claim.Token}
+	// classes holds the agent's classes only when sandboxd is Ready.
+	canRun := slices.Contains(classes, "shell")
+	live := func(ctx context.Context) error { return w.Store.CheckClaim(ctx, access, args.TaskID, claim.Token) }
+	turnStore := TaskTurnStore{Store: w.Store, Scope: modelAccess, ClaimToken: claim.Token, CanRun: canRun}
+	if claim.Status == domain.Verifying && coreCriteria(*plan) {
+		var checker *TaskSandboxManager
+		if canRun {
+			checker = &TaskSandboxManager{Boxes: w.Sandboxes, Repo: snapshot.Repo, Classes: []runtime.Class{runtime.ClassShell}, Live: live}
+		}
+		workDir := runtime.ScratchDir
+		if snapshot.Repo != "" {
+			workDir = runtime.RepoDir
+		}
+		deadline, ok := ctx.Deadline()
+		if !ok {
+			deadline = time.Now().Add(app.WorkerTimeout)
+		}
+		checksCtx, cancel := context.WithDeadline(ctx, deadline.Add(-checksReserve))
+		turnStore.CoreChecks, turnStore.CoreReplaced = runCoreChecks(checksCtx, checker, args.TaskID, workDir, *plan)
+		cancel()
+	}
 	// SettleTx applies the task budget after the stage effect is committed.
 	run := &agentloop.RunState{
 		RunID: args.RunID, ObjectID: args.TaskID, ObjectType: "task", UserID: args.UserID, AgentID: agent.ID,
@@ -268,7 +292,7 @@ func (w TaskRunWorker) runTaskTurn(ctx context.Context, args app.RunJobArgs) err
 	if boxClasses := sandboxClasses(tools); len(boxClasses) > 0 {
 		executor.Sandbox = &TaskSandboxManager{
 			Boxes: w.Sandboxes, Repo: snapshot.Repo, Classes: boxClasses,
-			Live: func(ctx context.Context) error { return w.Store.CheckClaim(ctx, access, args.TaskID, claim.Token) },
+			Live: live,
 		}
 	}
 	engine := agentloop.Engine{
@@ -277,7 +301,15 @@ func (w TaskRunWorker) runTaskTurn(ctx context.Context, args app.RunJobArgs) err
 		ContextWindow: meta.ContextWindow, MaxToolCallsPerRound: 1,
 		FallbackCostMicroUSD: taskFallbackCost(meta, system, history, tools),
 	}
-	_, err = engine.RunTurn(ctx, run, history, system)
+	if claim.Status == domain.Verifying && !modelCriteria(*plan) {
+		// Core checks alone settle the turn: no model call, no reserve, cost 0.
+		_, err = turnStore.CommitSettledRunnerTurn(ctx, agentloop.TurnCommit{
+			RunID: args.RunID, ObjectID: args.TaskID, UserID: args.UserID, SeqStart: claim.MsgSeq + 1, Status: agentloop.TurnDone,
+			Exposure: agentloop.ExposureState{Tainted: claim.Tainted, PrivateRead: claim.PrivateRead},
+		})
+	} else {
+		_, err = engine.RunTurn(ctx, run, history, system)
+	}
 	if err == nil {
 		return nil
 	}

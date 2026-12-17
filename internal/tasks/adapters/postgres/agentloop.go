@@ -248,6 +248,13 @@ type TaskTurnStore struct {
 	Scope       agentloop.AccessScope
 	EnqueueNext func(ctx context.Context, tx pgx.Tx, commit agentloop.TurnCommit) error
 	ClaimToken  string
+	// CanRun reports that the task can run exists and command checks: the
+	// worker sets it from the agent's shell class and a Ready sandboxd.
+	CanRun bool
+	// CoreChecks and CoreReplaced are the core checks the worker ran before
+	// a verify turn; the settle path merges them, never from the messages.
+	CoreChecks   []domain.Check
+	CoreReplaced bool
 }
 
 type RunnerCommitResult struct {
