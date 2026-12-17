@@ -213,7 +213,9 @@ func TestApproveResumesTheTask(t *testing.T) {
 	approval := request(t, store, task.ID)
 	h := approvalServer(store, map[string]app.Access{"owner": ownerAccess})
 
-	code, body := send(h, "owner", http.MethodPost, "/api/approvals/"+approval.ID+"/approve")
+	// The web app approves a non-question with no body at all.
+	code, raw := sendBody(h, "owner", "/api/approvals/"+approval.ID+"/approve", ``)
+	body := []byte(raw)
 	if code != http.StatusOK {
 		t.Fatalf("approve = %d %s", code, body)
 	}
