@@ -1,6 +1,7 @@
 package httpapi
 
 import (
+	"bytes"
 	"encoding/json"
 	"errors"
 	"io"
@@ -81,14 +82,23 @@ func (h Handler) decide(w http.ResponseWriter, r *http.Request, kind domain.Kind
 		var input struct {
 			Answer string `json:"answer"`
 		}
-		err := json.NewDecoder(http.MaxBytesReader(w, r.Body, maxApprovalBody)).Decode(&input)
+		raw, err := io.ReadAll(http.MaxBytesReader(w, r.Body, maxApprovalBody))
 		var tooBig *http.MaxBytesError
-		switch {
-		case err == nil, errors.Is(err, io.EOF):
-		case errors.As(err, &tooBig):
+		if errors.As(err, &tooBig) {
 			writeError(w, http.StatusRequestEntityTooLarge, "That request is too large.")
 			return
-		default:
+		}
+		if err == nil {
+			// The body is empty or exactly one JSON value: a second value or trailing data is refused.
+			dec := json.NewDecoder(bytes.NewReader(raw))
+			switch err = dec.Decode(&input); {
+			case errors.Is(err, io.EOF):
+				err = nil
+			case err == nil && !errors.Is(dec.Decode(&json.RawMessage{}), io.EOF):
+				err = errors.New("trailing data")
+			}
+		}
+		if err != nil {
 			writeError(w, http.StatusBadRequest, "the approval input was refused")
 			return
 		}

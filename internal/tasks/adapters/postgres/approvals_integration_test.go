@@ -948,6 +948,15 @@ func TestApproveQuestionOverHTTP(t *testing.T) {
 	if code, body := sendBody(h, "owner", approvePath, `{"answer":"`+strings.Repeat("a", 17000)+`"}`); code != http.StatusRequestEntityTooLarge || body != `{"error":"That request is too large."}` {
 		t.Fatalf("approve with 17 KiB = %d %s", code, body)
 	}
+	// One small valid answer must not smuggle a body past the cap or carry a second value.
+	if code, body := sendBody(h, "owner", approvePath, `{"answer":"x"}`+strings.Repeat(" ", 17<<10)); code != http.StatusRequestEntityTooLarge || body != `{"error":"That request is too large."}` {
+		t.Fatalf("approve with an answer and 17 KiB of spaces = %d %s", code, body)
+	}
+	for _, raw := range []string{`{"answer":"x"}{"answer":"y"}`, `{"answer":"x"} {"answer":"y"}`, `{"answer":"x"} trailing`} {
+		if code, body := sendBody(h, "owner", approvePath, raw); code != http.StatusBadRequest || body != `{"error":"the approval input was refused"}` {
+			t.Fatalf("approve with %q = %d %s", raw, code, body)
+		}
+	}
 	if code, body := sendBody(h, "owner", approvePath, `not json`); code != http.StatusBadRequest || body != `{"error":"the approval input was refused"}` {
 		t.Fatalf("approve with no JSON = %d %s", code, body)
 	}
