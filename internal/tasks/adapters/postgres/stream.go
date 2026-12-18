@@ -133,7 +133,7 @@ func readEntriesAfter(ctx context.Context, tx pgx.Tx, taskID, after string, limi
 	}
 
 	rows, err = tx.Query(ctx, `
-		SELECT id::text, at, body
+		SELECT id::text, at, body, from_parent
 		FROM tasks.chat_events
 		WHERE task_id = $1::uuid AND ($2::text = '' OR id > NULLIF($2::text, '')::uuid)
 		ORDER BY id
@@ -143,7 +143,7 @@ func readEntriesAfter(ctx context.Context, tx pgx.Tx, taskID, after string, limi
 	}
 	for rows.Next() {
 		e := entry{isChat: true}
-		if err := rows.Scan(&e.id, &e.at, &e.body); err != nil {
+		if err := rows.Scan(&e.id, &e.at, &e.body, &e.fromParent); err != nil {
 			rows.Close()
 			return nil, fmt.Errorf("tasks: tail chat events: %w", err)
 		}

@@ -809,3 +809,71 @@ func TestRunnerApprovalInsertNeedsOwner(t *testing.T) {
 		t.Fatalf("approvals after rolled-back inserts = %d, want 0", got)
 	}
 }
+
+// TestParentLineWriters pins who may mark a chat line as from the parent and
+// move a child's read cursor: upmo_runner on a child only, never upmo_app.
+func TestParentLineWriters(t *testing.T) {
+	ctx := context.Background()
+	owner, store, parent, run, _ := setupRunnerTask(t, domain.DefaultBudget, domain.Working)
+	subTurn(t, store, parent, run, 1, subReply("spawn-1", "spawn_subtask", `{"goal":"Draft the summary","budget":5000}`))
+	children, _ := subChildren(t, owner, parent.ID)
+	if len(children) != 1 {
+		t.Fatalf("children = %+v", children)
+	}
+	child := children[0].ID
+	exec := func(pool *pgxpool.Pool, stmt string, args ...any) error {
+		t.Helper()
+		tx, err := pool.Begin(ctx)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer func() { _ = tx.Rollback(ctx) }()
+		if err := setSessionAccessTx(ctx, tx, ownerAccess); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := tx.Exec(ctx, stmt, args...); err != nil {
+			return err
+		}
+		return tx.Commit(ctx)
+	}
+	marked := `
+		INSERT INTO tasks.chat_events (task_id, seq, body, from_parent)
+		SELECT $1::uuid, COALESCE(MAX(seq), 0) + 1, 'From the parent', true
+		FROM tasks.chat_events WHERE task_id = $1::uuid`
+	plain := `
+		INSERT INTO tasks.chat_events (task_id, seq, body)
+		SELECT $1::uuid, COALESCE(MAX(seq), 0) + 1, 'From the owner'
+		FROM tasks.chat_events WHERE task_id = $1::uuid`
+	cursor := `UPDATE tasks.tasks SET parent_seen = 5 WHERE id = $1::uuid`
+
+	appPool := store.Pool
+	if err := exec(appPool, marked, child); sqlState(err) != "42501" {
+		t.Fatalf("upmo_app marked insert = %v (code %s), want 42501", err, sqlState(err))
+	}
+	if err := exec(appPool, plain, child); err != nil {
+		t.Fatalf("upmo_app plain insert = %v", err)
+	}
+	if err := exec(appPool, cursor, child); sqlState(err) != "42501" {
+		t.Fatalf("upmo_app cursor update = %v (code %s), want 42501", err, sqlState(err))
+	}
+
+	runner := store.Runner
+	err := exec(runner, marked, parent.ID)
+	assertPgCodeMsg(t, err, "P0001", "tasks: parent line")
+	if err := exec(runner, marked, child); err != nil {
+		t.Fatalf("upmo_runner marked insert on a child = %v", err)
+	}
+	if err := exec(runner, cursor, child); err != nil {
+		t.Fatalf("upmo_runner cursor update = %v", err)
+	}
+
+	if got := subText(t, owner, `SELECT string_agg(body || ':' || from_parent, ',' ORDER BY seq) FROM tasks.chat_events WHERE task_id = $1::uuid`, child); got != "From the owner:false,From the parent:true" {
+		t.Fatalf("child chat = %q", got)
+	}
+	if got := subInt(t, owner, `SELECT count(*) FROM tasks.chat_events WHERE task_id = $1::uuid`, parent.ID); got != 0 {
+		t.Fatalf("parent chat rows = %d, want 0", got)
+	}
+	if got := subInt(t, owner, `SELECT parent_seen FROM tasks.tasks WHERE id = $1::uuid`, child); got != 5 {
+		t.Fatalf("child parent_seen = %d, want 5", got)
+	}
+}

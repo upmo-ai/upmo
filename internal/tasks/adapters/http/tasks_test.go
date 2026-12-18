@@ -157,6 +157,34 @@ func TestGetReturnsATask(t *testing.T) {
 	}
 }
 
+func TestGetMarksParentLines(t *testing.T) {
+	at := time.Date(2026, 11, 7, 9, 30, 0, 0, time.UTC)
+	book := &fakeBook{viewed: app.TaskView{
+		TaskSummary: app.TaskSummary{ID: taskID, Title: "Draft the summary", State: domain.Working, Status: domain.ShownWorking, Phase: domain.Working, UpdatedAt: at},
+		Events: []app.Event{
+			{ID: "ev-1", Time: at, Phase: domain.Working, Type: app.MessageType, Message: "Use the October ledger", FromParent: true},
+			{ID: "ev-2", Time: at, Phase: domain.Working, Type: app.MessageType, Message: "Thanks"},
+		},
+	}}
+	rec := call(t, book, http.MethodGet, "/api/tasks/"+taskID, "", true)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("status %d body %s", rec.Code, rec.Body.String())
+	}
+	var got struct {
+		Events []map[string]any `json:"events"`
+	}
+	if err := json.Unmarshal(rec.Body.Bytes(), &got); err != nil {
+		t.Fatal(err)
+	}
+	want := []map[string]any{
+		{"id": "ev-1", "time": "2026-11-07T09:30:00Z", "phase": "Working", "type": "message", "message": "Use the October ledger", "from_parent": true},
+		{"id": "ev-2", "time": "2026-11-07T09:30:00Z", "phase": "Working", "type": "message", "message": "Thanks"},
+	}
+	if !reflect.DeepEqual(got.Events, want) {
+		t.Fatalf("events = %#v", got.Events)
+	}
+}
+
 func TestGetMissingIsNotFound(t *testing.T) {
 	book := &fakeBook{err: app.ErrGone}
 	rec := call(t, book, http.MethodGet, "/api/tasks/"+taskID, "", true)

@@ -17,6 +17,7 @@ import {
   toChat,
   toChatLine,
   toChatSummary,
+  toEvent,
   toGatewayRoute,
   toModelRole,
   toMember,
@@ -137,6 +138,17 @@ describe("toTask", () => {
     expect(task.detail).toBe("why");
     expect(task.subtasks).toEqual([{ id: "s1", title: "Flag", status: "Done" }]);
     expect(task.events).toEqual([{ id: "e1", time: "not a time", phase: "Working", type: "message", message: "hi" }]);
+  });
+
+  it("marks a line from the parent task only when the brain sends from_parent true", () => {
+    const event = { id: "e1", time: "not a time", phase: "Working", type: "message", message: "hi" };
+    expect(toEvent({ ...event, from_parent: true })).toEqual({ ...event, fromParent: true });
+    expect(toEvent(event)).toEqual(event);
+    expect(toEvent(event).fromParent ?? false).toBe(false);
+    expect(toEvent({ ...event, from_parent: false })).toEqual(event);
+    expect(() => toEvent({ ...event, from_parent: "yes" })).toThrow("The brain sent no from_parent.");
+    expect(() => toEvent({ ...event, from_parent: 1 })).toThrow("The brain sent no from_parent.");
+    expect(() => toEvent({ ...event, from_parent: null })).toThrow("The brain sent no from_parent.");
   });
 
   it("refuses a status or phase the web does not know", () => {
@@ -265,6 +277,7 @@ describe("toNotification", () => {
 describe("causeSentence", () => {
   it("turns a known cause code into a sentence", () => {
     expect(causeSentence("parent_canceled")).toBe("The parent task was canceled.");
+    expect(causeSentence("parent_ended")).toBe("The parent task was ended.");
     expect(causeSentence("access")).toBe("The task owner lost access.");
   });
 

@@ -861,6 +861,37 @@ describe("tasks", () => {
     expect(within(stream).getByText("You: Skip the newsletters")).toBeTruthy();
   });
 
+  it("UPM-492 labels a line the parent task sent", async () => {
+    const stub = createStubApi();
+    renderAt("/tasks/aster-mail", {
+      ...stub,
+      async getTask(taskId) {
+        const task = await stub.getTask(taskId);
+        return {
+          ...task,
+          events: [
+            ...(task.events ?? []),
+            { id: "m1", time: "08:20:00", phase: "Working", type: "message", message: "Use the October ledger", fromParent: true },
+            { id: "m2", time: "08:21:00", phase: "Working", type: "message", message: "Skip the newsletters" },
+          ],
+        };
+      },
+    });
+    expect(await screen.findByRole("heading", { level: 1, name: "Mail triage" })).toBeTruthy();
+    const items = within(await screen.findByRole("list", { name: "Messages" })).getAllByRole("listitem");
+    expect(items.map((item) => item.textContent)).toEqual([
+      "08:20:00From the parent taskUse the October ledger",
+      "08:21:00Skip the newsletters",
+    ]);
+
+    act(() => {
+      screen.getByRole("radio", { name: "All events" }).click();
+    });
+    const stream = screen.getByRole("region", { name: "Activity" });
+    expect(within(stream).getByText("From the parent task: Use the October ledger")).toBeTruthy();
+    expect(within(stream).getByText("You: Skip the newsletters")).toBeTruthy();
+  });
+
   it("UPM-199 sends the message with Enter and keeps Shift+Enter for a new line", async () => {
     const stub = createStubApi();
     const postTaskMessage = vi.fn<ApiClient["postTaskMessage"]>(stub.postTaskMessage);

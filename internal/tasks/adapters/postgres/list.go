@@ -181,12 +181,13 @@ func fill(task *app.TaskSummary, status string, last domain.Status) error {
 
 // entry is one row of either event table, before the two are merged.
 type entry struct {
-	id     string
-	at     time.Time
-	input  string
-	to     string
-	body   string
-	isChat bool
+	id         string
+	at         time.Time
+	input      string
+	to         string
+	body       string
+	isChat     bool
+	fromParent bool
 }
 
 // readEvents returns a task's transition events and chat lines in time order,
@@ -217,7 +218,7 @@ func readEvents(ctx context.Context, tx pgx.Tx, taskID string) ([]app.Event, dom
 	}
 
 	rows, err = tx.Query(ctx, `
-		SELECT id::text, at, body
+		SELECT id::text, at, body, from_parent
 		FROM tasks.chat_events
 		WHERE task_id = $1::uuid
 		ORDER BY seq`, taskID)
@@ -226,7 +227,7 @@ func readEvents(ctx context.Context, tx pgx.Tx, taskID string) ([]app.Event, dom
 	}
 	for rows.Next() {
 		e := entry{isChat: true}
-		if err := rows.Scan(&e.id, &e.at, &e.body); err != nil {
+		if err := rows.Scan(&e.id, &e.at, &e.body, &e.fromParent); err != nil {
 			rows.Close()
 			return nil, "", fmt.Errorf("tasks: chat events: %w", err)
 		}
@@ -256,6 +257,7 @@ func shape(entries []entry, phase domain.Status) ([]app.Event, domain.Status, er
 		if e.isChat {
 			event.Type = app.MessageType
 			event.Message = e.body
+			event.FromParent = e.fromParent
 			event.Phase = domain.PhaseOf("", phase)
 		} else {
 			message, ok := domain.EventMessage(domain.Kind(e.input), domain.Status(e.to))

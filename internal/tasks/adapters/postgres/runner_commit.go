@@ -129,8 +129,16 @@ func (s TaskTurnStore) CommitSettledRunnerTurn(ctx context.Context, commit agent
 					}
 				}
 			}
-		} else if err := s.Store.SaveHistoryTx(ctx, tx, commit.ObjectID, commit.RunID, s.ClaimToken, commit.History); err != nil {
-			return fmt.Errorf("tasks: save settled history: %w", err)
+		} else {
+			if err := s.Store.SaveHistoryTx(ctx, tx, commit.ObjectID, commit.RunID, s.ClaimToken, commit.History); err != nil {
+				return fmt.Errorf("tasks: save settled history: %w", err)
+			}
+			if s.ParentSeen > 0 {
+				// The parent lines this history got are read; the next turn starts after them.
+				if _, err := tx.Exec(ctx, `UPDATE tasks.tasks SET parent_seen = GREATEST(parent_seen, $2), updated_at = now() WHERE id = $1::uuid`, commit.ObjectID, s.ParentSeen); err != nil {
+					return fmt.Errorf("tasks: move parent cursor: %w", err)
+				}
+			}
 		}
 		if err := s.Store.SettleTx(audit.WithRunner(ctx, audit.CredentialRun), tx, commit.ObjectID, commit.RunID, s.ClaimToken, commit.CostMicroUSD, commit.SeqStart, len(commit.Messages)); err != nil {
 			return fmt.Errorf("tasks: settle runner turn: %w", err)
@@ -538,7 +546,7 @@ func applyRunnerStageTools(ctx context.Context, tx pgx.Tx, commit agentloop.Turn
 			continue
 		}
 		for _, call := range msg.ToolCalls {
-			if !results[call.ID] || (call.Name != "submit_plan" && call.Name != "task_done" && call.Name != "ask_person" && call.Name != "spawn_subtask" && call.Name != "await_subtasks") {
+			if !results[call.ID] || (call.Name != "submit_plan" && call.Name != "task_done" && call.Name != "ask_person" && call.Name != "spawn_subtask" && call.Name != "await_subtasks" && call.Name != "send_subtask" && call.Name != "cancel_subtask") {
 				continue
 			}
 			if applied {
@@ -680,8 +688,8 @@ func applyRunnerStep(ctx context.Context, tx pgx.Tx, taskID, actor string, statu
 	return nil
 }
 
-// applySubtaskTools applies the turn's accepted spawn_subtask or
-// await_subtasks call and writes its tool result into commit. A spawn the
+// applySubtaskTools applies the turn's accepted spawn_subtask,
+// await_subtasks, send_subtask or cancel_subtask call and writes its tool result into commit. A spawn the
 // database refuses rolls back its savepoint only, so the turn still commits
 // with a result that names the reason. awaiting reports an await call with
 // open subtasks: the result stays the placeholder until the wake.
@@ -722,10 +730,65 @@ func applySubtaskTools(ctx context.Context, tx pgx.Tx, commit *agentloop.TurnCom
 					continue
 				}
 				setToolResult(commit, call.ID, subtaskOutcomes(rows), false)
+			case "send_subtask":
+				childID, message, ok := app.SendSubtaskInput(call.Arguments)
+				if !ok {
+					return false, fmt.Errorf("tasks: parse send_subtask tool: %w", domain.ErrInput)
+				}
+				_, refusal, err := lockOpenChildTx(ctx, tx, commit.ObjectID, childID)
+				if err != nil {
+					return false, err
+				}
+				if refusal != "" {
+					setToolResult(commit, call.ID, refusal, true)
+					continue
+				}
+				if err := insertParentLine(ctx, tx, childID, message); err != nil {
+					return false, err
+				}
+				setToolResult(commit, call.ID, "message sent to subtask "+childID, false)
+			case "cancel_subtask":
+				childID, reason, ok := app.CancelSubtaskInput(call.Arguments)
+				if !ok {
+					return false, fmt.Errorf("tasks: parse cancel_subtask tool: %w", domain.ErrInput)
+				}
+				status, refusal, err := lockOpenChildTx(ctx, tx, commit.ObjectID, childID)
+				if err != nil {
+					return false, err
+				}
+				if refusal != "" {
+					setToolResult(commit, call.ID, refusal, true)
+					continue
+				}
+				if err := failRunnerTx(ctx, tx, childID, string(status), domain.ParentCanceled); err != nil {
+					return false, err
+				}
+				if err := insertParentLine(ctx, tx, childID, "Canceled: "+reason); err != nil {
+					return false, err
+				}
+				setToolResult(commit, call.ID, "subtask "+childID+" canceled", false)
 			}
 		}
 	}
 	return awaiting, nil
+}
+
+// lockOpenChildTx locks child childID of parentID. refusal is the tool
+// result when it is not a child of parentID (or not visible) or has finished.
+func lockOpenChildTx(ctx context.Context, tx pgx.Tx, parentID, childID string) (status domain.Status, refusal string, err error) {
+	var raw string
+	err = tx.QueryRow(ctx, `SELECT status FROM tasks.tasks WHERE id = $1::uuid AND parent_id = $2::uuid FOR UPDATE`, childID, parentID).Scan(&raw)
+	if errors.Is(err, pgx.ErrNoRows) {
+		return "", "subtask refused: " + childID + " is not a subtask of this task", nil
+	}
+	if err != nil {
+		return "", "", fmt.Errorf("tasks: lock subtask: %w", err)
+	}
+	status = domain.Status(raw)
+	if status == domain.Done || status == domain.Failed {
+		return status, "subtask refused: " + childID + " already finished", nil
+	}
+	return status, "", nil
 }
 
 // spawnSubtaskTx opens one child through tasks.spawn_child in a savepoint

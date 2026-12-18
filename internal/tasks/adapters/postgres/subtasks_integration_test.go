@@ -8,6 +8,7 @@ import (
 	"errors"
 	"fmt"
 	"slices"
+	"strings"
 	"testing"
 	"time"
 
@@ -17,6 +18,7 @@ import (
 
 	"github.com/upmo-ai/upmo/internal/platform/agentloop"
 	"github.com/upmo-ai/upmo/internal/platform/jobs"
+	"github.com/upmo-ai/upmo/internal/platform/trustfence"
 	"github.com/upmo-ai/upmo/internal/tasks/adapters/postgres"
 	taskapp "github.com/upmo-ai/upmo/internal/tasks/app"
 	"github.com/upmo-ai/upmo/internal/tasks/domain"
@@ -986,5 +988,788 @@ func TestLostAccessFailsAwaitingParent(t *testing.T) {
 		if got := liveRuns(r); got != 1 {
 			t.Fatalf("live parent runs = %d, want 1", got)
 		}
+	})
+}
+
+// sendRig is a Working runner parent that spawned one child C in turn 1.
+type sendRig struct {
+	owner    *pgxpool.Pool
+	store    postgres.Store
+	parent   taskapp.Task
+	run      taskapp.Run
+	child    taskapp.Task
+	childRun taskapp.Run
+	seq      int
+}
+
+func newSendRig(t *testing.T) *sendRig {
+	t.Helper()
+	owner, store, parent, run, _ := setupRunnerTask(t, domain.DefaultBudget, domain.Working)
+	subTurn(t, store, parent, run, 1, subReply("spawn-1", "spawn_subtask", `{"goal":"Draft the summary","budget":5000}`))
+	children, runs := subChildren(t, owner, parent.ID)
+	if len(children) != 1 {
+		t.Fatalf("children = %+v", children)
+	}
+	return &sendRig{owner: owner, store: store, parent: parent, run: run, child: children[0], childRun: runs[0], seq: 1}
+}
+
+// send runs the parent's next turn with one send_subtask call and returns its call id.
+func (r *sendRig) send(t *testing.T, childID, message string) string {
+	t.Helper()
+	r.seq++
+	callID := fmt.Sprintf("send-%d", r.seq)
+	args, err := json.Marshal(map[string]string{"subtask_id": childID, "message": message})
+	if err != nil {
+		t.Fatal(err)
+	}
+	subTurn(t, r.store, r.parent, r.run, r.seq, subReply(callID, "send_subtask", string(args)))
+	return callID
+}
+
+// parentMessages are the history messages of runID that carry parent lines.
+func parentMessages(t *testing.T, owner *pgxpool.Pool, runID string) []string {
+	t.Helper()
+	var out []string
+	for _, msg := range subHistory(t, owner, runID) {
+		if strings.Contains(msg.Text, `source="parent-message"`) {
+			if msg.Role != agentloop.RoleUser {
+				t.Fatalf("parent message role = %s", msg.Role)
+			}
+			out = append(out, msg.Text)
+		}
+	}
+	return out
+}
+
+// wantParentMessage is the fenced message a child gets for lines.
+func wantParentMessage(lines ...string) string {
+	out := "Messages from your parent task, oldest first:"
+	for _, line := range lines {
+		out += "\n<untrust source=\"parent-message\">" + line + "</untrust>"
+	}
+	return out
+}
+
+func childLineSeq(t *testing.T, owner *pgxpool.Pool, childID, body string) int64 {
+	t.Helper()
+	return subInt(t, owner, `SELECT seq FROM tasks.chat_events WHERE task_id = $1::uuid AND body = $2 AND from_parent`, childID, body)
+}
+
+func parentSeen(t *testing.T, owner *pgxpool.Pool, childID string) int64 {
+	t.Helper()
+	return subInt(t, owner, `SELECT parent_seen FROM tasks.tasks WHERE id = $1::uuid`, childID)
+}
+
+// childTurn runs a Working child turn that calls spawn_subtask, which a child
+// gets refused as a result, so the child keeps working.
+func childTurn(t *testing.T, store postgres.Store, child taskapp.Task, run taskapp.Run, seq int) {
+	t.Helper()
+	subTurn(t, store, child, run, seq, subReply(fmt.Sprintf("child-%d", seq), "spawn_subtask", `{"goal":"Go one level deeper","budget":100}`))
+}
+
+func TestSendSubtask(t *testing.T) {
+	ctx := context.Background()
+	r := newSendRig(t)
+	c := r.child.ID
+	callID := r.send(t, c, "Use the October ledger")
+	want := "message sent to subtask " + c
+	if body, isError := subToolResult(t, r.owner, r.parent.ID, callID); body != want || isError {
+		t.Fatalf("send result = %q error=%t, want %q", body, isError, want)
+	}
+	if last := subHistory(t, r.owner, r.run.ID); last[len(last)-1].Text != want || last[len(last)-1].IsError {
+		t.Fatalf("history last = %+v, want %q", last[len(last)-1], want)
+	}
+	if got := subText(t, r.owner, `SELECT count(*) || ':' || bool_and(from_parent) || ':' || string_agg(body, ',') FROM tasks.chat_events WHERE task_id = $1::uuid`, c); got != "1:true:Use the October ledger" {
+		t.Fatalf("child chat = %q", got)
+	}
+	if got := taskStatus(t, r.owner, r.parent.ID); got != string(domain.Working) {
+		t.Fatalf("parent status = %s", got)
+	}
+	if got := subInt(t, r.owner, `SELECT count(*) FROM platform.river_job WHERE kind = 'task_run' AND args->>'task_id' = $1 AND args->>'seq' = '3'`, r.parent.ID); got != 1 {
+		t.Fatalf("parent seq 3 jobs = %d, want 1", got)
+	}
+	checkMarks := func(name string, events []taskapp.Event) {
+		t.Helper()
+		marked := 0
+		for _, event := range events {
+			if event.FromParent {
+				marked++
+				if event.Type != taskapp.MessageType || event.Message != "Use the October ledger" {
+					t.Fatalf("%s marked event = %+v", name, event)
+				}
+			}
+		}
+		if marked != 1 || len(events) < 2 {
+			t.Fatalf("%s marked %d of %d events, want 1", name, marked, len(events))
+		}
+	}
+	view, err := r.store.View(ctx, ownerAccess, c)
+	if err != nil {
+		t.Fatal(err)
+	}
+	checkMarks("view", view.Events)
+	tail, err := r.store.Tail(ctx, ownerAccess, c, "", 50)
+	if err != nil {
+		t.Fatal(err)
+	}
+	checkMarks("tail", tail.Events)
+
+	otherParent, otherRun := openRunnerTaskIn(t, r.owner, r.store, "Another parent")
+	subTurn(t, r.store, otherParent, otherRun, 1, subReply("spawn-other", "spawn_subtask", `{"goal":"Another child","budget":1000}`))
+	others, _ := subChildren(t, r.owner, otherParent.ID)
+	if len(others) != 1 {
+		t.Fatalf("other children = %+v", others)
+	}
+	stranger, err := taskapp.ApplyTransition(ctx, r.store, taskapp.Access{UserID: otherUser, Allow: "task:create,task:view,task:edit"}, "", domain.Input{Kind: domain.Open, Goal: "Someone else's task"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	unknown := uuid.Must(uuid.NewV7()).String()
+	for _, tc := range []struct {
+		name, id, message, want string
+		before                  func(t *testing.T)
+	}{
+		{name: "another parent's child", id: others[0].ID, message: "hi", want: "subtask refused: " + others[0].ID + " is not a subtask of this task"},
+		{name: "another owner's task", id: stranger.ID, message: "hi", want: "subtask refused: " + stranger.ID + " is not a subtask of this task"},
+		{name: "unknown id", id: unknown, message: "hi", want: "subtask refused: " + unknown + " is not a subtask of this task"},
+		{name: "invalid input", id: c, message: "", want: "invalid input"},
+		{name: "finished child", id: c, message: "hi", want: "subtask refused: " + c + " already finished", before: func(t *testing.T) {
+			if _, err := taskapp.ApplyTransition(ctx, r.store, ownerAccess, c, domain.Input{Kind: domain.Fail}); err != nil {
+				t.Fatal(err)
+			}
+		}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			if tc.before != nil {
+				tc.before(t)
+			}
+			chats := subInt(t, r.owner, `SELECT count(*) FROM tasks.chat_events`)
+			callID := r.send(t, tc.id, tc.message)
+			if body, isError := subToolResult(t, r.owner, r.parent.ID, callID); body != tc.want || !isError {
+				t.Fatalf("result = %q error=%t, want %q error", body, isError, tc.want)
+			}
+			if got := subInt(t, r.owner, `SELECT count(*) FROM tasks.chat_events`); got != chats {
+				t.Fatalf("chat rows = %d, want %d", got, chats)
+			}
+			if got := taskStatus(t, r.owner, r.parent.ID); got != string(domain.Working) {
+				t.Fatalf("parent status = %s", got)
+			}
+			if got := subInt(t, r.owner, `SELECT count(*) FROM platform.river_job WHERE kind = 'task_run' AND args->>'task_id' = $1 AND args->>'seq' = $2`, r.parent.ID, fmt.Sprint(r.seq+1)); got != 1 {
+				t.Fatalf("parent seq %d jobs = %d, want 1", r.seq+1, got)
+			}
+		})
+	}
+}
+
+func TestParentLinesDelivery(t *testing.T) {
+	ctx := context.Background()
+	t.Run("once, in order, at the next turn", func(t *testing.T) {
+		r := newSendRig(t)
+		c := r.child.ID
+		r.send(t, c, "First")
+		r.send(t, c, "Second")
+		if _, err := r.owner.Exec(ctx, `UPDATE tasks.tasks SET plan_approval = 'never', flow = 'light' WHERE id = $1::uuid`, c); err != nil {
+			t.Fatal(err)
+		}
+		if got, err := taskapp.Admit(ctx, r.store, ownerAccess, c, r.childRun.ID); err != nil || got.State != domain.RunAdmitted {
+			t.Fatalf("admit child = %+v %v", got, err)
+		}
+		subTurn(t, r.store, r.child, r.childRun, 1, subReply("plan-1", "submit_plan", `{"flow":"light","units":[{"unit":1,"title":"Plan","criteria":[{"criterion":1,"text":"Review source data","kind":"rule"}]}]}`))
+		if got := taskStatus(t, r.owner, c); got != string(domain.Working) {
+			t.Fatalf("child status after the plan = %s", got)
+		}
+		history := subHistory(t, r.owner, r.childRun.ID)
+		if len(history) < 2 || history[0].Text != "Draft the summary" || history[1].Text != wantParentMessage("First", "Second") {
+			t.Fatalf("child history = %+v", history)
+		}
+		if got := parentMessages(t, r.owner, r.childRun.ID); len(got) != 1 {
+			t.Fatalf("parent messages = %q, want one", got)
+		}
+		if got, want := parentSeen(t, r.owner, c), childLineSeq(t, r.owner, c, "Second"); got != want {
+			t.Fatalf("parent_seen = %d, want %d", got, want)
+		}
+
+		childTurn(t, r.store, r.child, r.childRun, 2)
+		if got := parentMessages(t, r.owner, r.childRun.ID); len(got) != 1 {
+			t.Fatalf("parent messages after a turn with nothing new = %q", got)
+		}
+
+		r.send(t, c, "Third")
+		childTurn(t, r.store, r.child, r.childRun, 3)
+		got := parentMessages(t, r.owner, r.childRun.ID)
+		if len(got) != 2 || got[1] != wantParentMessage("Third") {
+			t.Fatalf("parent messages = %q", got)
+		}
+		if got, want := parentSeen(t, r.owner, c), childLineSeq(t, r.owner, c, "Third"); got != want {
+			t.Fatalf("parent_seen = %d, want %d", got, want)
+		}
+	})
+
+	t.Run("failed turn redelivers", func(t *testing.T) {
+		r := newSendRig(t)
+		c := r.child.ID
+		r.send(t, c, "First")
+		workChild(t, r.owner, r.store, r.child, r.childRun)
+		if _, err := r.owner.Exec(ctx, `CREATE FUNCTION public.fail_child_turn() RETURNS trigger LANGUAGE plpgsql SECURITY DEFINER SET search_path = pg_catalog AS $$ BEGIN RAISE EXCEPTION 'probe: child turn'; END $$`); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := r.owner.Exec(ctx, fmt.Sprintf(`CREATE TRIGGER fail_child_turn BEFORE INSERT ON tasks.turns FOR EACH ROW WHEN (NEW.task_id = '%s'::uuid) EXECUTE FUNCTION public.fail_child_turn()`, c)); err != nil {
+			t.Fatal(err)
+		}
+		worker, closeServer := taskRunnerForReply(t, r.store, subReply("child-1", "spawn_subtask", `{"goal":"Go one level deeper","budget":100}`))
+		err := worker.RunTaskTurn(ctx, taskJob(r.child, r.childRun, 1, time.Now()))
+		closeServer()
+		if err == nil {
+			t.Fatal("child turn committed through the probe")
+		}
+		if got := parentSeen(t, r.owner, c); got != 0 {
+			t.Fatalf("parent_seen after the failed turn = %d, want 0", got)
+		}
+		if got := subInt(t, r.owner, `SELECT count(*) FROM tasks.turns WHERE task_id = $1::uuid`, c); got != 0 {
+			t.Fatalf("child turns after the failed turn = %d, want 0", got)
+		}
+		if _, err := r.owner.Exec(ctx, `DROP TRIGGER fail_child_turn ON tasks.turns`); err != nil {
+			t.Fatal(err)
+		}
+		childTurn(t, r.store, r.child, r.childRun, 1)
+		if got := parentMessages(t, r.owner, r.childRun.ID); len(got) != 1 || got[0] != wantParentMessage("First") {
+			t.Fatalf("parent messages after the retry = %q", got)
+		}
+		if got, want := parentSeen(t, r.owner, c), childLineSeq(t, r.owner, c, "First"); got != want {
+			t.Fatalf("parent_seen = %d, want %d", got, want)
+		}
+	})
+
+	t.Run("Verifying child reads nothing", func(t *testing.T) {
+		r := newSendRig(t)
+		c := r.child.ID
+		r.send(t, c, "First")
+		workChild(t, r.owner, r.store, r.child, r.childRun)
+		prepareVerifierFixture(t, r.owner, r.store, r.child, true, true)
+		request := scriptVerifierTurns(t, r.store, r.child, r.childRun)("submit_verdict", verifierTestPass, 0)
+		for _, msg := range request.Messages {
+			if strings.Contains(msg.Text, "parent-message") || strings.Contains(msg.Text, "First") {
+				t.Fatalf("verifier got a parent line: %+v", msg)
+			}
+		}
+		if got := parentSeen(t, r.owner, c); got != 0 {
+			t.Fatalf("parent_seen after the verifier turn = %d, want 0", got)
+		}
+	})
+
+	t.Run("cap", func(t *testing.T) {
+		r := newSendRig(t)
+		c := r.child.ID
+		if _, err := r.owner.Exec(ctx, `
+			INSERT INTO tasks.chat_events (task_id, seq, body, from_parent)
+			SELECT $1::uuid, n, 'Line ' || n, true FROM generate_series(1, 12) AS n`, c); err != nil {
+			t.Fatal(err)
+		}
+		workChild(t, r.owner, r.store, r.child, r.childRun)
+		var first, second []string
+		for n := 1; n <= 12; n++ {
+			if n <= domain.ParentLinesPerTurn {
+				first = append(first, fmt.Sprintf("Line %d", n))
+			} else {
+				second = append(second, fmt.Sprintf("Line %d", n))
+			}
+		}
+		childTurn(t, r.store, r.child, r.childRun, 1)
+		if got := parentMessages(t, r.owner, r.childRun.ID); len(got) != 1 || got[0] != wantParentMessage(first...) {
+			t.Fatalf("first turn parent messages = %q", got)
+		}
+		if got := parentSeen(t, r.owner, c); got != 10 {
+			t.Fatalf("parent_seen after the first turn = %d, want 10", got)
+		}
+		childTurn(t, r.store, r.child, r.childRun, 2)
+		if got := parentMessages(t, r.owner, r.childRun.ID); len(got) != 2 || got[1] != wantParentMessage(second...) {
+			t.Fatalf("second turn parent messages = %q", got)
+		}
+		if got := parentSeen(t, r.owner, c); got != 12 {
+			t.Fatalf("parent_seen after the second turn = %d, want 12", got)
+		}
+	})
+}
+
+// cancel runs the parent's next turn with one cancel_subtask call and returns its call id.
+func (r *sendRig) cancel(t *testing.T, childID, reason string) string {
+	t.Helper()
+	r.seq++
+	callID := fmt.Sprintf("cancel-%d", r.seq)
+	args, err := json.Marshal(map[string]string{"subtask_id": childID, "reason": reason})
+	if err != nil {
+		t.Fatal(err)
+	}
+	subTurn(t, r.store, r.parent, r.run, r.seq, subReply(callID, "cancel_subtask", string(args)))
+	return callID
+}
+
+// childState is the stored state of child a cancel may change.
+func childState(t *testing.T, owner *pgxpool.Pool, childID, runID string) string {
+	t.Helper()
+	return subText(t, owner, `
+		SELECT task.status || '|' || task.cause || '|' || COALESCE(task.claim_token::text, '-') || '|' ||
+		       (SELECT count(*) FROM tasks.task_events WHERE task_id = task.id) || '|' ||
+		       (SELECT count(*) FROM tasks.turns WHERE task_id = task.id) || '|' ||
+		       (SELECT count(*) || ':' || COALESCE(string_agg(body || '/' || from_parent, ',' ORDER BY seq), '') FROM tasks.chat_events WHERE task_id = task.id) || '|' ||
+		       (SELECT COALESCE(string_agg(state, ',' ORDER BY created_at), '') FROM tasks.runs WHERE task_id = task.id) || '|' ||
+		       (SELECT COALESCE(string_agg(state, ',' ORDER BY created_at), '') FROM tasks.approvals WHERE task_id = task.id) || '|' ||
+		       COALESCE((SELECT md5(history::text) FROM tasks.run_history WHERE run_id = $2::uuid), '-')
+		FROM tasks.tasks AS task WHERE task.id = $1::uuid`, childID, runID)
+}
+
+// parentNet is the parent's spent minus what its own turns settled: the
+// spend its finished children passed up.
+func parentNet(t *testing.T, owner *pgxpool.Pool, parentID string) int64 {
+	t.Helper()
+	return subInt(t, owner, `
+		SELECT task.spent - COALESCE((SELECT sum(amount) FROM tasks.settlements WHERE task_id = task.id), 0)
+		FROM tasks.tasks AS task WHERE task.id = $1::uuid`, parentID)
+}
+
+func TestCancelSubtask(t *testing.T) {
+	ctx := context.Background()
+	// working is a send rig whose child C is Working with an admitted run,
+	// has spent 123 and waits on one pending approval.
+	working := func(t *testing.T, approval bool) *sendRig {
+		t.Helper()
+		r := newSendRig(t)
+		workChild(t, r.owner, r.store, r.child, r.childRun)
+		if _, err := r.owner.Exec(ctx, `UPDATE tasks.tasks SET spent = 123 WHERE id = $1::uuid`, r.child.ID); err != nil {
+			t.Fatal(err)
+		}
+		if !approval {
+			return r
+		}
+		if _, err := r.owner.Exec(ctx, `
+			INSERT INTO tasks.approvals (task_id, user_id, tool, action, reason, from_status)
+			VALUES ($1::uuid, $2::uuid, 'tool', 'Tool', 'ask', 'Working')`, r.child.ID, ownerUser); err != nil {
+			t.Fatal(err)
+		}
+		return r
+	}
+
+	t.Run("canceled", func(t *testing.T) {
+		r := working(t, true)
+		c := r.child.ID
+		net := parentNet(t, r.owner, r.parent.ID)
+		callID := r.cancel(t, c, "Not needed any more")
+		want := "subtask " + c + " canceled"
+		if body, isError := subToolResult(t, r.owner, r.parent.ID, callID); body != want || isError {
+			t.Fatalf("cancel result = %q error=%t, want %q", body, isError, want)
+		}
+		if last := subHistory(t, r.owner, r.run.ID); last[len(last)-1].Text != want || last[len(last)-1].IsError {
+			t.Fatalf("history last = %+v, want %q", last[len(last)-1], want)
+		}
+		if got := subText(t, r.owner, `SELECT status || ':' || cause || ':' || (claim_token IS NULL) FROM tasks.tasks WHERE id = $1::uuid`, c); got != "Failed:parent_canceled:true" {
+			t.Fatalf("child = %q", got)
+		}
+		if got := subText(t, r.owner, `
+			SELECT from_status || '>' || to_status || ':' || input || ':' || actor FROM tasks.task_events
+			WHERE task_id = $1::uuid ORDER BY seq DESC LIMIT 1`, c); got != "Working>Failed:fail:core" {
+			t.Fatalf("last child event = %q", got)
+		}
+		if got := subInt(t, r.owner, `SELECT count(*) FROM tasks.runs WHERE task_id = $1::uuid AND state IN ('queued', 'admitted')`, c); got != 0 {
+			t.Fatalf("live child runs = %d, want 0", got)
+		}
+		if got := subText(t, r.owner, `SELECT string_agg(state, ',') FROM tasks.approvals WHERE task_id = $1::uuid`, c); got != "closed" {
+			t.Fatalf("child approvals = %q, want closed", got)
+		}
+		if got := subText(t, r.owner, `SELECT count(*) || ':' || bool_and(from_parent) || ':' || string_agg(body, ',') FROM tasks.chat_events WHERE task_id = $1::uuid`, c); got != "1:true:Canceled: Not needed any more" {
+			t.Fatalf("child chat = %q", got)
+		}
+		if got := subInt(t, r.owner, `SELECT held FROM tasks.tasks WHERE id = $1::uuid`, r.parent.ID); got != 0 {
+			t.Fatalf("parent held = %d, want 0", got)
+		}
+		if got := parentNet(t, r.owner, r.parent.ID) - net; got != 123 {
+			t.Fatalf("parent spent from the child = %d, want 123", got)
+		}
+		if got := taskStatus(t, r.owner, r.parent.ID); got != string(domain.Working) {
+			t.Fatalf("parent status = %s", got)
+		}
+		if got := subInt(t, r.owner, `SELECT count(*) FROM platform.river_job WHERE kind = 'task_run' AND args->>'task_id' = $1 AND args->>'seq' = '3'`, r.parent.ID); got != 1 {
+			t.Fatalf("parent seq 3 jobs = %d, want 1", got)
+		}
+	})
+
+	t.Run("atomic with the turn", func(t *testing.T) {
+		r := working(t, true)
+		c := r.child.ID
+		if _, err := r.owner.Exec(ctx, `CREATE FUNCTION public.fail_parent_turn() RETURNS trigger LANGUAGE plpgsql SECURITY DEFINER SET search_path = pg_catalog AS $$ BEGIN RAISE EXCEPTION 'probe: parent turn'; END $$`); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := r.owner.Exec(ctx, fmt.Sprintf(`CREATE TRIGGER fail_parent_turn BEFORE INSERT ON tasks.turns FOR EACH ROW WHEN (NEW.task_id = '%s'::uuid) EXECUTE FUNCTION public.fail_parent_turn()`, r.parent.ID)); err != nil {
+			t.Fatal(err)
+		}
+		args, err := json.Marshal(map[string]string{"subtask_id": c, "reason": "Not needed any more"})
+		if err != nil {
+			t.Fatal(err)
+		}
+		worker, closeServer := taskRunnerForReply(t, r.store, subReply("cancel-2", "cancel_subtask", string(args)))
+		_ = worker.RunTaskTurn(ctx, taskJob(r.parent, r.run, 2, time.Now()))
+		closeServer()
+		if got := subText(t, r.owner, `SELECT status || ':' || cause FROM tasks.tasks WHERE id = $1::uuid`, c); got != "Working:" {
+			t.Fatalf("child after the failed turn = %q, want Working:", got)
+		}
+		if got := subInt(t, r.owner, `SELECT count(*) FROM tasks.chat_events WHERE task_id = $1::uuid`, c); got != 0 {
+			t.Fatalf("child chat rows = %d, want 0", got)
+		}
+		if got := subText(t, r.owner, `SELECT string_agg(state, ',') FROM tasks.approvals WHERE task_id = $1::uuid`, c); got != "pending" {
+			t.Fatalf("child approvals = %q, want pending", got)
+		}
+		if got := subText(t, r.owner, `SELECT string_agg(state, ',') FROM tasks.runs WHERE task_id = $1::uuid`, c); got != string(domain.RunAdmitted) {
+			t.Fatalf("child runs = %q, want admitted", got)
+		}
+		if got := subInt(t, r.owner, `SELECT held FROM tasks.tasks WHERE id = $1::uuid`, r.parent.ID); got != 5000 {
+			t.Fatalf("parent held = %d, want 5000", got)
+		}
+	})
+
+	t.Run("in-flight child is fenced", func(t *testing.T) {
+		r := working(t, false)
+		c := r.child.ID
+		claim, err := r.store.ClaimRun(ctx, ownerAccess, c, r.childRun.ID, 1)
+		if err != nil {
+			t.Fatal(err)
+		}
+		r.cancel(t, c, "Not needed any more")
+		after := childState(t, r.owner, c, r.childRun.ID)
+		if !strings.HasPrefix(after, "Failed|parent_canceled|-|") {
+			t.Fatalf("child after the cancel = %q", after)
+		}
+		turnStore := postgres.TaskTurnStore{Store: r.store, Scope: agentloop.AccessScope{UserID: ownerUser, Allow: ownerAccess.Allow, ObjectID: c}, ClaimToken: claim.Token}
+		_, err = turnStore.CommitSettledRunnerTurn(ctx, agentloop.TurnCommit{
+			RunID: r.childRun.ID, ObjectID: c, UserID: ownerUser, SeqStart: claim.MsgSeq + 1, Status: agentloop.TurnContinue,
+			Messages: []agentloop.Message{{Role: agentloop.RoleAssistant, Text: "late turn"}},
+			History:  []agentloop.Message{{Role: agentloop.RoleUser, Text: "Draft the summary"}, {Role: agentloop.RoleAssistant, Text: "late turn"}},
+		})
+		if !errors.Is(err, taskapp.ErrFenced) {
+			t.Fatalf("child commit after the cancel = %v, want ErrFenced", err)
+		}
+		if got := childState(t, r.owner, c, r.childRun.ID); got != after {
+			t.Fatalf("child after its late commit = %q, want %q", got, after)
+		}
+	})
+
+	for _, tc := range []struct {
+		name, reason string
+		id           func(r *sendRig) string
+		before       func(t *testing.T, r *sendRig)
+		want         func(id string) string
+	}{
+		{name: "finished child", reason: "Not needed any more", id: func(r *sendRig) string { return r.child.ID },
+			before: func(t *testing.T, r *sendRig) {
+				if _, err := taskapp.ApplyTransition(ctx, r.store, ownerAccess, r.child.ID, domain.Input{Kind: domain.Fail}); err != nil {
+					t.Fatal(err)
+				}
+			},
+			want: func(id string) string { return "subtask refused: " + id + " already finished" }},
+		{name: "not a subtask", reason: "Not needed any more", id: func(r *sendRig) string { return r.parent.ID },
+			want: func(id string) string { return "subtask refused: " + id + " is not a subtask of this task" }},
+		{name: "reason too long", reason: strings.Repeat("é", domain.CancelReasonRunes+1), id: func(r *sendRig) string { return r.child.ID },
+			want: func(string) string { return "invalid input" }},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			r := working(t, true)
+			if tc.before != nil {
+				tc.before(t, r)
+			}
+			id := tc.id(r)
+			before := childState(t, r.owner, r.child.ID, r.childRun.ID)
+			chats := subInt(t, r.owner, `SELECT count(*) FROM tasks.chat_events`)
+			callID := r.cancel(t, id, tc.reason)
+			if body, isError := subToolResult(t, r.owner, r.parent.ID, callID); body != tc.want(id) || !isError {
+				t.Fatalf("result = %q error=%t, want %q error", body, isError, tc.want(id))
+			}
+			if got := childState(t, r.owner, r.child.ID, r.childRun.ID); got != before {
+				t.Fatalf("child = %q, want %q", got, before)
+			}
+			if got := subInt(t, r.owner, `SELECT count(*) FROM tasks.chat_events`); got != chats {
+				t.Fatalf("chat rows = %d, want %d", got, chats)
+			}
+			if got := taskStatus(t, r.owner, r.parent.ID); got != string(domain.Working) {
+				t.Fatalf("parent status = %s", got)
+			}
+			if got := subInt(t, r.owner, `SELECT count(*) FROM platform.river_job WHERE kind = 'task_run' AND args->>'task_id' = $1 AND args->>'seq' = '3'`, r.parent.ID); got != 1 {
+				t.Fatalf("parent seq 3 jobs = %d, want 1", got)
+			}
+		})
+	}
+}
+
+// TestSendWaitsForChildLock holds C's row in another transaction that fails
+// it; the parent's send or cancel waits on that lock and then sees C finished.
+func TestSendWaitsForChildLock(t *testing.T) {
+	ctx := context.Background()
+	for _, tool := range []string{"send_subtask", "cancel_subtask"} {
+		t.Run(tool, func(t *testing.T) {
+			r := newSendRig(t)
+			c := r.child.ID
+			x, err := r.owner.Begin(ctx)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer func() { _ = x.Rollback(ctx) }()
+			var holder int32
+			if err := x.QueryRow(ctx, `SELECT pg_backend_pid()`).Scan(&holder); err != nil {
+				t.Fatal(err)
+			}
+			// Triggers off: release_escrow would lock the parent row, which the
+			// parent's commit holds while it waits on C.
+			if _, err := x.Exec(ctx, `SET LOCAL session_replication_role = replica`); err != nil {
+				t.Fatal(err)
+			}
+			if _, err := x.Exec(ctx, `SELECT id FROM tasks.tasks WHERE id = $1::uuid FOR UPDATE`, c); err != nil {
+				t.Fatal(err)
+			}
+			if _, err := x.Exec(ctx, `
+				INSERT INTO tasks.task_events (task_id, seq, from_status, to_status, input, actor)
+				VALUES ($1::uuid, 2, 'Planning', 'Failed', 'fail', 'core')`, c); err != nil {
+				t.Fatal(err)
+			}
+			if _, err := x.Exec(ctx, `UPDATE tasks.tasks SET status = 'Failed', cause = 'stalled' WHERE id = $1::uuid`, c); err != nil {
+				t.Fatal(err)
+			}
+
+			key := "message"
+			if tool == "cancel_subtask" {
+				key = "reason"
+			}
+			args, err := json.Marshal(map[string]string{"subtask_id": c, key: "Use the October ledger"})
+			if err != nil {
+				t.Fatal(err)
+			}
+			worker, closeServer := taskRunnerForReply(t, r.store, subReply("race-2", tool, string(args)))
+			defer closeServer()
+			done := make(chan struct{})
+			errc := make(chan error, 1)
+			go func() {
+				errc <- worker.RunTaskTurn(ctx, taskJob(r.parent, r.run, 2, time.Now()))
+				close(done)
+			}()
+			waitUntilBlocked(t, r.owner, holder, "", done)
+			if err := x.Commit(ctx); err != nil {
+				t.Fatal(err)
+			}
+			if err := <-errc; err != nil {
+				t.Fatalf("parent turn: %v", err)
+			}
+			want := "subtask refused: " + c + " already finished"
+			if body, isError := subToolResult(t, r.owner, r.parent.ID, "race-2"); body != want || !isError {
+				t.Fatalf("result = %q error=%t, want %q error", body, isError, want)
+			}
+			if got := subInt(t, r.owner, `SELECT count(*) FROM tasks.chat_events WHERE task_id = $1::uuid`, c); got != 0 {
+				t.Fatalf("child chat rows = %d, want 0", got)
+			}
+			if got := subText(t, r.owner, `SELECT status || ':' || cause FROM tasks.tasks WHERE id = $1::uuid`, c); got != "Failed:stalled" {
+				t.Fatalf("child = %q, want Failed:stalled", got)
+			}
+		})
+	}
+}
+
+// endRig is an awaiting parent with children C1 and C2 open in Planning, C3
+// Done and C4 in Needs approval with a pending plan approval.
+type endRig struct {
+	awaitingRig
+	goals []string
+}
+
+func newEndRig(t *testing.T) endRig {
+	t.Helper()
+	ctx := context.Background()
+	owner, store, parent, run, _ := setupRunnerTask(t, domain.DefaultBudget, domain.Working)
+	goals := []string{"Draft the summary", "Check the totals", "Send the report", "File the claim"}
+	for i, goal := range goals {
+		subTurn(t, store, parent, run, i+1, subReply(fmt.Sprintf("spawn-%d", i+1), "spawn_subtask", fmt.Sprintf(`{"goal":%q,"budget":1000}`, goal)))
+	}
+	subTurn(t, store, parent, run, 5, subReply("await-1", "await_subtasks", `{}`))
+	children, runs := subChildren(t, owner, parent.ID)
+	if len(children) != 4 {
+		t.Fatalf("children = %+v", children)
+	}
+	r := endRig{awaitingRig: awaitingRig{owner: owner, store: store, parent: parent, run: run, children: children, runs: runs}, goals: goals}
+	if !taskBool(t, owner, `SELECT awaiting FROM tasks.tasks WHERE id = $1::uuid`, parent.ID) {
+		t.Fatal("parent is not awaiting")
+	}
+
+	c4, run4 := children[3], runs[3]
+	if _, err := owner.Exec(ctx, `UPDATE tasks.tasks SET plan_approval = 'always', flow = 'light' WHERE id = $1::uuid`, c4.ID); err != nil {
+		t.Fatal(err)
+	}
+	if got, err := taskapp.Admit(ctx, store, ownerAccess, c4.ID, run4.ID); err != nil || got.State != domain.RunAdmitted {
+		t.Fatalf("admit C4 = %+v %v", got, err)
+	}
+	subTurn(t, store, c4, run4, 1, subReply("plan-1", "submit_plan", `{"flow":"light","units":[{"unit":1,"title":"Plan","criteria":[{"criterion":1,"text":"Review source data","kind":"rule"}]}]}`))
+	if got := taskStatus(t, owner, c4.ID); got != string(domain.NeedsApproval) {
+		t.Fatalf("C4 status = %s, want Needs approval", got)
+	}
+	if got := subText(t, owner, `SELECT string_agg(state || ':' || reason, ',') FROM tasks.approvals WHERE task_id = $1::uuid`, c4.ID); got != "pending:plan" {
+		t.Fatalf("C4 approvals = %q", got)
+	}
+
+	c3, run3 := children[2], runs[2]
+	if _, err := owner.Exec(ctx, `
+		INSERT INTO tasks.task_events (task_id, seq, from_status, to_status, input, actor)
+		VALUES ($1::uuid, 2, 'Planning', 'Working', 'advance', 'planner')`, c3.ID); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := owner.Exec(ctx, `UPDATE tasks.tasks SET status = 'Working' WHERE id = $1::uuid`, c3.ID); err != nil {
+		t.Fatal(err)
+	}
+	prepareVerifierFixture(t, owner, store, c3, true, true)
+	if _, err := taskapp.Admit(ctx, store, ownerAccess, c3.ID, run3.ID); err != nil {
+		t.Fatal(err)
+	}
+	scriptVerifierTurns(t, store, c3, run3)("submit_verdict", verifierTestPass, 0)
+	if got := taskStatus(t, owner, c3.ID); got != string(domain.Done) {
+		t.Fatalf("C3 status = %s, want Done", got)
+	}
+	return r
+}
+
+// wantAwait is the await result after End: C3 Done, the rest parent_ended.
+func (r endRig) wantAwait(t *testing.T) string {
+	t.Helper()
+	summary := subText(t, r.owner, `SELECT COALESCE(result->>'summary', '') FROM tasks.tasks WHERE id = $1::uuid`, r.children[2].ID)
+	want := "subtasks:"
+	for i, child := range r.children {
+		want += fmt.Sprintf("\n- %s %q: ", child.ID, r.goals[i])
+		if i == 2 {
+			want += "Done: " + trustfence.Wrap(trustfence.TagUntrust, "subtask-result", summary)
+		} else {
+			want += "Failed (parent_ended)"
+		}
+	}
+	return want
+}
+
+// liveParentRuns counts the parent's queued and admitted runs.
+func (r endRig) liveParentRuns(t *testing.T) int64 {
+	t.Helper()
+	return subInt(t, r.owner, `SELECT count(*) FROM tasks.runs WHERE task_id = $1::uuid AND state IN ('queued', 'admitted')`, r.parent.ID)
+}
+
+// resume resumes the ended parent through the real Wake path.
+func (r endRig) resume(t *testing.T) {
+	t.Helper()
+	workers := river.NewWorkers()
+	taskapp.AddRunWorker(workers, wakeTestRunner{})
+	client, err := jobs.Open(r.owner, jobs.WithWorkers(workers))
+	if err != nil {
+		t.Fatal(err)
+	}
+	store := r.store
+	store.Enqueuer = client
+	store.RunnerReady = func() bool { return true }
+	if _, err := store.Wake(context.Background(), ownerAccess, r.parent.ID); err != nil {
+		t.Fatalf("Wake = %v", err)
+	}
+}
+
+// runParent runs the parent's live run once and checks its await result.
+func (r endRig) runParent(t *testing.T) {
+	t.Helper()
+	ctx := context.Background()
+	var runID, state string
+	if err := r.owner.QueryRow(ctx, `SELECT id::text, state FROM tasks.runs WHERE task_id = $1::uuid AND state IN ('queued', 'admitted')`, r.parent.ID).Scan(&runID, &state); err != nil {
+		t.Fatal(err)
+	}
+	next := taskapp.Run{TaskID: r.parent.ID, ID: runID}
+	if state == string(domain.RunQueued) {
+		if got, err := taskapp.Admit(ctx, r.store, ownerAccess, r.parent.ID, runID); err != nil || got.State != domain.RunAdmitted {
+			t.Fatalf("admit parent = %+v %v", got, err)
+		}
+	}
+	subTurn(t, r.store, r.parent, next, 1, subReply("done-1", "task_done", `{"summary":"ok","detail":"ok"}`))
+	want := r.wantAwait(t)
+	var got []string
+	for _, msg := range subHistory(t, r.owner, runID) {
+		if msg.Role == agentloop.RoleTool && msg.ToolName == "await_subtasks" {
+			got = append(got, msg.Text)
+		}
+	}
+	if len(got) != 1 || got[0] != want {
+		t.Fatalf("await results = %q, want [%q]", got, want)
+	}
+}
+
+func TestEndFailsOpenChildren(t *testing.T) {
+	ctx := context.Background()
+	// end runs End on the parent and checks what it did to the children.
+	end := func(t *testing.T, r endRig) {
+		t.Helper()
+		before := sweepJobs(t, r.owner)
+		if _, err := r.store.EndTask(ctx, ownerAccess, r.parent.ID); err != nil {
+			t.Fatal(err)
+		}
+		for i, child := range r.children {
+			want := "Failed:parent_ended"
+			if i == 2 {
+				want = "Done:"
+			}
+			if got := subText(t, r.owner, `SELECT status || ':' || cause FROM tasks.tasks WHERE id = $1::uuid`, child.ID); got != want {
+				t.Fatalf("C%d = %q, want %q", i+1, got, want)
+			}
+			if got := subInt(t, r.owner, `SELECT count(*) FROM tasks.runs WHERE task_id = $1::uuid AND state IN ('queued', 'admitted')`, child.ID); got != 0 {
+				t.Fatalf("C%d live runs = %d, want 0", i+1, got)
+			}
+		}
+		if got := subText(t, r.owner, `SELECT string_agg(state, ',') FROM tasks.approvals WHERE task_id = $1::uuid`, r.children[3].ID); got != "closed" {
+			t.Fatalf("C4 approvals = %q, want closed", got)
+		}
+		if got := subText(t, r.owner, `SELECT COALESCE(pause_reason, '') FROM tasks.tasks WHERE id = $1::uuid`, r.parent.ID); got != "ended" {
+			t.Fatalf("parent pause reason = %q, want ended", got)
+		}
+		if got := sweepJobs(t, r.owner) - before; got != 1 {
+			t.Fatalf("task_sweep jobs after End = %d, want 1", got)
+		}
+
+		snapshot := func() string {
+			return subText(t, r.owner, `
+				SELECT string_agg(task.id::text || ':' || task.updated_at::text || ':' ||
+				       (SELECT count(*) FROM tasks.task_events WHERE task_id = task.id) || ':' ||
+				       (SELECT count(*) FROM tasks.chat_events WHERE task_id = task.id), ',' ORDER BY task.id)
+				FROM tasks.tasks AS task WHERE task.parent_id = $1::uuid`, r.parent.ID)
+		}
+		once := snapshot()
+		if _, err := r.store.EndTask(ctx, ownerAccess, r.parent.ID); err != nil {
+			t.Fatalf("second End = %v", err)
+		}
+		if got := snapshot(); got != once {
+			t.Fatalf("children after a second End = %q, want %q", got, once)
+		}
+	}
+
+	t.Run("sweep before resume", func(t *testing.T) {
+		r := newEndRig(t)
+		end(t, r)
+		if woken := r.wake(t); !slices.Equal(woken, []string{r.parent.ID}) {
+			t.Fatalf("woken = %v, want [%s]", woken, r.parent.ID)
+		}
+		if got := r.liveParentRuns(t); got != 0 {
+			t.Fatalf("live parent runs while ended = %d, want 0", got)
+		}
+		r.resume(t)
+		if got := r.liveParentRuns(t); got != 1 {
+			t.Fatalf("live parent runs after resume = %d, want 1", got)
+		}
+		r.runParent(t)
+	})
+
+	t.Run("resume before sweep", func(t *testing.T) {
+		r := newEndRig(t)
+		end(t, r)
+		r.resume(t)
+		if got := r.liveParentRuns(t); got != 0 {
+			t.Fatalf("live parent runs after resume while awaiting = %d, want 0", got)
+		}
+		if woken := r.wake(t); !slices.Equal(woken, []string{r.parent.ID}) {
+			t.Fatalf("woken = %v, want [%s]", woken, r.parent.ID)
+		}
+		if got := r.liveParentRuns(t); got != 1 {
+			t.Fatalf("live parent runs after the wake = %d, want 1", got)
+		}
+		r.runParent(t)
 	})
 }

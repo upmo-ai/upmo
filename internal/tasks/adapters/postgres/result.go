@@ -37,49 +37,12 @@ func (s Store) Cancel(ctx context.Context, access app.Access, taskID string) (ap
 		return app.Task{}, domain.ErrTerminal
 	}
 
-	rows, err := tx.Query(ctx, `
-		SELECT id::text
-		FROM tasks.tasks
-		WHERE parent_id = $1::uuid
-		  AND status NOT IN ('Done', 'Failed')
-		ORDER BY id
-		FOR UPDATE`, taskID)
-	if err != nil {
-		return app.Task{}, fmt.Errorf("tasks: lock children: %w", err)
-	}
-	var children []string
-	for rows.Next() {
-		var id string
-		if err := rows.Scan(&id); err != nil {
-			rows.Close()
-			return app.Task{}, fmt.Errorf("tasks: child id: %w", err)
-		}
-		children = append(children, id)
-	}
-	if err := rows.Err(); err != nil {
-		rows.Close()
-		return app.Task{}, fmt.Errorf("tasks: children: %w", err)
-	}
-	rows.Close()
-
 	task, _, err := stepLocked(ctx, tx, access.UserID, "person", taskID, domain.Input{Kind: domain.Fail}, true)
 	if err != nil {
 		return app.Task{}, err
 	}
-	for _, childID := range children {
-		if _, _, err := stepLocked(ctx, tx, access.UserID, "person", childID, domain.Input{Kind: domain.Fail}, true); err != nil {
-			return app.Task{}, err
-		}
-		tag, err := tx.Exec(ctx, `
-			UPDATE tasks.tasks
-			SET cause = $2
-			WHERE id = $1::uuid`, childID, domain.ParentCanceled)
-		if err != nil {
-			return app.Task{}, fmt.Errorf("tasks: cause: %w", err)
-		}
-		if tag.RowsAffected() != 1 {
-			return app.Task{}, app.ErrGone
-		}
+	if err := failOpenChildrenTx(ctx, tx, access.UserID, taskID, domain.ParentCanceled); err != nil {
+		return app.Task{}, err
 	}
 	if err := enqueueScout(ctx, tx, s, access.UserID, "task", taskID); err != nil {
 		return app.Task{}, err
@@ -91,6 +54,52 @@ func (s Store) Cancel(ctx context.Context, access app.Access, taskID string) (ap
 		return app.Task{}, err
 	}
 	return task, nil
+}
+
+// failOpenChildrenTx fails every open child of parentID as the person
+// callerID and stores cause on each, in the caller's transaction.
+func failOpenChildrenTx(ctx context.Context, tx pgx.Tx, callerID, parentID, cause string) error {
+	rows, err := tx.Query(ctx, `
+		SELECT id::text
+		FROM tasks.tasks
+		WHERE parent_id = $1::uuid
+		  AND status NOT IN ('Done', 'Failed')
+		ORDER BY id
+		FOR UPDATE`, parentID)
+	if err != nil {
+		return fmt.Errorf("tasks: lock children: %w", err)
+	}
+	var children []string
+	for rows.Next() {
+		var id string
+		if err := rows.Scan(&id); err != nil {
+			rows.Close()
+			return fmt.Errorf("tasks: child id: %w", err)
+		}
+		children = append(children, id)
+	}
+	if err := rows.Err(); err != nil {
+		rows.Close()
+		return fmt.Errorf("tasks: children: %w", err)
+	}
+	rows.Close()
+
+	for _, childID := range children {
+		if _, _, err := stepLocked(ctx, tx, callerID, "person", childID, domain.Input{Kind: domain.Fail}, true); err != nil {
+			return err
+		}
+		tag, err := tx.Exec(ctx, `
+			UPDATE tasks.tasks
+			SET cause = $2
+			WHERE id = $1::uuid`, childID, cause)
+		if err != nil {
+			return fmt.Errorf("tasks: cause: %w", err)
+		}
+		if tag.RowsAffected() != 1 {
+			return app.ErrGone
+		}
+	}
+	return nil
 }
 
 // SaveResult stores the result while the task is Working or Verifying.

@@ -38,6 +38,8 @@ export interface TaskEvent {
   phase: Phase;
   message: string;
   type?: string;
+  /** A chat line the parent task sent, not the person. */
+  fromParent?: boolean;
   detail?: string[];
   tools?: TaskToolCall[];
 }

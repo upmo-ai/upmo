@@ -39,11 +39,12 @@ type subtaskJSON struct {
 }
 
 type eventJSON struct {
-	ID      string `json:"id"`
-	Time    string `json:"time"`
-	Phase   string `json:"phase"`
-	Type    string `json:"type"`
-	Message string `json:"message"`
+	ID         string `json:"id"`
+	Time       string `json:"time"`
+	Phase      string `json:"phase"`
+	Type       string `json:"type"`
+	Message    string `json:"message"`
+	FromParent bool   `json:"from_parent,omitempty"`
 }
 
 func summaryBody(task app.TaskSummary) summaryJSON {
@@ -98,10 +99,11 @@ func taskBody(task app.TaskView) taskViewJSON {
 
 func eventBody(event app.Event) eventJSON {
 	return eventJSON{
-		ID:      event.ID,
-		Time:    event.Time.UTC().Format(time.RFC3339Nano),
-		Phase:   string(event.Phase),
-		Type:    event.Type,
-		Message: event.Message,
+		ID:         event.ID,
+		Time:       event.Time.UTC().Format(time.RFC3339Nano),
+		Phase:      string(event.Phase),
+		Type:       event.Type,
+		Message:    event.Message,
+		FromParent: event.FromParent,
 	}
 }

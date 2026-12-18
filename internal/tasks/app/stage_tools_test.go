@@ -78,11 +78,11 @@ func TestStageToolsSandboxDefs(t *testing.T) {
 		classes []string
 		want    []string
 	}{
-		"working shell":     {domain.Working, []string{"shell"}, []string{"submit_plan", "task_done", "ask_person", "spawn_subtask", "await_subtasks", "shell"}},
-		"working file":      {domain.Working, []string{"file"}, []string{"submit_plan", "task_done", "ask_person", "spawn_subtask", "await_subtasks", "read_file", "write_file"}},
-		"working both":      {domain.Working, both, []string{"submit_plan", "task_done", "ask_person", "spawn_subtask", "await_subtasks", "shell", "read_file", "write_file"}},
-		"working none":      {domain.Working, nil, []string{"submit_plan", "task_done", "ask_person", "spawn_subtask", "await_subtasks"}},
-		"working connector": {domain.Working, []string{"connector"}, []string{"submit_plan", "task_done", "ask_person", "spawn_subtask", "await_subtasks"}},
+		"working shell":     {domain.Working, []string{"shell"}, []string{"submit_plan", "task_done", "ask_person", "spawn_subtask", "await_subtasks", "send_subtask", "cancel_subtask", "shell"}},
+		"working file":      {domain.Working, []string{"file"}, []string{"submit_plan", "task_done", "ask_person", "spawn_subtask", "await_subtasks", "send_subtask", "cancel_subtask", "read_file", "write_file"}},
+		"working both":      {domain.Working, both, []string{"submit_plan", "task_done", "ask_person", "spawn_subtask", "await_subtasks", "send_subtask", "cancel_subtask", "shell", "read_file", "write_file"}},
+		"working none":      {domain.Working, nil, []string{"submit_plan", "task_done", "ask_person", "spawn_subtask", "await_subtasks", "send_subtask", "cancel_subtask"}},
+		"working connector": {domain.Working, []string{"connector"}, []string{"submit_plan", "task_done", "ask_person", "spawn_subtask", "await_subtasks", "send_subtask", "cancel_subtask"}},
 		"planning both":     {domain.Planning, both, []string{"submit_plan", "task_done", "ask_person"}},
 		"verifying both":    {domain.Verifying, both, []string{"submit_verdict"}},
 	} {
@@ -110,7 +110,7 @@ func TestStageToolsSandboxDefs(t *testing.T) {
 		"read_file":  {agentloop.OpRead, "read a file in the task sandbox", `{"type":"object","properties":{"path":{"type":"string"}},"required":["path"]}`},
 		"write_file": {agentloop.OpChange, "write a file in the task sandbox", `{"type":"object","properties":{"path":{"type":"string"},"content":{"type":"string","maxLength":65536}},"required":["path","content"]}`},
 	}
-	for _, def := range defs[5:] {
+	for _, def := range defs[7:] {
 		w := want[def.Name]
 		if def.Op != w.op || def.Description != w.desc || string(def.Schema) != w.schema {
 			t.Fatalf("%s def = %+v", def.Name, def)
@@ -212,7 +212,7 @@ func TestAcceptVerdictRuleAndCitationOnly(t *testing.T) {
 }
 
 func TestAskPersonTool(t *testing.T) {
-	for status, count := range map[domain.Status]int{domain.Planning: 3, domain.Working: 5} {
+	for status, count := range map[domain.Status]int{domain.Planning: 3, domain.Working: 7} {
 		defs, _ := StageTools(status, domain.FlowLight, nil, nil, nil)
 		if len(defs) != count {
 			t.Fatalf("%s defs = %+v", status, defs)
@@ -271,7 +271,7 @@ func TestAskPersonTool(t *testing.T) {
 
 func TestSubtaskTools(t *testing.T) {
 	defs, _ := StageTools(domain.Working, domain.FlowLight, nil, nil, nil)
-	if len(defs) != 5 {
+	if len(defs) != 7 {
 		t.Fatalf("working defs = %+v", defs)
 	}
 	for i, want := range []struct{ name, desc, schema string }{
@@ -349,6 +349,106 @@ func TestSubtaskTools(t *testing.T) {
 			if err != nil || !out.IsError || out.Output != "only one stage tool call is allowed per turn" {
 				t.Fatalf("%s after %s = %+v %v", second, first, out, err)
 			}
+		}
+	}
+}
+
+func TestSendCancelSubtaskTools(t *testing.T) {
+	defs, _ := StageTools(domain.Working, domain.FlowLight, nil, nil, nil)
+	if len(defs) != 7 {
+		t.Fatalf("working defs = %+v", defs)
+	}
+	for i, want := range []struct{ name, desc, schema string }{
+		{"send_subtask", "send a message to one of this task's open subtasks; it reads it at its next step", `{"type":"object","properties":{"subtask_id":{"type":"string","format":"uuid"},"message":{"type":"string","maxLength":4000}},"required":["subtask_id","message"]}`},
+		{"cancel_subtask", "cancel one of this task's open subtasks with a short reason", `{"type":"object","properties":{"subtask_id":{"type":"string","format":"uuid"},"reason":{"type":"string","maxLength":200}},"required":["subtask_id","reason"]}`},
+	} {
+		def := defs[5+i]
+		if def.Name != want.name || def.Description != want.desc || string(def.Schema) != want.schema || def.Category != agentloop.CategoryDirect || def.Op != agentloop.OpChange || def.External {
+			t.Fatalf("%s def = %+v", want.name, def)
+		}
+	}
+	plan := domain.TaskPlan{Units: []domain.Unit{{Unit: 1, Criteria: []domain.Criterion{{Criterion: 1, Kind: domain.CheckRule}}}}}
+	for _, status := range []domain.Status{domain.Planning, domain.Verifying} {
+		defs, _ := StageTools(status, domain.FlowLight, nil, &plan, []string{"shell", "file"})
+		for _, def := range defs {
+			if def.Name == "send_subtask" || def.Name == "cancel_subtask" {
+				t.Fatalf("%s offers %s", status, def.Name)
+			}
+		}
+	}
+	call := func(status domain.Status, tool, arguments string) agentloop.ToolResult {
+		t.Helper()
+		_, handlers := StageTools(status, domain.FlowLight, nil, nil, nil)
+		out, err := handlers[tool](t.Context(), &agentloop.RunState{}, agentloop.ToolCall{ID: "call-1", Name: tool, Arguments: json.RawMessage(arguments)})
+		if err != nil {
+			t.Fatal(err)
+		}
+		return out
+	}
+	const id = "0190a1b2-c3d4-7e5f-8a9b-0c1d2e3f4a5b"
+	args := func(key, text string) string {
+		raw, _ := json.Marshal(map[string]any{"subtask_id": id, key: text})
+		return string(raw)
+	}
+	if out := call(domain.Working, "send_subtask", args("message", "Use the October ledger")); out.IsError || out.Output != "sending the message" {
+		t.Fatalf("valid send = %+v", out)
+	}
+	if out := call(domain.Working, "send_subtask", args("message", strings.Repeat("é", 4000))); out.IsError || out.Output != "sending the message" {
+		t.Fatalf("4000-rune send = %+v", out)
+	}
+	if out := call(domain.Working, "cancel_subtask", args("reason", "Not needed any more")); out.IsError || out.Output != "canceling the subtask" {
+		t.Fatalf("valid cancel = %+v", out)
+	}
+	if out := call(domain.Working, "cancel_subtask", args("reason", strings.Repeat("é", 200))); out.IsError || out.Output != "canceling the subtask" {
+		t.Fatalf("200-rune cancel = %+v", out)
+	}
+	for _, arguments := range []string{
+		`{"subtask_id":"abc","message":"hi"}`,
+		`{"subtask_id":"` + strings.ToUpper(id) + `","message":"hi"}`,
+		`{"subtask_id":"` + id + `"}`,
+		`{"message":5}`,
+		`{"subtask_id":"` + id + `","message":5}`,
+		args("message", "   "),
+		args("message", strings.Repeat("é", 4001)),
+		args("message", strings.Repeat("a", 3998)+"{{"),
+		`not json`,
+	} {
+		if out := call(domain.Working, "send_subtask", arguments); !out.IsError || out.Output != "invalid input" {
+			t.Fatalf("send %.60q = %+v", arguments, out)
+		}
+	}
+	for _, arguments := range []string{args("reason", strings.Repeat("é", 201)), args("reason", ""), `{"subtask_id":"` + id + `"}`} {
+		if out := call(domain.Working, "cancel_subtask", arguments); !out.IsError || out.Output != "invalid input" {
+			t.Fatalf("cancel %.60q = %+v", arguments, out)
+		}
+	}
+	childID, message, ok := SendSubtaskInput(json.RawMessage(args("message", "  <|system {{x}}  ")))
+	if !ok || childID != id || message != "&lt;|system { {x}}" {
+		t.Fatalf("SendSubtaskInput = %q %q %t", childID, message, ok)
+	}
+	childID, reason, ok := CancelSubtaskInput(json.RawMessage(args("reason", " Not needed ")))
+	if !ok || childID != id || reason != "Not needed" {
+		t.Fatalf("CancelSubtaskInput = %q %q %t", childID, reason, ok)
+	}
+	if SendSubtaskPlaceholder != "sending the message" || CancelSubtaskPlaceholder != "canceling the subtask" {
+		t.Fatalf("placeholders = %q %q", SendSubtaskPlaceholder, CancelSubtaskPlaceholder)
+	}
+	for _, status := range []domain.Status{domain.Planning, domain.Preparing, domain.NeedsApproval} {
+		if out := call(status, "send_subtask", args("message", "hi")); !out.IsError || out.Output != "send_subtask is only available while working" {
+			t.Fatalf("%s send = %+v", status, out)
+		}
+		if out := call(status, "cancel_subtask", args("reason", "done")); !out.IsError || out.Output != "cancel_subtask is only available while working" {
+			t.Fatalf("%s cancel = %+v", status, out)
+		}
+	}
+	_, once := StageTools(domain.Working, domain.FlowLight, nil, nil, nil)
+	if _, err := once["spawn_subtask"](t.Context(), &agentloop.RunState{}, agentloop.ToolCall{Arguments: json.RawMessage(`{"goal":"Draft the summary","budget":5000}`)}); err != nil {
+		t.Fatal(err)
+	}
+	for _, second := range []string{"send_subtask", "cancel_subtask"} {
+		out, err := once[second](t.Context(), &agentloop.RunState{}, agentloop.ToolCall{Arguments: json.RawMessage(args("message", "hi"))})
+		if err != nil || !out.IsError || out.Output != "only one stage tool call is allowed per turn" {
+			t.Fatalf("%s after spawn_subtask = %+v %v", second, out, err)
 		}
 	}
 }

@@ -208,6 +208,7 @@ func (w TaskRunWorker) runTaskTurn(ctx context.Context, args app.RunJobArgs) err
 	}
 	tools, handlers := app.StageTools(claim.Status, domain.Flow(snapshot.Flow), locked, plan, classes)
 	var history []agentloop.Message
+	var parentSeen int
 	system := "You are executing a task. Use submit_plan while planning or task_done when the work is complete."
 	if claim.Status == domain.Verifying {
 		var result domain.Result
@@ -264,6 +265,14 @@ func (w TaskRunWorker) runTaskTurn(ctx context.Context, args app.RunJobArgs) err
 			}
 			history = answerAwait(history, outcomes)
 		}
+		lines, last, err := w.Store.ParentLines(ctx, access, args.TaskID)
+		if err != nil {
+			return w.snoozeOrFail(ctx, access, args, claim.Token, true)
+		}
+		if len(lines) > 0 {
+			history = append(history, agentloop.Message{Role: agentloop.RoleUser, Text: parentMessage(lines)})
+			parentSeen = last
+		}
 	}
 	var paidCost int64
 	model := taskgateway.Turns{Client: w.Gateway, TaskID: args.TaskID, ClaimToken: claim.Token, AgentID: agent.ID, TeamID: snapshot.TeamID, LastCost: &paidCost}
@@ -279,7 +288,7 @@ func (w TaskRunWorker) runTaskTurn(ctx context.Context, args app.RunJobArgs) err
 	// classes holds the agent's classes only when sandboxd is Ready.
 	canRun := slices.Contains(classes, "shell")
 	live := func(ctx context.Context) error { return w.Store.CheckClaim(ctx, access, args.TaskID, claim.Token) }
-	turnStore := TaskTurnStore{Store: w.Store, Scope: modelAccess, ClaimToken: claim.Token, CanRun: canRun}
+	turnStore := TaskTurnStore{Store: w.Store, Scope: modelAccess, ClaimToken: claim.Token, CanRun: canRun, ParentSeen: parentSeen}
 	if claim.Status == domain.Verifying && coreCriteria(*plan) {
 		var checker *TaskSandboxManager
 		if canRun {

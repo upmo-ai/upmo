@@ -184,6 +184,9 @@ WHERE id = 'e2e00000-0000-7000-8000-000000000006';
 SELECT pg_temp.open_task('e2e00000-0000-7000-8000-000000000007', :'ada'::uuid, 'e2e00000-0000-7000-8000-000000000005',
   'Draft the October summary', 2000000, 200000, now() - interval '32 minutes');
 SELECT pg_temp.step('e2e00000-0000-7000-8000-000000000007', 'advance', 'Preparing', 'Working', now() - interval '31 minutes');
+-- A line its parent sent.
+INSERT INTO tasks.chat_events (task_id, seq, body, from_parent, at)
+VALUES ('e2e00000-0000-7000-8000-000000000007', 1, 'Use the October ledger.', true, now() - interval '30 minutes');
 
 -- 0008: Needs approval, paused from Working, so a denial also has a task to resume.
 SELECT pg_temp.open_task('e2e00000-0000-7000-8000-000000000008', :'ada'::uuid, NULL,

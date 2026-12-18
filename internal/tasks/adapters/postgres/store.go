@@ -1111,6 +1111,21 @@ func insertChatEvent(ctx context.Context, tx pgx.Tx, taskID, body string) (strin
 	return id, nil
 }
 
+// insertParentLine stores body on child taskID as a line from its parent.
+// Only upmo_runner may set from_parent; tasks.parent_line refuses a task
+// with no parent.
+func insertParentLine(ctx context.Context, tx pgx.Tx, taskID, body string) error {
+	if _, err := tx.Exec(ctx, `
+		INSERT INTO tasks.chat_events (task_id, seq, body, from_parent)
+		SELECT $1::uuid,
+		       COALESCE((SELECT MAX(seq) FROM tasks.chat_events WHERE task_id = $1::uuid), 0) + 1,
+		       $2, true`,
+		taskID, body); err != nil {
+		return fmt.Errorf("tasks: parent line: %w", err)
+	}
+	return nil
+}
+
 // SaveTemplate creates or updates a template under row security.
 func (s Store) SaveTemplate(ctx context.Context, access app.Access, id string, template domain.Template) (string, error) {
 	tx, err := s.begin(ctx, access)
