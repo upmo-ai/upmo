@@ -24,7 +24,8 @@ const (
 )
 
 // FailLostAccess checks in one runner transaction whether userID lost access
-// to taskID/runID and fails the task with CauseAccess when confirmed.
+// to taskID/runID and fails the task with CauseAccess when confirmed. An empty
+// runID names an awaiting parent, which holds no run while its subtasks work.
 func (s Store) FailLostAccess(ctx context.Context, userID, taskID, runID, token string) (LostAccess, error) {
 	if _, err := uuid.Parse(userID); err != nil {
 		return LostObsolete, app.ErrAccess
@@ -32,7 +33,7 @@ func (s Store) FailLostAccess(ctx context.Context, userID, taskID, runID, token 
 	if _, err := uuid.Parse(taskID); err != nil {
 		return LostObsolete, nil
 	}
-	if _, err := uuid.Parse(runID); err != nil {
+	if _, err := uuid.Parse(runID); runID != "" && err != nil {
 		return LostObsolete, nil
 	}
 	tx, err := s.beginRunner(ctx, app.Access{UserID: userID})
@@ -42,13 +43,13 @@ func (s Store) FailLostAccess(ctx context.Context, userID, taskID, runID, token 
 	defer func() { _ = tx.Rollback(ctx) }()
 
 	var owner, status, claimToken string
-	var runnerOwned, paused, leaseLive bool
+	var runnerOwned, paused, leaseLive, awaiting bool
 	err = tx.QueryRow(ctx, `
 		SELECT owner_user_id::text, runner_owned, status, paused,
-		       COALESCE(claim_token::text, ''), COALESCE(lease_until >= now(), false)
+		       COALESCE(claim_token::text, ''), COALESCE(lease_until >= now(), false), awaiting
 		FROM tasks.tasks
 		WHERE id = $1::uuid
-		FOR UPDATE`, taskID).Scan(&owner, &runnerOwned, &status, &paused, &claimToken, &leaseLive)
+		FOR UPDATE`, taskID).Scan(&owner, &runnerOwned, &status, &paused, &claimToken, &leaseLive, &awaiting)
 	if errors.Is(err, pgx.ErrNoRows) {
 		return LostObsolete, nil
 	}
@@ -59,20 +60,26 @@ func (s Store) FailLostAccess(ctx context.Context, userID, taskID, runID, token 
 		return LostObsolete, app.ErrAccess
 	}
 
-	var runState string
-	err = tx.QueryRow(ctx, `
-		SELECT state
-		FROM tasks.runs
-		WHERE id = $1::uuid AND task_id = $2::uuid
-		FOR UPDATE`, runID, taskID).Scan(&runState)
-	if errors.Is(err, pgx.ErrNoRows) {
-		return LostObsolete, nil
-	}
-	if err != nil {
-		return 0, err
-	}
-	if domain.RunState(runState) != domain.RunAdmitted && domain.RunState(runState) != domain.RunQueued {
-		return LostObsolete, nil
+	if runID == "" {
+		if !awaiting {
+			return LostObsolete, nil
+		}
+	} else {
+		var runState string
+		err = tx.QueryRow(ctx, `
+			SELECT state
+			FROM tasks.runs
+			WHERE id = $1::uuid AND task_id = $2::uuid
+			FOR UPDATE`, runID, taskID).Scan(&runState)
+		if errors.Is(err, pgx.ErrNoRows) {
+			return LostObsolete, nil
+		}
+		if err != nil {
+			return 0, err
+		}
+		if domain.RunState(runState) != domain.RunAdmitted && domain.RunState(runState) != domain.RunQueued {
+			return LostObsolete, nil
+		}
 	}
 	if !runnerOwned || paused || !isRunnerActiveStatus(domain.Status(status)) {
 		return LostObsolete, nil

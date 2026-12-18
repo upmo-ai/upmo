@@ -13,6 +13,7 @@ import (
 
 	"github.com/google/uuid"
 	"github.com/jackc/pgx/v5/pgxpool"
+	"github.com/riverqueue/river"
 
 	"github.com/upmo-ai/upmo/internal/platform/agentloop"
 	"github.com/upmo-ai/upmo/internal/platform/jobs"
@@ -903,6 +904,87 @@ func TestAwaitingParentRules(t *testing.T) {
 		}
 		if _, err := store.ClaimRun(ctx, ownerAccess, task.ID, run.ID, 1); !errors.Is(err, taskapp.ErrNotRunnable) {
 			t.Fatalf("ClaimRun on an awaiting task = %v, want ErrNotRunnable", err)
+		}
+	})
+}
+
+// TestLostAccessFailsAwaitingParent runs the real sweep job that the last
+// child's finish enqueues. Lost access fails the awaiting parent like a
+// queued runner task; intact access wakes it.
+func TestLostAccessFailsAwaitingParent(t *testing.T) {
+	ctx := context.Background()
+	sweep := func(store postgres.Store) error {
+		return (postgres.SweepWorker{Store: store}).Work(ctx, &river.Job[taskapp.SweepJobArgs]{
+			Args: taskapp.SweepJobArgs{UserID: ownerUser},
+		})
+	}
+	liveRuns := func(r awaitingRig) int64 {
+		return subInt(t, r.owner, `SELECT count(*) FROM tasks.runs WHERE task_id = $1::uuid AND state IN ('queued', 'admitted')`, r.parent.ID)
+	}
+
+	t.Run("lost access fails the parent", func(t *testing.T) {
+		r := newAwaitingRig(t)
+		r.failFirst(t)
+		if _, err := r.owner.Exec(ctx, `UPDATE identity.users SET disabled_at = now() WHERE id = $1::uuid`, ownerUser); err != nil {
+			t.Fatal(err)
+		}
+		before := sweepJobs(t, r.owner)
+		outcome, err := r.store.FailLostAccess(ctx, ownerUser, r.children[1].ID, r.runs[1].ID, "")
+		if err != nil || outcome != postgres.LostFailed {
+			t.Fatalf("FailLostAccess = %v %v, want LostFailed", outcome, err)
+		}
+		if got := sweepJobs(t, r.owner) - before; got != 1 {
+			t.Fatalf("task_sweep jobs after the last child = %d, want 1", got)
+		}
+		if err := sweep(r.store); err != nil {
+			t.Fatalf("Work(lost access) = %v, want nil", err)
+		}
+		if got := taskStatus(t, r.owner, r.parent.ID); got != string(domain.Failed) {
+			t.Fatalf("parent status = %s, want Failed", got)
+		}
+		if got := subText(t, r.owner, `SELECT cause FROM tasks.tasks WHERE id = $1::uuid`, r.parent.ID); got != domain.CauseAccess {
+			t.Fatalf("parent cause = %q, want %q", got, domain.CauseAccess)
+		}
+		if taskBool(t, r.owner, `SELECT awaiting FROM tasks.tasks WHERE id = $1::uuid`, r.parent.ID) {
+			t.Fatal("failed parent still awaiting")
+		}
+		if got := liveRuns(r); got != 0 {
+			t.Fatalf("live parent runs = %d, want 0", got)
+		}
+		if got := subText(t, r.owner, `
+			SELECT from_status || '>' || to_status || ':' || input || ':' || actor FROM tasks.task_events
+			WHERE task_id = $1::uuid ORDER BY seq DESC LIMIT 1`, r.parent.ID); got != "Working>Failed:fail:core" {
+			t.Fatalf("last parent event = %q, want Working>Failed:fail:core", got)
+		}
+	})
+
+	t.Run("intact access wakes the parent", func(t *testing.T) {
+		r := newAwaitingRig(t)
+		r.failFirst(t)
+		if _, err := taskapp.ApplyTransition(ctx, r.store, ownerAccess, r.children[1].ID, domain.Input{Kind: domain.Fail}); err != nil {
+			t.Fatal(err)
+		}
+		// The client is not started: the run job the sweep admits stays in the table.
+		workers := river.NewWorkers()
+		taskapp.AddRunWorker(workers, wakeTestRunner{})
+		client, err := jobs.Open(r.owner, jobs.WithWorkers(workers))
+		if err != nil {
+			t.Fatal(err)
+		}
+		store := r.store
+		store.Enqueuer = client
+		store.RunnerReady = func() bool { return true }
+		if err := sweep(store); err != nil {
+			t.Fatalf("Work(intact) = %v, want nil", err)
+		}
+		if got := taskStatus(t, r.owner, r.parent.ID); got != string(domain.Working) {
+			t.Fatalf("parent status = %s, want Working", got)
+		}
+		if taskBool(t, r.owner, `SELECT awaiting FROM tasks.tasks WHERE id = $1::uuid`, r.parent.ID) {
+			t.Fatal("parent still awaiting after the sweep")
+		}
+		if got := liveRuns(r); got != 1 {
+			t.Fatalf("live parent runs = %d, want 1", got)
 		}
 	})
 }

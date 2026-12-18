@@ -2808,6 +2808,8 @@ DROP FUNCTION IF EXISTS tasks.run_slot_check();
 DROP FUNCTION IF EXISTS tasks.run_follow();
 DROP FUNCTION IF EXISTS tasks.run_born();
 DROP FUNCTION IF EXISTS tasks.release_runs(uuid, boolean);
+DROP FUNCTION IF EXISTS tasks.wake_parents();
+DROP FUNCTION IF EXISTS tasks.spawn_child(uuid, uuid, text, bigint);
 DROP FUNCTION IF EXISTS tasks.end_task(uuid);
 DROP FUNCTION IF EXISTS tasks.cap_run();
 DROP FUNCTION IF EXISTS tasks.keep_event();
