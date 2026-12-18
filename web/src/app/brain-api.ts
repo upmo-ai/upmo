@@ -227,7 +227,7 @@ export function toTask(value: unknown): Task {
   const spent = micro(source, "spent_micro_usd");
   const limit = micro(source, "budget_micro_usd");
   const runState = source.run_state ?? null;
-  if (runState !== null && runState !== "queued" && runState !== "admitted" && runState !== "ended") {
+  if (runState !== null && runState !== "queued" && runState !== "admitted" && runState !== "ended" && runState !== "awaiting") {
     throw new Error("The brain sent an unknown run state.");
   }
   const pauseReason = source.pause_reason ?? null;

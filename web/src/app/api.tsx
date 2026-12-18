@@ -1385,6 +1385,8 @@ export interface StubOptions {
   emptyUsage?: boolean;
   /** Replace the monthly limits the usage page reads. */
   usageLimits?: UsageLimits;
+  /** Runner tasks the stub creates start out waiting for their subtasks. */
+  awaitingSubtasks?: boolean;
 }
 
 export function createStubApi(options: StubOptions = {}): ApiClient {
@@ -1882,7 +1884,8 @@ export function createStubApi(options: StubOptions = {}): ApiClient {
     },
     async endTask(taskId) {
       const task = steerableRunnerTask(taskId);
-      task.run_state = "ended";
+      // An awaiting task keeps waiting for its subtasks, as the brain shows it.
+      if (task.run_state !== "awaiting") task.run_state = "ended";
       task.pause_reason = "ended";
       return copy(task);
     },
@@ -1892,7 +1895,8 @@ export function createStubApi(options: StubOptions = {}): ApiClient {
         || task.spentMicroUsd === undefined || task.budgetMicroUsd === undefined || task.spentMicroUsd >= task.budgetMicroUsd) {
         throw new BrainError(409, "the task cannot take that step");
       }
-      task.run_state = "admitted";
+      // An awaiting task unpauses without a run.
+      if (task.run_state !== "awaiting") task.run_state = "admitted";
       task.pause_reason = null;
       return copy(task);
     },
@@ -1926,7 +1930,7 @@ export function createStubApi(options: StubOptions = {}): ApiClient {
         ...(auto ? {
           runner_owned: true,
           agent_id: auto.agentId,
-          run_state: "admitted" as const,
+          run_state: options.awaitingSubtasks ? "awaiting" as const : "admitted" as const,
           pause_reason: null,
           can_control: true,
           spentMicroUsd: 0,

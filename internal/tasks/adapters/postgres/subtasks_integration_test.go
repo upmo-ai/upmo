@@ -15,6 +15,7 @@ import (
 	"github.com/jackc/pgx/v5/pgxpool"
 
 	"github.com/upmo-ai/upmo/internal/platform/agentloop"
+	"github.com/upmo-ai/upmo/internal/platform/jobs"
 	"github.com/upmo-ai/upmo/internal/tasks/adapters/postgres"
 	taskapp "github.com/upmo-ai/upmo/internal/tasks/app"
 	"github.com/upmo-ai/upmo/internal/tasks/domain"
@@ -145,10 +146,16 @@ func TestSpawnChildAccess(t *testing.T) {
 		}
 	}
 
-	_, err = runnerSpawn(t, store.Pool, ownerAccess, parent.ID, claim.Token, "Draft the summary", 5000, true)
-	if sqlState(err) != "42501" {
-		t.Fatalf("upmo_app spawn_child = %v, want 42501", err)
+	appTx, err := store.Pool.Begin(ctx)
+	if err != nil {
+		t.Fatal(err)
 	}
+	if err := setSessionAccessTx(ctx, appTx, ownerAccess); err != nil {
+		t.Fatal(err)
+	}
+	_, err = appTx.Exec(ctx, `SELECT tasks.spawn_child($1::uuid, $2::uuid, $3, $4)`, parent.ID, claim.Token, "Draft the summary", int64(5000))
+	_ = appTx.Rollback(ctx)
+	assertPgCodeMsg(t, err, "42501", "permission denied for function spawn_child")
 	noChild("upmo_app")
 
 	_, err = runnerSpawn(t, store.Runner, ownerAccess, parent.ID, uuid.NewString(), "Draft the summary", 5000, true)
@@ -165,7 +172,9 @@ func TestSpawnChildAccess(t *testing.T) {
 	assertPgCodeMsg(t, err, "P0001", "tasks: spawn")
 	noChild("paused parent")
 
-	_, err = runnerSpawn(t, store.Runner, otherAccess, parent.ID, claim.Token, "Draft the summary", 5000, true)
+	// A shared editor sees and may edit the parent row, so only the owner test refuses.
+	sharedEditor := taskapp.Access{UserID: otherUser, Allow: "task:create,task:view,task:edit", SharedView: "{" + parent.ID + "}", SharedEdit: "{" + parent.ID + "}"}
+	_, err = runnerSpawn(t, store.Runner, sharedEditor, parent.ID, claim.Token, "Draft the summary", 5000, true)
 	assertPgCodeMsg(t, err, "P0001", "tasks: spawn")
 	noChild("other owner")
 
@@ -375,6 +384,7 @@ type awaitingRig struct {
 	owner    *pgxpool.Pool
 	store    postgres.Store
 	parent   taskapp.Task
+	run      taskapp.Run
 	children []taskapp.Task
 	runs     []taskapp.Run
 }
@@ -392,7 +402,7 @@ func newAwaitingRig(t *testing.T) awaitingRig {
 	if !taskBool(t, owner, `SELECT awaiting FROM tasks.tasks WHERE id = $1::uuid`, parent.ID) {
 		t.Fatal("parent is not awaiting")
 	}
-	return awaitingRig{owner: owner, store: store, parent: parent, children: children, runs: runs}
+	return awaitingRig{owner: owner, store: store, parent: parent, run: run, children: children, runs: runs}
 }
 
 // wake runs WakeParents as the owner and returns the woken ids.
@@ -543,7 +553,13 @@ func TestWakeOnLastChild(t *testing.T) {
 		if _, err := r.owner.Exec(ctx, `UPDATE tasks.tasks SET runner_owned = true, agent_id = $2::uuid, awaiting = true WHERE id = $1::uuid`, q.ID, behaviorAgentID); err != nil {
 			t.Fatal(err)
 		}
-		if woken := r.wake(t); len(woken) != 0 {
+		// The owner may see and edit Q through a share, so only the owner test keeps Q asleep.
+		shared := taskapp.Access{UserID: ownerUser, Allow: ownerAccess.Allow, SharedView: "{" + q.ID + "}", SharedEdit: "{" + q.ID + "}"}
+		woken, err := r.store.WakeParents(ctx, shared)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if len(woken) != 0 {
 			t.Fatalf("owner wake = %v, want none", woken)
 		}
 		if !taskBool(t, r.owner, `SELECT awaiting FROM tasks.tasks WHERE id = $1::uuid`, q.ID) {
@@ -572,6 +588,321 @@ func TestWakeOnLastChild(t *testing.T) {
 		}
 		if !taskBool(t, r.owner, `SELECT awaiting FROM tasks.tasks WHERE id = $1::uuid`, r.parent.ID) {
 			t.Fatal("parent woke on an ended child")
+		}
+	})
+}
+
+// subToolResult is the stored tool result of call callID on taskID.
+func subToolResult(t *testing.T, owner *pgxpool.Pool, taskID, callID string) (string, bool) {
+	t.Helper()
+	var body string
+	var isError bool
+	if err := owner.QueryRow(context.Background(), `SELECT body, is_error FROM tasks.turns WHERE task_id = $1::uuid AND role = 'tool' AND tool_id = $2`, taskID, callID).Scan(&body, &isError); err != nil {
+		t.Fatalf("tool result %s: %v", callID, err)
+	}
+	return body, isError
+}
+
+// assertSpawnRefused checks a refused spawn: no new child, the result names
+// the reason as an error, and the task keeps working with its next turn.
+func assertSpawnRefused(t *testing.T, owner *pgxpool.Pool, task taskapp.Task, run taskapp.Run, callID string, children int64, nextSeq int, want string) {
+	t.Helper()
+	if got := subInt(t, owner, `SELECT count(*) FROM tasks.tasks WHERE parent_id = $1::uuid`, task.ID); got != children {
+		t.Fatalf("children = %d, want %d", got, children)
+	}
+	if body, isError := subToolResult(t, owner, task.ID, callID); body != want || !isError {
+		t.Fatalf("tool result = %q error=%t, want %q error", body, isError, want)
+	}
+	last := subHistory(t, owner, run.ID)
+	if msg := last[len(last)-1]; msg.ToolID != callID || msg.Text != want || !msg.IsError {
+		t.Fatalf("history last = %+v, want %q", msg, want)
+	}
+	if got := taskStatus(t, owner, task.ID); got != string(domain.Working) {
+		t.Fatalf("status = %s, want Working", got)
+	}
+	if taskBool(t, owner, `SELECT awaiting FROM tasks.tasks WHERE id = $1::uuid`, task.ID) {
+		t.Fatal("refused spawn left the task awaiting")
+	}
+	if got := subInt(t, owner, `SELECT count(*) FROM platform.river_job WHERE kind = 'task_run' AND args->>'task_id' = $1 AND args->>'seq' = $2`, task.ID, fmt.Sprint(nextSeq)); got != 1 {
+		t.Fatalf("seq %d jobs = %d, want 1", nextSeq, got)
+	}
+}
+
+func TestTaskRunRefusedSpawnContinues(t *testing.T) {
+	owner, store, parent, run, _ := setupRunnerTask(t, domain.DefaultBudget, domain.Working)
+	subTurn(t, store, parent, run, 1, subReply("spawn-1", "spawn_subtask", `{"goal":"Draft the summary","budget":3000000}`))
+	assertSpawnRefused(t, owner, parent, run, "spawn-1", 0, 2, "subtask refused: the budget is more than this task has left")
+	if got := subInt(t, owner, `SELECT held FROM tasks.tasks WHERE id = $1::uuid`, parent.ID); got != 0 {
+		t.Fatalf("parent held after the refusal = %d, want 0", got)
+	}
+
+	for seq := 2; seq <= 6; seq++ {
+		subTurn(t, store, parent, run, seq, subReply(fmt.Sprintf("spawn-%d", seq), "spawn_subtask", fmt.Sprintf(`{"goal":"Part %d","budget":1000}`, seq)))
+	}
+	if got := subInt(t, owner, `SELECT count(*) FROM tasks.tasks WHERE parent_id = $1::uuid`, parent.ID); got != 5 {
+		t.Fatalf("children = %d, want 5", got)
+	}
+	subTurn(t, store, parent, run, 7, subReply("spawn-7", "spawn_subtask", `{"goal":"Part 7","budget":1000}`))
+	assertSpawnRefused(t, owner, parent, run, "spawn-7", 5, 8, "subtask refused: this task already has 5 subtasks")
+}
+
+// workChild moves a queued child from Planning to Working as the planner
+// would, and admits its run.
+func workChild(t *testing.T, owner *pgxpool.Pool, store postgres.Store, child taskapp.Task, run taskapp.Run) {
+	t.Helper()
+	ctx := context.Background()
+	if _, err := owner.Exec(ctx, `
+		INSERT INTO tasks.task_events (task_id, seq, from_status, to_status, input, actor)
+		VALUES ($1::uuid, 2, 'Planning', 'Working', 'advance', 'planner')`, child.ID); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := owner.Exec(ctx, `UPDATE tasks.tasks SET status = 'Working' WHERE id = $1::uuid`, child.ID); err != nil {
+		t.Fatal(err)
+	}
+	if got, err := taskapp.Admit(ctx, store, ownerAccess, child.ID, run.ID); err != nil || got.State != domain.RunAdmitted {
+		t.Fatalf("admit child = %+v %v", got, err)
+	}
+}
+
+func TestSubtaskCannotSpawn(t *testing.T) {
+	owner, store, parent, run, _ := setupRunnerTask(t, domain.DefaultBudget, domain.Working)
+	subTurn(t, store, parent, run, 1, subReply("spawn-1", "spawn_subtask", `{"goal":"Draft the summary","budget":5000}`))
+	children, runs := subChildren(t, owner, parent.ID)
+	if len(children) != 1 {
+		t.Fatalf("children = %+v", children)
+	}
+	child, childRun := children[0], runs[0]
+	workChild(t, owner, store, child, childRun)
+	subTurn(t, store, child, childRun, 1, subReply("spawn-deep", "spawn_subtask", `{"goal":"Go one level deeper","budget":100}`))
+	assertSpawnRefused(t, owner, child, childRun, "spawn-deep", 0, 2, "subtask refused: a subtask cannot start subtasks")
+}
+
+func TestAwaitWithNoOpenChildrenContinues(t *testing.T) {
+	ctx := context.Background()
+	owner, store, parent, run, _ := setupRunnerTask(t, domain.DefaultBudget, domain.Working)
+	subTurn(t, store, parent, run, 1, subReply("spawn-1", "spawn_subtask", `{"goal":"Draft the summary","budget":5000}`))
+	subTurn(t, store, parent, run, 2, subReply("spawn-2", "spawn_subtask", `{"goal":"Check the totals","budget":5000}`))
+	children, runs := subChildren(t, owner, parent.ID)
+	if len(children) != 2 {
+		t.Fatalf("children = %+v", children)
+	}
+
+	// C1 passes verification: Done with the summary "complete".
+	workChild(t, owner, store, children[0], runs[0])
+	prepareVerifierFixture(t, owner, store, children[0], true, true)
+	scriptVerifierTurns(t, store, children[0], runs[0])("submit_verdict", verifierTestPass, 0)
+	if got := taskStatus(t, owner, children[0].ID); got != string(domain.Done) {
+		t.Fatalf("first child = %s, want Done", got)
+	}
+	// C2 fails in the runner with cause stalled.
+	if _, err := taskapp.Admit(ctx, store, ownerAccess, children[1].ID, runs[1].ID); err != nil {
+		t.Fatal(err)
+	}
+	claim, err := store.ClaimRun(ctx, ownerAccess, children[1].ID, runs[1].ID, 1)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := store.FailRunner(ctx, ownerAccess, children[1].ID, claim.Token, domain.CauseStalled); err != nil {
+		t.Fatal(err)
+	}
+
+	subTurn(t, store, parent, run, 3, subReply("await-1", "await_subtasks", `{}`))
+	want := "subtasks:\n" +
+		`- ` + children[0].ID + ` "Draft the summary": Done: <untrust source="subtask-result">complete</untrust>` + "\n" +
+		`- ` + children[1].ID + ` "Check the totals": Failed (stalled)`
+	if body, isError := subToolResult(t, owner, parent.ID, "await-1"); body != want || isError {
+		t.Fatalf("await result = %q error=%t, want %q", body, isError, want)
+	}
+	history := subHistory(t, owner, run.ID)
+	if last := history[len(history)-1]; last.ToolID != "await-1" || last.Text != want || last.IsError {
+		t.Fatalf("history last = %+v", last)
+	}
+	if taskBool(t, owner, `SELECT awaiting FROM tasks.tasks WHERE id = $1::uuid`, parent.ID) {
+		t.Fatal("parent awaits with no open subtask")
+	}
+	if got := subText(t, owner, `SELECT state FROM tasks.runs WHERE id = $1::uuid`, run.ID); got != string(domain.RunAdmitted) {
+		t.Fatalf("parent run = %s, want admitted", got)
+	}
+	if got := subInt(t, owner, `SELECT count(*) FROM platform.river_job WHERE kind = 'task_run' AND args->>'task_id' = $1 AND args->>'seq' = '4'`, parent.ID); got != 1 {
+		t.Fatalf("parent seq 4 jobs = %d, want 1", got)
+	}
+}
+
+func TestWakeSwapsTheAwaitResult(t *testing.T) {
+	ctx := context.Background()
+	r := newAwaitingRig(t)
+
+	// An earlier ask_person call still waits on its placeholder; the swap must leave it.
+	seeded := subHistory(t, r.owner, r.run.ID)
+	ask := []agentloop.Message{
+		{Role: agentloop.RoleAssistant, ToolCalls: []agentloop.ToolCall{{ID: "ask-1", Name: "ask_person", Arguments: json.RawMessage(`{"question":"Which currency?"}`)}}},
+		{Role: agentloop.RoleTool, ToolName: "ask_person", ToolID: "ask-1", Text: taskapp.AskPersonPlaceholder},
+	}
+	seeded = append(seeded[:1:1], append(ask, seeded[1:]...)...)
+	raw, err := json.Marshal(seeded)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := r.owner.Exec(ctx, `UPDATE tasks.run_history SET history = $2::jsonb WHERE run_id = $1::uuid`, r.run.ID, raw); err != nil {
+		t.Fatal(err)
+	}
+	awaitAt := len(seeded) - 1
+	if msg := seeded[awaitAt]; msg.ToolName != "await_subtasks" || msg.Text != taskapp.AwaitSubtasksPlaceholder {
+		t.Fatalf("seeded last = %+v", msg)
+	}
+
+	// Another parent of the same owner has its own open child.
+	sibling, siblingRun := openRunnerTaskIn(t, r.owner, r.store, "Plan the offsite")
+	subTurn(t, r.store, sibling, siblingRun, 1, subReply("spawn-x", "spawn_subtask", `{"goal":"Book the venue","budget":5000}`))
+	if got := subInt(t, r.owner, `SELECT count(*) FROM tasks.tasks WHERE parent_id = $1::uuid`, sibling.ID); got != 1 {
+		t.Fatalf("sibling children = %d, want 1", got)
+	}
+
+	r.failFirst(t)
+	child, childRun := r.children[1], r.runs[1]
+	if _, err := taskapp.Admit(ctx, r.store, ownerAccess, child.ID, childRun.ID); err != nil {
+		t.Fatal(err)
+	}
+	claim, err := r.store.ClaimRun(ctx, ownerAccess, child.ID, childRun.ID, 1)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := r.store.FailRunner(ctx, ownerAccess, child.ID, claim.Token, domain.CauseStalled); err != nil {
+		t.Fatal(err)
+	}
+	if woken := r.wake(t); !slices.Equal(woken, []string{r.parent.ID}) {
+		t.Fatalf("woken = %v", woken)
+	}
+	next := taskapp.Run{TaskID: r.parent.ID, ID: subText(t, r.owner, `SELECT id::text FROM tasks.runs WHERE task_id = $1::uuid AND state = 'queued'`, r.parent.ID)}
+	if got, err := taskapp.Admit(ctx, r.store, ownerAccess, r.parent.ID, next.ID); err != nil || got.State != domain.RunAdmitted {
+		t.Fatalf("admit woken parent = %+v %v", got, err)
+	}
+
+	subTurn(t, r.store, r.parent, next, 1, subReply("done-1", "task_done", `{"summary":"ok","detail":"ok"}`))
+	want := "subtasks:\n" +
+		`- ` + r.children[0].ID + ` "Draft the summary": Failed` + "\n" +
+		`- ` + r.children[1].ID + ` "Check the totals": Failed (stalled)`
+	got := subHistory(t, r.owner, next.ID)
+	if len(got) <= len(seeded) {
+		t.Fatalf("history = %d messages, want more than %d", len(got), len(seeded))
+	}
+	for i, old := range seeded {
+		if i == awaitAt {
+			old.Text = want
+		}
+		if msg := got[i]; msg.Role != old.Role || msg.ToolName != old.ToolName || msg.ToolID != old.ToolID || msg.Text != old.Text || msg.IsError != old.IsError {
+			t.Fatalf("history[%d] = %+v, want %+v", i, msg, old)
+		}
+	}
+	if got[2].ToolName != "ask_person" || got[2].Text != taskapp.AskPersonPlaceholder {
+		t.Fatalf("ask_person placeholder = %+v", got[2])
+	}
+}
+
+func TestAwaitingParentRules(t *testing.T) {
+	ctx := context.Background()
+
+	t.Run("owner fail clears awaiting", func(t *testing.T) {
+		r := newAwaitingRig(t)
+		if got, err := taskapp.ApplyTransition(ctx, r.store, ownerAccess, r.parent.ID, domain.Input{Kind: domain.Fail}); err != nil || got.Status != domain.Failed {
+			t.Fatalf("Fail = %+v %v", got, err)
+		}
+		if taskBool(t, r.owner, `SELECT awaiting FROM tasks.tasks WHERE id = $1::uuid`, r.parent.ID) {
+			t.Fatal("failed parent still awaiting")
+		}
+	})
+
+	t.Run("resume of a paused awaiting parent adds no run", func(t *testing.T) {
+		r := newAwaitingRig(t)
+		if _, err := r.store.EndTask(ctx, ownerAccess, r.parent.ID); err != nil {
+			t.Fatal(err)
+		}
+		if got := subText(t, r.owner, `SELECT COALESCE(pause_reason, '') FROM tasks.tasks WHERE id = $1::uuid`, r.parent.ID); got != "ended" {
+			t.Fatalf("pause reason = %q, want ended", got)
+		}
+		client, err := jobs.Open(r.owner)
+		if err != nil {
+			t.Fatal(err)
+		}
+		store := r.store
+		store.Enqueuer = client
+		store.RunnerReady = func() bool { return true }
+		view, err := store.Wake(ctx, ownerAccess, r.parent.ID)
+		if err != nil {
+			t.Fatalf("Wake = %v", err)
+		}
+		if view.RunState != domain.RunAwaiting || view.PauseReason != "" {
+			t.Fatalf("view run state = %q pause = %q", view.RunState, view.PauseReason)
+		}
+		if taskBool(t, r.owner, `SELECT paused FROM tasks.tasks WHERE id = $1::uuid`, r.parent.ID) {
+			t.Fatal("parent still paused")
+		}
+		if !taskBool(t, r.owner, `SELECT awaiting FROM tasks.tasks WHERE id = $1::uuid`, r.parent.ID) {
+			t.Fatal("resume cleared awaiting")
+		}
+		if got := subInt(t, r.owner, `SELECT count(*) FROM tasks.runs WHERE task_id = $1::uuid AND state IN ('queued', 'admitted')`, r.parent.ID); got != 0 {
+			t.Fatalf("live parent runs = %d, want 0", got)
+		}
+	})
+
+	t.Run("runner cannot set awaiting outside Working", func(t *testing.T) {
+		owner, store, task, _, _ := setupRunnerTask(t, domain.DefaultBudget, domain.Planning)
+		tx, err := store.Runner.Begin(ctx)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer func() { _ = tx.Rollback(ctx) }()
+		if err := setSessionAccessTx(ctx, tx, ownerAccess); err != nil {
+			t.Fatal(err)
+		}
+		_, err = tx.Exec(ctx, `UPDATE tasks.tasks SET awaiting = true WHERE id = $1::uuid`, task.ID)
+		if sqlState(err) != "23514" {
+			t.Fatalf("runner awaiting on Planning = %v, want 23514", err)
+		}
+		_ = tx.Rollback(ctx)
+		if taskBool(t, owner, `SELECT awaiting FROM tasks.tasks WHERE id = $1::uuid`, task.ID) {
+			t.Fatal("Planning task awaiting")
+		}
+	})
+
+	t.Run("upmo_app cannot write awaiting", func(t *testing.T) {
+		r := newAwaitingRig(t)
+		tx, err := r.store.Pool.Begin(ctx)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer func() { _ = tx.Rollback(ctx) }()
+		if err := setSessionAccessTx(ctx, tx, ownerAccess); err != nil {
+			t.Fatal(err)
+		}
+		_, err = tx.Exec(ctx, `UPDATE tasks.tasks SET awaiting = false WHERE id = $1::uuid`, r.parent.ID)
+		assertPgCodeMsg(t, err, "42501", "permission denied for table tasks")
+		_ = tx.Rollback(ctx)
+		if !taskBool(t, r.owner, `SELECT awaiting FROM tasks.tasks WHERE id = $1::uuid`, r.parent.ID) {
+			t.Fatal("upmo_app cleared awaiting")
+		}
+	})
+
+	t.Run("claim refuses an awaiting task", func(t *testing.T) {
+		owner, store, task, run, _ := setupRunnerTask(t, domain.DefaultBudget, domain.Working)
+		// No path leaves an awaiting task with an admitted run (run_slot_check);
+		// skip the triggers to reach ClaimRun's own guard.
+		tx, err := owner.Begin(ctx)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer func() { _ = tx.Rollback(ctx) }()
+		if _, err := tx.Exec(ctx, `SET LOCAL session_replication_role = replica`); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := tx.Exec(ctx, `UPDATE tasks.tasks SET awaiting = true WHERE id = $1::uuid`, task.ID); err != nil {
+			t.Fatal(err)
+		}
+		if err := tx.Commit(ctx); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := store.ClaimRun(ctx, ownerAccess, task.ID, run.ID, 1); !errors.Is(err, taskapp.ErrNotRunnable) {
+			t.Fatalf("ClaimRun on an awaiting task = %v, want ErrNotRunnable", err)
 		}
 	})
 }

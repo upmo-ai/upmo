@@ -129,7 +129,7 @@ export interface Task {
   preparing?: Preparing;
   runner_owned?: boolean;
   agent_id?: string | null;
-  run_state?: "queued" | "admitted" | "ended" | null;
+  run_state?: "queued" | "admitted" | "ended" | "awaiting" | null;
   pause_reason?: "budget" | "limit" | "ended" | null;
   can_control?: boolean;
   can_edit?: boolean;
