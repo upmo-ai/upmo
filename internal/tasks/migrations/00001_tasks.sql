@@ -48,6 +48,7 @@ CREATE TABLE tasks.tasks (
   tainted boolean NOT NULL DEFAULT false,
   private_read boolean NOT NULL DEFAULT false,
   runner_owned boolean NOT NULL DEFAULT false,
+  awaiting boolean NOT NULL DEFAULT false,
   claim_token uuid,
   lease_until timestamptz,
   cause text NOT NULL DEFAULT '',
@@ -104,7 +105,8 @@ CREATE TABLE tasks.tasks (
   CONSTRAINT tasks_failures_check CHECK (failures >= 0),
   CONSTRAINT tasks_last_gap_check CHECK (char_length(last_gap) <= 4000),
   CONSTRAINT tasks_open_key_pair_check CHECK ((open_key IS NULL) = (open_digest IS NULL)),
-  CONSTRAINT tasks_open_digest_check CHECK (open_digest IS NULL OR open_digest ~ '^[0-9a-f]{64}$')
+  CONSTRAINT tasks_open_digest_check CHECK (open_digest IS NULL OR open_digest ~ '^[0-9a-f]{64}$'),
+  CONSTRAINT tasks_awaiting_check CHECK (NOT awaiting OR (runner_owned AND status = 'Working'))
 );
 
 CREATE INDEX tasks_parent_idx ON tasks.tasks (parent_id);
@@ -472,7 +474,7 @@ BEGIN
   END IF;
   SELECT task.id, task.status, task.owner_user_id, task.object_type,
          task.visibility, task.visibility_team_id,
-         task.claim_token, task.lease_until, task.reserved
+         task.claim_token, task.lease_until, task.reserved, task.awaiting
     INTO task_rec
   FROM tasks.tasks AS task
   WHERE task.id = target
@@ -480,7 +482,8 @@ BEGIN
   IF NOT FOUND THEN
     RAISE EXCEPTION 'tasks: slot';
   END IF;
-  IF task_rec.status NOT IN ('Needs approval', 'Done', 'Failed') THEN
+  -- An awaiting Working task gives up its slot while its subtasks run.
+  IF task_rec.status NOT IN ('Needs approval', 'Done', 'Failed') AND NOT (task_rec.status = 'Working' AND task_rec.awaiting) THEN
     RAISE EXCEPTION 'tasks: slot';
   END IF;
   caller_id := NULLIF(current_setting('upmo.user_id', true), '')::uuid;
@@ -601,6 +604,124 @@ $$;
 REVOKE ALL ON FUNCTION tasks.end_task(uuid) FROM PUBLIC;
 GRANT EXECUTE ON FUNCTION tasks.end_task(uuid) TO upmo_app;
 
+-- spawn_child opens one runner-owned subtask of a live, claimed, runner-owned
+-- Working parent from the settled turn. The child copies owner, agent, allow
+-- and taint from the parent row; limit_child and escrow_child still apply.
+-- +goose StatementBegin
+CREATE FUNCTION tasks.spawn_child(parent uuid, claim uuid, child_goal text, child_budget bigint)
+RETURNS uuid
+LANGUAGE plpgsql
+SECURITY DEFINER
+SET search_path = pg_catalog
+AS $$
+DECLARE
+  caller uuid;
+  parent_rec record;
+  parent_found boolean;
+  child_id uuid;
+  child_run uuid;
+BEGIN
+  IF parent IS NULL OR claim IS NULL OR child_goal IS NULL OR child_budget IS NULL THEN
+    RAISE EXCEPTION 'tasks: spawn';
+  END IF;
+  caller := NULLIF(current_setting('upmo.user_id', true), '')::uuid;
+  IF caller IS NULL THEN
+    RAISE EXCEPTION 'tasks: spawn';
+  END IF;
+  PERFORM pg_catalog.set_config('upmo.escrow_probe', parent::text, true);
+  SELECT task.owner_user_id, task.runner_owned, task.status, task.paused, task.awaiting,
+         task.claim_token, task.agent_id, task.agent_version, task.allow, task.tainted
+    INTO parent_rec
+  FROM tasks.tasks AS task
+  WHERE task.id = parent
+  FOR UPDATE;
+  parent_found := FOUND;
+  PERFORM pg_catalog.set_config('upmo.escrow_probe', '', true);
+  IF NOT parent_found THEN
+    RAISE EXCEPTION 'tasks: spawn';
+  END IF;
+  IF NOT COALESCE(parent_rec.runner_owned, false)
+     OR parent_rec.owner_user_id IS DISTINCT FROM caller
+     OR parent_rec.claim_token IS DISTINCT FROM claim
+     OR parent_rec.status IS DISTINCT FROM 'Working'
+     OR parent_rec.paused
+     OR parent_rec.awaiting THEN
+    RAISE EXCEPTION 'tasks: spawn';
+  END IF;
+  child_id := uuidv7();
+  INSERT INTO tasks.tasks (id, owner_user_id, visibility, goal, status, parent_id, budget, allow, tainted,
+                           runner_owned, agent_id, agent_version, flow, plan_approval)
+  VALUES (child_id, parent_rec.owner_user_id, 'private', child_goal, 'Planning', parent, child_budget,
+          parent_rec.allow, parent_rec.tainted, true, parent_rec.agent_id, parent_rec.agent_version, 'standard', 'risky');
+  child_run := uuidv7();
+  INSERT INTO tasks.runs (id, task_id, state) VALUES (child_run, child_id, 'queued');
+  INSERT INTO tasks.run_events (run_id, seq, from_state, to_state, input)
+  VALUES (child_run, 1, '', 'queued', 'admit');
+  RETURN child_id;
+END;
+$$;
+-- +goose StatementEnd
+REVOKE ALL ON FUNCTION tasks.spawn_child(uuid, uuid, text, bigint) FROM PUBLIC;
+GRANT EXECUTE ON FUNCTION tasks.spawn_child(uuid, uuid, text, bigint) TO upmo_runner;
+
+-- wake_parents clears awaiting on the caller's own awaiting parents whose
+-- subtasks are all Done or Failed, and queues one run for each that is not
+-- paused and has none. The task_sweep job that release_escrow enqueues on
+-- the last child calls it, then admits. A second call finds nothing.
+-- +goose StatementBegin
+CREATE FUNCTION tasks.wake_parents()
+RETURNS SETOF uuid
+LANGUAGE plpgsql
+SECURITY DEFINER
+SET search_path = pg_catalog
+AS $$
+DECLARE
+  caller uuid;
+  parent_rec record;
+  parent_run uuid;
+BEGIN
+  caller := NULLIF(current_setting('upmo.user_id', true), '')::uuid;
+  IF caller IS NULL THEN
+    RAISE EXCEPTION 'tasks: wake';
+  END IF;
+  FOR parent_rec IN
+    SELECT task.id, task.paused
+    FROM tasks.tasks AS task
+    WHERE task.owner_user_id = caller
+      AND task.runner_owned
+      AND task.awaiting
+      AND task.status = 'Working'
+      AND NOT EXISTS (
+        SELECT 1 FROM tasks.tasks AS child
+        WHERE child.parent_id = task.id
+          AND child.status NOT IN ('Done', 'Failed')
+      )
+    ORDER BY task.id
+    FOR UPDATE OF task
+  LOOP
+    UPDATE tasks.tasks AS task
+    SET awaiting = false,
+        updated_at = now()
+    WHERE task.id = parent_rec.id;
+    IF NOT parent_rec.paused AND NOT EXISTS (
+      SELECT 1 FROM tasks.runs AS run
+      WHERE run.task_id = parent_rec.id
+        AND run.state IN ('queued', 'admitted')
+    ) THEN
+      parent_run := uuidv7();
+      INSERT INTO tasks.runs (id, task_id, state) VALUES (parent_run, parent_rec.id, 'queued');
+      INSERT INTO tasks.run_events (run_id, seq, from_state, to_state, input)
+      VALUES (parent_run, 1, '', 'queued', 'admit');
+    END IF;
+    RETURN NEXT parent_rec.id;
+  END LOOP;
+  RETURN;
+END;
+$$;
+-- +goose StatementEnd
+REVOKE ALL ON FUNCTION tasks.wake_parents() FROM PUBLIC;
+GRANT EXECUTE ON FUNCTION tasks.wake_parents() TO upmo_runner;
+
 -- +goose StatementBegin
 CREATE FUNCTION tasks.run_slot_check()
 RETURNS trigger
@@ -613,6 +734,8 @@ DECLARE
   task_status text;
   task_runner_owned boolean;
   task_claim_token uuid;
+  task_awaiting boolean;
+  task_paused boolean;
   live_runs int;
 BEGIN
   IF current_setting('transaction_isolation') <> 'read committed' THEN
@@ -623,8 +746,8 @@ BEGIN
   ELSE
     target_id := NEW.task_id;
   END IF;
-  SELECT task.status, task.runner_owned, task.claim_token
-    INTO task_status, task_runner_owned, task_claim_token
+  SELECT task.status, task.runner_owned, task.claim_token, task.awaiting, task.paused
+    INTO task_status, task_runner_owned, task_claim_token, task_awaiting, task_paused
   FROM tasks.tasks AS task
   WHERE task.id = target_id
   FOR NO KEY UPDATE;
@@ -636,7 +759,7 @@ BEGIN
   FROM tasks.runs AS run
   WHERE run.task_id = target_id
     AND run.state IN ('queued', 'admitted');
-  IF task_status IN ('Needs approval', 'Done', 'Failed') AND live_runs > 0 THEN
+  IF (task_status IN ('Needs approval', 'Done', 'Failed') OR task_awaiting) AND live_runs > 0 THEN
     RAISE EXCEPTION 'tasks: slot';
   END IF;
   IF TG_TABLE_NAME = 'tasks' THEN
@@ -646,8 +769,17 @@ BEGIN
        AND live_runs <> 1 THEN
       RAISE EXCEPTION 'tasks: slot';
     END IF;
+    -- An awaiting task unpauses without a run; wake_parents queues it.
     IF task_runner_owned
        AND OLD.paused AND NOT NEW.paused
+       AND NOT task_awaiting
+       AND task_status IN ('Planning', 'Working', 'Verifying')
+       AND live_runs <> 1 THEN
+      RAISE EXCEPTION 'tasks: slot';
+    END IF;
+    IF task_runner_owned
+       AND OLD.awaiting AND NOT task_awaiting
+       AND NOT task_paused
        AND task_status IN ('Planning', 'Working', 'Verifying')
        AND live_runs <> 1 THEN
       RAISE EXCEPTION 'tasks: slot';
@@ -1205,6 +1337,9 @@ LANGUAGE plpgsql
 SECURITY DEFINER
 SET search_path = pg_catalog
 AS $$
+DECLARE
+  parent_awaiting boolean;
+  parent_owner uuid;
 BEGIN
   IF NEW.parent_id IS NOT NULL
      AND OLD.status NOT IN ('Done', 'Failed')
@@ -1214,7 +1349,20 @@ BEGIN
     SET spent = spent + NEW.spent,
         held = held - NEW.budget,
         paused = paused OR (spent + NEW.spent >= budget)
-    WHERE id = NEW.parent_id;
+    WHERE id = NEW.parent_id
+    RETURNING awaiting, owner_user_id INTO parent_awaiting, parent_owner;
+    -- The last open child of an awaiting parent signals a sweep; the sweep's
+    -- wake_parents wakes it under the owner's live access.
+    IF COALESCE(parent_awaiting, false) AND NOT EXISTS (
+      SELECT 1 FROM tasks.tasks AS sibling
+      WHERE sibling.parent_id = NEW.parent_id
+        AND sibling.id <> NEW.id
+        AND sibling.status NOT IN ('Done', 'Failed')
+    ) THEN
+      INSERT INTO platform.river_job (args, kind, max_attempts, queue)
+      VALUES (jsonb_build_object('user_id', parent_owner::text), 'task_sweep', 25, 'task_run');
+      PERFORM pg_notify('platform.river_insert', '{"queue":"task_run"}');
+    END IF;
     PERFORM pg_catalog.set_config('upmo.escrow_probe', '', true);
   END IF;
   RETURN NEW;
@@ -1240,6 +1388,7 @@ BEGIN
     NEW.reserved := 0;
     NEW.claim_token := NULL;
     NEW.lease_until := NULL;
+    NEW.awaiting := false;
   END IF;
   RETURN NEW;
 END;
@@ -1455,10 +1604,10 @@ CREATE TRIGGER runs_follow
   EXECUTE FUNCTION tasks.run_follow();
 
 CREATE CONSTRAINT TRIGGER tasks_run_slot
-  AFTER UPDATE OF status, paused ON tasks.tasks
+  AFTER UPDATE OF status, paused, awaiting ON tasks.tasks
   DEFERRABLE INITIALLY DEFERRED
   FOR EACH ROW
-  WHEN (OLD.status IS DISTINCT FROM NEW.status OR OLD.paused IS DISTINCT FROM NEW.paused)
+  WHEN (OLD.status IS DISTINCT FROM NEW.status OR OLD.paused IS DISTINCT FROM NEW.paused OR OLD.awaiting IS DISTINCT FROM NEW.awaiting)
   EXECUTE FUNCTION tasks.run_slot_check();
 
 CREATE CONSTRAINT TRIGGER runs_slot
@@ -1489,7 +1638,7 @@ REVOKE UPDATE, DELETE ON tasks.run_events FROM upmo_app;
 SELECT identity.protect('tasks.tasks');
 REVOKE UPDATE (
   agent_id, agent_version, template_id, source_chat_id, up_to_line_id, dry_run,
-  tainted, private_read, runner_owned, claim_token, lease_until, held, reserved, spent,
+  tainted, private_read, runner_owned, awaiting, claim_token, lease_until, held, reserved, spent,
   pause_reason, passes, flow, plan_approval, plan, plan_digest, stalls, failures, replanned, last_gap,
   open_key, open_digest, repo
 ) ON tasks.tasks FROM upmo_app;
@@ -2348,7 +2497,7 @@ GRANT EXECUTE ON FUNCTION identity.may(text, text, uuid, text, uuid, uuid) TO up
 GRANT SELECT ON tasks.tasks TO upmo_runner;
 GRANT UPDATE (
   status, cause, passes, plan, plan_digest, result, stalls, failures, replanned, last_gap,
-  spent, reserved, paused, tainted, private_read, claim_token, lease_until, updated_at
+  spent, reserved, paused, tainted, private_read, claim_token, lease_until, awaiting, updated_at
 ) ON tasks.tasks TO upmo_runner;
 GRANT SELECT, INSERT ON tasks.checks TO upmo_runner;
 GRANT SELECT ON tasks.review_findings TO upmo_runner;
@@ -2359,6 +2508,9 @@ GRANT UPDATE (state, decided_at) ON tasks.approvals TO upmo_runner;
 GRANT SELECT, INSERT ON tasks.task_events TO upmo_runner;
 GRANT SELECT, INSERT ON tasks.chat_events TO upmo_runner;
 GRANT SELECT ON tasks.runs TO upmo_runner;
+-- runs_born runs at commit as the session role; it reads the admit event of
+-- a run that spawn_child or wake_parents queued.
+GRANT SELECT ON tasks.run_events TO upmo_runner;
 GRANT UPDATE (turn_seq, msg_seq, snoozes) ON tasks.runs TO upmo_runner;
 GRANT SELECT, INSERT, UPDATE (amount) ON tasks.settlements TO upmo_runner;
 GRANT SELECT, INSERT ON tasks.orphan_charges TO upmo_runner;
@@ -2656,6 +2808,8 @@ DROP FUNCTION IF EXISTS tasks.run_slot_check();
 DROP FUNCTION IF EXISTS tasks.run_follow();
 DROP FUNCTION IF EXISTS tasks.run_born();
 DROP FUNCTION IF EXISTS tasks.release_runs(uuid, boolean);
+DROP FUNCTION IF EXISTS tasks.wake_parents();
+DROP FUNCTION IF EXISTS tasks.spawn_child(uuid, uuid, text, bigint);
 DROP FUNCTION IF EXISTS tasks.end_task(uuid);
 DROP FUNCTION IF EXISTS tasks.cap_run();
 DROP FUNCTION IF EXISTS tasks.keep_event();

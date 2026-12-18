@@ -628,6 +628,23 @@ describe("tasks", () => {
     expect(screen.getByText("Waiting for a free run slot.")).toBeTruthy();
   });
 
+  it("shows a runner task waiting for its subtasks in the list row and detail", async () => {
+    const stub = createStubApi();
+    const awaiting: Task = { ...await stub.getTask("aster-mail"), runner_owned: true, run_state: "awaiting" };
+    renderAt("/tasks", {
+      ...stub,
+      listTasks: async () => [awaiting],
+      getTask: async () => awaiting,
+    });
+    const row = await screen.findByRole("link", { name: /Mail triage/ });
+    expect(within(row).getByText("Waiting for subtasks")).toBeTruthy();
+    expect(within(row).queryByText("Queued")).toBeNull();
+    fireEvent.click(row);
+    await screen.findByRole("heading", { name: "Mail triage", level: 1 });
+    expect(screen.getByText("Waiting for subtasks")).toBeTruthy();
+    expect(screen.queryByText("Queued")).toBeNull();
+  });
+
   it.each([
     ["budget", "Paused: the budget is spent. Add funds to continue."],
     ["limit", "Paused at the run limit. Resume to continue."],
@@ -695,6 +712,16 @@ describe("tasks", () => {
     for (const write of [stub.endTask(id), stub.resumeTask(id), stub.fundTask(id, 4_000_000)]) {
       await expect(write).rejects.toMatchObject({ status: 403 });
     }
+  });
+
+  it("keeps a task waiting for its subtasks when the stub ends and resumes it", async () => {
+    const stub = createStubApi({ awaitingSubtasks: true });
+    const { id } = await stub.createTask("File the receipts", undefined, {
+      agentId: "agent-research", budgetMicroUsd: 2_000_000, idempotencyKey: "01990000-0000-7000-8000-000000000024",
+    });
+    expect(await stub.getTask(id)).toMatchObject({ run_state: "awaiting", pause_reason: null });
+    expect(await stub.endTask(id)).toMatchObject({ run_state: "awaiting", pause_reason: "ended" });
+    expect(await stub.resumeTask(id)).toMatchObject({ run_state: "awaiting", pause_reason: null });
   });
 
   it("blocks auto-run submission for an amount with more than two decimal places", async () => {

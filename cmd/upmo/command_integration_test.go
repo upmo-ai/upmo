@@ -654,8 +654,8 @@ func TestMigrateCommandAppliesAllSchemasAndAgents(t *testing.T) {
 		},
 		"tasks.tasks": {
 			Table:  []string{"DELETE", "INSERT", "SELECT"},
-			Select: []string{"agent_id", "agent_version", "allow", "automation_id", "budget", "cause", "claim_token", "dry_run", "failures", "flow", "goal", "held", "id", "last_gap", "lease_until", "object_type", "open_digest", "open_key", "owner_user_id", "parent_id", "passes", "pause_reason", "paused", "plan", "plan_approval", "plan_digest", "private_read", "replanned", "repo", "reserved", "result", "runner_owned", "source_chat_id", "spent", "stalls", "status", "tainted", "template_id", "up_to_line_id", "updated_at", "visibility", "visibility_team_id", "worktree"},
-			Insert: []string{"agent_id", "agent_version", "allow", "automation_id", "budget", "cause", "claim_token", "dry_run", "failures", "flow", "goal", "held", "id", "last_gap", "lease_until", "object_type", "open_digest", "open_key", "owner_user_id", "parent_id", "passes", "pause_reason", "paused", "plan", "plan_approval", "plan_digest", "private_read", "replanned", "repo", "reserved", "result", "runner_owned", "source_chat_id", "spent", "stalls", "status", "tainted", "template_id", "up_to_line_id", "updated_at", "visibility", "visibility_team_id", "worktree"},
+			Select: []string{"agent_id", "agent_version", "allow", "automation_id", "awaiting", "budget", "cause", "claim_token", "dry_run", "failures", "flow", "goal", "held", "id", "last_gap", "lease_until", "object_type", "open_digest", "open_key", "owner_user_id", "parent_id", "passes", "pause_reason", "paused", "plan", "plan_approval", "plan_digest", "private_read", "replanned", "repo", "reserved", "result", "runner_owned", "source_chat_id", "spent", "stalls", "status", "tainted", "template_id", "up_to_line_id", "updated_at", "visibility", "visibility_team_id", "worktree"},
+			Insert: []string{"agent_id", "agent_version", "allow", "automation_id", "awaiting", "budget", "cause", "claim_token", "dry_run", "failures", "flow", "goal", "held", "id", "last_gap", "lease_until", "object_type", "open_digest", "open_key", "owner_user_id", "parent_id", "passes", "pause_reason", "paused", "plan", "plan_approval", "plan_digest", "private_read", "replanned", "repo", "reserved", "result", "runner_owned", "source_chat_id", "spent", "stalls", "status", "tainted", "template_id", "up_to_line_id", "updated_at", "visibility", "visibility_team_id", "worktree"},
 			Update: []string{"allow", "automation_id", "budget", "cause", "goal", "id", "object_type", "parent_id", "paused", "result", "status", "updated_at", "visibility", "visibility_team_id", "worktree"},
 		},
 		"tasks.template_deliveries": {
@@ -933,11 +933,11 @@ func TestRunnerGrantMap(t *testing.T) {
 	for tbl := range got {
 		want[tbl] = rolePrivs{}
 	}
-	taskCols := []string{"agent_id", "agent_version", "allow", "automation_id", "budget", "cause", "claim_token", "dry_run", "failures", "flow", "goal", "held", "id", "last_gap", "lease_until", "object_type", "open_digest", "open_key", "owner_user_id", "parent_id", "passes", "pause_reason", "paused", "plan", "plan_approval", "plan_digest", "private_read", "replanned", "repo", "reserved", "result", "runner_owned", "source_chat_id", "spent", "stalls", "status", "tainted", "template_id", "up_to_line_id", "updated_at", "visibility", "visibility_team_id", "worktree"}
+	taskCols := []string{"agent_id", "agent_version", "allow", "automation_id", "awaiting", "budget", "cause", "claim_token", "dry_run", "failures", "flow", "goal", "held", "id", "last_gap", "lease_until", "object_type", "open_digest", "open_key", "owner_user_id", "parent_id", "passes", "pause_reason", "paused", "plan", "plan_approval", "plan_digest", "private_read", "replanned", "repo", "reserved", "result", "runner_owned", "source_chat_id", "spent", "stalls", "status", "tainted", "template_id", "up_to_line_id", "updated_at", "visibility", "visibility_team_id", "worktree"}
 	want["tasks.tasks"] = rolePrivs{
 		Table:  []string{"SELECT"},
 		Select: taskCols,
-		Update: []string{"cause", "claim_token", "failures", "last_gap", "lease_until", "passes", "paused", "plan", "plan_digest", "private_read", "replanned", "reserved", "result", "spent", "stalls", "status", "tainted", "updated_at"},
+		Update: []string{"awaiting", "cause", "claim_token", "failures", "last_gap", "lease_until", "passes", "paused", "plan", "plan_digest", "private_read", "replanned", "reserved", "result", "spent", "stalls", "status", "tainted", "updated_at"},
 	}
 	checkCols := []string{"at", "batch", "code", "criterion", "digest", "excerpt", "kind", "name", "regressed", "seq", "task_id", "unit", "verdict"}
 	want["tasks.checks"] = rolePrivs{Table: []string{"INSERT", "SELECT"}, Select: checkCols, Insert: checkCols}
@@ -953,6 +953,8 @@ func TestRunnerGrantMap(t *testing.T) {
 	want["tasks.task_events"] = rolePrivs{Table: []string{"INSERT", "SELECT"}, Select: eventCols, Insert: eventCols}
 	runCols := []string{"created_at", "id", "msg_seq", "snoozes", "state", "task_id", "turn_seq"}
 	want["tasks.runs"] = rolePrivs{Table: []string{"SELECT"}, Select: runCols, Update: []string{"msg_seq", "snoozes", "turn_seq"}}
+	runEventCols := []string{"at", "from_state", "id", "input", "run_id", "seq", "to_state"}
+	want["tasks.run_events"] = rolePrivs{Table: []string{"SELECT"}, Select: runEventCols}
 	runHistoryCols := []string{"history", "run_id", "updated_at"}
 	want["tasks.run_history"] = rolePrivs{Table: []string{"INSERT", "SELECT"}, Select: runHistoryCols, Insert: runHistoryCols, Update: []string{"history", "updated_at"}}
 	settlementCols := []string{"amount", "at", "claim_token", "task_id"}

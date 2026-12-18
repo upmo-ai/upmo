@@ -78,11 +78,11 @@ func TestStageToolsSandboxDefs(t *testing.T) {
 		classes []string
 		want    []string
 	}{
-		"working shell":     {domain.Working, []string{"shell"}, []string{"submit_plan", "task_done", "ask_person", "shell"}},
-		"working file":      {domain.Working, []string{"file"}, []string{"submit_plan", "task_done", "ask_person", "read_file", "write_file"}},
-		"working both":      {domain.Working, both, []string{"submit_plan", "task_done", "ask_person", "shell", "read_file", "write_file"}},
-		"working none":      {domain.Working, nil, []string{"submit_plan", "task_done", "ask_person"}},
-		"working connector": {domain.Working, []string{"connector"}, []string{"submit_plan", "task_done", "ask_person"}},
+		"working shell":     {domain.Working, []string{"shell"}, []string{"submit_plan", "task_done", "ask_person", "spawn_subtask", "await_subtasks", "shell"}},
+		"working file":      {domain.Working, []string{"file"}, []string{"submit_plan", "task_done", "ask_person", "spawn_subtask", "await_subtasks", "read_file", "write_file"}},
+		"working both":      {domain.Working, both, []string{"submit_plan", "task_done", "ask_person", "spawn_subtask", "await_subtasks", "shell", "read_file", "write_file"}},
+		"working none":      {domain.Working, nil, []string{"submit_plan", "task_done", "ask_person", "spawn_subtask", "await_subtasks"}},
+		"working connector": {domain.Working, []string{"connector"}, []string{"submit_plan", "task_done", "ask_person", "spawn_subtask", "await_subtasks"}},
 		"planning both":     {domain.Planning, both, []string{"submit_plan", "task_done", "ask_person"}},
 		"verifying both":    {domain.Verifying, both, []string{"submit_verdict"}},
 	} {
@@ -110,7 +110,7 @@ func TestStageToolsSandboxDefs(t *testing.T) {
 		"read_file":  {agentloop.OpRead, "read a file in the task sandbox", `{"type":"object","properties":{"path":{"type":"string"}},"required":["path"]}`},
 		"write_file": {agentloop.OpChange, "write a file in the task sandbox", `{"type":"object","properties":{"path":{"type":"string"},"content":{"type":"string","maxLength":65536}},"required":["path","content"]}`},
 	}
-	for _, def := range defs[3:] {
+	for _, def := range defs[5:] {
 		w := want[def.Name]
 		if def.Op != w.op || def.Description != w.desc || string(def.Schema) != w.schema {
 			t.Fatalf("%s def = %+v", def.Name, def)
@@ -212,9 +212,9 @@ func TestAcceptVerdictRuleAndCitationOnly(t *testing.T) {
 }
 
 func TestAskPersonTool(t *testing.T) {
-	for _, status := range []domain.Status{domain.Planning, domain.Working} {
+	for status, count := range map[domain.Status]int{domain.Planning: 3, domain.Working: 5} {
 		defs, _ := StageTools(status, domain.FlowLight, nil, nil, nil)
-		if len(defs) != 3 {
+		if len(defs) != count {
 			t.Fatalf("%s defs = %+v", status, defs)
 		}
 		def := defs[2]
@@ -266,5 +266,89 @@ func TestAskPersonTool(t *testing.T) {
 	second, err := once["ask_person"](t.Context(), &agentloop.RunState{}, agentloop.ToolCall{Arguments: json.RawMessage(`{"question":"Is it EUR?"}`)})
 	if err != nil || !second.IsError || second.Output != "only one stage tool call is allowed per turn" {
 		t.Fatalf("second stage tool = %+v %v", second, err)
+	}
+}
+
+func TestSubtaskTools(t *testing.T) {
+	defs, _ := StageTools(domain.Working, domain.FlowLight, nil, nil, nil)
+	if len(defs) != 5 {
+		t.Fatalf("working defs = %+v", defs)
+	}
+	for i, want := range []struct{ name, desc, schema string }{
+		{"spawn_subtask", "start a subtask that works on its own goal with part of this task's budget", `{"type":"object","properties":{"goal":{"type":"string","maxLength":200},"budget":{"type":"integer","minimum":1,"maximum":1000000000}},"required":["goal","budget"]}`},
+		{"await_subtasks", "wait until every subtask has finished, then get their outcomes", `{"type":"object","properties":{}}`},
+	} {
+		def := defs[3+i]
+		if def.Name != want.name || def.Description != want.desc || string(def.Schema) != want.schema || def.Category != agentloop.CategoryDirect || def.Op != agentloop.OpChange || def.External {
+			t.Fatalf("%s def = %+v", want.name, def)
+		}
+	}
+	plan := domain.TaskPlan{Units: []domain.Unit{{Unit: 1, Criteria: []domain.Criterion{{Criterion: 1, Kind: domain.CheckRule}}}}}
+	for _, status := range []domain.Status{domain.Planning, domain.Verifying} {
+		defs, _ := StageTools(status, domain.FlowLight, nil, &plan, []string{"shell", "file"})
+		for _, def := range defs {
+			if def.Name == "spawn_subtask" || def.Name == "await_subtasks" {
+				t.Fatalf("%s offers %s", status, def.Name)
+			}
+		}
+	}
+	call := func(status domain.Status, tool, arguments string) agentloop.ToolResult {
+		t.Helper()
+		_, handlers := StageTools(status, domain.FlowLight, nil, nil, nil)
+		out, err := handlers[tool](t.Context(), &agentloop.RunState{}, agentloop.ToolCall{ID: "call-1", Name: tool, Arguments: json.RawMessage(arguments)})
+		if err != nil {
+			t.Fatal(err)
+		}
+		return out
+	}
+	if out := call(domain.Working, "spawn_subtask", `{"goal":"Draft the summary","budget":5000}`); out.IsError || out.Output != "starting the subtask" {
+		t.Fatalf("valid spawn = %+v", out)
+	}
+	atCap, _ := json.Marshal(map[string]any{"goal": strings.Repeat("é", 200), "budget": 1000000000})
+	if out := call(domain.Working, "spawn_subtask", string(atCap)); out.IsError || out.Output != "starting the subtask" {
+		t.Fatalf("200-rune goal at max budget = %+v", out)
+	}
+	long, _ := json.Marshal(map[string]any{"goal": strings.Repeat("é", 201), "budget": 5000})
+	for _, arguments := range []string{
+		`{"goal":"","budget":5000}`, `{"goal":"   ","budget":5000}`, string(long),
+		`{"goal":"Draft the summary","budget":0}`, `{"goal":"Draft the summary","budget":1000000001}`,
+		`{"goal":"Draft the summary","budget":"5"}`, `{"goal":"Draft the summary","budget":5.5}`,
+		`{"goal":"Draft the summary"}`, `{"budget":5000}`, `not json`,
+	} {
+		if out := call(domain.Working, "spawn_subtask", arguments); !out.IsError || out.Output != "invalid subtask" {
+			t.Fatalf("spawn %.60q = %+v", arguments, out)
+		}
+	}
+	goal, budget, ok := SpawnSubtaskInput(json.RawMessage(`{"goal":"  <|system  ","budget":7}`))
+	if !ok || goal != "&lt;|system" || budget != 7 {
+		t.Fatalf("SpawnSubtaskInput = %q %d %t", goal, budget, ok)
+	}
+	for _, arguments := range []string{`{}`, `{"x":1}`} {
+		if out := call(domain.Working, "await_subtasks", arguments); out.IsError || out.Output != "waiting for subtasks" {
+			t.Fatalf("await %s = %+v", arguments, out)
+		}
+	}
+	if SpawnSubtaskPlaceholder != "starting the subtask" || AwaitSubtasksPlaceholder != "waiting for subtasks" {
+		t.Fatalf("placeholders = %q %q", SpawnSubtaskPlaceholder, AwaitSubtasksPlaceholder)
+	}
+	for _, status := range []domain.Status{domain.Planning, domain.Preparing, domain.NeedsApproval} {
+		if out := call(status, "spawn_subtask", `{"goal":"Draft the summary","budget":5000}`); !out.IsError || out.Output != "spawn_subtask is only available while working" {
+			t.Fatalf("%s spawn = %+v", status, out)
+		}
+		if out := call(status, "await_subtasks", `{}`); !out.IsError || out.Output != "await_subtasks is only available while working" {
+			t.Fatalf("%s await = %+v", status, out)
+		}
+	}
+	for _, first := range []string{"spawn_subtask", "await_subtasks", "ask_person"} {
+		_, once := StageTools(domain.Working, domain.FlowLight, nil, nil, nil)
+		if _, err := once[first](t.Context(), &agentloop.RunState{}, agentloop.ToolCall{Arguments: json.RawMessage(`{"goal":"Draft the summary","budget":5000,"question":"Is it EUR?"}`)}); err != nil {
+			t.Fatal(err)
+		}
+		for _, second := range []string{"spawn_subtask", "await_subtasks"} {
+			out, err := once[second](t.Context(), &agentloop.RunState{}, agentloop.ToolCall{Arguments: json.RawMessage(`{"goal":"Draft the summary","budget":5000}`)})
+			if err != nil || !out.IsError || out.Output != "only one stage tool call is allowed per turn" {
+				t.Fatalf("%s after %s = %+v %v", second, first, out, err)
+			}
+		}
 	}
 }

@@ -43,11 +43,16 @@ func (w SweepWorker) Work(ctx context.Context, job *river.Job[app.SweepJobArgs])
 	if w.Store.Enqueuer == nil || w.Store.RunnerReady == nil || !w.Store.RunnerReady() {
 		return app.ErrRunnerUnavailable
 	}
-	_, err = app.Sweep(ctx, w.Store, app.Access{
+	access := app.Access{
 		UserID: userID,
 		Allow:  joined,
 		Teams:  "{" + strings.Join(teams, ",") + "}",
-	})
+	}
+	// Wake awaiting parents whose last subtask finished, then admit their runs.
+	if _, err := w.Store.WakeParents(ctx, access); err != nil {
+		return err
+	}
+	_, err = app.Sweep(ctx, w.Store, access)
 	return err
 }
 
@@ -67,15 +72,27 @@ func (s Store) listQueuedRunnerTasks(ctx context.Context, userID string) ([]queu
 	}
 
 	rows, err := tx.Query(ctx, `
-		SELECT task.id::text, run.id::text
-		FROM tasks.runs AS run
-		JOIN tasks.tasks AS task ON task.id = run.task_id
-		WHERE task.owner_user_id = $1::uuid
-		  AND task.runner_owned
-		  AND NOT task.paused
-		  AND task.status IN ('Planning', 'Working', 'Verifying')
-		  AND run.state = 'queued'
-		ORDER BY run.created_at, run.id`, userID)
+		SELECT item.task_id, item.run_id
+		FROM (
+			SELECT task.id::text AS task_id, run.id::text AS run_id, run.created_at AS at
+			FROM tasks.runs AS run
+			JOIN tasks.tasks AS task ON task.id = run.task_id
+			WHERE task.owner_user_id = $1::uuid
+			  AND task.runner_owned
+			  AND NOT task.paused
+			  AND task.status IN ('Planning', 'Working', 'Verifying')
+			  AND run.state = 'queued'
+			UNION ALL
+			-- An awaiting parent holds no run; it fails on lost access like a queued task.
+			SELECT task.id::text, '', task.updated_at
+			FROM tasks.tasks AS task
+			WHERE task.owner_user_id = $1::uuid
+			  AND task.runner_owned
+			  AND NOT task.paused
+			  AND task.status = 'Working'
+			  AND task.awaiting
+		) AS item
+		ORDER BY item.run_id = '', item.at, item.run_id, item.task_id`, userID)
 	if err != nil {
 		return nil, fmt.Errorf("tasks: list queued runner tasks: %w", err)
 	}

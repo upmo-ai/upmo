@@ -257,6 +257,13 @@ func (w TaskRunWorker) runTaskTurn(ctx context.Context, args app.RunJobArgs) err
 		case domain.ApprovalDenied:
 			history = answerAsk(history, callID, domain.DeclinedToolResult)
 		}
+		if awaitPending(history) {
+			outcomes, err := w.Store.SubtaskOutcomes(ctx, access, args.TaskID)
+			if err != nil {
+				return w.snoozeOrFail(ctx, access, args, claim.Token, true)
+			}
+			history = answerAwait(history, outcomes)
+		}
 	}
 	var paidCost int64
 	model := taskgateway.Turns{Client: w.Gateway, TaskID: args.TaskID, ClaimToken: claim.Token, AgentID: agent.ID, TeamID: snapshot.TeamID, LastCost: &paidCost}

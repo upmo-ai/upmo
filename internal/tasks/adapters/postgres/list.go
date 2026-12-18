@@ -68,13 +68,13 @@ func viewTaskTx(ctx context.Context, tx pgx.Tx, viewerUserID, taskID string) (ap
 	err := tx.QueryRow(ctx, `
 		SELECT task.id::text, task.goal, task.status, task.budget, task.spent, task.updated_at, task.cause, task.result,
 		       task.runner_owned, COALESCE(task.agent_id::text, ''),
-		       COALESCE((
+		       CASE WHEN task.awaiting THEN 'awaiting' ELSE COALESCE((
 		         SELECT run.state
 		         FROM tasks.runs AS run
 		         WHERE run.task_id = task.id
 		         ORDER BY run.created_at DESC, run.id DESC
 		         LIMIT 1
-		       ), ''),
+		       ), '') END,
 		       task.owner_user_id = $2::uuid,
 		       COALESCE(identity.may('edit', task.object_type, task.owner_user_id, task.visibility, task.visibility_team_id, task.id) IS TRUE, false),
 		       COALESCE(task.pause_reason, '')
@@ -126,13 +126,13 @@ func (s Store) List(ctx context.Context, access app.Access) ([]app.TaskSummary, 
 		         LIMIT 1
 		       ), ''),
 		       task.runner_owned, COALESCE(task.agent_id::text, ''),
-		       COALESCE((
+		       CASE WHEN task.awaiting THEN 'awaiting' ELSE COALESCE((
 		         SELECT run.state
 		         FROM tasks.runs AS run
 		         WHERE run.task_id = task.id
 		         ORDER BY run.created_at DESC, run.id DESC
 		         LIMIT 1
-		       ), ''),
+		       ), '') END,
 		       task.owner_user_id = $1::uuid,
 		       COALESCE(identity.may('edit', task.object_type, task.owner_user_id, task.visibility, task.visibility_team_id, task.id) IS TRUE, false)
 		FROM tasks.tasks AS task

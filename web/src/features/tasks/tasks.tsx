@@ -86,6 +86,10 @@ function QueuedNotice() {
   );
 }
 
+function AwaitingNotice() {
+  return <Badge variant="light" size="sm">Waiting for subtasks</Badge>;
+}
+
 function taskCount(count: number) {
   return count === 1 ? "1 task" : `${count} tasks`;
 }
@@ -184,6 +188,7 @@ export function TasksPage() {
                   />
                 </div>
                 {task.status === "Working" && task.run_state === "queued" ? <QueuedNotice /> : null}
+                {task.run_state === "awaiting" ? <AwaitingNotice /> : null}
                 <TileMeta task={task} />
               </Link>
             </li>
@@ -422,6 +427,7 @@ export function TaskPage() {
       />
 
       {task.status === "Working" && task.run_state === "queued" ? <QueuedNotice /> : null}
+      {task.run_state === "awaiting" ? <AwaitingNotice /> : null}
       {pauseReason ? <Text size="sm" c="dimmed">{pauseSentences[pauseReason]}</Text> : null}
 
       {controls.fail ? (

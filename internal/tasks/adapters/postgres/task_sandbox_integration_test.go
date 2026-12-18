@@ -315,6 +315,7 @@ func noSandboxCalls(t *testing.T, r *sandboxRig) {
 func TestTaskRunSandboxToolsByClassAndStage(t *testing.T) {
 	// The catalog always offers retrieve_output and find_tool first, then the rest by name.
 	base := []string{"retrieve_output", "find_tool", "ask_person", "submit_plan", "task_done"}
+	working := []string{"retrieve_output", "find_tool", "ask_person", "await_subtasks", "spawn_subtask", "submit_plan", "task_done"}
 	both := []string{"shell", "file"}
 	for _, c := range []struct {
 		name    string
@@ -323,15 +324,15 @@ func TestTaskRunSandboxToolsByClassAndStage(t *testing.T) {
 		boxes   string
 		want    []string
 	}{
-		{name: "working shell", status: domain.Working, classes: []string{"shell"}, want: []string{"retrieve_output", "find_tool", "ask_person", "shell", "submit_plan", "task_done"}},
-		{name: "working file", status: domain.Working, classes: []string{"file"}, want: []string{"retrieve_output", "find_tool", "ask_person", "read_file", "submit_plan", "task_done", "write_file"}},
-		{name: "working both", status: domain.Working, classes: both, want: []string{"retrieve_output", "find_tool", "ask_person", "read_file", "shell", "submit_plan", "task_done", "write_file"}},
-		{name: "working none", status: domain.Working, want: base},
-		{name: "working connector", status: domain.Working, classes: []string{"connector"}, want: base},
+		{name: "working shell", status: domain.Working, classes: []string{"shell"}, want: []string{"retrieve_output", "find_tool", "ask_person", "await_subtasks", "shell", "spawn_subtask", "submit_plan", "task_done"}},
+		{name: "working file", status: domain.Working, classes: []string{"file"}, want: []string{"retrieve_output", "find_tool", "ask_person", "await_subtasks", "read_file", "spawn_subtask", "submit_plan", "task_done", "write_file"}},
+		{name: "working both", status: domain.Working, classes: both, want: []string{"retrieve_output", "find_tool", "ask_person", "await_subtasks", "read_file", "shell", "spawn_subtask", "submit_plan", "task_done", "write_file"}},
+		{name: "working none", status: domain.Working, want: working},
+		{name: "working connector", status: domain.Working, classes: []string{"connector"}, want: working},
 		{name: "planning both", status: domain.Planning, classes: both, want: base},
 		{name: "verifying both", status: domain.Verifying, classes: both, want: []string{"retrieve_output", "find_tool", "submit_verdict"}},
-		{name: "no sandboxes", status: domain.Working, classes: both, boxes: "nil", want: base},
-		{name: "no provider", status: domain.Working, classes: both, boxes: "no provider", want: base},
+		{name: "no sandboxes", status: domain.Working, classes: both, boxes: "nil", want: working},
+		{name: "no provider", status: domain.Working, classes: both, boxes: "no provider", want: working},
 	} {
 		t.Run(c.name, func(t *testing.T) {
 			status, tool, args := c.status, "task_done", `{"summary":5}`

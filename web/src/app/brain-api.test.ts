@@ -89,6 +89,10 @@ describe("toTask", () => {
     });
   });
 
+  it("maps the awaiting run state", () => {
+    expect(toTask({ ...head, runner_owned: true, run_state: "awaiting" })).toMatchObject({ run_state: "awaiting" });
+  });
+
   it("refuses unknown run states and pause reasons", () => {
     expect(() => toTask({ ...head, run_state: "running" })).toThrow("The brain sent an unknown run state.");
     expect(() => toTask({ ...head, pause_reason: "timeout" })).toThrow("The brain sent an unknown pause reason.");

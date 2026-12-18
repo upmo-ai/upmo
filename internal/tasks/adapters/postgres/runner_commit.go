@@ -83,6 +83,13 @@ func (s TaskTurnStore) CommitSettledRunnerTurn(ctx context.Context, commit agent
 			commit.Messages = append(commit.Messages, nudge)
 			commit.History = append(commit.History, nudge)
 		}
+		var awaiting bool
+		if !verifying && domain.Status(status) == domain.Working {
+			var err error
+			if awaiting, err = applySubtaskTools(ctx, tx, &commit, userID, s.ClaimToken); err != nil {
+				return err
+			}
+		}
 		if err := InsertTurnRows(ctx, tx, commit, stageActor(domain.Status(status))); err != nil {
 			return err
 		}
@@ -137,15 +144,24 @@ func (s TaskTurnStore) CommitSettledRunnerTurn(ctx context.Context, commit agent
 				return err
 			}
 		}
-		var paused, pending bool
+		if awaiting {
+			// The parent waits for its subtasks without a run slot; wake_parents queues the next run.
+			if _, err := tx.Exec(ctx, `UPDATE tasks.tasks SET awaiting = true, updated_at = now() WHERE id = $1::uuid`, commit.ObjectID); err != nil {
+				return fmt.Errorf("tasks: mark awaiting: %w", err)
+			}
+			if err := releaseRunsTx(ctx, tx, commit.ObjectID, true); err != nil {
+				return err
+			}
+		}
+		var paused, pending, taskAwaiting bool
 		if err := tx.QueryRow(ctx, `
-			SELECT task.runner_owned, task.status, task.paused,
+			SELECT task.runner_owned, task.status, task.paused, task.awaiting,
 			       EXISTS (SELECT 1 FROM tasks.approvals WHERE task_id = task.id AND state = 'pending')
 			FROM tasks.tasks AS task WHERE task.id = $1::uuid`, commit.ObjectID).Scan(
-			&result.Continue, &status, &paused, &pending); err != nil {
+			&result.Continue, &status, &paused, &taskAwaiting, &pending); err != nil {
 			return fmt.Errorf("tasks: read settled continuation: %w", err)
 		}
-		result.Continue = result.Continue && isRunnerActiveStatus(domain.Status(status)) && !paused && !pending
+		result.Continue = result.Continue && isRunnerActiveStatus(domain.Status(status)) && !paused && !pending && !taskAwaiting
 		if !result.Continue {
 			return nil
 		}
@@ -522,7 +538,7 @@ func applyRunnerStageTools(ctx context.Context, tx pgx.Tx, commit agentloop.Turn
 			continue
 		}
 		for _, call := range msg.ToolCalls {
-			if !results[call.ID] || (call.Name != "submit_plan" && call.Name != "task_done" && call.Name != "ask_person") {
+			if !results[call.ID] || (call.Name != "submit_plan" && call.Name != "task_done" && call.Name != "ask_person" && call.Name != "spawn_subtask" && call.Name != "await_subtasks") {
 				continue
 			}
 			if applied {
@@ -662,4 +678,119 @@ func applyRunnerStep(ctx context.Context, tx pgx.Tx, taskID, actor string, statu
 		}
 	}
 	return nil
+}
+
+// applySubtaskTools applies the turn's accepted spawn_subtask or
+// await_subtasks call and writes its tool result into commit. A spawn the
+// database refuses rolls back its savepoint only, so the turn still commits
+// with a result that names the reason. awaiting reports an await call with
+// open subtasks: the result stays the placeholder until the wake.
+func applySubtaskTools(ctx context.Context, tx pgx.Tx, commit *agentloop.TurnCommit, userID, claim string) (bool, error) {
+	awaiting := false
+	results := make(map[string]bool)
+	for _, msg := range commit.Messages {
+		if msg.Role == agentloop.RoleTool {
+			results[msg.ToolID] = !msg.IsError
+		}
+	}
+	for _, msg := range commit.Messages {
+		if msg.Role != agentloop.RoleAssistant {
+			continue
+		}
+		for _, call := range msg.ToolCalls {
+			if !results[call.ID] {
+				continue
+			}
+			switch call.Name {
+			case "spawn_subtask":
+				goal, budget, ok := app.SpawnSubtaskInput(call.Arguments)
+				if !ok {
+					return false, fmt.Errorf("tasks: parse spawn_subtask tool: %w", domain.ErrInput)
+				}
+				text, refused, err := spawnSubtaskTx(ctx, tx, commit.ObjectID, claim, userID, goal, budget)
+				if err != nil {
+					return false, err
+				}
+				setToolResult(commit, call.ID, text, refused)
+			case "await_subtasks":
+				rows, open, err := readSubtasksTx(ctx, tx, commit.ObjectID)
+				if err != nil {
+					return false, err
+				}
+				if open > 0 {
+					awaiting = true
+					continue
+				}
+				setToolResult(commit, call.ID, subtaskOutcomes(rows), false)
+			}
+		}
+	}
+	return awaiting, nil
+}
+
+// spawnSubtaskTx opens one child through tasks.spawn_child in a savepoint
+// and returns the tool result text. refused is true when the database
+// refused the child for a reason the model can act on.
+func spawnSubtaskTx(ctx context.Context, tx pgx.Tx, parentID, claim, userID, goal string, budget int64) (text string, refused bool, err error) {
+	sp, err := tx.Begin(ctx)
+	if err != nil {
+		return "", false, fmt.Errorf("tasks: spawn savepoint: %w", err)
+	}
+	var childID string
+	err = sp.QueryRow(ctx, `SELECT tasks.spawn_child($1::uuid, $2::uuid, $3, $4)::text`, parentID, claim, goal, budget).Scan(&childID)
+	if err == nil {
+		err = insertTaskEvent(ctx, sp, childID, domain.Effect{Kind: domain.Open, To: domain.Planning}, "core")
+	}
+	if err != nil {
+		if rollbackErr := sp.Rollback(ctx); rollbackErr != nil {
+			return "", false, fmt.Errorf("tasks: spawn rollback: %w", rollbackErr)
+		}
+		if reason, ok := spawnRefusal(err); ok {
+			return reason, true, nil
+		}
+		return "", false, fmt.Errorf("tasks: spawn subtask: %w", err)
+	}
+	if err := sp.Commit(ctx); err != nil {
+		return "", false, fmt.Errorf("tasks: spawn release: %w", err)
+	}
+	if err := EnqueueSweepTx(ctx, tx, userID); err != nil {
+		return "", false, err
+	}
+	return fmt.Sprintf("subtask %s started: %s", childID, goal), false, nil
+}
+
+// spawnRefusal maps a refused spawn_child to the tool result text. Any
+// other error fails the turn.
+func spawnRefusal(err error) (string, bool) {
+	if isAccessRefusal(err) || errors.Is(err, app.ErrAccess) || strings.Contains(err.Error(), "tasks: spawn") {
+		return "subtask refused: not allowed", true
+	}
+	mapped := childWriteErr(err)
+	switch {
+	case errors.Is(mapped, domain.ErrDepth):
+		return "subtask refused: a subtask cannot start subtasks", true
+	case errors.Is(mapped, domain.ErrFanout):
+		return fmt.Sprintf("subtask refused: this task already has %d subtasks", domain.Fanout), true
+	case errors.Is(mapped, domain.ErrCeiling):
+		return fmt.Sprintf("subtask refused: %d subtasks are open, wait for one to finish", domain.ChildCap), true
+	case errors.Is(mapped, domain.ErrBudget):
+		return "subtask refused: the budget is more than this task has left", true
+	case errors.Is(mapped, domain.ErrAuthority), errors.Is(mapped, domain.ErrTaint):
+		return "subtask refused: not allowed", true
+	default:
+		return "", false
+	}
+}
+
+// setToolResult rewrites the result of call callID in the turn's messages
+// and in the saved history.
+func setToolResult(commit *agentloop.TurnCommit, callID, text string, isError bool) {
+	for _, list := range [][]agentloop.Message{commit.Messages, commit.History} {
+		for i := range list {
+			if list[i].Role == agentloop.RoleTool && list[i].ToolID == callID {
+				list[i].Text = text
+				list[i].IsError = isError
+			}
+		}
+	}
 }

@@ -172,6 +172,7 @@ func StageTools(status domain.Status, flow domain.Flow, locked []domain.Criterio
 		askPersonTool,
 	}
 	if status == domain.Working {
+		defs = append(defs, spawnSubtaskTool, awaitSubtasksTool)
 		if slices.Contains(classes, "shell") {
 			defs = append(defs, shellTool)
 		}
@@ -224,8 +225,63 @@ func StageTools(status domain.Status, flow domain.Flow, locked []domain.Criterio
 			}
 			return agentloop.ToolResult{Output: AskPersonPlaceholder}, nil
 		},
+		"spawn_subtask": func(_ context.Context, _ *agentloop.RunState, call agentloop.ToolCall) (agentloop.ToolResult, error) {
+			if !guard() {
+				return agentloop.ToolResult{Output: "only one stage tool call is allowed per turn", IsError: true}, nil
+			}
+			if status != domain.Working {
+				return agentloop.ToolResult{Output: "spawn_subtask is only available while working", IsError: true}, nil
+			}
+			if _, _, ok := SpawnSubtaskInput(call.Arguments); !ok {
+				return agentloop.ToolResult{Output: "invalid subtask", IsError: true}, nil
+			}
+			return agentloop.ToolResult{Output: SpawnSubtaskPlaceholder}, nil
+		},
+		"await_subtasks": func(_ context.Context, _ *agentloop.RunState, _ agentloop.ToolCall) (agentloop.ToolResult, error) {
+			if !guard() {
+				return agentloop.ToolResult{Output: "only one stage tool call is allowed per turn", IsError: true}, nil
+			}
+			if status != domain.Working {
+				return agentloop.ToolResult{Output: "await_subtasks is only available while working", IsError: true}, nil
+			}
+			return agentloop.ToolResult{Output: AwaitSubtasksPlaceholder}, nil
+		},
 	}
 	return defs, handlers
+}
+
+// SpawnSubtaskPlaceholder is the spawn_subtask result until the turn commits;
+// the commit replaces it with the started or refused text.
+const SpawnSubtaskPlaceholder = "starting the subtask"
+
+// AwaitSubtasksPlaceholder is the await_subtasks result while subtasks run.
+// The run after the wake swaps it for their outcomes.
+const AwaitSubtasksPlaceholder = "waiting for subtasks"
+
+var (
+	spawnSubtaskTool  = agentloop.ToolDef{Name: "spawn_subtask", Description: "start a subtask that works on its own goal with part of this task's budget", Schema: json.RawMessage(`{"type":"object","properties":{"goal":{"type":"string","maxLength":200},"budget":{"type":"integer","minimum":1,"maximum":1000000000}},"required":["goal","budget"]}`), Category: agentloop.CategoryDirect, Op: agentloop.OpChange}
+	awaitSubtasksTool = agentloop.ToolDef{Name: "await_subtasks", Description: "wait until every subtask has finished, then get their outcomes", Schema: json.RawMessage(`{"type":"object","properties":{}}`), Category: agentloop.CategoryDirect, Op: agentloop.OpChange}
+)
+
+// SpawnSubtaskInput reads a spawn_subtask call: a goal Step accepts for a
+// new task after slot neutralizing, and an integer budget of 1 to
+// domain.TemplateBudgetMax (tasks_budget_check).
+func SpawnSubtaskInput(arguments json.RawMessage) (string, int64, bool) {
+	var input struct {
+		Goal   *string `json:"goal"`
+		Budget *int64  `json:"budget"`
+	}
+	if err := json.Unmarshal(arguments, &input); err != nil || input.Goal == nil || input.Budget == nil {
+		return "", 0, false
+	}
+	if *input.Budget < 1 || *input.Budget > domain.TemplateBudgetMax {
+		return "", 0, false
+	}
+	_, effect, err := domain.Step("", domain.Input{Kind: domain.Open, Goal: trustfence.NeutralizeSlot(*input.Goal), To: domain.Planning})
+	if err != nil {
+		return "", 0, false
+	}
+	return effect.Goal, *input.Budget, true
 }
 
 // AskPersonPlaceholder is the ask_person result until the owner decides.

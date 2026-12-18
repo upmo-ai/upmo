@@ -144,15 +144,17 @@ func readmitRunTx(ctx context.Context, tx pgx.Tx, s Store, ownerID, taskID strin
 	if err := requireLiveAccessTx(ctx, tx, ownerID, "task:edit"); err != nil {
 		return err
 	}
-	var hasLive bool
+	// An awaiting task gets its next run from wake_parents, not here.
+	var awaiting, hasLive bool
 	if err := tx.QueryRow(ctx, `
-		SELECT EXISTS (
+		SELECT task.awaiting, EXISTS (
 			SELECT 1 FROM tasks.runs
-			WHERE task_id = $1::uuid AND state IN ('queued', 'admitted')
-		)`, taskID).Scan(&hasLive); err != nil {
+			WHERE task_id = task.id AND state IN ('queued', 'admitted')
+		)
+		FROM tasks.tasks AS task WHERE task.id = $1::uuid`, taskID).Scan(&awaiting, &hasLive); err != nil {
 		return fmt.Errorf("tasks: check live run: %w", err)
 	}
-	if hasLive {
+	if awaiting || hasLive {
 		return nil
 	}
 	run, err := admitNewRunTx(ctx, tx, ownerID, taskID)

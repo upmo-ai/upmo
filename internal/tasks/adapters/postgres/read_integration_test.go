@@ -563,3 +563,27 @@ func TestHTTPTaskCanEditUsesRowSecurity(t *testing.T) {
 		})
 	}
 }
+
+func TestRunStateShowsAwaiting(t *testing.T) {
+	ctx := context.Background()
+	r := newAwaitingRig(t)
+	view, err := r.store.View(ctx, ownerAccess, r.parent.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if view.RunState != "awaiting" {
+		t.Fatalf("view run state = %q, want awaiting", view.RunState)
+	}
+	list, err := r.store.List(ctx, ownerAccess)
+	if err != nil {
+		t.Fatal(err)
+	}
+	states := map[string]domain.RunState{}
+	for _, item := range list {
+		states[item.ID] = item.RunState
+	}
+	want := map[string]domain.RunState{r.parent.ID: "awaiting", r.children[0].ID: domain.RunQueued, r.children[1].ID: domain.RunQueued}
+	if !reflect.DeepEqual(states, want) {
+		t.Fatalf("list run states = %v, want %v", states, want)
+	}
+}
