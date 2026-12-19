@@ -19,6 +19,7 @@ import {
   toChatSummary,
   toEvent,
   toGatewayRoute,
+  toKnowledgeFolder,
   toModelRole,
   toMember,
   toModelPricing,
@@ -1393,5 +1394,213 @@ describe("createBrainApi chats", () => {
       `PATCH /api/chats/${summary.id}`,
       `DELETE /api/chats/${summary.id}`,
     ]);
+  });
+});
+
+describe("createBrainApi knowledge", () => {
+  afterEach(() => {
+    vi.unstubAllGlobals();
+  });
+
+  const F = "01990000-0000-7000-8000-0000000000c1";
+  const F2 = "01990000-0000-7000-8000-0000000000c2";
+  const S = "01990000-0000-7000-8000-0000000000d1";
+  const base = `/api/knowledge/folders/${F}`;
+
+  /** One line per request: method, path and the JSON body, or the form fields as JSON. */
+  function logLine(path: string, init?: RequestInit) {
+    const body = init?.body;
+    let shown = "";
+    if (typeof body === "string") shown = body;
+    else if (body instanceof FormData) {
+      const fields: Record<string, string> = {};
+      body.forEach((value, key) => {
+        fields[key] = typeof value === "string" ? value : value.name;
+      });
+      shown = JSON.stringify(fields);
+    }
+    return `${init?.method ?? "GET"} ${path} ${shown}`.trim();
+  }
+
+  /** Fakes only fetch. The probe answers brain (or 404 for stub); answer decides the rest. */
+  function fakeBrain(answer: (method: string, path: string) => Response | undefined, probe: "brain" | "stub" = "brain") {
+    const calls: string[] = [];
+    vi.stubGlobal(
+      "fetch",
+      vi.fn<typeof fetch>(async (input: RequestInfo | URL, init?: RequestInit) => {
+        const path = String(input);
+        calls.push(logLine(path, init));
+        if (path === "/api/tasks") {
+          return probe === "brain" ? Response.json([]) : Response.json({ error: "not found" }, { status: 404 });
+        }
+        return answer(init?.method ?? "GET", path) ?? Response.json({ error: "not found" }, { status: 404 });
+      }),
+    );
+    return calls;
+  }
+
+  async function refusal(promise: Promise<unknown>): Promise<Error> {
+    try {
+      await promise;
+    } catch (cause) {
+      return cause as Error;
+    }
+    throw new Error("the call did not fail");
+  }
+
+  function fileOf(name: string, size?: number) {
+    const file = new File(["Ada brings the ledger."], name, { type: "text/plain" });
+    if (size !== undefined) Object.defineProperty(file, "size", { value: size });
+    return file;
+  }
+
+  const folderRow = { id: F, name: "Specs", source_count: 2, updated_at: "2026-12-02T11:30:00Z", can_edit: false };
+  const sourceRows = [
+    { id: S, title: "Notes", kind: "markdown", source_ref: "", provenance: "curated", status: "ready", revision: 1, updated_at: "2026-12-02T11:30:00Z", error: "" },
+    { id: F2, title: "unreachable.invalid", kind: "url", source_ref: "https://unreachable.invalid/", provenance: "web", status: "failed", revision: 0, updated_at: "2026-12-02T11:31:00Z", error: "fetch failed" },
+  ];
+
+  it("UPM-494 reads and writes knowledge on the brain once the probe says brain", async () => {
+    const calls = fakeBrain((method, path) => {
+      const key = `${method} ${path}`;
+      if (key === "GET /api/knowledge/folders") return Response.json([folderRow]);
+      if (key === "POST /api/knowledge/folders") return Response.json({ id: F2 }, { status: 201 });
+      if (key === `PATCH ${base}`) return new Response(null, { status: 204 });
+      if (key === `DELETE ${base}`) return new Response(null, { status: 204 });
+      if (key === `GET ${base}/sources`) return Response.json(sourceRows);
+      if (key === `POST ${base}/sources`) return Response.json({ id: S, revision: 1, chunks: 1, skipped: false }, { status: 201 });
+      if (key === `POST ${base}/sources/url`) return Response.json({ id: F2, status: "pending" }, { status: 202 });
+      if (key === `POST ${base}/sources/file`) return Response.json({ id: F2, status: "pending" }, { status: 202 });
+      if (key === `POST ${base}/sources/${S}/reingest`) return Response.json({ id: S, status: "pending" }, { status: 202 });
+      if (key === `DELETE ${base}/sources/${S}`) return new Response(null, { status: 204 });
+      if (key === `GET ${base}/search?q=bring%20ledger`) return Response.json([{ source_id: S, seq: 0, body: "Bring the ledger." }]);
+      return undefined;
+    });
+    const api = createBrainApi();
+    expect(await api.knowledge.folders.list()).toEqual([folderRow]);
+    expect(await api.knowledge.folders.create("  Plans  ")).toEqual({ id: F2 });
+    expect(await api.knowledge.folders.rename(F, " Specs 2 ")).toBeUndefined();
+    expect(await api.knowledge.sources.list(F)).toEqual([
+      { id: S, title: "Notes", kind: "markdown", source_ref: "", provenance: "curated", status: "ready", revision: 1, updated_at: "2026-12-02T11:30:00Z" },
+      {
+        id: F2,
+        title: "unreachable.invalid",
+        kind: "url",
+        source_ref: "https://unreachable.invalid/",
+        provenance: "web",
+        status: "failed",
+        revision: 0,
+        updated_at: "2026-12-02T11:31:00Z",
+        error: "fetch failed",
+      },
+    ]);
+    expect(await api.knowledge.sources.addMarkdown(F, { title: " Standup ", body: "Bring the ledger.\n" })).toBeUndefined();
+    expect(await api.knowledge.sources.addUrl(F, { url: " https://unreachable.invalid/ " })).toBeUndefined();
+    expect(await api.knowledge.sources.addFile(F, { file: fileOf("Rota.txt") })).toBeUndefined();
+    expect(await api.knowledge.sources.reingest(F, S)).toBeUndefined();
+    expect(await api.knowledge.search(F, "bring ledger")).toEqual([{ source_id: S, seq: 0, body: "Bring the ledger." }]);
+    expect(await api.knowledge.sources.remove(F, S)).toBeUndefined();
+    expect(await api.knowledge.folders.remove(F)).toBeUndefined();
+    expect(calls).toEqual([
+      "GET /api/tasks",
+      "GET /api/knowledge/folders",
+      'POST /api/knowledge/folders {"name":"Plans"}',
+      `PATCH ${base} {"name":"Specs 2"}`,
+      `GET ${base}/sources`,
+      `POST ${base}/sources {"title":"Standup","body":"Bring the ledger.\\n"}`,
+      `POST ${base}/sources/url {"url":"https://unreachable.invalid/","title":""}`,
+      `POST ${base}/sources/file {"file":"Rota.txt","title":""}`,
+      `POST ${base}/sources/${S}/reingest`,
+      `GET ${base}/search?q=bring%20ledger`,
+      `DELETE ${base}/sources/${S}`,
+      `DELETE ${base}`,
+    ]);
+  });
+
+  it("UPM-494 keeps every knowledge call on the stub when the probe gets 404", async () => {
+    const calls = fakeBrain(() => undefined, "stub");
+    const stub = createStubApi({ knowledgeIngestMs: 0 });
+    const api = createBrainApi(stub);
+    const folders = await api.knowledge.folders.list();
+    expect(folders).toEqual(await stub.knowledge.folders.list());
+    expect(folders).toHaveLength(6);
+    expect(folders.every((folder) => folder.can_edit)).toBe(true);
+    const made = await api.knowledge.folders.create("Plans");
+    expect((await stub.knowledge.folders.list()).map((folder) => folder.id)).toContain(made.id);
+    await api.knowledge.folders.rename("folder-product", "Product 2");
+    expect((await api.knowledge.sources.list("folder-product")).map((item) => item.id)).toEqual(["src-handbook", "src-pricing"]);
+    await api.knowledge.sources.addMarkdown("folder-product", { title: "Standup", body: "Bring the ledger." });
+    await api.knowledge.sources.addUrl("folder-product", { url: "https://example.com/plan" });
+    await api.knowledge.sources.addFile("folder-product", { file: fileOf("Rota.txt") });
+    await api.knowledge.sources.reingest("folder-product", "src-handbook");
+    expect(await api.knowledge.search("folder-product", "ledger")).toEqual([
+      { source_id: expect.stringMatching(/^source-/) as string, seq: 0, body: "Bring the ledger." },
+    ]);
+    await api.knowledge.sources.remove("folder-product", "src-pricing");
+    await api.knowledge.folders.remove(made.id);
+    expect(calls).toEqual(["GET /api/tasks"]);
+  });
+
+  it("UPM-494 shows today's sentence before any request and the brain's text after", async () => {
+    let answer: (method: string, path: string) => Response | undefined = () => undefined;
+    const calls = fakeBrain((method, path) => answer(method, path));
+    const api = createBrainApi();
+    await api.knowledge.folders.list().catch(() => undefined);
+    calls.length = 0;
+
+    expect((await refusal(api.knowledge.folders.create("  "))).message).toBe("Name the folder.");
+    expect((await refusal(api.knowledge.folders.rename(F, ""))).message).toBe("Name the folder.");
+    expect((await refusal(api.knowledge.sources.addMarkdown(F, { title: "", body: "x" }))).message).toBe("Give the source a title.");
+    expect((await refusal(api.knowledge.sources.addMarkdown(F, { title: "T", body: "  " }))).message).toBe("Paste some Markdown.");
+    expect((await refusal(api.knowledge.sources.addUrl(F, { url: "ftp://x" }))).message).toBe(
+      "Enter a web address that starts with http:// or https://.",
+    );
+    expect((await refusal(api.knowledge.sources.addFile(F, { file: fileOf("Big.txt", 32 * 1024 * 1024 + 1) }))).message).toBe(
+      "That file is 32.0 MiB. The limit is 32 MiB.",
+    );
+    expect(calls).toEqual([]);
+
+    answer = () => Response.json({ error: "the knowledge input was refused" }, { status: 400 });
+    const refused = await refusal(api.knowledge.sources.addUrl(F, { url: "https://localhost/" }));
+    expect(refused).toBeInstanceOf(BrainError);
+    expect((refused as BrainError).status).toBe(400);
+    expect(refused.message).toBe("the knowledge input was refused");
+
+    const every: Array<[string, () => Promise<unknown>, string | null]> = [
+      ["folders.list", () => api.knowledge.folders.list(), null],
+      ["folders.create", () => api.knowledge.folders.create("Plans"), null],
+      ["folders.rename", () => api.knowledge.folders.rename(F, "Plans"), "That folder is not in the workspace."],
+      ["folders.remove", () => api.knowledge.folders.remove(F), "That folder is not in the workspace."],
+      ["sources.list", () => api.knowledge.sources.list(F), "That folder is not in the workspace."],
+      ["sources.addMarkdown", () => api.knowledge.sources.addMarkdown(F, { title: "T", body: "B" }), "That folder is not in the workspace."],
+      ["sources.addUrl", () => api.knowledge.sources.addUrl(F, { url: "https://example.com/" }), "That folder is not in the workspace."],
+      ["sources.addFile", () => api.knowledge.sources.addFile(F, { file: fileOf("Rota.txt") }), "That folder is not in the workspace."],
+      ["sources.reingest", () => api.knowledge.sources.reingest(F, S), "That source is not in this folder."],
+      ["sources.remove", () => api.knowledge.sources.remove(F, S), "That source is not in this folder."],
+      ["search", () => api.knowledge.search(F, "ledger"), "That folder is not in the workspace."],
+    ];
+
+    answer = () => Response.json({ error: "knowledge" }, { status: 500 });
+    for (const [name, run] of every) {
+      const cause = await refusal(run());
+      expect([name, cause instanceof BrainError, (cause as BrainError).status, cause.message]).toEqual([name, true, 500, "knowledge"]);
+    }
+
+    answer = () => Response.json({ error: "not found" }, { status: 404 });
+    for (const [name, run, sentence] of every) {
+      const cause = await refusal(run());
+      expect([name, cause instanceof BrainError, (cause as BrainError).status, cause.message]).toEqual([
+        name,
+        true,
+        404,
+        sentence ?? "not found",
+      ]);
+    }
+  });
+
+  it("UPM-494 refuses a folder row without can_edit", () => {
+    const partial: Record<string, unknown> = { ...folderRow };
+    delete partial.can_edit;
+    expect(() => toKnowledgeFolder(partial)).toThrow("The brain sent no can_edit.");
   });
 });

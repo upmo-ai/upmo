@@ -3,14 +3,15 @@ export type SourceProvenance = "curated" | "web";
 export type SourceStatus = "pending" | "ready" | "failed";
 
 /**
- * A folder of sources. The server sends id and name today. source_count and
- * updated_at are the two fields the folder cards need on top of that.
+ * A folder of sources. The server sends all five fields. can_edit only hides
+ * controls; the server still checks every write.
  */
 export interface KnowledgeFolder {
   id: string;
   name: string;
   source_count: number;
   updated_at: string;
+  can_edit: boolean;
 }
 
 export interface KnowledgeSource {
@@ -51,16 +52,16 @@ export interface FileInput {
 export interface KnowledgeApi {
   folders: {
     list(): Promise<KnowledgeFolder[]>;
-    create(name: string): Promise<KnowledgeFolder>;
-    rename(id: string, name: string): Promise<KnowledgeFolder>;
+    create(name: string): Promise<{ id: string }>;
+    rename(id: string, name: string): Promise<void>;
     remove(id: string): Promise<void>;
   };
   sources: {
     list(folderId: string): Promise<KnowledgeSource[]>;
-    addMarkdown(folderId: string, input: MarkdownInput): Promise<KnowledgeSource>;
-    addUrl(folderId: string, input: UrlInput): Promise<KnowledgeSource>;
-    addFile(folderId: string, input: FileInput): Promise<KnowledgeSource>;
-    reingest(folderId: string, sourceId: string): Promise<KnowledgeSource>;
+    addMarkdown(folderId: string, input: MarkdownInput): Promise<void>;
+    addUrl(folderId: string, input: UrlInput): Promise<void>;
+    addFile(folderId: string, input: FileInput): Promise<void>;
+    reingest(folderId: string, sourceId: string): Promise<void>;
     remove(folderId: string, sourceId: string): Promise<void>;
   };
   search(folderId: string, query: string): Promise<KnowledgeHit[]>;
@@ -79,6 +80,32 @@ export const FILE_EXTENSIONS = [".pdf", ".docx", ".md", ".txt", ".html", ".htm"]
 export function fileExtension(name: string): string {
   const dot = name.lastIndexOf(".");
   return dot < 0 ? "" : name.slice(dot).toLowerCase();
+}
+
+export const FOLDER_GONE = "That folder is not in the workspace.";
+export const SOURCE_GONE = "That source is not in this folder.";
+
+/** Why a folder name is refused, or null when it is fine. */
+export function folderNameProblem(name: string): string | null {
+  return name.trim() ? null : "Name the folder.";
+}
+
+/** Why a Markdown source is refused, or null when it is fine. */
+export function markdownProblem(input: { title: string; body: string }): string | null {
+  if (!input.title.trim()) return "Give the source a title.";
+  if (!input.body.trim()) return "Paste some Markdown.";
+  return null;
+}
+
+/** Why a web address is refused, or null when it is fine. */
+export function urlProblem(url: string): string | null {
+  try {
+    const { protocol } = new URL(url.trim());
+    if (protocol === "http:" || protocol === "https:") return null;
+  } catch {
+    // Not an address at all; the sentence below covers it.
+  }
+  return "Enter a web address that starts with http:// or https://.";
 }
 
 /** Why a file cannot be uploaded, or null when it can. */

@@ -502,14 +502,16 @@ func callMultipart(t *testing.T, store *fakeStore, allow bool, filename, content
 }
 
 func TestListFolders(t *testing.T) {
-	store := &fakeStore{rows: []app.Folder{{ID: folderID, Name: "Specs"}}}
+	store := &fakeStore{rows: []app.Folder{{
+		ID: folderID, Name: "Specs", SourceCount: 2, UpdatedAt: "2026-12-02T11:30:00Z", CanEdit: false,
+	}}}
 	rec := call(t, store, nil, http.MethodGet, "/api/knowledge/folders", "", true)
 	if rec.Code != http.StatusOK || store.lists != 1 {
 		t.Fatalf("status %d lists %d body %s", rec.Code, store.lists, rec.Body.String())
 	}
-	var got []map[string]string
-	if err := json.Unmarshal(rec.Body.Bytes(), &got); err != nil || len(got) != 1 || got[0]["name"] != "Specs" {
-		t.Fatalf("got %#v err %v", got, err)
+	want := `[{"can_edit":false,"id":"018f3b2c-7a10-7c4a-8e11-aaaaaaaaaaaa","name":"Specs","source_count":2,"updated_at":"2026-12-02T11:30:00Z"}]` + "\n"
+	if got := rec.Body.String(); got != want {
+		t.Fatalf("body = %q, want %q", got, want)
 	}
 }
 

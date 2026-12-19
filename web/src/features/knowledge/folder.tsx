@@ -205,7 +205,8 @@ export function KnowledgeFolderPage() {
     {
       key: "actions",
       header: <VisuallyHidden>Actions</VisuallyHidden>,
-      render: (item) => (
+      // The server refuses source writes without edit; the controls follow it.
+      render: (item) => !folder.can_edit ? null : (
         <Group gap="xs" wrap="nowrap" justify="flex-end">
           {item.status === "failed" ? (
             <Button
@@ -274,7 +275,7 @@ export function KnowledgeFolderPage() {
           </>
         }
       />
-      <AddSource folderId={folderId} />
+      {folder.can_edit ? <AddSource folderId={folderId} /> : null}
       <Stack gap="sm">
         <Title order={2} id="knowledge-sources-title" size="h3">
           Sources

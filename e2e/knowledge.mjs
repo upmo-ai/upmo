@@ -11,8 +11,10 @@ if (!url) {
   throw new Error("WEB_URL is not set");
 }
 
-// The knowledge screens read the in-memory API, so the state lives in the page.
-// Every step stays in one page load: a reload would start the folders over.
+// The knowledge screens read the brain, so state survives a reload. The
+// database keeps folders between runs, so the flow makes and deletes its own
+// uniquely named folder and counts the others relative to the start.
+const folderName = `E2E notes ${Date.now()}`;
 const browser = await chromium.launch({
   args: ["--no-sandbox", "--disable-dev-shm-usage"],
 });
@@ -35,7 +37,10 @@ try {
 
   await page.getByRole("navigation", { name: "Main" }).getByRole("link", { name: "Knowledge", exact: true }).click();
   await page.getByRole("heading", { level: 1, name: "Knowledge" }).waitFor();
-  await page.getByText("Folders · 6", { exact: true }).waitFor();
+  const counted = page.getByText(/^Folders · \d+$/);
+  const empty = page.getByText("Give Upmo something to read");
+  await counted.or(empty).first().waitFor();
+  const before = (await counted.count()) === 0 ? 0 : Number((await counted.textContent()).replace("Folders · ", ""));
 
   // New folder: a name is needed, then the empty folder opens.
   await page.getByRole("button", { name: "New folder" }).click();
@@ -43,9 +48,9 @@ try {
   if (await naming.getByRole("button", { name: "Create folder" }).isEnabled()) {
     throw new Error("UPM-139 Create folder was enabled without a name");
   }
-  await naming.getByRole("textbox", { name: "Folder name" }).fill("E2E notes");
+  await naming.getByRole("textbox", { name: "Folder name" }).fill(folderName);
   await naming.getByRole("button", { name: "Create folder" }).click();
-  await page.getByRole("heading", { level: 1, name: "E2E notes" }).waitFor();
+  await page.getByRole("heading", { level: 1, name: folderName }).waitFor();
   await page.getByRole("heading", { level: 3, name: "Nothing in this folder yet" }).waitFor();
 
   // Markdown paste is ready at once.
@@ -57,7 +62,11 @@ try {
   await standup.getByText("Ready", { exact: true }).waitFor();
   await expectGone(page.getByRole("heading", { level: 3, name: "Nothing in this folder yet" }), "the empty folder state");
 
-  // File: the limit is shown, an oversize file is refused, a small one goes pending, then ready.
+  // The source is on the brain, so it is still there after a reload.
+  await page.reload();
+  await standup.getByText("Ready", { exact: true }).waitFor();
+
+  // File: the limit is shown, an oversize file is refused, a small one ends ready.
   await page.getByRole("tab", { name: "File" }).click();
   await page.getByText("Up to 32 MiB.").waitFor();
   const fileInput = page.locator("input[type='file']");
@@ -78,20 +87,18 @@ try {
   });
   await page.getByRole("button", { name: "Add file" }).click();
   const rota = page.getByRole("row", { name: /Rota/ });
-  await rota.getByText("Pending", { exact: true }).waitFor();
-  await page.getByText("1 source is still being added.").waitFor();
   await rota.getByText("Ready", { exact: true }).waitFor({ timeout: 15_000 });
   await expectGone(page.getByText("1 source is still being added."), "the pending note");
 
-  // Web page: an address that cannot be fetched ends failed with the reason and a retry.
+  // Web page: a .invalid host never resolves (RFC 6761), so the fetch fails
+  // without the internet and the row ends failed with the reason and a retry.
   await page.getByRole("tab", { name: "Web page" }).click();
-  await page.getByRole("textbox", { name: "Web address" }).fill("https://example.com/unreachable");
+  await page.getByRole("textbox", { name: "Web address" }).fill("https://unreachable.invalid/");
   await page.getByRole("button", { name: "Add web page" }).click();
-  const web = page.getByRole("row", { name: /example\.com/ });
-  await web.getByText("Pending", { exact: true }).waitFor();
-  await web.getByText("Failed", { exact: true }).waitFor({ timeout: 15_000 });
+  const web = page.getByRole("row", { name: /unreachable\.invalid/ });
+  await web.getByText("Failed", { exact: true }).waitFor({ timeout: 30_000 });
   await web.getByText("Upmo could not fetch that address.").waitFor();
-  await web.getByRole("button", { name: "Retry example.com" }).waitFor();
+  await web.getByRole("button", { name: "Retry unreachable.invalid" }).waitFor();
 
   // Search names the source of each match.
   await page.getByRole("textbox", { name: "Search query" }).fill("ledger");
@@ -110,30 +117,32 @@ try {
   await confirmSource.getByRole("button", { name: "Delete source" }).click();
   await standup.waitFor({ state: "detached" });
 
-  // Rename, then delete the folder: back on the list with the original six.
-  await page.getByRole("button", { name: "Rename" }).click();
-  const renaming = page.getByRole("dialog", { name: "Rename folder" });
-  await renaming.getByRole("textbox", { name: "Folder name" }).fill("E2E notes renamed");
-  await renaming.getByRole("button", { name: "Save name" }).click();
-  await page.getByRole("heading", { level: 1, name: "E2E notes renamed" }).waitFor();
-
-  await page.getByRole("button", { name: "Delete folder" }).click();
-  await page
-    .getByRole("dialog", { name: "Delete E2E notes renamed?" })
-    .getByRole("button", { name: "Delete folder" })
-    .click();
-  await page.getByRole("heading", { level: 1, name: "Knowledge" }).waitFor();
-  await page.getByText("Folders · 6", { exact: true }).waitFor();
-  await expectGone(page.getByRole("link", { name: "E2E notes renamed" }), "the deleted folder");
-
-  // A failed source from the folders retries to ready.
-  await page.getByRole("link", { name: "Research" }).click();
-  await page.getByRole("heading", { level: 1, name: "Research" }).waitFor();
-  const market = page.getByRole("row", { name: /Market scan/ });
-  await market.getByText("Failed", { exact: true }).waitFor();
-  await market.getByRole("button", { name: "Retry Market scan" }).click();
-  await market.getByText("Pending", { exact: true }).waitFor();
-  await market.getByText("Ready", { exact: true }).waitFor({ timeout: 15_000 });
+  // A retry of the failed web page reaches the brain and fails again. The row
+  // already reads Failed, so the proof is a newer updated_at from the brain.
+  const sourcesUrl = new URL(`/api/knowledge/folders/${page.url().split("/knowledge/")[1]}/sources`, page.url()).href;
+  const webRow = async () => {
+    const rows = await (await page.request.get(sourcesUrl)).json();
+    return rows.find((row) => row.kind === "url");
+  };
+  const firstFail = await webRow();
+  // updated_at has whole seconds; wait one so the retry cannot share it.
+  await page.waitForTimeout(1_100);
+  const retried = page.waitForResponse((res) => res.request().method() === "POST" && res.url().endsWith("/reingest"));
+  await web.getByRole("button", { name: "Retry unreachable.invalid" }).click();
+  if ((await retried).status() !== 202) {
+    throw new Error(`UPM-494 the retry answered ${(await retried).status()}`);
+  }
+  const deadline = Date.now() + 30_000;
+  for (;;) {
+    const after = await webRow();
+    if (after.updated_at !== firstFail.updated_at && after.status === "failed" && after.error === "fetch failed") break;
+    if (Date.now() > deadline) {
+      throw new Error(`UPM-494 the retry never failed again: ${JSON.stringify({ firstFail, after })}`);
+    }
+    await page.waitForTimeout(250);
+  }
+  await web.getByText("Failed", { exact: true }).waitFor({ timeout: 30_000 });
+  await web.getByText("Upmo could not fetch that address.").waitFor();
 
   // On a phone the sources table scrolls sideways inside a named region.
   await page.setViewportSize({ width: 360, height: 800 });
@@ -146,6 +155,24 @@ try {
   if (!phone.scrolls || phone.tabIndex !== 0) {
     throw new Error(`UPM-139 sources table on a phone: ${JSON.stringify(phone)}`);
   }
+  await page.setViewportSize({ width: 1280, height: 900 });
+
+  // Rename, then delete the folder: back on the list with the folders it started with.
+  await page.getByRole("button", { name: "Rename" }).click();
+  const renaming = page.getByRole("dialog", { name: "Rename folder" });
+  await renaming.getByRole("textbox", { name: "Folder name" }).fill(`${folderName} renamed`);
+  await renaming.getByRole("button", { name: "Save name" }).click();
+  await page.getByRole("heading", { level: 1, name: `${folderName} renamed` }).waitFor();
+
+  await page.getByRole("button", { name: "Delete folder" }).click();
+  await page
+    .getByRole("dialog", { name: `Delete ${folderName} renamed?` })
+    .getByRole("button", { name: "Delete folder" })
+    .click();
+  await page.getByRole("heading", { level: 1, name: "Knowledge" }).waitFor();
+  await (before === 0 ? empty : page.getByText(`Folders · ${before}`, { exact: true })).waitFor();
+  await expectGone(page.getByRole("link", { name: `${folderName} renamed` }), "the deleted folder");
+
 
   console.log("knowledge flow passed");
 } finally {
