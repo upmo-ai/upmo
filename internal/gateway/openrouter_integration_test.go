@@ -336,6 +336,28 @@ func TestOpenRouterFinishNameAndSharing(t *testing.T) {
 	}
 }
 
+// Start stores nothing, so it writes no audit row. A finish adds one account
+// through Add, so it writes exactly one provider.create row, for that account.
+func TestOpenRouterAuditsFinishOnly(t *testing.T) {
+	r := newRig(t, masterKeys(t, 'a'))
+	r.mountOpenRouter(openRouterSignIn(newFakeOpenRouter(t)), orStepUp)
+
+	state, _ := r.openRouterStart(t, ada)
+	if rows := r.count(`SELECT count(*) FROM audit.pending`); rows != 0 {
+		t.Fatalf("start wrote %d audit rows, want none", rows)
+	}
+	code, raw := r.openRouterFinish(ada, state, map[string]any{"name": "OpenRouter"})
+	if code != http.StatusCreated {
+		t.Fatalf("finish = %d %s, want 201", code, raw)
+	}
+	made := decode[account](t, raw)
+	created := r.count(`SELECT count(*) FROM audit.pending WHERE action = 'provider.create'`)
+	owned := r.count(`SELECT count(*) FROM audit.pending WHERE action = 'provider.create' AND target_id = $1`, made.ID)
+	if created != 1 || owned != 1 {
+		t.Fatalf("finish wrote %d provider.create rows and %d for account %s, want exactly one and one", created, owned, made.ID)
+	}
+}
+
 // A state is spent by one finish. Two that race have exactly one winner.
 func TestOpenRouterStateIsSingleUse(t *testing.T) {
 	r := newRig(t, masterKeys(t, 'a'))

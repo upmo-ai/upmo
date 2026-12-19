@@ -20,6 +20,8 @@ func TestOpenRouterSweepDropsExpiredSignIns(t *testing.T) {
 		if oldest == "" {
 			oldest = started.State
 		}
+		// A second between starts, so the first is the one that expires first.
+		now = now.Add(time.Second)
 	}
 	if len(signIn.pending) != openRouterPendingMost {
 		t.Fatalf("%d sign-ins are pending, want %d", len(signIn.pending), openRouterPendingMost)
@@ -69,11 +71,12 @@ func TestOpenRouterSignInsAreSpentOnce(t *testing.T) {
 		t.Fatalf("a second attempt by ada = %v, want expired", err)
 	}
 
-	now = now.Add(openRouterStateTTL + time.Second)
+	// Started before the clock moves, so it is not born expired.
 	started, err = signIn.Start("ada")
 	if err != nil {
 		t.Fatal(err)
 	}
+	now = now.Add(openRouterStateTTL + time.Second)
 	if _, err := signIn.take("ada", started.State); err != ErrOpenRouterExpired {
 		t.Fatalf("an expired sign-in = %v, want expired", err)
 	}
