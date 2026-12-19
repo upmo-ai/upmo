@@ -1,5 +1,10 @@
 import {
+  FOLDER_GONE,
+  SOURCE_GONE,
   fileProblem,
+  folderNameProblem,
+  markdownProblem,
+  urlProblem,
   type KnowledgeApi,
   type KnowledgeFolder,
   type KnowledgeHit,
@@ -212,7 +217,7 @@ export function createKnowledgeStub(options: { ingestMs?: number } = {}): Knowle
 
   function folderOf(id: string): StoredFolder {
     const folder = folders.find((item) => item.id === id);
-    if (!folder) throw new Error("That folder is not in the workspace.");
+    if (!folder) throw new Error(FOLDER_GONE);
     return folder;
   }
 
@@ -224,7 +229,7 @@ export function createKnowledgeStub(options: { ingestMs?: number } = {}): Knowle
 
   function sourceOf(folderId: string, sourceId: string): StoredSource {
     const found = sourcesOf(folderId).find((item) => item.id === sourceId);
-    if (!found) throw new Error("That source is not in this folder.");
+    if (!found) throw new Error(SOURCE_GONE);
     return found;
   }
 
@@ -236,13 +241,14 @@ export function createKnowledgeStub(options: { ingestMs?: number } = {}): Knowle
       name: folder.name,
       source_count: list.length,
       updated_at: stamps.reduce((latest, stamp) => (stamp > latest ? stamp : latest)),
+      can_edit: true,
     };
   }
 
   function cleanName(name: string): string {
-    const trimmed = name.trim();
-    if (!trimmed) throw new Error("Name the folder.");
-    return trimmed;
+    const problem = folderNameProblem(name);
+    if (problem) throw new Error(problem);
+    return name.trim();
   }
 
   function settle(folderId: string, sourceId: string) {
@@ -271,7 +277,7 @@ export function createKnowledgeStub(options: { ingestMs?: number } = {}): Knowle
     folderId: string,
     created: Pick<StoredSource, "title" | "kind" | "source_ref" | "provenance">,
     failure: string | null,
-  ): KnowledgeSource {
+  ): void {
     const list = sourcesOf(folderId);
     const stored: StoredSource = {
       id: nextId("source"),
@@ -284,7 +290,6 @@ export function createKnowledgeStub(options: { ingestMs?: number } = {}): Knowle
     list.unshift(stored);
     if (failure) doomed.set(stored.id, failure);
     settle(folderId, stored.id);
-    return publicSource(stored);
   }
 
   return {
@@ -300,12 +305,11 @@ export function createKnowledgeStub(options: { ingestMs?: number } = {}): Knowle
         };
         folders.unshift(folder);
         sources[folder.id] = [];
-        return presentFolder(folder);
+        return { id: folder.id };
       },
       async rename(id, name) {
         const folder = folderOf(id);
         folder.name = cleanName(name);
-        return presentFolder(folder);
       },
       async remove(id) {
         const folder = folderOf(id);
@@ -319,9 +323,9 @@ export function createKnowledgeStub(options: { ingestMs?: number } = {}): Knowle
       },
       async addMarkdown(folderId, input) {
         const list = sourcesOf(folderId);
+        const problem = markdownProblem(input);
+        if (problem) throw new Error(problem);
         const title = input.title.trim();
-        if (!title) throw new Error("Give the source a title.");
-        if (!input.body.trim()) throw new Error("Paste some Markdown.");
         const stored: StoredSource = {
           id: nextId("source"),
           title,
@@ -334,23 +338,16 @@ export function createKnowledgeStub(options: { ingestMs?: number } = {}): Knowle
           body: input.body,
         };
         list.unshift(stored);
-        return publicSource(stored);
       },
       async addUrl(folderId, input) {
+        const problem = urlProblem(input.url);
+        if (problem) throw new Error(problem);
         const url = input.url.trim();
-        let parsed: URL | null = null;
-        try {
-          parsed = new URL(url);
-        } catch {
-          parsed = null;
-        }
-        if (!parsed || (parsed.protocol !== "http:" && parsed.protocol !== "https:")) {
-          throw new Error("Enter a web address that starts with http:// or https://.");
-        }
+        const parsed = new URL(url);
         let failure: string | null = null;
         if (/^(localhost|127\.|10\.|192\.168\.)/.test(parsed.hostname)) failure = "url blocked";
         else if (url.includes("unreachable")) failure = "fetch failed";
-        return addPending(
+        addPending(
           folderId,
           {
             title: input.title?.trim() || hostOf(url),
@@ -364,7 +361,7 @@ export function createKnowledgeStub(options: { ingestMs?: number } = {}): Knowle
       async addFile(folderId, input) {
         const problem = fileProblem(input.file);
         if (problem) throw new Error(problem);
-        return addPending(
+        addPending(
           folderId,
           {
             title: input.title?.trim() || withoutExtension(input.file.name),
@@ -383,13 +380,12 @@ export function createKnowledgeStub(options: { ingestMs?: number } = {}): Knowle
           found.status = "ready";
           found.updated_at = new Date().toISOString();
           delete found.error;
-          return publicSource(found);
+          return;
         }
         found.status = "pending";
         found.updated_at = new Date().toISOString();
         delete found.error;
         settle(folderId, sourceId);
-        return publicSource(found);
       },
       async remove(folderId, sourceId) {
         const list = sourcesOf(folderId);

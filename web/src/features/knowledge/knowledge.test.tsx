@@ -395,6 +395,40 @@ describe("Knowledge page", () => {
     expect(screen.queryByText("Folder not found")).toBeNull();
   });
 
+  it("UPM-494 hides add, retry, re-ingest and delete source on a folder the person cannot edit", async () => {
+    const base = createStubApi({ knowledgeIngestMs: INGEST_MS });
+    const client: ApiClient = {
+      ...base,
+      knowledge: {
+        ...base.knowledge,
+        folders: {
+          ...base.knowledge.folders,
+          async list() {
+            return (await base.knowledge.folders.list()).map((folder) =>
+              folder.id === "folder-research" ? { ...folder, can_edit: false } : folder,
+            );
+          },
+        },
+      },
+    };
+    renderAt("/knowledge/folder-research", client);
+    await screen.findByRole("heading", { level: 1, name: "Research" });
+    await findRow(/Market scan/);
+    expect(row(/Notes\.md/)).toBeTruthy();
+    expect(screen.getByRole("button", { name: "Rename" })).toBeTruthy();
+    expect(screen.getByRole("button", { name: "Delete folder" })).toBeTruthy();
+    expect(screen.queryByRole("heading", { name: "Add a source" })).toBeNull();
+    for (const name of ["Retry Market scan", "Re-ingest Notes.md", "Delete Market scan", "Delete Notes.md"]) {
+      expect(screen.queryByRole("button", { name })).toBeNull();
+    }
+    cleanup();
+
+    renderAt("/knowledge/folder-product", client);
+    await findRow(/Handbook\.pdf/);
+    expect(screen.getByRole("heading", { name: "Add a source" })).toBeTruthy();
+    expect(screen.getByRole("button", { name: "Re-ingest Handbook.pdf" })).toBeTruthy();
+  });
+
   it("UPM-139 sends one re-ingest for a double click and disables the actions while it runs", async () => {
     let calls = 0;
     let release: () => void = () => {};

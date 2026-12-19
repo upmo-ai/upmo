@@ -222,9 +222,15 @@ func (h Handler) listFolders(w http.ResponseWriter, r *http.Request) {
 	if refuse(w, err) {
 		return
 	}
-	body := make([]map[string]string, 0, len(folders))
+	body := make([]map[string]any, 0, len(folders))
 	for _, folder := range folders {
-		body = append(body, map[string]string{"id": folder.ID, "name": folder.Name})
+		body = append(body, map[string]any{
+			"id":           folder.ID,
+			"name":         folder.Name,
+			"source_count": folder.SourceCount,
+			"updated_at":   folder.UpdatedAt,
+			"can_edit":     folder.CanEdit,
+		})
 	}
 	writeJSON(w, http.StatusOK, body)
 }

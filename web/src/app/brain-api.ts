@@ -76,6 +76,20 @@ import {
   type ArtifactKind,
   type ArtifactRecord,
 } from "../features/artifacts/types";
+import {
+  FOLDER_GONE,
+  SOURCE_GONE,
+  fileProblem,
+  folderNameProblem,
+  markdownProblem,
+  urlProblem,
+  type KnowledgeFolder,
+  type KnowledgeHit,
+  type KnowledgeSource,
+  type SourceKind,
+  type SourceProvenance,
+  type SourceStatus,
+} from "../features/knowledge/types";
 import type { Chat, ChatAttachment, ChatHold, ChatHoldCall, ChatLine, ChatSummary, LineRole } from "../features/chat/types";
 import {
   routeCapabilities,
@@ -1295,13 +1309,70 @@ function artifactPath(id: string) {
   return `/api/artifacts/${encodeURIComponent(id)}`;
 }
 
+export function knowledgePath(id: string) {
+  return `/api/knowledge/folders/${encodeURIComponent(id)}`;
+}
+
+const sourceKinds: readonly SourceKind[] = ["markdown", "file", "url", "clip"];
+const sourceProvenances: readonly SourceProvenance[] = ["curated", "web"];
+const sourceStatuses: readonly SourceStatus[] = ["pending", "ready", "failed"];
+
+function oneOf<T extends string>(source: Json, key: string, values: readonly T[]): T {
+  const value = source[key];
+  if (!(values as readonly unknown[]).includes(value)) throw new Error(`The brain sent an unknown ${key}.`);
+  return value as T;
+}
+
+export function toKnowledgeFolder(value: unknown): KnowledgeFolder {
+  const body = record(value, "folder");
+  return {
+    id: text(body, "id"),
+    name: text(body, "name"),
+    source_count: whole(body, "source_count"),
+    updated_at: text(body, "updated_at"),
+    can_edit: flag(body, "can_edit"),
+  };
+}
+
+export function toKnowledgeSource(value: unknown): KnowledgeSource {
+  const body = record(value, "source");
+  const error = body.error;
+  return {
+    id: text(body, "id"),
+    title: text(body, "title"),
+    kind: oneOf(body, "kind", sourceKinds),
+    source_ref: text(body, "source_ref"),
+    provenance: oneOf(body, "provenance", sourceProvenances),
+    status: oneOf(body, "status", sourceStatuses),
+    revision: whole(body, "revision"),
+    updated_at: text(body, "updated_at"),
+    ...(typeof error === "string" && error !== "" ? { error } : {}),
+  };
+}
+
+export function toKnowledgeHit(value: unknown): KnowledgeHit {
+  const body = record(value, "hit");
+  return { source_id: text(body, "source_id"), seq: whole(body, "seq"), body: text(body, "body") };
+}
+
+/** A 404 reads as the screen's sentence for a missing folder or source. Any other error stays as it is. */
+export function gone(cause: unknown, sentence: string): never {
+  if (cause instanceof BrainError && cause.status === 404) throw new BrainError(404, cause.error, sentence);
+  throw cause;
+}
+
+/** Runs a shared input check, so a bad input is refused before any request. */
+function check(problem: string | null) {
+  if (problem) throw new Error(problem);
+}
+
 type Source = "brain" | "stub";
 
 /**
  * The stub client with its task methods (list, get, advance, create, message),
  * its approvals, its notifications, its member list, its task shares, its
- * chats, its provider accounts, its agents and its artifacts answered by the
- * brain instead. Everything else stays on the stub.
+ * chats, its provider accounts, its agents, its artifacts and its knowledge
+ * folders answered by the brain instead. Everything else stays on the stub.
  *
  * The first task call asks GET /api/tasks. When that fails the way a missing
  * brain does (no network, or 404), every task method uses the stub for the rest
@@ -1530,6 +1601,72 @@ export function createBrainApi(stub: ApiClient = createStubApi()): ApiClient {
       async remove(id: string) {
         if ((await chosen()) === "stub") return stub.agents.remove(id);
         await call(agentPath(id), { method: "DELETE" });
+      },
+    },
+    knowledge: {
+      folders: {
+        async list() {
+          if ((await chosen()) === "stub") return stub.knowledge.folders.list();
+          return list(await call("/api/knowledge/folders"), "folders").map(toKnowledgeFolder);
+        },
+        async create(name) {
+          if ((await chosen()) === "stub") return stub.knowledge.folders.create(name);
+          check(folderNameProblem(name));
+          const body = record(await call("/api/knowledge/folders", { method: "POST", body: { name: name.trim() } }), "folder");
+          return { id: text(body, "id") };
+        },
+        async rename(id, name) {
+          if ((await chosen()) === "stub") return stub.knowledge.folders.rename(id, name);
+          check(folderNameProblem(name));
+          await call(knowledgePath(id), { method: "PATCH", body: { name: name.trim() } }).catch((cause) => gone(cause, FOLDER_GONE));
+        },
+        async remove(id) {
+          if ((await chosen()) === "stub") return stub.knowledge.folders.remove(id);
+          await call(knowledgePath(id), { method: "DELETE" }).catch((cause) => gone(cause, FOLDER_GONE));
+        },
+      },
+      sources: {
+        async list(folderId) {
+          if ((await chosen()) === "stub") return stub.knowledge.sources.list(folderId);
+          const body = await call(`${knowledgePath(folderId)}/sources`).catch((cause) => gone(cause, FOLDER_GONE));
+          return list(body, "sources").map(toKnowledgeSource);
+        },
+        async addMarkdown(folderId, input) {
+          if ((await chosen()) === "stub") return stub.knowledge.sources.addMarkdown(folderId, input);
+          check(markdownProblem(input));
+          const body = { title: input.title.trim(), body: input.body };
+          await call(`${knowledgePath(folderId)}/sources`, { method: "POST", body }).catch((cause) => gone(cause, FOLDER_GONE));
+        },
+        async addUrl(folderId, input) {
+          if ((await chosen()) === "stub") return stub.knowledge.sources.addUrl(folderId, input);
+          check(urlProblem(input.url));
+          const body = { url: input.url.trim(), title: input.title ?? "" };
+          await call(`${knowledgePath(folderId)}/sources/url`, { method: "POST", body }).catch((cause) => gone(cause, FOLDER_GONE));
+        },
+        async addFile(folderId, input) {
+          if ((await chosen()) === "stub") return stub.knowledge.sources.addFile(folderId, input);
+          check(fileProblem(input.file));
+          const form = new FormData();
+          form.append("file", input.file, input.file.name);
+          form.append("title", input.title ?? "");
+          await call(`${knowledgePath(folderId)}/sources/file`, { method: "POST", body: form }).catch((cause) => gone(cause, FOLDER_GONE));
+        },
+        async reingest(folderId, sourceId) {
+          if ((await chosen()) === "stub") return stub.knowledge.sources.reingest(folderId, sourceId);
+          const path = `${knowledgePath(folderId)}/sources/${encodeURIComponent(sourceId)}/reingest`;
+          await call(path, { method: "POST" }).catch((cause) => gone(cause, SOURCE_GONE));
+        },
+        async remove(folderId, sourceId) {
+          if ((await chosen()) === "stub") return stub.knowledge.sources.remove(folderId, sourceId);
+          const path = `${knowledgePath(folderId)}/sources/${encodeURIComponent(sourceId)}`;
+          await call(path, { method: "DELETE" }).catch((cause) => gone(cause, SOURCE_GONE));
+        },
+      },
+      async search(folderId, query) {
+        if ((await chosen()) === "stub") return stub.knowledge.search(folderId, query);
+        const path = `${knowledgePath(folderId)}/search?q=${encodeURIComponent(query)}`;
+        const body = await call(path).catch((cause) => gone(cause, FOLDER_GONE));
+        return list(body, "hits").map(toKnowledgeHit);
       },
     },
     gateway: {

@@ -623,9 +623,13 @@ func (s Store) ListFolders(ctx context.Context, access app.Access) ([]app.Folder
 	defer func() { _ = tx.Rollback(ctx) }()
 
 	rows, err := tx.Query(ctx, `
-		SELECT id::text, name
-		FROM knowledge.folders
-		ORDER BY name`)
+		SELECT folder.id::text, folder.name, count(source.id)::int,
+		       COALESCE(GREATEST(uuid_extract_timestamp(folder.id), max(source.updated_at)), 'epoch'::timestamptz),
+		       identity.may('edit', folder.object_type, folder.owner_user_id, folder.visibility, folder.visibility_team_id, folder.id)
+		FROM knowledge.folders AS folder
+		LEFT JOIN knowledge.sources AS source ON source.folder_id = folder.id
+		GROUP BY folder.id
+		ORDER BY folder.name`)
 	if err != nil {
 		return nil, fmt.Errorf("knowledge: list folders: %w", err)
 	}
@@ -634,9 +638,11 @@ func (s Store) ListFolders(ctx context.Context, access app.Access) ([]app.Folder
 	out := make([]app.Folder, 0)
 	for rows.Next() {
 		var folder app.Folder
-		if err := rows.Scan(&folder.ID, &folder.Name); err != nil {
+		var updated time.Time
+		if err := rows.Scan(&folder.ID, &folder.Name, &folder.SourceCount, &updated, &folder.CanEdit); err != nil {
 			return nil, fmt.Errorf("knowledge: list folders: %w", err)
 		}
+		folder.UpdatedAt = updated.UTC().Format(time.RFC3339)
 		out = append(out, folder)
 	}
 	if err := rows.Err(); err != nil {

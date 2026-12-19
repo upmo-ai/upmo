@@ -8,8 +8,11 @@ import (
 
 // Folder is one knowledge folder the person can see.
 type Folder struct {
-	ID   string
-	Name string
+	ID          string
+	Name        string
+	SourceCount int
+	UpdatedAt   string
+	CanEdit     bool
 }
 
 // FolderLister returns folders under row security.
