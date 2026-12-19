@@ -47,12 +47,15 @@ const advanced = {
 
 type Call = { method: string; path: string };
 
+type StoredApproval = { id: string; task_id: string; title: string; action: string; reason: string; state: string };
+
 /** A brain that keeps its tasks in memory and answers like the real routes. */
 function brain(options: { refuseList?: boolean } = {}) {
   const tasks = [
     stored(prepId, "Prepare the launch site", "Working", "Preparing", [opened]),
     stored(workId, "Stream the October close", "Working", "Working", [opened, advanced]),
   ];
+  const approvals: StoredApproval[] = [];
   const calls: Call[] = [];
 
   const fetcher = vi.fn<typeof fetch>(async (input, init) => {
@@ -61,10 +64,9 @@ function brain(options: { refuseList?: boolean } = {}) {
     calls.push({ method, path });
     expect(init?.credentials).toBe("include");
 
-    // The shell's bell and the task page read these too; the brain has none here.
-    if (method === "GET" && (path === "/api/approvals" || path.startsWith("/api/notifications"))) {
-      return Response.json([]);
-    }
+    // The shell's bell and the task page read these too; the brain has no notices here.
+    if (method === "GET" && path === "/api/approvals") return Response.json(approvals);
+    if (method === "GET" && path.startsWith("/api/notifications")) return Response.json([]);
     if (path === "/api/tasks" && method === "GET") {
       // A missing brain: the probe settles on the stub for the whole session.
       if (options.refuseList) return new Response(null, { status: 404 });
@@ -75,7 +77,7 @@ function brain(options: { refuseList?: boolean } = {}) {
     if (match && task && method === "GET") return Response.json(task);
     return new Response(null, { status: 404 });
   });
-  return { fetcher, calls, tasks };
+  return { fetcher, calls, tasks, approvals };
 }
 
 function renderAt(path: string) {
@@ -155,8 +157,53 @@ async function openWorkTask() {
   return source;
 }
 
-function detailGets(calls: Call[]) {
-  return calls.filter((call) => call.method === "GET" && call.path === `/api/tasks/${workId}`);
+/** The reads a stream event may cause: the task, the list, the approvals and the bell's notices. */
+function readCounts(calls: Call[]) {
+  const gets = calls.filter((call) => call.method === "GET");
+  return {
+    detail: gets.filter((call) => call.path === `/api/tasks/${workId}`).length,
+    list: gets.filter((call) => call.path === "/api/tasks").length,
+    approvals: gets.filter((call) => call.path === "/api/approvals").length,
+    notes: gets.filter((call) => call.path.startsWith("/api/notifications")).length,
+  };
+}
+
+function delta(calls: Call[], before: ReturnType<typeof readCounts>) {
+  const now = readCounts(calls);
+  return {
+    detail: now.detail - before.detail,
+    list: now.list - before.list,
+    approvals: now.approvals - before.approvals,
+    notes: now.notes - before.notes,
+  };
+}
+
+/** Lets every pending fetch and handler finish under fake timers. */
+async function settle() {
+  for (let round = 0; round < 5; round += 1) {
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(0);
+    });
+  }
+}
+
+/** Opens the work task under fake timers and opens its stream. */
+async function openStreaming() {
+  vi.useFakeTimers();
+  renderAt(`/tasks/${workId}`);
+  await settle();
+  expect(screen.getByRole("heading", { level: 1, name: "Stream the October close" })).toBeTruthy();
+  const source = FakeEventSource.instances[0];
+  expect(source).toBeTruthy();
+  act(() => {
+    source.emit("open", "");
+  });
+  await settle();
+  return source;
+}
+
+function headerStatus() {
+  return document.querySelector(".task-header .upmo-status-badge")?.textContent;
 }
 
 describe("stream rules", () => {
@@ -289,14 +336,18 @@ describe("task stream", () => {
     vi.stubGlobal("fetch", fetcher);
     vi.stubGlobal("EventSource", FakeEventSource);
     const source = await openWorkTask();
+    // Let the page's first reads land before counting.
+    await act(async () => {});
+    const before = readCounts(calls);
 
     act(() => {
       source.emit("end", '{"reason":"finished"}');
     });
     expect(source.closed).toBe(1);
     expect(source.readyState).toBe(FakeEventSource.CLOSED);
+    // The task, the list, the approvals and the bell are all read once more.
     await waitFor(() => {
-      expect(detailGets(calls).length).toBeGreaterThan(1);
+      expect(delta(calls, before)).toEqual({ detail: 1, list: 1, approvals: 1, notes: 1 });
     });
   });
 
@@ -426,11 +477,13 @@ describe("task stream", () => {
 
     // The brain moves on while the agent has gone quiet: nothing arrives for
     // the whole silence window and polling takes over.
-    tasks[1].phase = "Planning";
     await act(async () => {
       await vi.advanceTimersByTimeAsync(STREAM_SILENCE_MS + 1_000);
     });
     expect(source.closed).toBe(1);
+    // Moved only now, so the five-second poll is what shows it, not a read
+    // made while the stream was still open.
+    tasks[1].phase = "Planning";
 
     // A working task the stream has dropped is read again every five seconds.
     const polling = reads().length;
@@ -492,7 +545,7 @@ describe("task stream", () => {
 
   it("does not poll a finished task after the stream falls back", async () => {
     vi.useFakeTimers();
-    const { fetcher, calls } = brain();
+    const { fetcher, calls, tasks } = brain();
     vi.stubGlobal("fetch", fetcher);
     vi.stubGlobal("EventSource", FakeEventSource);
     renderAt(`/tasks/${workId}`);
@@ -511,7 +564,10 @@ describe("task stream", () => {
       source.emit("open", "");
     });
 
-    // The task finishes through the stream; then the agent goes quiet.
+    // The task finishes through the stream; then the agent goes quiet. The
+    // brain has the change committed before it broadcasts the status.
+    tasks[1].status = "Done";
+    tasks[1].phase = "Verifying";
     await act(async () => {
       source.emit("status", '{"status":"Done","phase":"Verifying"}');
     });
@@ -592,6 +648,159 @@ describe("task stream", () => {
       await vi.advanceTimersByTimeAsync(0);
     });
     expect(screen.getByText("Stream line one")).toBeTruthy();
+  });
+
+  it("skips the reads on a first status that matches the task", async () => {
+    const { fetcher, calls } = brain();
+    vi.stubGlobal("fetch", fetcher);
+    vi.stubGlobal("EventSource", FakeEventSource);
+    const source = await openStreaming();
+    const before = readCounts(calls);
+
+    act(() => {
+      source.emit("status", '{"status":"Working","phase":"Working"}');
+    });
+    await settle();
+    expect(delta(calls, before)).toEqual({ detail: 0, list: 0, approvals: 0, notes: 0 });
+  });
+
+  it("reads the task, list, approvals and bell again on a status after the first", async () => {
+    const { fetcher, calls } = brain();
+    vi.stubGlobal("fetch", fetcher);
+    vi.stubGlobal("EventSource", FakeEventSource);
+    const source = await openStreaming();
+
+    act(() => {
+      source.emit("status", '{"status":"Working","phase":"Working"}');
+    });
+    await settle();
+    const before = readCounts(calls);
+    act(() => {
+      source.emit("status", '{"status":"Working","phase":"Working"}');
+    });
+    await settle();
+    expect(delta(calls, before)).toEqual({ detail: 1, list: 1, approvals: 1, notes: 1 });
+  });
+
+  it("shows a plan approval and the bell count from a first status that differs", async () => {
+    const { fetcher, calls, tasks, approvals } = brain();
+    vi.stubGlobal("fetch", fetcher);
+    vi.stubGlobal("EventSource", FakeEventSource);
+    const source = await openStreaming();
+    expect(screen.getByRole("button", { name: "Notifications" }).textContent).toBe("");
+    const before = readCounts(calls);
+
+    // The brain has the plan approval committed before it broadcasts the status.
+    tasks[1].status = "Needs approval";
+    tasks[1].phase = "Planning";
+    approvals.push({
+      id: "01990000-0000-7000-8000-0000000000b1",
+      task_id: workId,
+      title: "Stream the October close",
+      action: "Execute the e2e plan",
+      reason: "plan",
+      state: "pending",
+    });
+    act(() => {
+      source.emit("status", '{"status":"Needs approval","phase":"Planning"}');
+    });
+    await settle();
+
+    expect(delta(calls, before)).toEqual({ detail: 1, list: 1, approvals: 1, notes: 1 });
+    expect(headerStatus()).toBe("Needs approval");
+    expect(screen.getByRole("group", { name: "Approve the plan: Execute the e2e plan" })).toBeTruthy();
+    expect(screen.getByRole("button", { name: "Notifications, 1 unread" }).textContent).toBe("1");
+  });
+
+  it("keeps a status that lands while a task read is in flight", async () => {
+    const base = brain();
+    // The next task read is held in flight so a status can land before it settles.
+    let held: ((response: Response) => void) | undefined;
+    let holdNext = false;
+    const fetcher = vi.fn<typeof fetch>(async (input, init) => {
+      const path = String(input);
+      const method = init?.method ?? "GET";
+      if (holdNext && path === `/api/tasks/${workId}` && method === "GET") {
+        holdNext = false;
+        base.calls.push({ method, path });
+        return new Promise<Response>((resolve) => {
+          held = resolve;
+        });
+      }
+      return base.fetcher(input, init);
+    });
+    vi.stubGlobal("fetch", fetcher);
+    vi.stubGlobal("EventSource", FakeEventSource);
+    const source = await openStreaming();
+
+    // The quiet working task is read again after 15 s, and that read is held.
+    const stale = structuredClone(base.tasks[1]);
+    holdNext = true;
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(15_000);
+    });
+    expect(held).toBeTruthy();
+
+    base.tasks[1].status = "Done";
+    base.tasks[1].phase = "Verifying";
+    act(() => {
+      source.emit("status", '{"status":"Done","phase":"Verifying"}');
+    });
+    await settle();
+    // The read started before the status settles with the old snapshot last.
+    await act(async () => {
+      held?.(Response.json(stale));
+    });
+    await settle();
+    expect(headerStatus()).toBe("Done");
+  });
+
+  it("treats only one status per connection as the first", async () => {
+    const { fetcher, calls } = brain();
+    vi.stubGlobal("fetch", fetcher);
+    vi.stubGlobal("EventSource", FakeEventSource);
+    const source = await openStreaming();
+    const before = readCounts(calls);
+
+    // Both land before either handler resumes from its await.
+    act(() => {
+      source.emit("status", '{"status":"Working","phase":"Working"}');
+      source.emit("status", '{"status":"Working","phase":"Working"}');
+    });
+    await settle();
+    expect(delta(calls, before)).toEqual({ detail: 1, list: 1, approvals: 1, notes: 1 });
+  });
+
+  it("reads a quiet streaming task every 15 s", async () => {
+    const { fetcher, calls } = brain();
+    vi.stubGlobal("fetch", fetcher);
+    vi.stubGlobal("EventSource", FakeEventSource);
+    await openStreaming();
+    const before = readCounts(calls);
+
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(14_000);
+    });
+    expect(delta(calls, before).detail).toBe(0);
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(1_000);
+    });
+    expect(delta(calls, before).detail).toBe(1);
+  });
+
+  it("never reads a streaming task that needs approval", async () => {
+    const { fetcher, calls, tasks } = brain();
+    tasks[1].status = "Needs approval";
+    vi.stubGlobal("fetch", fetcher);
+    vi.stubGlobal("EventSource", FakeEventSource);
+    await openStreaming();
+    const before = readCounts(calls);
+
+    // Just under the silence window, so the stream is still open.
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(29_000);
+    });
+    expect(delta(calls, before).detail).toBe(0);
   });
 
   it("keeps polling when there is no EventSource", async () => {

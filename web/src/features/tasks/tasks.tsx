@@ -37,6 +37,7 @@ import {
   useWrite,
   type Approval,
 } from "../../app/api";
+import { LIVE_POLL_MS } from "../../app/live";
 import { ArtifactsTab } from "../artifacts/artifacts";
 import { ShareDialog } from "../identity/share-dialog";
 import { usdToMicro } from "../providers/models";
@@ -44,7 +45,7 @@ import { CaretIcon, ShellIcon } from "../../ui/icons";
 import { ApprovalAnnouncer, ApprovalCard } from "./approval-card";
 import { taskControls } from "./controls";
 import { NewTaskDialog } from "./new-task-dialog";
-import { preparingPollMs, workingPollMs } from "./preparing";
+import { preparingPollMs, streamingPollMs, workingPollMs } from "./preparing";
 import { PreparingBlock } from "./preparing-block";
 import { budgetProblem, messageMax, messageProblem, taskBudgetMax } from "./rules";
 import { taskPhase, taskStatus } from "./status";
@@ -113,10 +114,14 @@ export function TasksPage() {
   const tasks = useQuery({
     queryKey: tasksQueryKey(),
     queryFn: () => api.listTasks(),
+    refetchInterval: LIVE_POLL_MS,
+    refetchOnWindowFocus: "always",
   });
   const approvals = useQuery({
     queryKey: approvalsQueryKey(),
     queryFn: () => api.approvals.list(),
+    refetchInterval: LIVE_POLL_MS,
+    refetchOnWindowFocus: "always",
   });
   const all = tasks.data ?? [];
   const visible = filter === "All" ? all : all.filter((task) => task.status === filter);
@@ -316,22 +321,25 @@ export function TaskPage() {
   const [selectedArtifactId, setSelectedArtifactId] = useState<string>("");
   const [tab, setTab] = useState<string | null>("activity");
 
-  // While the stream is open the task arrives through it, so the task is polled
-  // only while it is not. The hook sits before the query because the
-  // refetchInterval callback already runs during the first render.
+  // The stream carries status and events, so while it is open a working task
+  // is read only now and then for the rest; otherwise it is polled as before.
+  // The hook sits before the query because the refetchInterval callback
+  // already runs during the first render.
   const stream = useTaskStream(taskId);
   const detail = useQuery({
     queryKey: taskQueryKey(taskId),
     queryFn: () => api.getTask(taskId),
     refetchInterval: (query) => {
-      if (stream !== "polling") return false;
       const data = query.state.data ? [query.state.data] : undefined;
+      if (stream === "streaming") return streamingPollMs(data, taskId);
       return preparingPollMs(data, taskId) || workingPollMs(data, taskId);
     },
   });
   const approvals = useQuery({
     queryKey: approvalsQueryKey(),
     queryFn: () => api.approvals.list(),
+    refetchInterval: LIVE_POLL_MS,
+    refetchOnWindowFocus: "always",
   });
   // TASKS_KEY is the front of the task's own key, so a write refreshes the list and this task.
   const next = useWrite(() => api.nextPhase(taskId), [TASKS_KEY]);

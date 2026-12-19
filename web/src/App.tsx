@@ -4,6 +4,7 @@ import { useState } from "react";
 
 import { ApiProvider, BrainError, type ApiClient } from "./app/api";
 import { createBrainApi } from "./app/brain-api";
+import { DEFAULT_STALE_MS } from "./app/live";
 import { createAppRouter, type RouterHistory } from "./app/router";
 
 function isUnauthorized(error: unknown): boolean {
@@ -43,8 +44,8 @@ export function App({
           queries: {
             retry: false,
             retryOnMount: false,
-            refetchOnWindowFocus: false,
-            staleTime: Infinity,
+            refetchOnWindowFocus: true,
+            staleTime: DEFAULT_STALE_MS,
           },
         },
       }),

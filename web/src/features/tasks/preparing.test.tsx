@@ -7,11 +7,13 @@ import { createStubApi, type ApiClient, type Task } from "../../app/api";
 import { AppProviders } from "../../theme";
 import {
   PREPARING_POLL_MS,
+  STREAM_SYNC_POLL_MS,
   formatCpu,
   formatDuration,
   formatMemory,
   formatTimeout,
   preparingPollMs,
+  streamingPollMs,
   totalMillis,
 } from "./preparing";
 import type { PrepareStep, PrepareStepName, PrepareStepState, Preparing } from "./types";
@@ -255,6 +257,17 @@ describe("preparing block", () => {
     expect(preparingPollMs(tasks, "aster-done")).toBe(false);
     expect(preparingPollMs(tasks, "missing")).toBe(false);
     expect(preparingPollMs(undefined, "aster-mail")).toBe(false);
+  });
+
+  it("UPM-496 reads a streaming task again only while it is working", async () => {
+    const tasks = await createStubApi().listTasks();
+    expect(STREAM_SYNC_POLL_MS).toBe(15_000);
+    expect(streamingPollMs(tasks, "aster-mail")).toBe(15_000);
+    expect(streamingPollMs(tasks, "aster-digest")).toBe(false);
+    expect(streamingPollMs(tasks, "aster-done")).toBe(false);
+    expect(streamingPollMs(tasks, "aster-failed")).toBe(false);
+    expect(streamingPollMs(tasks, "missing")).toBe(false);
+    expect(streamingPollMs(undefined, "aster-mail")).toBe(false);
   });
 
   it("UPM-64 carries a rounded duration into the next unit instead of showing 60", () => {

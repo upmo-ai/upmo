@@ -431,6 +431,28 @@ describe("tasks from the brain", () => {
     ]);
   });
 
+  it("UPM-496 reads the task list again when the tab comes back, fresh or not", async () => {
+    const { fetcher, calls } = brain();
+    vi.stubGlobal("fetch", fetcher);
+    renderAt("/tasks");
+    expect(await screen.findByText("Sort the morning mail")).toBeTruthy();
+    const listReads = () => calls.filter((call) => call.method === "GET" && call.path === "/api/tasks").length;
+    const before = listReads();
+
+    // The list is seconds old, so only a focus refetch that ignores freshness reads it.
+    act(() => {
+      document.dispatchEvent(new Event("visibilitychange", { bubbles: true }));
+    });
+    // The page and the shell's liveness share the key, so the brain is asked once.
+    await waitFor(() => {
+      expect(listReads()).toBe(before + 1);
+    });
+    await act(async () => {
+      await new Promise((resolve) => setTimeout(resolve, 50));
+    });
+    expect(listReads()).toBe(before + 1);
+  });
+
   it.each([
     ["a server error", 500],
     ["a 401", 401],

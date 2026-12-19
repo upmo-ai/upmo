@@ -11,6 +11,7 @@ import {
   tasksQueryKey,
   useApi,
 } from "../../app/api";
+import { LIVE_POLL_MS } from "../../app/live";
 import { NOTIFICATION_LIMIT, type AppNotification, type NotificationKind } from "./types";
 
 const kindOrder = {
@@ -46,13 +47,18 @@ export function NotificationsBell() {
   const queryClient = useQueryClient();
   const navigate = useNavigate();
   // One more than is shown, so a full page tells the bell that more exist.
+  // Both are live: a change made elsewhere shows within a poll or on focus.
   const notifications = useQuery({
     queryKey: notificationsQueryKey(),
     queryFn: () => api.listNotifications({ limit: NOTIFICATION_LIMIT + 1 }),
+    refetchInterval: LIVE_POLL_MS,
+    refetchOnWindowFocus: "always",
   });
   const approvals = useQuery({
     queryKey: approvalsQueryKey(),
     queryFn: () => api.approvals.list(),
+    refetchInterval: LIVE_POLL_MS,
+    refetchOnWindowFocus: "always",
   });
   // The popover traps focus while it is open, and that trap swallows Tab when
   // the dialog has nothing left to tab to. So it is held here and closed when

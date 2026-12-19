@@ -1,7 +1,7 @@
 import { useCallback, useEffect, useState, useSyncExternalStore } from "react";
 import { useQueryClient } from "@tanstack/react-query";
 
-import { taskQueryKey, tasksQueryKey, useApi } from "../../app/api";
+import { approvalsQueryKey, notificationsQueryKey, taskQueryKey, tasksQueryKey, useApi } from "../../app/api";
 import { toEvent } from "../../app/brain-api";
 import { phases, taskStatuses, type Phase, type Task, type TaskEvent, type TaskStatus } from "./types";
 
@@ -70,9 +70,11 @@ export function streamUrl(taskId: string, after: string | undefined): string {
 
 /**
  * The open task's event stream, GET /api/tasks/{id}/stream. "streaming" means
- * the page can stop polling the task; "polling" means it polls as before,
+ * the page polls the task far less; "polling" means it polls as before,
  * which is also the answer before the stream has opened. After a fallback the
- * stream is tried again once a minute of polling has passed.
+ * stream is tried again once a minute of polling has passed. A status after
+ * the first, or one that changes the task, and the end read the task, the
+ * list, the approvals and the bell again.
  *
  * The hook is called before the page's detail query and reads the cache itself:
  * the stream opens only once the task has loaded (it resumes after the newest
@@ -103,6 +105,17 @@ export function useTaskStream(taskId: string): StreamState {
     let silence: ReturnType<typeof setTimeout> | undefined;
     let retry: ReturnType<typeof setTimeout> | undefined;
     let stopped = false;
+    // The brain sends one status right after it opens: an echo of what the page
+    // has is skipped. Not reset on a browser reconnect, which may have missed changes.
+    let first = true;
+    // A status or end may follow changes the stream does not carry (approvals,
+    // the bell, cost), so the task, the list, the approvals and the bell are read again.
+    const readAll = () => {
+      void queryClient.invalidateQueries({ queryKey: taskQueryKey(taskId) });
+      void queryClient.invalidateQueries({ queryKey: tasksQueryKey(), exact: true });
+      void queryClient.invalidateQueries({ queryKey: approvalsQueryKey() });
+      void queryClient.invalidateQueries({ queryKey: notificationsQueryKey() });
+    };
 
     const stop = () => {
       stopped = true;
@@ -143,17 +156,22 @@ export function useTaskStream(taskId: string): StreamState {
       heard();
       const next = parseStatus(event.data);
       if (next === null) return;
+      // Decided before the await, so two statuses in a row cannot both be first.
+      const wasFirst = first;
+      first = false;
+      const cached = queryClient.getQueryData<Task>(taskQueryKey(taskId));
+      const changed = cached !== undefined && (cached.status !== next.status || cached.phase !== next.phase);
       // A task read still in flight would land later and drop the status.
       await queryClient.cancelQueries({ queryKey: taskQueryKey(taskId) });
-      queryClient.setQueryData<Task>(taskQueryKey(taskId), (cached) => withStatus(cached, next));
-      void queryClient.invalidateQueries({ queryKey: tasksQueryKey(), exact: true });
+      queryClient.setQueryData<Task>(taskQueryKey(taskId), (current) => withStatus(current, next));
+      if (!wasFirst || changed) readAll();
     });
     source.addEventListener("end", () => {
-      // Nothing follows: close before the browser reconnects, and read the task
-      // once so its final state loads.
+      // Nothing follows: close before the browser reconnects, and read once
+      // more so the final state loads.
       stop();
       setState("polling");
-      void queryClient.invalidateQueries({ queryKey: taskQueryKey(taskId) });
+      readAll();
     });
     source.addEventListener("error", () => {
       errors += 1;

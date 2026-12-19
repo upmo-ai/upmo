@@ -8,6 +8,7 @@ sh /src/e2e/install.sh
 # other checks sign in with.
 node /src/e2e/passkeys.mjs
 node /src/e2e/firstchat.mjs
+node /src/e2e/autorun.mjs
 node /src/e2e/theme.mjs
 node /src/e2e/brand.mjs
 node /src/e2e/shell.mjs

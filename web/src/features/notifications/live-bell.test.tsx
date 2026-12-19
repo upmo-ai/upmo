@@ -87,7 +87,7 @@ function brain(options: { refuseDecide?: boolean; refuseNotices?: () => Response
     }
     return new Response(null, { status: 404 });
   });
-  return { fetcher, calls };
+  return { fetcher, calls, approvals };
 }
 
 function renderAt(path: string) {
@@ -261,5 +261,104 @@ describe("approvals and notifications from the brain", () => {
     expect(calls.some((path) => path.startsWith("/api/notifications") || path.startsWith("/api/approvals"))).toBe(
       false,
     );
+  });
+});
+
+describe("UPM-496 the bell stays live without a reload", () => {
+  let visibility: DocumentVisibilityState = "visible";
+
+  beforeEach(() => {
+    localStorage.clear();
+    visibility = "visible";
+    Object.defineProperty(document, "visibilityState", { configurable: true, get: () => visibility });
+    vi.useFakeTimers();
+  });
+
+  afterEach(() => {
+    cleanup();
+    vi.unstubAllGlobals();
+    vi.useRealTimers();
+    // Drops the own property, so the document's own getter is back.
+    Reflect.deleteProperty(document, "visibilityState");
+  });
+
+  async function settle() {
+    for (let round = 0; round < 5; round += 1) {
+      await act(async () => {
+        await vi.advanceTimersByTimeAsync(0);
+      });
+    }
+  }
+
+  function bellReads(calls: Call[]) {
+    const gets = calls.filter((call) => call.method === "GET");
+    return {
+      approvals: gets.filter((call) => call.path === "/api/approvals").length,
+      notes: gets.filter((call) => call.path.startsWith("/api/notifications")).length,
+    };
+  }
+
+  function turn(state: DocumentVisibilityState) {
+    visibility = state;
+    act(() => {
+      document.dispatchEvent(new Event("visibilitychange", { bubbles: true }));
+    });
+  }
+
+  it("UPM-496 shows an approval made elsewhere within 15 s, without a reload", async () => {
+    const { fetcher, calls, approvals } = brain();
+    vi.stubGlobal("fetch", fetcher);
+    renderAt("/");
+    await settle();
+    expect(screen.getByRole("button", { name: "Notifications, 5 unread" })).toBeTruthy();
+    const before = bellReads(calls);
+
+    approvals.push({
+      id: "01990000-0000-7000-8000-0000000000a2",
+      task_id: doneId,
+      title: "Reconcile the accounts",
+      action: "Close the books",
+      reason: "ask",
+      state: "pending",
+    });
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(15_000);
+    });
+    // A moment more for the shell to render what the poll read.
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(1_000);
+    });
+    await settle();
+    const after = bellReads(calls);
+    expect({ approvals: after.approvals - before.approvals, notes: after.notes - before.notes }).toEqual({
+      approvals: 1,
+      notes: 1,
+    });
+    expect(screen.getByRole("button", { name: "Notifications, 6 unread" })).toBeTruthy();
+  });
+
+  it("UPM-496 does not read the bell in a hidden tab and reads it on return", async () => {
+    const { fetcher, calls } = brain();
+    vi.stubGlobal("fetch", fetcher);
+    renderAt("/");
+    await settle();
+    expect(screen.getByRole("button", { name: "Notifications, 5 unread" })).toBeTruthy();
+
+    turn("hidden");
+    const hidden = bellReads(calls);
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(30_000);
+    });
+    expect(bellReads(calls)).toEqual(hidden);
+
+    // Back in view: both are read at once.
+    const back = bellReads(calls);
+    turn("visible");
+    await settle();
+    const after = bellReads(calls);
+    expect({ approvals: after.approvals - back.approvals, notes: after.notes - back.notes }).toEqual({
+      approvals: 1,
+      notes: 1,
+    });
   });
 });

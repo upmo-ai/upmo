@@ -265,6 +265,7 @@ describe("providers from the brain", () => {
   afterEach(() => {
     cleanup();
     vi.unstubAllGlobals();
+    vi.useRealTimers();
   });
 
   it("lists the person's own accounts first, then the shared one read only, with the status the brain stores", async () => {
@@ -694,6 +695,39 @@ describe("providers from the brain", () => {
     expect(await screen.findByTestId("provider-card-provider-anthropic")).toBeTruthy();
     expect(screen.getByTestId("provider-card-provider-ollama")).toBeTruthy();
     expect(calls.filter((call) => call.path.startsWith("/api/providers"))).toEqual([]);
+  });
+
+  it("UPM-496 reads a page again on focus once its data is 30 s old", async () => {
+    const { fetcher, calls } = brain({ accounts: [claude] });
+    vi.stubGlobal("fetch", fetcher);
+    renderAt("/settings/providers");
+    // The page loads its lazy chunk on real timers; the clock is faked after.
+    await screen.findByTestId("provider-card-p1");
+    vi.useFakeTimers();
+    const listReads = () => calls.filter((call) => call.method === "GET" && call.path === "/api/providers").length;
+    const focus = async () => {
+      act(() => {
+        document.dispatchEvent(new Event("visibilitychange", { bubbles: true }));
+      });
+      for (let round = 0; round < 5; round += 1) {
+        await act(async () => {
+          await vi.advanceTimersByTimeAsync(0);
+        });
+      }
+    };
+    const before = listReads();
+
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(10_000);
+    });
+    await focus();
+    expect(listReads()).toBe(before);
+
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(21_000);
+    });
+    await focus();
+    expect(listReads()).toBe(before + 1);
   });
 });
 

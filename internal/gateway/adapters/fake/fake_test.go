@@ -200,3 +200,88 @@ func TestFakeProbeReturnsModels(t *testing.T) {
 		t.Fatalf("custom probe = %+v class=%s err=%v", models, class, err)
 	}
 }
+
+func TestFakeTaskScriptsEachStageOnlyWithTheFlag(t *testing.T) {
+	attempt := app.Attempt{Model: ModelTask}
+	tools := func(names ...string) []domain.Tool {
+		out := make([]domain.Tool, len(names))
+		for i, name := range names {
+			out[i] = domain.Tool{Name: name}
+		}
+		return out
+	}
+	user := []domain.Message{{Role: domain.RoleUser, Text: "run the task"}}
+	run := func(a Adapter, req domain.Request) ([]string, domain.ChatResult) {
+		t.Helper()
+		var words []string
+		res, class, err := a.ChatStreamTools(context.Background(), attempt, req, app.StreamEvents{
+			Text: func(w string) error { words = append(words, w); return nil },
+		})
+		if class != domain.ClassOK || err != nil {
+			t.Fatalf("fake-task ended %s, %v", class, err)
+		}
+		chat, class, err := a.Chat(context.Background(), attempt, req)
+		if class != domain.ClassOK || err != nil {
+			t.Fatalf("fake-task chat ended %s, %v", class, err)
+		}
+		if len(chat.ToolCalls) != len(res.ToolCalls) || (len(chat.ToolCalls) == 1 &&
+			(chat.ToolCalls[0].Name != res.ToolCalls[0].Name || string(chat.ToolCalls[0].Arguments) != string(res.ToolCalls[0].Arguments))) {
+			t.Fatalf("fake-task chat calls %+v differ from the stream's %+v", chat.ToolCalls, res.ToolCalls)
+		}
+		return words, res
+	}
+	planning := tools("submit_plan", "task_done", "ask_person")
+
+	// Without the flag the model is the plain adapter.
+	words, res := run(Adapter{Reply: "ok"}, domain.Request{Tools: planning, Messages: user})
+	if strings.Join(words, "") != "ok " || len(res.ToolCalls) != 0 || res.StopReason != "stop" {
+		t.Fatalf("fake-task without the flag sent %q, calls %+v, stop %q", words, res.ToolCalls, res.StopReason)
+	}
+
+	held := Adapter{Reply: "ok", HoldScript: true}
+	cases := []struct {
+		name     string
+		req      domain.Request
+		id, tool string
+		args     string
+	}{
+		{"verifying", domain.Request{Tools: tools("submit_verdict"), Messages: user}, "call_task_verdict", "submit_verdict",
+			`{"verdicts":[{"unit":1,"criterion":1,"verdict":"pass","reason":"Summary checked"},{"unit":1,"criterion":2,"verdict":"pass","reason":"Detail checked"}]}`},
+		{"working", domain.Request{Tools: tools("submit_plan", "task_done", "ask_person", "spawn_subtask", "await_subtasks"), Messages: user}, "call_task_done", "task_done",
+			`{"summary":"Completed the e2e auto-run task","detail":"Plan approved and work finished."}`},
+		{"planning", domain.Request{Tools: planning, Messages: user}, "call_task_plan", "submit_plan",
+			`{"has_impact":true,"units":[{"unit":1,"title":"Execute the e2e plan","criteria":[{"criterion":1,"text":"Summary describes the completed work","kind":"rule"},{"criterion":2,"text":"Detail confirms the plan ran","kind":"rule"}]}]}`},
+		// After plan approval the history ends with the plan's tool result; the
+		// script still calls task_done instead of answering it in text.
+		{"working after the plan", domain.Request{Tools: tools("submit_plan", "task_done", "ask_person", "spawn_subtask"), Messages: append(slices.Clone(user),
+			domain.Message{Role: domain.RoleTool, ToolID: "call_task_plan", ToolName: "submit_plan", Text: "plan accepted"})}, "call_task_done", "task_done",
+			`{"summary":"Completed the e2e auto-run task","detail":"Plan approved and work finished."}`},
+	}
+	for _, c := range cases {
+		words, res := run(held, c.req)
+		if len(words) != 0 || len(res.ToolCalls) != 1 || res.StopReason != "tool_calls" {
+			t.Fatalf("%s: fake-task sent %q, calls %+v, stop %q", c.name, words, res.ToolCalls, res.StopReason)
+		}
+		call := res.ToolCalls[0]
+		if call.ID != c.id || call.Name != c.tool || string(call.Arguments) != c.args {
+			t.Fatalf("%s: fake-task call = %s %s %s, want %s %s %s", c.name, call.ID, call.Name, call.Arguments, c.id, c.tool, c.args)
+		}
+	}
+
+	words, res = run(held, domain.Request{Messages: user})
+	if strings.Join(words, "") != "ok " || len(res.ToolCalls) != 0 {
+		t.Fatalf("fake-task with no tools sent %q, calls %+v", words, res.ToolCalls)
+	}
+
+	for _, a := range []Adapter{{}, {HoldScript: true}} {
+		models, _, err := a.Probe(context.Background(), app.Attempt{})
+		if err != nil {
+			t.Fatal(err)
+		}
+		for _, m := range models {
+			if m.ID == ModelHold || m.ID == ModelTask {
+				t.Fatalf("Probe (flag %v) lists %q", a.HoldScript, m.ID)
+			}
+		}
+	}
+}
