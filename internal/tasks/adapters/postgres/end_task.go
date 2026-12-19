@@ -16,8 +16,14 @@ import (
 
 // EndTask stops a runner-owned task for its owner in an active runner stage,
 // ending its live runs, clearing any claim, pausing with reason 'ended', and
-// returning the full task view built inside the transaction.
+// returning the full task view built inside the transaction. A child that
+// finishes at the same time locks its row and then the parent, so a deadlock
+// victim retries.
 func (s Store) EndTask(ctx context.Context, access app.Access, taskID string) (app.TaskView, error) {
+	return retryDeadlock(func() (app.TaskView, error) { return s.endTaskOnce(ctx, access, taskID) })
+}
+
+func (s Store) endTaskOnce(ctx context.Context, access app.Access, taskID string) (app.TaskView, error) {
 	callerUUID, err := uuid.Parse(access.UserID)
 	if err != nil || access.Allow == "" {
 		return app.TaskView{}, app.ErrAccess
