@@ -110,6 +110,7 @@ function brain(
     providers?: () => Response;
     refuse?: (call: Call) => Response | undefined;
     testReply?: () => Response;
+    stepUpFinish?: () => Response;
   } = {},
 ) {
   const accounts = [...(options.accounts ?? [])];
@@ -126,6 +127,10 @@ function brain(
     expect(init?.credentials).toBe("include");
 
     if (path === "/api/tasks" && method === "GET") return options.tasks?.() ?? Response.json([]);
+    if (path === "/api/passkeys/step-up/options" && method === "POST") return Response.json({ publicKey: {} });
+    if (path === "/api/passkeys/step-up/finish" && method === "POST") {
+      return options.stepUpFinish?.() ?? new Response(null, { status: 204 });
+    }
     if (!path.startsWith("/api/providers")) return new Response(null, { status: 404 });
     if (method !== "GET") {
       const refusal = options.refuse?.(call);
@@ -619,6 +624,29 @@ describe("providers from the brain", () => {
 
     expect(await screen.findByText("Something went wrong. Try again.")).toBeTruthy();
     expect(document.body.textContent).not.toContain(secret);
+  });
+
+  it("says the passkey was not accepted when the step-up before a save is refused", async () => {
+    const { fetcher, calls } = brain({
+      refuse: (call) =>
+        call.path === "/api/providers" ? Response.json({ error: "sign in again" }, { status: 403 }) : undefined,
+      stepUpFinish: () => Response.json({ error: "unauthorized" }, { status: 401 }),
+    });
+    vi.stubGlobal("fetch", fetcher);
+    vi.stubGlobal("PublicKeyCredential", { parseRequestOptionsFromJSON: (value: unknown) => value });
+    const { platform, userAgent } = navigator;
+    const get = vi.fn<() => Promise<unknown>>(async () => ({ toJSON: () => ({ id: "cred-1" }) }));
+    vi.stubGlobal("navigator", { platform, userAgent, credentials: { get } });
+    const history = await openModelsWithKey();
+    tick("model-a");
+    clickButton("Connect provider");
+
+    expect(await screen.findByText("That passkey was not accepted. Use a passkey saved for this account.")).toBeTruthy();
+    expect(screen.queryByText("Something went wrong. Try again.")).toBeNull();
+    expect(get).toHaveBeenCalledTimes(1);
+    expect(history.location.pathname).toBe("/settings/providers/new");
+    // The refused step-up does not retry the save.
+    expect(writes(calls, "POST").filter((call) => call.path === "/api/providers")).toHaveLength(1);
   });
 
   it("removes an account and says which routes use one that is in use", async () => {

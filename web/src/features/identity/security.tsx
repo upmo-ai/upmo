@@ -12,7 +12,7 @@ import {
   useWrite,
   type Passkey,
 } from "../../app/api";
-import { addPasskey, confirmWithPasskey, removePasskey, renamePasskey } from "../../app/passkeys";
+import { addPasskey, confirmWithPasskey, removePasskey, renamePasskey, StepUpRefused } from "../../app/passkeys";
 import { formatDate } from "./format";
 import { canRemovePasskey, canRemovePassword, lastPasskeyReason, lastPasswordReason } from "./rules";
 import { RowAction } from "../../ui/icons";
@@ -95,7 +95,13 @@ export function SecurityPage() {
         const canceled =
           err instanceof Error &&
           (err.message === "canceled" || err.name === "NotAllowedError" || err.name === "AbortError");
-        setNotice(canceled ? "The passkey prompt was canceled. Try again." : "Try again.");
+        setNotice(
+          canceled
+            ? "The passkey prompt was canceled. Try again."
+            : err instanceof StepUpRefused
+              ? err.message
+              : "Try again.",
+        );
       },
     },
   );
