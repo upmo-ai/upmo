@@ -409,10 +409,10 @@ func (h Handler) step(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	var input struct {
-		Kind   string `json:"kind"`
-		Body   string `json:"body"`
-		Turn   string `json:"turn"`
-		Amount *int64 `json:"amount"`
+		Kind string `json:"kind"`
+		Body string `json:"body"`
+		Turn string `json:"turn"`
+		Add  *int64 `json:"add"`
 	}
 	if json.NewDecoder(r.Body).Decode(&input) != nil {
 		writeError(w, http.StatusBadRequest, "a task needs a kind")
@@ -423,7 +423,7 @@ func (h Handler) step(w http.ResponseWriter, r *http.Request) {
 		if !h.stepUp(w, r) {
 			return
 		}
-		if input.Amount == nil {
+		if input.Add == nil {
 			refuse(w, domain.ErrBudget)
 			return
 		}
@@ -432,7 +432,7 @@ func (h Handler) step(w http.ResponseWriter, r *http.Request) {
 			refuse(w, app.ErrGone)
 			return
 		}
-		funded, err := app.FundView(r.Context(), book, h.View, access, r.PathValue("id"), *input.Amount)
+		funded, err := app.FundView(r.Context(), book, h.View, access, r.PathValue("id"), *input.Add)
 		if refuse(w, err) {
 			return
 		}

@@ -298,17 +298,60 @@ describe("tasks", () => {
     expect(screen.getByRole("img", { name: "Run 4: Done" })).toBeTruthy();
   });
 
-  it("marks a paused task and resumes it", async () => {
+  it("offers no Pause on a manual Working task, since no server pause exists for it", async () => {
     renderAt("/tasks/aster-mail");
     expect(await screen.findByRole("heading", { level: 1, name: "Mail triage" })).toBeTruthy();
-    act(() => {
-      screen.getByRole("button", { name: "Pause" }).click();
-    });
-    expect(headerStatus()).toBe("Paused");
-    act(() => {
-      screen.getByRole("button", { name: "Resume" }).click();
-    });
+    expect(screen.queryByRole("button", { name: "Pause" })).toBeNull();
+    expect(screen.queryByRole("button", { name: "Resume" })).toBeNull();
     expect(headerStatus()).toBe("Preparing");
+  });
+
+  it("renders the task when approvals fail and refetches them on Retry", async () => {
+    const stub = createStubApi();
+    let failing = true;
+    renderAt("/tasks/aster-mail", {
+      ...stub,
+      approvals: {
+        ...stub.approvals,
+        list: async () => {
+          if (failing) throw new BrainError(500, "approvals", "approvals");
+          return stub.approvals.list();
+        },
+      },
+    });
+    expect(await screen.findByRole("heading", { level: 1, name: "Mail triage" })).toBeTruthy();
+    const alert = await screen.findByText("Approvals could not be loaded.");
+    expect(alert.getAttribute("role")).toBe("alert");
+    failing = false;
+    fireEvent.click(screen.getByRole("button", { name: "Retry" }));
+    await waitFor(() => expect(screen.queryByText("Approvals could not be loaded.")).toBeNull());
+    expect(screen.queryByRole("button", { name: "Retry" })).toBeNull();
+    expect((screen.getByRole("button", { name: "Next phase" }) as HTMLButtonElement).disabled).toBe(false);
+  });
+
+  it("keeps Next phase off on a manual Working task while its approvals cannot be read", async () => {
+    const stub = createStubApi();
+    let failing = true;
+    const pending = {
+      id: "mail-approval", taskId: "aster-mail", title: "Approve the reply", action: "Send the reply",
+      reason: "plan", state: "pending", preview: "", untrustedOrigin: false,
+    } as const;
+    renderAt("/tasks/aster-mail", {
+      ...stub,
+      approvals: {
+        ...stub.approvals,
+        list: async () => {
+          if (failing) throw new BrainError(500, "approvals", "approvals");
+          return [pending];
+        },
+      },
+    });
+    expect(await screen.findByText("Approvals could not be loaded.")).toBeTruthy();
+    expect((screen.getByRole("button", { name: "Next phase" }) as HTMLButtonElement).disabled).toBe(true);
+    failing = false;
+    fireEvent.click(screen.getByRole("button", { name: "Retry" }));
+    await waitFor(() => expect(screen.queryByText("Approvals could not be loaded.")).toBeNull());
+    expect((screen.getByRole("button", { name: "Next phase" }) as HTMLButtonElement).disabled).toBe(true);
   });
 
   it("offers no Pause on a Done task", async () => {
@@ -672,7 +715,7 @@ describe("tasks", () => {
     expect(screen.queryByText("Ended by the owner. Resume to continue.")).toBeNull();
   });
 
-  it("funds a runner with the new total and rejects invalid amounts or totals", async () => {
+  it("funds a runner by the amount to add and rejects invalid amounts or totals", async () => {
     const stub = createStubApi();
     const opened = await stub.createTask("File the receipts", undefined, {
       agentId: "agent-research", budgetMicroUsd: 999_000_000, idempotencyKey: "01990000-0000-7000-8000-000000000022",
@@ -695,6 +738,24 @@ describe("tasks", () => {
     expect((await stub.getTask(opened.id)).budgetMicroUsd).toBe(1_000_000_000);
   });
 
+  it("shows the ceiling sentence and keeps the dialog open when the server refuses the add", async () => {
+    const stub = createStubApi();
+    const opened = await stub.createTask("File the receipts", undefined, {
+      agentId: "agent-research", budgetMicroUsd: 2_000_000, idempotencyKey: "01990000-0000-7000-8000-000000000025",
+    });
+    const fundTask = vi.fn<ApiClient["fundTask"]>(async () => {
+      throw new BrainError(400, "invalid", "the task input was refused");
+    });
+    renderAt(`/tasks/${opened.id}`, { ...stub, fundTask });
+    fireEvent.click(await screen.findByRole("button", { name: "Fund" }));
+    const dialog = within(await screen.findByRole("dialog", { name: "Fund task" }));
+    fireEvent.change(dialog.getByLabelText("Amount to add (USD)"), { target: { value: "1.25" } });
+    fireEvent.click(dialog.getByRole("button", { name: "Add funds" }));
+    expect((await dialog.findByRole("alert")).textContent).toBe("The budget cannot go above 1000.00 USD.");
+    expect(fundTask).toHaveBeenCalledWith(opened.id, 1_250_000);
+    expect(screen.getByRole("dialog", { name: "Fund task" })).toBeTruthy();
+  });
+
   it("enforces owner access and keeps an ended task paused after funding in the stub", async () => {
     const stub = createStubApi();
     const { id } = await stub.createTask("File the receipts", undefined, {
@@ -705,11 +766,14 @@ describe("tasks", () => {
     const ended = await stub.endTask(id);
     expect(ended).toMatchObject({ run_state: "ended", pause_reason: "ended" });
     expect(await stub.endTask(id)).toEqual(ended);
-    expect(await stub.fundTask(id, 3_250_000)).toMatchObject({ budgetMicroUsd: 3_250_000, pause_reason: "ended" });
+    expect(await stub.fundTask(id, 1_250_000)).toMatchObject({ budgetMicroUsd: 3_250_000, pause_reason: "ended" });
+    await expect(stub.fundTask(id, 0)).rejects.toMatchObject({ status: 400 });
+    await expect(stub.fundTask(id, 996_750_001)).rejects.toMatchObject({ status: 400 });
+    expect(await stub.fundTask(id, 1_250_000)).toMatchObject({ budgetMicroUsd: 4_500_000 });
     expect(await stub.resumeTask(id)).toMatchObject({ run_state: "admitted", pause_reason: null });
     await stub.me.viewAs("member");
     expect((await stub.getTask(id)).can_control).toBe(false);
-    for (const write of [stub.endTask(id), stub.resumeTask(id), stub.fundTask(id, 4_000_000)]) {
+    for (const write of [stub.endTask(id), stub.resumeTask(id), stub.fundTask(id, 1_000_000)]) {
       await expect(write).rejects.toMatchObject({ status: 403 });
     }
   });

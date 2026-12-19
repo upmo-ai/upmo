@@ -363,8 +363,8 @@ type fakeBook struct {
 }
 
 type fundCall struct {
-	id     string
-	amount int64
+	id  string
+	add int64
 }
 
 type fakeProgress map[string]runtime.Record
@@ -434,14 +434,15 @@ func (f *fakeBook) Record(context.Context, app.Access, string, []domain.Check, m
 	return false, nil
 }
 
-func (f *fakeBook) Fund(_ context.Context, _ app.Access, taskID string, budget int64) error {
-	f.funded = append(f.funded, fundCall{id: taskID, amount: budget})
+func (f *fakeBook) Fund(_ context.Context, _ app.Access, taskID string, add int64) error {
+	f.funded = append(f.funded, fundCall{id: taskID, add: add})
 	if f.viewed.ID == "" {
 		f.viewed = app.TaskView{TaskSummary: app.TaskSummary{
 			ID: taskID, Title: "File the receipts", State: domain.Preparing, Status: domain.ShownWorking, Phase: domain.Preparing,
+			BudgetMicroUSD: domain.DefaultBudget,
 		}}
 	}
-	f.viewed.BudgetMicroUSD = budget
+	f.viewed.BudgetMicroUSD += add
 	return nil
 }
 
@@ -457,11 +458,11 @@ func (f *fakeBook) Taint(context.Context, app.Access, string) error {
 
 func TestStepFundsATask(t *testing.T) {
 	book := &fakeBook{}
-	rec := call(t, book, http.MethodPost, "/api/tasks/"+taskID, `{"kind":"fund","amount":2500000}`, true)
+	rec := call(t, book, http.MethodPost, "/api/tasks/"+taskID, `{"kind":"fund","add":500000}`, true)
 	if rec.Code != http.StatusOK {
 		t.Fatalf("status = %d body %s", rec.Code, rec.Body.String())
 	}
-	if len(book.funded) != 1 || book.funded[0].id != taskID || book.funded[0].amount != 2_500_000 {
+	if len(book.funded) != 1 || book.funded[0].id != taskID || book.funded[0].add != 500_000 {
 		t.Fatalf("funds = %+v", book.funded)
 	}
 	if !strings.Contains(rec.Body.String(), `"budget_micro_usd":2500000`) {
@@ -469,15 +470,28 @@ func TestStepFundsATask(t *testing.T) {
 	}
 }
 
-func TestStepFundRefusesZeroNullAndOmittedAmount(t *testing.T) {
+func TestStepFundReadsAddAndIgnoresALeftoverAmount(t *testing.T) {
+	book := &fakeBook{}
+	rec := call(t, book, http.MethodPost, "/api/tasks/"+taskID, `{"kind":"fund","add":500000,"amount":2500000}`, true)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("status = %d body %s", rec.Code, rec.Body.String())
+	}
+	if len(book.funded) != 1 || book.funded[0].add != 500_000 {
+		t.Fatalf("funds = %+v", book.funded)
+	}
+}
+
+func TestStepFundRefusesZeroNullAndOmittedAdd(t *testing.T) {
 	cases := []struct {
 		name string
 		body string
 	}{
-		{name: "zero", body: `{"kind":"fund","amount":0}`},
-		{name: "negative", body: `{"kind":"fund","amount":-1}`},
-		{name: "null", body: `{"kind":"fund","amount":null}`},
+		{name: "zero", body: `{"kind":"fund","add":0}`},
+		{name: "negative", body: `{"kind":"fund","add":-1}`},
+		{name: "null", body: `{"kind":"fund","add":null}`},
 		{name: "omitted", body: `{"kind":"fund"}`},
+		{name: "over the cap", body: `{"kind":"fund","add":1000000001}`},
+		{name: "old amount field", body: `{"kind":"fund","amount":2500000}`},
 	}
 	for _, test := range cases {
 		t.Run(test.name, func(t *testing.T) {

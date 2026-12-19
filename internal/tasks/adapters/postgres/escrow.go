@@ -12,9 +12,9 @@ import (
 	"github.com/upmo-ai/upmo/internal/tasks/domain"
 )
 
-// Fund raises a non-terminal root budget. An equal amount is a no-op.
-func (s Store) Fund(ctx context.Context, access app.Access, taskID string, budget int64) error {
-	if err := domain.BudgetFits(domain.TemplateBudgetMax, 0, budget); err != nil {
+// Fund adds to a non-terminal root budget under the row lock.
+func (s Store) Fund(ctx context.Context, access app.Access, taskID string, add int64) error {
+	if err := domain.BudgetFits(domain.TemplateBudgetMax, 0, add); err != nil {
 		return err
 	}
 	tx, err := s.begin(ctx, access)
@@ -41,25 +41,27 @@ func (s Store) Fund(ctx context.Context, access app.Access, taskID string, budge
 	if runnerOwned && ownerID != access.UserID {
 		return app.ErrAccess
 	}
-	if isChild || budget < current {
+	if isChild {
 		return domain.ErrBudget
-	}
-	if budget == current {
-		return tx.Commit(ctx)
 	}
 	if domain.Status(status) == domain.Done || domain.Status(status) == domain.Failed {
 		return domain.ErrTerminal
 	}
+	// current and add are each at most TemplateBudgetMax, so the sum fits int64.
+	next := current + add
+	if next > domain.TemplateBudgetMax {
+		return domain.ErrBudget
+	}
 	runnerAvailable := s.Enqueuer != nil && s.RunnerReady != nil && s.RunnerReady()
 	nextPaused := paused
 	// spent+held wraps when spent is near MaxInt64 and a child hold is live.
-	if (!runnerOwned || runnerAvailable) && paused && domain.PauseReason(pauseReason) == domain.PauseBudget && spent < budget && held < budget-spent {
+	if (!runnerOwned || runnerAvailable) && paused && domain.PauseReason(pauseReason) == domain.PauseBudget && spent < next && held < next-spent {
 		nextPaused = false
 	}
 	tag, err := tx.Exec(ctx, `
 		UPDATE tasks.tasks
 		SET budget = $2, paused = $3, updated_at = now()
-		WHERE id = $1::uuid`, taskID, budget, nextPaused)
+		WHERE id = $1::uuid`, taskID, next, nextPaused)
 	if err != nil {
 		return fmt.Errorf("tasks: fund: %w", err)
 	}
@@ -72,7 +74,7 @@ func (s Store) Fund(ctx context.Context, access app.Access, taskID string, budge
 		TargetID: taskID,
 		Changes: audit.Changes{
 			Fields: []string{"budget"},
-			Values: map[string]audit.Change{"budget": {From: current, To: budget}},
+			Values: map[string]audit.Change{"budget": {From: current, To: next}},
 		},
 	}); err != nil {
 		return err
