@@ -117,11 +117,29 @@ try {
   await confirmSource.getByRole("button", { name: "Delete source" }).click();
   await standup.waitFor({ state: "detached" });
 
-  // A retry of the failed web page reaches the brain and fails again.
+  // A retry of the failed web page reaches the brain and fails again. The row
+  // already reads Failed, so the proof is a newer updated_at from the brain.
+  const sourcesUrl = new URL(`/api/knowledge/folders/${page.url().split("/knowledge/")[1]}/sources`, page.url()).href;
+  const webRow = async () => {
+    const rows = await (await page.request.get(sourcesUrl)).json();
+    return rows.find((row) => row.kind === "url");
+  };
+  const firstFail = await webRow();
+  // updated_at has whole seconds; wait one so the retry cannot share it.
+  await page.waitForTimeout(1_100);
   const retried = page.waitForResponse((res) => res.request().method() === "POST" && res.url().endsWith("/reingest"));
   await web.getByRole("button", { name: "Retry unreachable.invalid" }).click();
   if ((await retried).status() !== 202) {
     throw new Error(`UPM-494 the retry answered ${(await retried).status()}`);
+  }
+  const deadline = Date.now() + 30_000;
+  for (;;) {
+    const after = await webRow();
+    if (after.updated_at !== firstFail.updated_at && after.status === "failed" && after.error === "fetch failed") break;
+    if (Date.now() > deadline) {
+      throw new Error(`UPM-494 the retry never failed again: ${JSON.stringify({ firstFail, after })}`);
+    }
+    await page.waitForTimeout(250);
   }
   await web.getByText("Failed", { exact: true }).waitFor({ timeout: 30_000 });
   await web.getByText("Upmo could not fetch that address.").waitFor();
