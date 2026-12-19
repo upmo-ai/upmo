@@ -50,6 +50,8 @@ type Event struct {
 	Phase   domain.Status
 	Type    string
 	Message string
+	// FromParent marks a chat line the parent task sent.
+	FromParent bool
 }
 
 // MessageType is the Type of an Event that holds a chat line.

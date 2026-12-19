@@ -191,6 +191,7 @@ function clock(stamp: string): string {
 
 const causeSentences: Readonly<Record<string, string>> = {
   parent_canceled: "The parent task was canceled.",
+  parent_ended: "The parent task was ended.",
   access: "The task owner lost access.",
 };
 
@@ -208,7 +209,16 @@ export function toEvent(value: unknown): TaskEvent {
     phase: phaseOf(source),
     type: text(source, "type"),
     message: text(source, "message"),
+    ...(fromParent(source) ? { fromParent: true } : {}),
   };
+}
+
+/** from_parent is true only on a line from the parent task; absent or false means a person wrote it. */
+function fromParent(source: Json): boolean {
+  const value = source["from_parent"];
+  if (value === undefined) return false;
+  if (typeof value !== "boolean") throw new Error("The brain sent no from_parent.");
+  return value;
 }
 
 function toSubtask(value: unknown): Subtask {

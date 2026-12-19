@@ -315,7 +315,7 @@ func noSandboxCalls(t *testing.T, r *sandboxRig) {
 func TestTaskRunSandboxToolsByClassAndStage(t *testing.T) {
 	// The catalog always offers retrieve_output and find_tool first, then the rest by name.
 	base := []string{"retrieve_output", "find_tool", "ask_person", "submit_plan", "task_done"}
-	working := []string{"retrieve_output", "find_tool", "ask_person", "await_subtasks", "spawn_subtask", "submit_plan", "task_done"}
+	working := []string{"retrieve_output", "find_tool", "ask_person", "await_subtasks", "cancel_subtask", "send_subtask", "spawn_subtask", "submit_plan", "task_done"}
 	both := []string{"shell", "file"}
 	for _, c := range []struct {
 		name    string
@@ -324,9 +324,9 @@ func TestTaskRunSandboxToolsByClassAndStage(t *testing.T) {
 		boxes   string
 		want    []string
 	}{
-		{name: "working shell", status: domain.Working, classes: []string{"shell"}, want: []string{"retrieve_output", "find_tool", "ask_person", "await_subtasks", "shell", "spawn_subtask", "submit_plan", "task_done"}},
-		{name: "working file", status: domain.Working, classes: []string{"file"}, want: []string{"retrieve_output", "find_tool", "ask_person", "await_subtasks", "read_file", "spawn_subtask", "submit_plan", "task_done", "write_file"}},
-		{name: "working both", status: domain.Working, classes: both, want: []string{"retrieve_output", "find_tool", "ask_person", "await_subtasks", "read_file", "shell", "spawn_subtask", "submit_plan", "task_done", "write_file"}},
+		{name: "working shell", status: domain.Working, classes: []string{"shell"}, want: []string{"retrieve_output", "find_tool", "ask_person", "await_subtasks", "cancel_subtask", "send_subtask", "shell", "spawn_subtask", "submit_plan", "task_done"}},
+		{name: "working file", status: domain.Working, classes: []string{"file"}, want: []string{"retrieve_output", "find_tool", "ask_person", "await_subtasks", "cancel_subtask", "read_file", "send_subtask", "spawn_subtask", "submit_plan", "task_done", "write_file"}},
+		{name: "working both", status: domain.Working, classes: both, want: []string{"retrieve_output", "find_tool", "ask_person", "await_subtasks", "cancel_subtask", "read_file", "send_subtask", "shell", "spawn_subtask", "submit_plan", "task_done", "write_file"}},
 		{name: "working none", status: domain.Working, want: working},
 		{name: "working connector", status: domain.Working, classes: []string{"connector"}, want: working},
 		{name: "planning both", status: domain.Planning, classes: both, want: base},

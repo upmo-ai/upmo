@@ -268,6 +268,14 @@ async function taskFlow(page, { checkBadges, theme }) {
   }
   await expectNoPlaceholderText(page, "the parent task");
 
+  // A subtask shows the line its parent sent, labeled as from the parent.
+  await openTask(page, titles.draft);
+  const fromParent = page.getByRole("list", { name: "Messages" }).locator("li", { hasText: "Use the October ledger." });
+  await fromParent.waitFor();
+  if (!(await fromParent.innerText()).includes("From the parent task")) {
+    throw new Error("the parent line is not labeled as from the parent task");
+  }
+
   // A finished subtask shows the result it stored.
   await openTask(page, titles.done);
   await settleText(headerStatus(page), "Done");

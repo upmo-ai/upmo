@@ -233,6 +233,61 @@ func awaitPending(history []agentloop.Message) bool {
 	return last.Role == agentloop.RoleTool && last.ToolName == "await_subtasks" && last.Text == app.AwaitSubtasksPlaceholder
 }
 
+// ParentLines reads the unread parent lines of taskID as the owner on the
+// runner pool, oldest first and at most domain.ParentLinesPerTurn: the
+// bodies and the seq of the last one, 0 for none. It moves no cursor; the
+// commit that saves the turn's history does.
+func (s Store) ParentLines(ctx context.Context, access app.Access, taskID string) (lines []string, last int, err error) {
+	if _, err := uuid.Parse(access.UserID); err != nil {
+		return nil, 0, app.ErrAccess
+	}
+	if _, err := uuid.Parse(taskID); err != nil {
+		return nil, 0, app.ErrTask
+	}
+	tx, err := s.beginRunner(ctx, access)
+	if err != nil {
+		return nil, 0, err
+	}
+	defer func() { _ = tx.Rollback(ctx) }()
+	rows, err := tx.Query(ctx, `
+		SELECT chat.seq, chat.body
+		FROM tasks.chat_events AS chat
+		JOIN tasks.tasks AS task ON task.id = chat.task_id
+		WHERE chat.task_id = $1::uuid AND chat.from_parent AND chat.seq > task.parent_seen
+		ORDER BY chat.seq
+		LIMIT $2`, taskID, domain.ParentLinesPerTurn)
+	if err != nil {
+		return nil, 0, fmt.Errorf("tasks: parent lines: %w", err)
+	}
+	for rows.Next() {
+		var body string
+		if err := rows.Scan(&last, &body); err != nil {
+			rows.Close()
+			return nil, 0, fmt.Errorf("tasks: parent line: %w", err)
+		}
+		lines = append(lines, body)
+	}
+	rows.Close()
+	if err := rows.Err(); err != nil {
+		return nil, 0, fmt.Errorf("tasks: parent lines: %w", err)
+	}
+	if err := tx.Commit(ctx); err != nil {
+		return nil, 0, err
+	}
+	return lines, last, nil
+}
+
+// parentMessage is the user message that gives a child its parent lines,
+// each fenced as untrusted text.
+func parentMessage(lines []string) string {
+	var b strings.Builder
+	b.WriteString("Messages from your parent task, oldest first:")
+	for _, line := range lines {
+		b.WriteString("\n" + trustfence.Wrap(trustfence.TagUntrust, "parent-message", line))
+	}
+	return b.String()
+}
+
 // SubtaskOutcomes reads the await_subtasks result of taskID as the owner on
 // the runner pool.
 func (s Store) SubtaskOutcomes(ctx context.Context, access app.Access, taskID string) (string, error) {

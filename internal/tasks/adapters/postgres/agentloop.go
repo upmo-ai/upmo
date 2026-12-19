@@ -255,6 +255,9 @@ type TaskTurnStore struct {
 	// a verify turn; the settle path merges them, never from the messages.
 	CoreChecks   []domain.Check
 	CoreReplaced bool
+	// ParentSeen is the highest parent line seq this turn's history got; the
+	// commit moves the cursor to it.
+	ParentSeen int
 }
 
 type RunnerCommitResult struct {

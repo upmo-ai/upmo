@@ -38,6 +38,7 @@ CREATE TABLE tasks.tasks (
   goal text NOT NULL,
   status text NOT NULL,
   parent_id uuid REFERENCES tasks.tasks (id),
+  parent_seen int NOT NULL DEFAULT 0,
   budget bigint NOT NULL DEFAULT 0,
   held bigint NOT NULL DEFAULT 0,
   reserved bigint NOT NULL DEFAULT 0,
@@ -86,13 +87,14 @@ CREATE TABLE tasks.tasks (
   CONSTRAINT tasks_held_check CHECK (held BETWEEN 0 AND budget),
   CONSTRAINT tasks_reserved_check CHECK (reserved >= 0),
   CONSTRAINT tasks_spent_check CHECK (spent >= 0),
+  CONSTRAINT tasks_parent_seen_check CHECK (parent_seen >= 0),
   CONSTRAINT tasks_pause_reason_check CHECK (pause_reason IN ('budget', 'limit', 'ended')),
   CONSTRAINT tasks_paused_reason_pair_check CHECK ((pause_reason IS NULL) = (NOT paused)),
   CONSTRAINT tasks_allow_check CHECK (char_length(allow) <= 400),
   CONSTRAINT tasks_cause_check CHECK (
     cause = '' OR (
       status = 'Failed'
-      AND cause IN ('parent_canceled', 'canceled', 'access', 'stalled', 'failing', 'review_limit', 'unknown')
+      AND cause IN ('parent_canceled', 'parent_ended', 'canceled', 'access', 'stalled', 'failing', 'review_limit', 'unknown')
     )
   ),
   CONSTRAINT tasks_worktree_check CHECK (char_length(worktree) <= 80),
@@ -157,6 +159,7 @@ CREATE TABLE tasks.chat_events (
   task_id uuid NOT NULL REFERENCES tasks.tasks (id),
   seq int NOT NULL,
   body text NOT NULL,
+  from_parent boolean NOT NULL DEFAULT false,
   at timestamptz NOT NULL DEFAULT now(),
   UNIQUE (task_id, seq),
   CONSTRAINT chat_events_seq_check CHECK (seq > 0),
@@ -1183,7 +1186,7 @@ BEGIN
   END IF;
   IF TG_OP = 'UPDATE' AND NEW.cause IS DISTINCT FROM OLD.cause THEN
     IF OLD.cause <> ''
-       OR NEW.cause NOT IN ('parent_canceled', 'canceled', 'access', 'stalled', 'failing', 'review_limit', 'unknown')
+       OR NEW.cause NOT IN ('parent_canceled', 'parent_ended', 'canceled', 'access', 'stalled', 'failing', 'review_limit', 'unknown')
        OR NEW.status <> 'Failed' THEN
       RAISE EXCEPTION 'tasks: cause';
     END IF;
@@ -1582,6 +1585,32 @@ CREATE TRIGGER chat_events_append_only
   FOR EACH ROW
   EXECUTE FUNCTION tasks.keep_event();
 
+-- A parent line belongs on a child task only. SECURITY INVOKER, so a task the
+-- inserter cannot see also refuses.
+-- +goose StatementBegin
+CREATE FUNCTION tasks.parent_line()
+RETURNS trigger
+LANGUAGE plpgsql
+SET search_path = pg_catalog
+AS $$
+BEGIN
+  IF NOT EXISTS (
+    SELECT 1 FROM tasks.tasks AS task
+    WHERE task.id = NEW.task_id AND task.parent_id IS NOT NULL
+  ) THEN
+    RAISE EXCEPTION 'tasks: parent line';
+  END IF;
+  RETURN NEW;
+END;
+$$;
+-- +goose StatementEnd
+
+CREATE TRIGGER chat_events_parent_line
+  BEFORE INSERT ON tasks.chat_events
+  FOR EACH ROW
+  WHEN (NEW.from_parent)
+  EXECUTE FUNCTION tasks.parent_line();
+
 CREATE TRIGGER checks_append_only
   BEFORE UPDATE OR DELETE ON tasks.checks
   FOR EACH ROW
@@ -1622,7 +1651,8 @@ CREATE TRIGGER run_events_append_only
   EXECUTE FUNCTION tasks.keep_event();
 
 GRANT SELECT, INSERT ON tasks.task_events TO upmo_app;
-GRANT SELECT, INSERT ON tasks.chat_events TO upmo_app;
+GRANT SELECT ON tasks.chat_events TO upmo_app;
+GRANT INSERT (task_id, seq, body) ON tasks.chat_events TO upmo_app;
 GRANT SELECT ON tasks.checks TO upmo_app;
 REVOKE INSERT, UPDATE, DELETE ON tasks.checks FROM upmo_app;
 GRANT SELECT (created_at, id, msg_seq, state, task_id, turn_seq) ON tasks.runs TO upmo_app;
@@ -1640,7 +1670,7 @@ REVOKE UPDATE (
   agent_id, agent_version, template_id, source_chat_id, up_to_line_id, dry_run,
   tainted, private_read, runner_owned, awaiting, claim_token, lease_until, held, reserved, spent,
   pause_reason, passes, flow, plan_approval, plan, plan_digest, stalls, failures, replanned, last_gap,
-  open_key, open_digest, repo
+  open_key, open_digest, repo, parent_seen
 ) ON tasks.tasks FROM upmo_app;
 
 CREATE POLICY tasks_runner_owned_insert ON tasks.tasks
@@ -2497,7 +2527,8 @@ GRANT EXECUTE ON FUNCTION identity.may(text, text, uuid, text, uuid, uuid) TO up
 GRANT SELECT ON tasks.tasks TO upmo_runner;
 GRANT UPDATE (
   status, cause, passes, plan, plan_digest, result, stalls, failures, replanned, last_gap,
-  spent, reserved, paused, tainted, private_read, claim_token, lease_until, awaiting, updated_at
+  spent, reserved, paused, tainted, private_read, claim_token, lease_until, awaiting, updated_at,
+  parent_seen
 ) ON tasks.tasks TO upmo_runner;
 GRANT SELECT, INSERT ON tasks.checks TO upmo_runner;
 GRANT SELECT ON tasks.review_findings TO upmo_runner;
@@ -2798,6 +2829,7 @@ DROP TRIGGER IF EXISTS runs_follow ON tasks.runs;
 DROP TRIGGER IF EXISTS runs_born ON tasks.runs;
 DROP TRIGGER IF EXISTS runs_cap ON tasks.runs;
 DROP TRIGGER IF EXISTS checks_append_only ON tasks.checks;
+DROP TRIGGER IF EXISTS chat_events_parent_line ON tasks.chat_events;
 DROP TRIGGER IF EXISTS chat_events_append_only ON tasks.chat_events;
 DROP TRIGGER IF EXISTS task_events_append_only ON tasks.task_events;
 DROP TRIGGER IF EXISTS tasks_run_slot ON tasks.tasks;
@@ -2812,6 +2844,7 @@ DROP FUNCTION IF EXISTS tasks.wake_parents();
 DROP FUNCTION IF EXISTS tasks.spawn_child(uuid, uuid, text, bigint);
 DROP FUNCTION IF EXISTS tasks.end_task(uuid);
 DROP FUNCTION IF EXISTS tasks.cap_run();
+DROP FUNCTION IF EXISTS tasks.parent_line();
 DROP FUNCTION IF EXISTS tasks.keep_event();
 DROP FUNCTION IF EXISTS tasks.follow();
 DROP FUNCTION IF EXISTS tasks.runner_born();

@@ -311,6 +311,12 @@
   font-variant-numeric: tabular-nums;
 }
 
+.task-message-from {
+  flex-shrink: 0;
+  font-weight: 600;
+  color: var(--ink-muted);
+}
+
 .task-message-body {
   min-width: 0;
   white-space: pre-wrap;

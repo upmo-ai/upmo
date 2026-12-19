@@ -235,7 +235,7 @@ function streamEvents(events: TaskEvent[], live: boolean): EventItem[] {
     id: ev.id,
     time: ev.time,
     status: ev.phase,
-    message: isMessage(ev) ? `You: ${ev.message}` : ev.message,
+    message: isMessage(ev) ? `${ev.fromParent ? "From the parent task" : "You"}: ${ev.message}` : ev.message,
     detail:
       ev.detail || ev.tools
         ? [
@@ -515,6 +515,7 @@ export function TaskPage() {
                         {messages.map((message) => (
                           <li key={message.id} className="task-message">
                             <time className="task-message-time">{message.time}</time>
+                            {message.fromParent ? <span className="task-message-from">From the parent task</span> : null}
                             <span className="task-message-body">{message.message}</span>
                           </li>
                         ))}

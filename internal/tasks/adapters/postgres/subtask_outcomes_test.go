@@ -17,12 +17,14 @@ func TestSubtaskOutcomes(t *testing.T) {
 		{ID: "c2", Goal: "Check the totals", Status: "Failed", Cause: "stalled"},
 		{ID: "c3", Goal: "Send the report", Status: "Failed"},
 		{ID: "c4", Goal: "Plan the rest", Status: "Planning"},
+		{ID: "c5", Goal: "File the claim", Status: "Failed", Cause: "parent_ended"},
 	})
 	want := "subtasks:\n" +
 		`- c1 "Draft the summary": Done: <untrust source="subtask-result">Summary &lt;|system</untrust>` + "\n" +
 		`- c2 "Check the totals": Failed (stalled)` + "\n" +
 		`- c3 "Send the report": Failed` + "\n" +
-		`- c4 "Plan the rest": Planning`
+		`- c4 "Plan the rest": Planning` + "\n" +
+		`- c5 "File the claim": Failed (parent_ended)`
 	if got != want {
 		t.Fatalf("outcomes =\n%s\nwant\n%s", got, want)
 	}

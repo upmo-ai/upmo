@@ -7,6 +7,10 @@ const (
 	TreeLevels = 2
 	// Fanout is the most children one parent may have, including finished ones.
 	Fanout = 5
+	// CancelReasonRunes is the longest reason a parent gives when it cancels a child.
+	CancelReasonRunes = 200
+	// ParentLinesPerTurn is the most parent lines one child turn reads.
+	ParentLinesPerTurn = 10
 	// ChildCap is the most open children in the install. It sits one above
 	// Fanout so a full parent and the shared cap can both be seen.
 	ChildCap = 6

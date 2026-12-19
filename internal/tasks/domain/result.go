@@ -9,6 +9,8 @@ import (
 const (
 	// ParentCanceled is the cause stored when a parent cancel fails a child.
 	ParentCanceled = "parent_canceled"
+	// ParentEnded is the cause stored when End on a parent fails a child.
+	ParentEnded = "parent_ended"
 	// CauseCanceled is a stored cause no step produces now.
 	CauseCanceled = "canceled"
 	// CauseAccess is a task that lost the access it needed.

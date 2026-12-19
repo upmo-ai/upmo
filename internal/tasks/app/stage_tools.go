@@ -8,6 +8,8 @@ import (
 	"strings"
 	"unicode/utf8"
 
+	"github.com/google/uuid"
+
 	"github.com/upmo-ai/upmo/internal/platform/agentloop"
 	"github.com/upmo-ai/upmo/internal/platform/trustfence"
 	"github.com/upmo-ai/upmo/internal/tasks/domain"
@@ -172,7 +174,7 @@ func StageTools(status domain.Status, flow domain.Flow, locked []domain.Criterio
 		askPersonTool,
 	}
 	if status == domain.Working {
-		defs = append(defs, spawnSubtaskTool, awaitSubtasksTool)
+		defs = append(defs, spawnSubtaskTool, awaitSubtasksTool, sendSubtaskTool, cancelSubtaskTool)
 		if slices.Contains(classes, "shell") {
 			defs = append(defs, shellTool)
 		}
@@ -246,6 +248,30 @@ func StageTools(status domain.Status, flow domain.Flow, locked []domain.Criterio
 			}
 			return agentloop.ToolResult{Output: AwaitSubtasksPlaceholder}, nil
 		},
+		"send_subtask": func(_ context.Context, _ *agentloop.RunState, call agentloop.ToolCall) (agentloop.ToolResult, error) {
+			if !guard() {
+				return agentloop.ToolResult{Output: "only one stage tool call is allowed per turn", IsError: true}, nil
+			}
+			if status != domain.Working {
+				return agentloop.ToolResult{Output: "send_subtask is only available while working", IsError: true}, nil
+			}
+			if _, _, ok := SendSubtaskInput(call.Arguments); !ok {
+				return agentloop.ToolResult{Output: "invalid input", IsError: true}, nil
+			}
+			return agentloop.ToolResult{Output: SendSubtaskPlaceholder}, nil
+		},
+		"cancel_subtask": func(_ context.Context, _ *agentloop.RunState, call agentloop.ToolCall) (agentloop.ToolResult, error) {
+			if !guard() {
+				return agentloop.ToolResult{Output: "only one stage tool call is allowed per turn", IsError: true}, nil
+			}
+			if status != domain.Working {
+				return agentloop.ToolResult{Output: "cancel_subtask is only available while working", IsError: true}, nil
+			}
+			if _, _, ok := CancelSubtaskInput(call.Arguments); !ok {
+				return agentloop.ToolResult{Output: "invalid input", IsError: true}, nil
+			}
+			return agentloop.ToolResult{Output: CancelSubtaskPlaceholder}, nil
+		},
 	}
 	return defs, handlers
 }
@@ -262,6 +288,54 @@ var (
 	spawnSubtaskTool  = agentloop.ToolDef{Name: "spawn_subtask", Description: "start a subtask that works on its own goal with part of this task's budget", Schema: json.RawMessage(`{"type":"object","properties":{"goal":{"type":"string","maxLength":200},"budget":{"type":"integer","minimum":1,"maximum":1000000000}},"required":["goal","budget"]}`), Category: agentloop.CategoryDirect, Op: agentloop.OpChange}
 	awaitSubtasksTool = agentloop.ToolDef{Name: "await_subtasks", Description: "wait until every subtask has finished, then get their outcomes", Schema: json.RawMessage(`{"type":"object","properties":{}}`), Category: agentloop.CategoryDirect, Op: agentloop.OpChange}
 )
+
+// SendSubtaskPlaceholder is the send_subtask result until the turn commits;
+// the commit replaces it with the sent or refused text.
+const SendSubtaskPlaceholder = "sending the message"
+
+// CancelSubtaskPlaceholder is the cancel_subtask result until the turn
+// commits; the commit replaces it with the canceled or refused text.
+const CancelSubtaskPlaceholder = "canceling the subtask"
+
+var (
+	sendSubtaskTool   = agentloop.ToolDef{Name: "send_subtask", Description: "send a message to one of this task's open subtasks; it reads it at its next step", Schema: json.RawMessage(`{"type":"object","properties":{"subtask_id":{"type":"string","format":"uuid"},"message":{"type":"string","maxLength":4000}},"required":["subtask_id","message"]}`), Category: agentloop.CategoryDirect, Op: agentloop.OpChange}
+	cancelSubtaskTool = agentloop.ToolDef{Name: "cancel_subtask", Description: "cancel one of this task's open subtasks with a short reason", Schema: json.RawMessage(`{"type":"object","properties":{"subtask_id":{"type":"string","format":"uuid"},"reason":{"type":"string","maxLength":200}},"required":["subtask_id","reason"]}`), Category: agentloop.CategoryDirect, Op: agentloop.OpChange}
+)
+
+// SendSubtaskInput reads a send_subtask call: a canonical subtask id and a
+// message of 1 to domain.ChatRunes runes after slot neutralizing.
+func SendSubtaskInput(arguments json.RawMessage) (childID, message string, ok bool) {
+	return subtaskTextInput(arguments, "message", domain.ChatRunes)
+}
+
+// CancelSubtaskInput reads a cancel_subtask call: a canonical subtask id and
+// a reason of 1 to domain.CancelReasonRunes runes after slot neutralizing.
+func CancelSubtaskInput(arguments json.RawMessage) (childID, reason string, ok bool) {
+	return subtaskTextInput(arguments, "reason", domain.CancelReasonRunes)
+}
+
+func subtaskTextInput(arguments json.RawMessage, key string, maxRunes int) (string, string, bool) {
+	var input map[string]json.RawMessage
+	if err := json.Unmarshal(arguments, &input); err != nil {
+		return "", "", false
+	}
+	var id, raw string
+	if err := json.Unmarshal(input["subtask_id"], &id); err != nil {
+		return "", "", false
+	}
+	if err := json.Unmarshal(input[key], &raw); err != nil {
+		return "", "", false
+	}
+	parsed, err := uuid.Parse(id)
+	if err != nil || parsed.String() != id {
+		return "", "", false
+	}
+	text := strings.TrimSpace(trustfence.NeutralizeSlot(raw))
+	if n := utf8.RuneCountInString(text); n < 1 || n > maxRunes {
+		return "", "", false
+	}
+	return id, text, true
+}
 
 // SpawnSubtaskInput reads a spawn_subtask call: a goal Step accepts for a
 // new task after slot neutralizing, and an integer budget of 1 to

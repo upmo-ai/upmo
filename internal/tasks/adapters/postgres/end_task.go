@@ -97,6 +97,9 @@ func (s Store) EndTask(ctx context.Context, access app.Access, taskID string) (a
 	if err := finishReleasedRunsTx(ctx, tx, id, released); err != nil {
 		return app.TaskView{}, err
 	}
+	if err := failOpenChildrenTx(ctx, tx, callerID, id, domain.ParentEnded); err != nil {
+		return app.TaskView{}, err
+	}
 	var fromReason any
 	if pauseReason != "" {
 		fromReason = pauseReason
