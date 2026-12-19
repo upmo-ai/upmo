@@ -78,7 +78,7 @@ function ConnectorsView({ live }: { live: boolean }) {
   const navigate = useNavigate();
 
   // The list fetches on mount. Seeding it with the probe snapshot would
-  // freeze it there: initialData counts as fresh, and staleTime is infinite.
+  // freeze it there: initialData counts as fresh, and staleTime is 30 s.
   const grantsQuery = useQuery({
     queryKey: live ? ["connectors-live-data"] : connectorsQueryKey(),
     queryFn: async () => {

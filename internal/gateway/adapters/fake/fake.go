@@ -23,6 +23,7 @@ const (
 	ModelToolCall      = domain.ScriptedPrefix + "tool-call"
 	ModelUsage         = domain.ScriptedPrefix + "usage"
 	ModelHold          = domain.ScriptedPrefix + "hold"
+	ModelTask          = domain.ScriptedPrefix + "task"
 )
 
 // UsageScript is what ModelUsage reports, so a test can tell every counter
@@ -50,7 +51,8 @@ type Adapter struct {
 	StreamFailClass domain.FailureClass
 	// Models overrides the model list returned by Probe when non-nil.
 	Models []domain.SeenModel
-	// HoldScript lets ModelHold ask for approval. Only an e2e gateway sets it.
+	// HoldScript lets ModelHold ask for approval and ModelTask run a task
+	// through its stages. Only an e2e gateway sets it.
 	HoldScript bool
 }
 
@@ -86,6 +88,27 @@ func (a Adapter) script(model string, req domain.Request) Adapter {
 			Name:      "open_task",
 			Arguments: json.RawMessage(`{"goal":"Plan the e2e hold"}`),
 		}}
+	case ModelTask:
+		if !a.HoldScript {
+			return a
+		}
+		// The stage is told by the tools it offers: Verifying offers only
+		// submit_verdict, Working adds spawn_subtask, Planning has neither.
+		// It never answers a tool result in text, which would cost a nudge turn.
+		switch {
+		case hasTool(req.Tools, "submit_verdict"):
+			a.ToolCalls = []domain.ToolCall{{ID: "call_task_verdict", Name: "submit_verdict", Arguments: json.RawMessage(
+				`{"verdicts":[{"unit":1,"criterion":1,"verdict":"pass","reason":"Summary checked"},{"unit":1,"criterion":2,"verdict":"pass","reason":"Detail checked"}]}`)}}
+		case hasTool(req.Tools, "spawn_subtask"):
+			a.ToolCalls = []domain.ToolCall{{ID: "call_task_done", Name: "task_done", Arguments: json.RawMessage(
+				`{"summary":"Completed the e2e auto-run task","detail":"Plan approved and work finished."}`)}}
+		case hasTool(req.Tools, "submit_plan"):
+			a.ToolCalls = []domain.ToolCall{{ID: "call_task_plan", Name: "submit_plan", Arguments: json.RawMessage(
+				`{"has_impact":true,"units":[{"unit":1,"title":"Execute the e2e plan","criteria":[{"criterion":1,"text":"Summary describes the completed work","kind":"rule"},{"criterion":2,"text":"Detail confirms the plan ran","kind":"rule"}]}]}`)}}
+		default:
+			return a
+		}
+		a.Reply = ""
 	case ModelToolCall:
 		if n := len(req.Messages); n > 0 && req.Messages[n-1].Role == domain.RoleTool {
 			return a.toolReply(req.Messages[n-1])
@@ -117,6 +140,10 @@ func (a Adapter) toolReply(last domain.Message) Adapter {
 	a.Reply = prefix + last.Text
 	a.ToolCalls = nil
 	return a
+}
+
+func hasTool(tools []domain.Tool, name string) bool {
+	return slices.ContainsFunc(tools, func(t domain.Tool) bool { return t.Name == name })
 }
 
 func (a Adapter) usageOr(fallback domain.Usage) domain.Usage {

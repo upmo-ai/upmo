@@ -1,3 +1,4 @@
+import { LIVE_POLL_MS } from "../../app/live";
 import type {
   PrepareStep,
   PrepareStepName,
@@ -30,6 +31,19 @@ export function preparingPollMs(tasks: Task[] | undefined, taskId: string): numb
 export function workingPollMs(tasks: Task[] | undefined, taskId: string): number | false {
   const task = tasks?.find((item) => item.id === taskId);
   return task && task.status === "Working" && task.phase !== "Preparing" ? WORKING_POLL_MS : false;
+}
+
+/** How often a working task is read again while its stream is open. */
+export const STREAM_SYNC_POLL_MS = LIVE_POLL_MS;
+
+/**
+ * The interval while the stream is open: it carries only status and events,
+ * so a working task is read now and then for the rest (cost, subtasks, run
+ * state). A task that waits or has ended changes only through a status event.
+ */
+export function streamingPollMs(tasks: Task[] | undefined, taskId: string): number | false {
+  const task = tasks?.find((item) => item.id === taskId);
+  return task && task.status === "Working" ? STREAM_SYNC_POLL_MS : false;
 }
 
 export const stepLabel: Record<PrepareStepName, string> = {

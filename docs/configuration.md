@@ -49,7 +49,7 @@ Each process gets only the keys it signs or checks. A key for another service, o
 | `UPMO_KNOWLEDGE_DIR` | `/var/upmo/knowledge` | Absolute path of the knowledge volume. Brain creates it at start. Backups include it. |
 | `UPMO_MASTER_KEY_ID` | `k1` | ID of the current master key. |
 | `UPMO_MASTER_KEY_PREVIOUS_<id>` | | Old master keys kept after a rotation, so older data and archives still open. |
-| `UPMO_FAKE_HOLD_SCRIPT` | unset | Gateway, development only. `1` lets the test model `fake-hold` ask for approval in browser checks. Production refuses it. |
+| `UPMO_FAKE_HOLD_SCRIPT` | unset | Gateway, development only. `1` lets the test model `fake-hold` ask for approval and `fake-task` run a task through plan approval in browser checks. Production refuses it. |
 
 This list is not complete. Other optional settings exist, such as `UPMO_TRUSTED_PROXIES`, `UPMO_WEBAUTHN_RP_ID` and `UPMO_SMTP_*`. If you set any `UPMO_SMTP_` value, `UPMO_SMTP_HOST` and `UPMO_SMTP_FROM` become required.
 
