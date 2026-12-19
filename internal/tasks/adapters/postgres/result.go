@@ -13,8 +13,13 @@ import (
 	"github.com/upmo-ai/upmo/internal/tasks/domain"
 )
 
-// Cancel fails the task. When it has open children, those fail with cause parent_canceled.
+// Cancel fails the task. When it has open children, those fail with cause
+// parent_canceled. A deadlock victim against a finishing child retries.
 func (s Store) Cancel(ctx context.Context, access app.Access, taskID string) (app.Task, error) {
+	return retryDeadlock(func() (app.Task, error) { return s.cancelOnce(ctx, access, taskID) })
+}
+
+func (s Store) cancelOnce(ctx context.Context, access app.Access, taskID string) (app.Task, error) {
 	tx, err := s.begin(ctx, access)
 	if err != nil {
 		return app.Task{}, err
