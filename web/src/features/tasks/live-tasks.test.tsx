@@ -336,7 +336,9 @@ describe("tasks from the brain", () => {
       screen.getByRole("button", { name: "New task" }).click();
     });
     const dialog = await screen.findByRole("dialog", { name: "New task" });
-    await within(dialog).findByText("Add an agent to use Auto run.");
+    expect((await within(dialog).findByRole("link", { name: "Add an agent" })).parentElement?.textContent).toBe(
+      "Add an agent to use Auto run.",
+    );
     fireEvent.change(within(dialog).getByLabelText(/Goal/), { target: { value: "Tidy the shared drive" } });
     act(() => {
       within(dialog).getByRole("button", { name: "Create task" }).click();

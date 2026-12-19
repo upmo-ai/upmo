@@ -66,6 +66,12 @@ try {
     await page.getByTestId("chat-setup-guide").waitFor();
     if ((await list.count()) !== 0) throw new Error("expected an empty chat list");
 
+    await page.getByTestId("chat-setup-guide").getByRole("link", { name: "route", exact: true }).click();
+    await page.waitForURL(pageUrl("/settings/models"));
+    await page.getByRole("heading", { level: 1, name: "Models and routes" }).waitFor();
+    await page.goto(pageUrl("/chat"), { waitUntil: "domcontentloaded" });
+    await page.getByTestId("chat-setup-guide").waitFor();
+
     await send(firstMessage);
     await list.first().waitFor();
     if ((await list.count()) !== 1) throw new Error("the first message should create one chat");

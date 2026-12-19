@@ -8,7 +8,14 @@ import { Button, Input, StatusAlert } from "@upmo-ai/components";
 import { LoginAgreement } from "./agreement";
 import { useApi } from "./api";
 import { BrandLink } from "./brand";
-import { abortConditional, conditionalPasskey, conditionalPending, signInWithPasskey } from "./passkeys";
+import {
+  abortConditional,
+  conditionalPasskey,
+  conditionalPending,
+  isCanceled,
+  PasskeyRejected,
+  signInWithPasskey,
+} from "./passkeys";
 
 import "./sign-in.css";
 
@@ -102,8 +109,14 @@ export function SignInPage() {
       await signInWithPasskey();
       queryClient.clear();
       await navigate({ to: "/" });
-    } catch {
-      setMessage("The passkey prompt was canceled. Try again.");
+    } catch (err) {
+      setMessage(
+        isCanceled(err)
+          ? "The passkey prompt was canceled. Try again."
+          : err instanceof PasskeyRejected && err.status === 401
+            ? "That passkey was not accepted. Use another passkey or sign in with email."
+            : "Try again.",
+      );
       rearmConditional();
     } finally {
       setBusy(false);

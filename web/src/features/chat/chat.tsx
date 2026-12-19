@@ -92,7 +92,7 @@ function SetupGuide() {
           Add provider
         </Button>
         <Text size="sm" c="dimmed" ta="center">
-          Then create a <Anchor component={Link} to="/models">route</Anchor> or an{" "}
+          Then create a <Anchor component={Link} to="/settings/models">route</Anchor> or an{" "}
           <Anchor component={Link} to="/agents">agent</Anchor> if you need one.
         </Text>
       </Stack>
