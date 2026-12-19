@@ -120,6 +120,38 @@ function stubPasskeyBrowser(opts: { firstGetEnds?: boolean } = {}) {
   return { events, gets, optionsRequests: () => options };
 }
 
+// A browser without autofill whose modal prompt answers with get(). Every
+// passkey request goes to answer(); anything else is a 404.
+function stubModalPasskey(get: () => Promise<unknown>, answer: (url: string) => Promise<Response>) {
+  vi.stubGlobal("PublicKeyCredential", {
+    parseRequestOptionsFromJSON: (value: unknown) => value,
+    parseCreationOptionsFromJSON: (value: unknown) => value,
+  });
+  const { platform, userAgent } = navigator;
+  vi.stubGlobal("navigator", { platform, userAgent, credentials: { get, create: get } });
+  vi.stubGlobal(
+    "fetch",
+    vi.fn<(input: RequestInfo | URL) => Promise<Response>>(async (input) => {
+      const url = String(input);
+      if (url.includes("/api/passkeys/")) return answer(url);
+      return new Response("", { status: 404 });
+    }),
+  );
+}
+
+const credential = async () => ({ toJSON: () => ({ id: "cred-1" }) });
+
+function passkeyServer(finish: () => Response) {
+  return async (url: string) => (url.endsWith("/options") ? Response.json({ publicKey: {} }) : finish());
+}
+
+async function clickButton(name: string) {
+  const button = await screen.findByRole("button", { name });
+  act(() => {
+    button.click();
+  });
+}
+
 describe("sign in", () => {
   beforeEach(() => {
     localStorage.clear();
@@ -200,10 +232,7 @@ describe("sign in", () => {
     act(() => {
       passkey.click();
     });
-    expect(await screen.findByRole("alert")).toHaveProperty(
-      "textContent",
-      "The passkey prompt was canceled. Try again.",
-    );
+    expect(await screen.findByRole("alert")).toHaveProperty("textContent", "Try again.");
     expect(screen.queryByRole("navigation", { name: "Main" })).toBeNull();
 
     stubPassword(true);
@@ -492,5 +521,66 @@ describe("sign in", () => {
       screen.getByRole("button", { name: /^Log in$/ }).click();
     });
     expect(await screen.findByRole("alert")).toHaveProperty("textContent", "Try again.");
+  });
+
+  it.each([
+    ["the browser answers NotAllowedError", async () => Promise.reject(new DOMException("denied", "NotAllowedError"))],
+    ["the browser answers AbortError", async () => Promise.reject(new DOMException("aborted", "AbortError"))],
+    ["the prompt returns no credential", async () => null],
+  ])("passkey sign-in: says the prompt was canceled when %s", async (_case, get) => {
+    stubModalPasskey(get, passkeyServer(() => new Response(null, { status: 204 })));
+    renderAt("/login");
+    await clickButton("Log in with a passkey");
+    expect(await screen.findByRole("alert")).toHaveProperty(
+      "textContent",
+      "The passkey prompt was canceled. Try again.",
+    );
+  });
+
+  it("passkey sign-in: says the passkey was not accepted when finish answers 401", async () => {
+    stubModalPasskey(credential, passkeyServer(() => Response.json({ error: "unauthorized" }, { status: 401 })));
+    renderAt("/login");
+    await clickButton("Log in with a passkey");
+    expect(await screen.findByRole("alert")).toHaveProperty(
+      "textContent",
+      "That passkey was not accepted. Use another passkey or sign in with email.",
+    );
+    expect(screen.queryByRole("navigation", { name: "Main" })).toBeNull();
+  });
+
+  it.each([
+    ["the network fails", async () => Promise.reject(new TypeError("network"))],
+    ["finish answers 500", passkeyServer(() => new Response("{}", { status: 500 }))],
+  ])("passkey sign-in: says Try again. when %s", async (_case, answer) => {
+    stubModalPasskey(credential, answer);
+    renderAt("/login");
+    await clickButton("Log in with a passkey");
+    expect(await screen.findByRole("alert")).toHaveProperty("textContent", "Try again.");
+  });
+
+  it.each(["NotAllowedError", "AbortError"])(
+    "link page: says the prompt was canceled when the browser answers %s",
+    async (name) => {
+      stubModalPasskey(
+        async () => Promise.reject(new DOMException("no passkey", name)),
+        passkeyServer(() => new Response(null, { status: 204 })),
+      );
+      renderAt("/login/link#tok");
+      await clickButton("Create your passkey");
+      expect(await screen.findByRole("alert")).toHaveProperty(
+        "textContent",
+        "The passkey prompt was canceled. Try again.",
+      );
+    },
+  );
+
+  it("link page: says the link cannot be used when the server answers 400", async () => {
+    stubModalPasskey(credential, async () => Response.json({ error: "invalid link" }, { status: 400 }));
+    renderAt("/login/link#tok");
+    await clickButton("Create your passkey");
+    expect(await screen.findByRole("alert")).toHaveProperty(
+      "textContent",
+      "This link cannot be used. Ask for a new one.",
+    );
   });
 });

@@ -314,7 +314,12 @@ describe("app shell", () => {
   });
 
   it("shows a forward path on the home empty state", async () => {
-    renderAt("/");
+    renderAt("/", {
+      ...createStubApi(),
+      async listTasks() {
+        return [];
+      },
+    });
     expect(await screen.findByRole("heading", { level: 3, name: "Your first task" })).toBeTruthy();
     expect(screen.getByRole("link", { name: "Create task" }).getAttribute("href")).toBe("/tasks");
     expect(screen.getAllByRole("link")[0]?.textContent).toBe("Skip to content");
@@ -326,6 +331,53 @@ describe("app shell", () => {
     expect(empty).not.toBeNull();
     expect(within(empty as HTMLElement).getByRole("heading", { level: 3, name: "Your first task" })).toBeTruthy();
     expect(within(empty as HTMLElement).getByRole("link", { name: "Create task" })).toBeTruthy();
+  });
+
+  it("asks for a provider first on home when none is connected", async () => {
+    const stub = createStubApi();
+    renderAt("/", {
+      ...stub,
+      providers: {
+        ...stub.providers,
+        async list() {
+          return [];
+        },
+      },
+      async listTasks() {
+        return [];
+      },
+    });
+    expect(await screen.findByRole("heading", { level: 3, name: "Connect a provider" })).toBeTruthy();
+    expect(screen.getByRole("link", { name: "Add provider" }).getAttribute("href")).toBe("/settings/providers/new");
+    expect(screen.queryByText("Your first task")).toBeNull();
+  });
+
+  it("sends a person with tasks to them instead of the first-task prompt", async () => {
+    renderAt("/");
+    expect(await screen.findByRole("heading", { level: 3, name: "Open your tasks" })).toBeTruthy();
+    expect(screen.getByRole("link", { name: "Go to tasks" }).getAttribute("href")).toBe("/tasks");
+    expect(screen.queryByText("Your first task")).toBeNull();
+  });
+
+  it.each(["providers", "tasks"])("shows an alert on home when the %s fail to load", async (failing) => {
+    const stub = createStubApi();
+    renderAt("/", {
+      ...stub,
+      providers: {
+        ...stub.providers,
+        async list() {
+          if (failing === "providers") throw new BrainError(503, "unavailable");
+          return stub.providers.list();
+        },
+      },
+      async listTasks() {
+        if (failing === "tasks") throw new BrainError(503, "unavailable");
+        return [];
+      },
+    });
+    const title = await screen.findByText("Home could not be loaded");
+    expect(title.closest('[role="alert"]')?.textContent).toBe("Home could not be loadedReload the page to try again.");
+    expect(screen.queryByText("Your first task")).toBeNull();
   });
 
   it("opens navigation from the command launcher", async () => {

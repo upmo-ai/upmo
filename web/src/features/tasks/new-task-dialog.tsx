@@ -1,6 +1,6 @@
-import { Group, Stack, Text } from "@mantine/core";
+import { Anchor, Group, Stack, Text } from "@mantine/core";
 import { useQuery, useQueryClient } from "@tanstack/react-query";
-import { useNavigate } from "@tanstack/react-router";
+import { Link, useNavigate } from "@tanstack/react-router";
 import { useEffect, useRef, useState, type FormEvent } from "react";
 import { Button, Dialog, Input, Select, Switch, Textarea } from "@upmo-ai/components";
 
@@ -137,7 +137,11 @@ function NewTaskForm({ onClose }: { onClose: () => void }) {
           label="Auto run"
           description={hasRepo ? "Auto run cannot use a repository yet."
             : checkingAgents ? "Checking for agents…"
-            : agents.length === 0 ? "Add an agent to use Auto run."
+            : agents.length === 0 ? (
+              <>
+                <Anchor component={Link} to="/agents" onClick={onClose}>Add an agent</Anchor> to use Auto run.
+              </>
+            )
             : "Upmo plans and works on its own, within the budget."}
           checked={auto}
           disabled={hasRepo || agents.length === 0}

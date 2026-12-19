@@ -806,11 +806,26 @@ describe("tasks", () => {
       },
     });
     const dialog = await openNewTask();
-    expect(await dialog.findByText("Add an agent to use Auto run.")).toBeTruthy();
+    const addAgent = await dialog.findByRole("link", { name: "Add an agent" });
+    expect(addAgent.parentElement?.textContent).toBe("Add an agent to use Auto run.");
     const auto = dialog.getByRole<HTMLInputElement>("switch", { name: /^Auto run\b/ });
     expect(auto.disabled).toBe(true);
     expect(auto.checked).toBe(false);
     expect(dialog.queryByLabelText("Agent")).toBeNull();
+  });
+
+  it("links Add an agent to the agents page and closes the dialog", async () => {
+    const stub = createStubApi();
+    renderAt("/tasks", { ...stub, agents: { ...stub.agents, list: async () => [] } });
+    const dialog = await openNewTask();
+    const addAgent = await dialog.findByRole("link", { name: "Add an agent" });
+    expect(addAgent.getAttribute("href")).toBe("/agents");
+    expect(addAgent.parentElement?.textContent).toBe("Add an agent to use Auto run.");
+    act(() => {
+      addAgent.click();
+    });
+    expect(await screen.findByRole("heading", { level: 1, name: "Agents" })).toBeTruthy();
+    expect(screen.queryByRole("dialog", { name: "New task" })).toBeNull();
   });
 
   it("UPM-199 opens the New task dialog from the empty state", async () => {

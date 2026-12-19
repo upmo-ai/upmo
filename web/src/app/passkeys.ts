@@ -267,8 +267,8 @@ function isStale(err: unknown): boolean {
   return false;
 }
 
-function isCanceled(err: unknown): boolean {
-  if (err instanceof Error) {
+export function isCanceled(err: unknown): boolean {
+  if (err instanceof Error || err instanceof DOMException) {
     return err.message === "canceled" || err.name === "NotAllowedError" || err.name === "AbortError";
   }
   return false;
