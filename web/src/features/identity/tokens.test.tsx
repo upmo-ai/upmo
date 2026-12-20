@@ -135,14 +135,14 @@ describe("live tokens", () => {
       }
       if (url.endsWith("/api/session")) return Response.json({ user_id: "ada" });
       if (url.endsWith("/api/members")) {
-        return Response.json([{ id: "ada", role: { id: "role-owner" } }]);
+        return Response.json([{ id: "ada", name: "Ada Lovelace", email: "ada@example.com", invited: false, teams: [], role: { id: "role-owner", name: "Owner", system: "owner" } }]);
       }
       if (url.endsWith("/api/roles")) {
         return Response.json([
           { id: "role-owner", permissions: ["task:view", "task:delete", "members:manage"] },
         ]);
       }
-      return new Response("missing", { status: 404 });
+      return shellRead(String(input)) ?? new Response("missing", { status: 404 });
     }) as typeof fetch;
 
     renderAt("/tokens", createBrainApi());
@@ -194,9 +194,9 @@ describe("live tokens", () => {
         ]);
       }
       if (url.endsWith("/api/session")) return Response.json({ user_id: "ada" });
-      if (url.endsWith("/api/members")) return Response.json([{ id: "ada", role: { id: "role-owner" } }]);
+      if (url.endsWith("/api/members")) return Response.json([{ id: "ada", name: "Ada Lovelace", email: "ada@example.com", invited: false, teams: [], role: { id: "role-owner", name: "Owner", system: "owner" } }]);
       if (url.endsWith("/api/roles")) return Response.json([{ id: "role-owner", permissions: ["task:view"] }]);
-      return new Response("missing", { status: 404 });
+      return shellRead(String(input)) ?? new Response("missing", { status: 404 });
     }) as typeof fetch;
 
     renderAt("/tokens", createBrainApi());
@@ -214,3 +214,21 @@ describe("live tokens", () => {
     expect(reads).toBe(2);
   });
 });
+
+/** The reads every live shell makes: ada as Owner, and the workspace name. */
+function shellRead(path: string): Response | undefined {
+  if (path.endsWith("/api/members")) {
+    return Response.json([
+      {
+        id: "ada",
+        name: "Ada Lovelace",
+        email: "ada@example.com",
+        invited: false,
+        teams: [],
+        role: { id: "role-owner", name: "Owner", system: "owner" },
+      },
+    ]);
+  }
+  if (path.endsWith("/api/workspace")) return Response.json({ name: "Northwind" });
+  return undefined;
+}

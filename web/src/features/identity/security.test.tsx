@@ -191,7 +191,7 @@ function stubRefusedStepUp() {
       if (path === "/api/passkeys/pk-1" || path === "/api/passkeys/options") {
         return Response.json({ error: "sign in again" }, { status: 403 });
       }
-      return new Response(null, { status: 404 });
+      return shellRead(String(input)) ?? new Response(null, { status: 404 });
     }),
   );
   return get;
@@ -272,7 +272,7 @@ describe("security on the brain, when a read fails", () => {
         if (path === "/api/session") {
           return Response.json({ user_id: "ada", has_password: true, sign_in_method: "passkey", passkey_count: 1 });
         }
-        return new Response(null, { status: 404 });
+        return shellRead(String(input)) ?? new Response(null, { status: 404 });
       }),
     );
     renderLive();
@@ -289,3 +289,21 @@ describe("security on the brain, when a read fails", () => {
     expect(reads).toBe(2);
   });
 });
+
+/** The reads every live shell makes: ada as Owner, and the workspace name. */
+function shellRead(path: string): Response | undefined {
+  if (path.endsWith("/api/members")) {
+    return Response.json([
+      {
+        id: "ada",
+        name: "Ada Lovelace",
+        email: "ada@example.com",
+        invited: false,
+        teams: [],
+        role: { id: "role-owner", name: "Owner", system: "owner" },
+      },
+    ]);
+  }
+  if (path.endsWith("/api/workspace")) return Response.json({ name: "Northwind" });
+  return undefined;
+}

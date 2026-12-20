@@ -47,7 +47,7 @@ function stubLiveFetch(grants: unknown[] = [], probe?: Promise<void>) {
       if (url === "/api/connector-grants/github" && method === "PUT") {
         return Response.json({ connector: "github", scope: "own", ...JSON.parse(body ?? "{}") });
       }
-      return new Response(null, { status: 404 });
+      return shellRead(String(input)) ?? new Response(null, { status: 404 });
     }),
   );
   return calls;
@@ -614,7 +614,7 @@ describe("connectors", () => {
         if (String(input) === "/api/connector-grants" && !init?.method) {
           return Response.json([{ connector: "github", resource_scope: "all", resource_ids: [], changes: "ask" }]);
         }
-        return new Response(null, { status: 404 });
+        return shellRead(String(input)) ?? new Response(null, { status: 404 });
       }),
     );
     const brain = createBrainApi();
@@ -639,7 +639,7 @@ describe("connectors", () => {
           calls += 1;
           return Response.json([{ connector: "github", resource_scope: "all", resource_ids: [], changes: "ask" }]);
         }
-        return new Response(null, { status: 404 });
+        return shellRead(String(input)) ?? new Response(null, { status: 404 });
       }),
     );
     renderAt("/connectors", createBrainApi());
@@ -662,7 +662,7 @@ describe("connectors", () => {
           grants.push({ connector: "github", resource_scope: "all", resource_ids: [], changes: "ask" });
           return new Response(null, { status: 204 });
         }
-        return new Response(null, { status: 404 });
+        return shellRead(String(input)) ?? new Response(null, { status: 404 });
       }),
     );
     const history = renderAt("/connectors/new", createBrainApi());
@@ -922,7 +922,7 @@ describe("connectors", () => {
           if (failing) return Response.json({ error: "internal" }, { status: 500 });
           return Response.json([{ connector: "notion", resource_scope: "all", resource_ids: [], changes: "ask" }]);
         }
-        return new Response(null, { status: 404 });
+        return shellRead(String(input)) ?? new Response(null, { status: 404 });
       }),
     );
     renderAt("/connectors", createBrainApi());
@@ -954,7 +954,7 @@ describe("connectors", () => {
           if (failing) return Response.json({ error: "internal" }, { status: 500 });
           return Response.json([{ connector: "github", resource_scope: "all", resource_ids: [], changes: "ask" }]);
         }
-        return new Response(null, { status: 404 });
+        return shellRead(String(input)) ?? new Response(null, { status: 404 });
       }),
     );
     renderAt("/connectors/github/edit", createBrainApi());
@@ -972,3 +972,21 @@ describe("connectors", () => {
     expect(reads).toBe(2);
   });
 });
+
+/** The reads every live shell makes: ada as Owner, and the workspace name. */
+function shellRead(path: string): Response | undefined {
+  if (path.endsWith("/api/members")) {
+    return Response.json([
+      {
+        id: "ada",
+        name: "Ada Lovelace",
+        email: "ada@example.com",
+        invited: false,
+        teams: [],
+        role: { id: "role-owner", name: "Owner", system: "owner" },
+      },
+    ]);
+  }
+  if (path.endsWith("/api/workspace")) return Response.json({ name: "Northwind" });
+  return undefined;
+}

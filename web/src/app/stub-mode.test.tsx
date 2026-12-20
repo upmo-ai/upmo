@@ -37,7 +37,7 @@ function brain() {
         ]);
       }
       if (path === "/api/approvals" || path.startsWith("/api/notifications")) return Response.json([]);
-      return Response.json({ error: "not found" }, { status: 404 });
+      return shellRead(String(input)) ?? Response.json({ error: "not found" }, { status: 404 });
     }),
   );
 }
@@ -82,3 +82,21 @@ describe("which client the app builds", () => {
     expect(screen.queryByText("Daily finance digest")).toBeNull();
   });
 });
+
+/** The reads every live shell makes: ada as Owner, and the workspace name. */
+function shellRead(path: string): Response | undefined {
+  if (path.endsWith("/api/members")) {
+    return Response.json([
+      {
+        id: "ada",
+        name: "Ada Lovelace",
+        email: "ada@example.com",
+        invited: false,
+        teams: [],
+        role: { id: "role-owner", name: "Owner", system: "owner" },
+      },
+    ]);
+  }
+  if (path.endsWith("/api/workspace")) return Response.json({ name: "Northwind" });
+  return undefined;
+}

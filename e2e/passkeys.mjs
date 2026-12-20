@@ -94,13 +94,15 @@ try {
   const changePassword = page.getByRole("button", { name: "Change password" });
 
   // Sign in with the password from the log in page. The server decides whether
-  // to offer a passkey; the page shows the offer once Home has rendered, so the
-  // session read that fills it has to be in before the offer can be judged.
+  // to offer a passkey, and the page also reads the passkey list: it shows the
+  // offer only once Home, the session and the list are in, so all three have
+  // to be in before the offer can be judged.
   const logInWithPassword = async (wantOffer) => {
     await page.getByLabel("Email").fill("ada@example.com");
     await page.getByLabel("Password", { exact: true }).fill("correct horse battery");
     const answered = expectResponse((response) => isApi(response, "POST", "/api/sign-in/password"));
     const read = expectResponse((response) => isApi(response, "GET", "/api/session") && response.ok());
+    const listed = expectResponse((response) => isApi(response, "GET", "/api/passkeys"));
     await page.getByRole("button", { name: "Log in", exact: true }).click();
     const response = await within(answered);
     if (!response.ok()) {
@@ -115,6 +117,16 @@ try {
     }
     await within(home.waitFor({ timeout: 15_000 }));
     await within(read);
+    const list = await within(listed);
+    if (!list.ok()) {
+      throw new Error(`the passkey list answered ${list.status()}`);
+    }
+    const passkeys = await list.json();
+    if (!Array.isArray(passkeys) || passkeys.length === 0) {
+      throw new Error(`the passkey list is ${JSON.stringify(passkeys)}, want the passkey made from the sign-in link`);
+    }
+    // The list renders a few milliseconds after it answers.
+    await page.waitForTimeout(1_000);
   };
 
   // A wrong password leaves the autofill request the page already has in
@@ -193,20 +205,24 @@ try {
     // Later checks sign in with the password and step up with this passkey.
     await savePasskey(client, authenticator.authenticatorId);
 
-    phase = "logging in with the password and getting the passkey offer";
+    // The server still offers a passkey on this account's first password
+    // sign-in, but ada already holds one, so the page shows no offer.
+    phase = "logging in with the password while holding a passkey and finding no offer";
     await client.send("WebAuthn.removeVirtualAuthenticator", {
       authenticatorId: authenticator.authenticatorId,
     });
     await openAccountItem(page, "Log out");
     await wrongPasswordAddsNoOptionsRequest();
     await logInWithPassword(true);
-    await within(offer.waitFor({ timeout: 10_000 }));
+    if (await offer.count()) {
+      throw new Error("the passkey offer showed although ada already holds a passkey");
+    }
 
     phase = "logging in with the password again and finding no offer";
     await openAccountItem(page, "Log out");
     await logInWithPassword(false);
     if (await offer.count()) {
-      throw new Error("the passkey offer showed a second time");
+      throw new Error("the passkey offer showed after the server stopped offering one");
     }
   } catch (err) {
     await fail(err);

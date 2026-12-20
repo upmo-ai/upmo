@@ -131,7 +131,7 @@ function brain(
     if (path === "/api/passkeys/step-up/finish" && method === "POST") {
       return options.stepUpFinish?.() ?? new Response(null, { status: 204 });
     }
-    if (!path.startsWith("/api/providers")) return new Response(null, { status: 404 });
+    if (!path.startsWith("/api/providers")) return shellRead(path) ?? new Response(null, { status: 404 });
     if (method !== "GET") {
       const refusal = options.refuse?.(call);
       if (refusal) return refusal;
@@ -181,7 +181,7 @@ function brain(
       accounts.splice(accounts.indexOf(target), 1);
       return new Response(null, { status: 204 });
     }
-    return new Response(null, { status: 404 });
+    return shellRead(path) ?? new Response(null, { status: 404 });
   });
   return { fetcher, calls };
 }
@@ -761,4 +761,22 @@ describe("providers from the brain", () => {
 
 function isDisabled(element: HTMLElement) {
   return element.getAttribute("disabled") !== null;
+}
+
+/** The reads every live shell makes: ada as Owner, and the workspace name. */
+function shellRead(path: string): Response | undefined {
+  if (path.endsWith("/api/members")) {
+    return Response.json([
+      {
+        id: "ada",
+        name: "Ada Lovelace",
+        email: "ada@example.com",
+        invited: false,
+        teams: [],
+        role: { id: "role-owner", name: "Owner", system: "owner" },
+      },
+    ]);
+  }
+  if (path.endsWith("/api/workspace")) return Response.json({ name: "Northwind" });
+  return undefined;
 }

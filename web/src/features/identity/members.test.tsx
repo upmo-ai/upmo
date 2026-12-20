@@ -213,7 +213,7 @@ describe("live members", () => {
           },
         ]);
       }
-      return new Response("missing", { status: 404 });
+      return shellRead(String(input)) ?? new Response("missing", { status: 404 });
     }) as typeof fetch;
 
     renderAt("/admin", createBrainApi());
@@ -257,13 +257,14 @@ describe("live members", () => {
   });
 
   it("decides the member controls from the role's permissions, not its name", async () => {
+    // Only owner and admin open Admin Settings, so cy holds an admin role; its permissions decide the controls.
     const live = (permissions: string[]) =>
       (async (input: RequestInfo | URL) => {
         const url = String(input);
         if (url.endsWith("/api/teams")) return Response.json([]);
         if (url.endsWith("/api/roles")) {
           return Response.json([
-            { id: "role-people", name: "People lead", system: "", permissions, members: 1 },
+            { id: "role-people", name: "People lead", system: "admin", permissions, members: 1 },
             { id: "role-member", name: "Member", system: "member", permissions: ["task:view"], members: 1 },
           ]);
         }
@@ -279,7 +280,7 @@ describe("live members", () => {
               email: "cy@example.com",
               invited: false,
               teams: [],
-              role: { id: "role-people", name: "People lead", system: "" },
+              role: { id: "role-people", name: "People lead", system: "admin" },
             },
             {
               id: "bob",
@@ -291,7 +292,7 @@ describe("live members", () => {
             },
           ]);
         }
-        return new Response("missing", { status: 404 });
+        return shellRead(String(input)) ?? new Response("missing", { status: 404 });
       }) as typeof fetch;
 
     globalThis.fetch = live(["members:manage", "task:view"]);
@@ -314,7 +315,8 @@ describe("live members", () => {
       const url = String(input);
       if (url.endsWith("/api/members")) {
         reads += 1;
-        if (failing) return Response.json({ error: "internal" }, { status: 500 });
+        // The /admin guard's read, shared with the shell, comes first; the page's own read is the one that fails.
+        if (failing && reads > 1) return Response.json({ error: "internal" }, { status: 500 });
         return Response.json([
           {
             id: "ada",
@@ -334,7 +336,7 @@ describe("live members", () => {
         return Response.json({ user_id: "ada", has_password: true, sign_in_method: "passkey" });
       }
       if (url.endsWith("/api/passkeys")) return Response.json([{ id: "passkey" }]);
-      return new Response("missing", { status: 404 });
+      return shellRead(String(input)) ?? new Response("missing", { status: 404 });
     }) as typeof fetch;
 
     renderAt("/admin", createBrainApi());
@@ -351,3 +353,21 @@ describe("live members", () => {
     expect(reads).toBe(before + 1);
   });
 });
+
+/** The reads every live shell makes: ada as Owner, and the workspace name. */
+function shellRead(path: string): Response | undefined {
+  if (path.endsWith("/api/members")) {
+    return Response.json([
+      {
+        id: "ada",
+        name: "Ada Lovelace",
+        email: "ada@example.com",
+        invited: false,
+        teams: [],
+        role: { id: "role-owner", name: "Owner", system: "owner" },
+      },
+    ]);
+  }
+  if (path.endsWith("/api/workspace")) return Response.json({ name: "Northwind" });
+  return undefined;
+}

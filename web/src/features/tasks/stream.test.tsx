@@ -75,7 +75,7 @@ function brain() {
     const match = /^\/api\/tasks\/([^/]+)$/.exec(path);
     const task = match ? tasks.find((item) => item.id === match[1]) : undefined;
     if (match && task && method === "GET") return Response.json(task);
-    return new Response(null, { status: 404 });
+    return shellRead(String(input)) ?? new Response(null, { status: 404 });
   });
   return { fetcher, calls, tasks, approvals };
 }
@@ -829,3 +829,21 @@ describe("task stream", () => {
     expect(FakeEventSource.instances.length).toBe(0);
   });
 });
+
+/** The reads every live shell makes: ada as Owner, and the workspace name. */
+function shellRead(path: string): Response | undefined {
+  if (path.endsWith("/api/members")) {
+    return Response.json([
+      {
+        id: "ada",
+        name: "Ada Lovelace",
+        email: "ada@example.com",
+        invited: false,
+        teams: [],
+        role: { id: "role-owner", name: "Owner", system: "owner" },
+      },
+    ]);
+  }
+  if (path.endsWith("/api/workspace")) return Response.json({ name: "Northwind" });
+  return undefined;
+}

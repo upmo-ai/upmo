@@ -17,6 +17,7 @@ import {
   type TaskShare,
   type Team,
 } from "./api";
+import { createBrainApi } from "./brain-api";
 
 const sidebarRoutes = [
   ["/", "Home", "Home"],
@@ -112,7 +113,7 @@ const signedOut: CurrentUser = {
   offerDismissed: false,
 };
 
-function identityStub(): Pick<ApiClient, "session" | "me" | "passkeys" | "password" | "members" | "shares" | "tokens" | "connectors" | "providers" | "agents" | "knowledge" | "createTask" | "failTask" | "fundTask" | "endTask" | "resumeTask" | "defaultAgentId" | "postTaskMessage" | "gateway" | "models"> {
+function identityStub(): Pick<ApiClient, "session" | "me" | "passkeys" | "password" | "members" | "shares" | "tokens" | "connectors" | "providers" | "agents" | "knowledge" | "createTask" | "failTask" | "fundTask" | "endTask" | "resumeTask" | "defaultAgentId" | "workspaceName" | "postTaskMessage" | "gateway" | "models"> {
   const passkey: Passkey = { id: "pk", name: "Passkey", added: "", lastUsed: "" };
   const member: Member = { id: "m", name: "Member", email: "member@aster.example", role: "member", teams: [] };
   const share: TaskShare = { visibility: "private", members: [] };
@@ -143,6 +144,9 @@ function identityStub(): Pick<ApiClient, "session" | "me" | "passkeys" | "passwo
     },
     async defaultAgentId() {
       return null;
+    },
+    async workspaceName() {
+      return "Kodeeo Limited";
     },
     async postTaskMessage() {
       throw new Error("not used");
@@ -1682,5 +1686,262 @@ describe("app shell", () => {
       expect(card.querySelector("img.shell-avatar-img")).toBeNull();
     });
     expect(card.querySelector(".shell-avatar")?.textContent).toBe("SR");
+  });
+});
+
+describe("the live shell", () => {
+  type Answer = () => Response | Promise<Response>;
+
+  function row(roleName: string, system: string, id = "ada", name = "Ada Lovelace") {
+    return {
+      id,
+      name,
+      email: `${id}@example.com`,
+      invited: false,
+      teams: [],
+      avatar_url: null,
+      role: { id: `role-${roleName.toLowerCase()}`, name: roleName, system },
+    };
+  }
+
+  const members = (roleName: string, system: string): Answer => () => Response.json([row(roleName, system)]);
+  const northwind: Answer = () => Response.json({ name: "Northwind", default_agent_id: null });
+  const failed: Answer = () => Response.json({ error: "unavailable" }, { status: 500 });
+
+  /** A held answer: the read stays pending until release. */
+  function held() {
+    let release!: (response: Response) => void;
+    const promise = new Promise<Response>((resolve) => {
+      release = resolve;
+    });
+    return { answer: () => promise, release };
+  }
+
+  /** A brain for ada, signed in with a passkey so no offer shows. `answers` can be changed while the test runs. */
+  function brain(answers: { members: Answer; workspace: Answer }) {
+    const fetcher = vi.fn<typeof fetch>(async (input) => {
+      const path = String(input);
+      if (path === "/api/session") {
+        return Response.json({ user_id: "ada", sign_in_method: "passkey", signed_in_at: "2026-12-20T09:00:00Z", has_password: false });
+      }
+      if (path === "/api/members") return answers.members();
+      if (path === "/api/workspace") return answers.workspace();
+      if (path === "/api/tasks" || path === "/api/approvals" || path === "/api/providers" || path.startsWith("/api/notifications")) {
+        return Response.json([]);
+      }
+      return Response.json({ error: "not found" }, { status: 404 });
+    });
+    vi.stubGlobal("fetch", fetcher);
+    return answers;
+  }
+
+  function summary() {
+    return document.querySelector(".shell-user-card .shell-user-desc")?.textContent ?? null;
+  }
+
+  function workspaceLabel() {
+    return document.querySelector(".shell-workspace")?.textContent ?? "";
+  }
+
+  function management() {
+    return within(sidebar()).queryByRole("button", { name: "Management" });
+  }
+
+  // Makes every read stale and fires the tab's focus, so the shell reads members and workspace again.
+  function readAgainOnFocus() {
+    const later = Date.now() + 60_000;
+    vi.spyOn(Date, "now").mockReturnValue(later);
+    act(() => {
+      window.dispatchEvent(new Event("visibilitychange"));
+    });
+  }
+
+  async function home() {
+    renderAt("/", createBrainApi());
+    await screen.findByRole("heading", { level: 1, name: "Home" });
+  }
+
+  beforeEach(() => {
+    localStorage.clear();
+  });
+
+  afterEach(() => {
+    cleanup();
+    vi.unstubAllGlobals();
+    vi.restoreAllMocks();
+  });
+
+  it.each([
+    ["Viewer", "viewer", false],
+    ["Owner", "owner", true],
+    ["Auditor", "", false],
+    ["Admin", "admin", true],
+  ] as const)("UPM-499 shows the %s role from the member record and Management only for owner and admin", async (roleName, system, shown) => {
+    brain({ members: members(roleName, system), workspace: northwind });
+    await home();
+    await waitFor(() => {
+      expect(summary()).toBe(`${roleName} · Northwind`);
+    });
+    expect(screen.getByRole("button", { name: "User account: Ada Lovelace" })).toBeTruthy();
+    expect(management() !== null).toBe(shown);
+    // No "Admin" from the session shortcut: only the Admin role's own name says it.
+    expect(document.body.textContent?.includes("Admin")).toBe(roleName === "Admin");
+  });
+
+  it("UPM-499 shows the workspace name from GET /api/workspace", async () => {
+    brain({ members: members("Owner", "owner"), workspace: northwind });
+    await home();
+    await waitFor(() => {
+      expect(workspaceLabel()).toBe("Northwind");
+    });
+    expect(screen.queryByText("Kodeeo Limited")).toBeNull();
+    expect(document.body.textContent).not.toContain("Kodeeo Limited");
+  });
+
+  it("UPM-499 shows the members error and Retry, then the role after Retry", async () => {
+    const answers = brain({ members: failed, workspace: northwind });
+    await home();
+    expect(await screen.findByText("Failed to load members.")).toBeTruthy();
+    expect(management()).toBeNull();
+    expect(document.body.textContent).not.toContain("Admin");
+
+    answers.members = members("Viewer", "viewer");
+    fireEvent.click(screen.getByRole("button", { name: "Retry" }));
+    await waitFor(() => {
+      expect(summary()).toBe("Viewer · Northwind");
+    });
+    expect(screen.queryByText("Failed to load members.")).toBeNull();
+    expect(screen.queryByRole("button", { name: "Retry" })).toBeNull();
+  });
+
+  it("UPM-499 shows the members error when the list has no row for the signed-in person", async () => {
+    brain({ members: () => Response.json([row("Owner", "owner", "lin", "Lin Park")]), workspace: northwind });
+    await home();
+    expect(await screen.findByText("Failed to load members.")).toBeTruthy();
+    expect(screen.getByRole("button", { name: "Retry" })).toBeTruthy();
+    expect(management()).toBeNull();
+    expect(document.body.textContent).not.toContain("Admin");
+  });
+
+  it("UPM-499 shows the workspace error and Retry, then the name after Retry", async () => {
+    const answers = brain({ members: members("Owner", "owner"), workspace: failed });
+    await home();
+    expect(await screen.findByText("Failed to load workspace.")).toBeTruthy();
+    expect(screen.getByRole("button", { name: "Retry" })).toBeTruthy();
+    expect(document.body.textContent).not.toContain("Kodeeo Limited");
+
+    answers.workspace = northwind;
+    fireEvent.click(screen.getByRole("button", { name: "Retry" }));
+    await waitFor(() => {
+      expect(workspaceLabel()).toBe("Northwind");
+    });
+    expect(screen.queryByText("Failed to load workspace.")).toBeNull();
+    expect(summary()).toBe("Owner · Northwind");
+  });
+
+  it("UPM-499 refuses a blank workspace name", async () => {
+    brain({ members: members("Owner", "owner"), workspace: () => Response.json({ name: "   " }) });
+    await home();
+    expect(await screen.findByText("Failed to load workspace.")).toBeTruthy();
+    expect(screen.getByRole("button", { name: "Retry" })).toBeTruthy();
+    expect(document.body.textContent).not.toContain("Kodeeo Limited");
+  });
+
+  it.each([
+    ["Member", "member"],
+    ["Viewer", "viewer"],
+    ["Auditor", ""],
+  ] as const)("UPM-499 lists no Members, Teams or Roles in the command launcher for a %s", async (roleName, system) => {
+    brain({ members: members(roleName, system), workspace: northwind });
+    await home();
+    await waitFor(() => {
+      expect(summary()).toBe(`${roleName} · Northwind`);
+    });
+    await act(async () => {
+      window.dispatchEvent(new KeyboardEvent("keydown", { key: "k", metaKey: true, bubbles: true }));
+    });
+    const dialog = await screen.findByRole("dialog", { name: "Go to" });
+    const labels = within(dialog).getAllByRole("link").map((link) => link.getAttribute("href"));
+    expect(labels).toContain("/security");
+    expect(labels).toContain("/tokens");
+    expect(labels).not.toContain("/admin/members");
+    expect(labels).not.toContain("/admin/teams");
+    expect(labels).not.toContain("/admin/roles");
+  });
+
+  it("UPM-499 hides Management while the members read is pending", async () => {
+    const pending = held();
+    brain({ members: pending.answer, workspace: northwind });
+    await home();
+    await waitFor(() => {
+      expect(workspaceLabel()).toBe("Northwind");
+    });
+    expect(management()).toBeNull();
+    expect(document.body.textContent).not.toContain("Admin");
+
+    pending.release(Response.json([row("Viewer", "viewer")]));
+    await waitFor(() => {
+      expect(summary()).toBe("Viewer · Northwind");
+    });
+    expect(management()).toBeNull();
+  });
+
+  it("UPM-499 leaves the workspace label blank while the workspace read is pending", async () => {
+    const pending = held();
+    brain({ members: members("Owner", "owner"), workspace: pending.answer });
+    await home();
+    await waitFor(() => {
+      expect(management()).not.toBeNull();
+    });
+    expect(workspaceLabel()).toBe("");
+    expect(document.body.textContent).not.toContain("Kodeeo Limited");
+
+    pending.release(Response.json({ name: "Northwind" }));
+    await waitFor(() => {
+      expect(workspaceLabel()).toBe("Northwind");
+    });
+  });
+
+  it("UPM-499 drops a cached Owner and Management when a later members read fails, and Retry brings them back", async () => {
+    const answers = brain({ members: members("Owner", "owner"), workspace: northwind });
+    await home();
+    await waitFor(() => {
+      expect(management()).not.toBeNull();
+    });
+
+    answers.members = failed;
+    readAgainOnFocus();
+    expect(await screen.findByText("Failed to load members.")).toBeTruthy();
+    expect(management()).toBeNull();
+    expect(summary()).toBe("Northwind");
+
+    answers.members = members("Owner", "owner");
+    fireEvent.click(screen.getByRole("button", { name: "Retry" }));
+    await waitFor(() => {
+      expect(management()).not.toBeNull();
+    });
+    expect(summary()).toBe("Owner · Northwind");
+    expect(screen.queryByText("Failed to load members.")).toBeNull();
+  });
+
+  it("UPM-499 drops a cached workspace name when a later workspace read fails, and Retry brings it back", async () => {
+    const answers = brain({ members: members("Owner", "owner"), workspace: northwind });
+    await home();
+    await waitFor(() => {
+      expect(workspaceLabel()).toBe("Northwind");
+    });
+
+    answers.workspace = failed;
+    readAgainOnFocus();
+    expect(await screen.findByText("Failed to load workspace.")).toBeTruthy();
+    expect(workspaceLabel()).toBe("");
+    expect(document.body.textContent).not.toContain("Kodeeo Limited");
+
+    answers.workspace = northwind;
+    fireEvent.click(screen.getByRole("button", { name: "Retry" }));
+    await waitFor(() => {
+      expect(workspaceLabel()).toBe("Northwind");
+    });
+    expect(screen.queryByText("Failed to load workspace.")).toBeNull();
   });
 });

@@ -15,6 +15,8 @@ export interface Member {
   name: string;
   email: string;
   role: WorkspaceRole;
+  /** The role's own name as the brain sends it, custom roles included. Absent in the stub. */
+  roleName?: string;
   teams: string[];
   avatarUrl?: string | null;
 }

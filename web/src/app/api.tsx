@@ -54,6 +54,7 @@ import type {
 } from "../features/models/types";
 import type { Approval, AppNotification } from "../features/notifications/types";
 import { goalProblem, messageProblem, repoProblem, taskBudgetMax } from "../features/tasks/rules";
+import { workspaceName } from "../features/workspaces/workspace";
 import {
   finishPreparing,
   preparingProbeFailed,
@@ -635,6 +636,8 @@ export interface ApiClient {
    */
   createTask(goal: string, repo?: string, auto?: { agentId: string; budgetMicroUsd: number; idempotencyKey: string }): Promise<NewTask>;
   defaultAgentId(): Promise<string | null>;
+  /** GET /api/workspace `name`. A missing or blank name is refused. */
+  workspaceName(): Promise<string>;
   /**
    * POST /api/tasks/{id} {kind: "chat", body}. The message shows up as a task
    * event of type "message".
@@ -1989,6 +1992,9 @@ export function createStubApi(options: StubOptions = {}): ApiClient {
     },
     async defaultAgentId() {
       return null;
+    },
+    async workspaceName() {
+      return workspaceName;
     },
     async postTaskMessage(taskId, body) {
       const problem = messageProblem(body);

@@ -149,7 +149,7 @@ function brain(options: { list?: () => Response; refuseCreate?: boolean } = {}) 
       }
       return Response.json({ error: "the task cannot take that step" }, { status: 409 });
     }
-    return new Response(null, { status: 404 });
+    return shellRead(String(input)) ?? new Response(null, { status: 404 });
   });
   return { fetcher, calls, tasks, fundable };
 }
@@ -503,3 +503,21 @@ describe("tasks from the brain", () => {
     expect(calls.filter((call) => call.method === "GET" && call.path === "/api/tasks")).toHaveLength(2);
   });
 });
+
+/** The reads every live shell makes: ada as Owner, and the workspace name. */
+function shellRead(path: string): Response | undefined {
+  if (path.endsWith("/api/members")) {
+    return Response.json([
+      {
+        id: "ada",
+        name: "Ada Lovelace",
+        email: "ada@example.com",
+        invited: false,
+        teams: [],
+        role: { id: "role-owner", name: "Owner", system: "owner" },
+      },
+    ]);
+  }
+  if (path.endsWith("/api/workspace")) return Response.json({ name: "Northwind" });
+  return undefined;
+}
