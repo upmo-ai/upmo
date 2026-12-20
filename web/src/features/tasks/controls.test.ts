@@ -21,7 +21,7 @@ const runner: Task = {
 describe("taskControls", () => {
   it("lets the runner owner steer or fail and hides manual controls", () => {
     expect(taskControls(runner, false)).toEqual({
-      advance: false, pauseToggle: false, composer: false, fund: true, resume: true, end: true, fail: true,
+      advance: false, composer: false, fund: true, resume: true, end: true, fail: true,
     });
   });
 
@@ -37,14 +37,14 @@ describe("taskControls", () => {
     });
   });
 
-  it("keeps the manual controls and Fail on an open manual task", () => {
+  it("keeps the manual controls and Fail on an open manual task, with no Pause", () => {
     expect(taskControls({ ...runner, runner_owned: false }, false)).toEqual({
-      advance: true, pauseToggle: true, composer: true, fund: false, resume: false, end: false, fail: true,
+      advance: true, composer: true, fund: false, resume: false, end: false, fail: true,
     });
     expect(taskControls({ ...runner, runner_owned: false, phase: "Verifying" }, false).advance).toBe(false);
     expect(taskControls({ ...runner, runner_owned: false }, true).advance).toBe(false);
     expect(taskControls({ ...runner, runner_owned: false, status: "Needs approval" }, true)).toMatchObject({
-      advance: false, pauseToggle: false, composer: true, fail: true,
+      advance: false, composer: true, fail: true,
     });
   });
 

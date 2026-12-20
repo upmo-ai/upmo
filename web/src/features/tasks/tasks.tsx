@@ -72,6 +72,8 @@ const filters: { label: string; value: TaskFilter }[] = [
   { label: "Failed", value: "Failed" },
 ];
 
+const ceilingSentence = "The budget cannot go above 1000.00 USD.";
+
 const pauseSentences = {
   budget: "Paused: the budget is spent. Add funds to continue.",
   limit: "Paused at the run limit. Resume to continue.",
@@ -266,7 +268,7 @@ function FundTaskDialog({ task, onClose }: { task: Task; onClose: () => void }) 
   const api = useApi();
   const [amount, setAmount] = useState("2.00");
   const fund = useWrite(
-    (total: number) => api.fundTask(task.id, total),
+    (add: number) => api.fundTask(task.id, add),
     [TASKS_KEY],
     { shown: true, onSuccess: onClose },
   );
@@ -275,10 +277,10 @@ function FundTaskDialog({ task, onClose }: { task: Task; onClose: () => void }) 
   const total = addition === null || current === undefined ? null : current + addition;
   const problem = budgetProblem(amount)
     ?? (current === undefined ? "The current budget is unavailable." : null)
-    ?? (total !== null && total > taskBudgetMax ? "The budget cannot go above 1000.00 USD." : null);
+    ?? (total !== null && total > taskBudgetMax ? ceilingSentence : null);
   const submit = (event: FormEvent) => {
     event.preventDefault();
-    if (!problem && total !== null && !fund.isPending) fund.mutate(total);
+    if (!problem && addition !== null && !fund.isPending) fund.mutate(addition);
   };
 
   return (
@@ -296,7 +298,12 @@ function FundTaskDialog({ task, onClose }: { task: Task; onClose: () => void }) 
               if (fund.isError) fund.reset();
             }}
           />
-          {fund.isError ? <Text role="alert" c="red" size="sm">{fund.error.message}</Text> : null}
+          {fund.isError ? (
+            // A 400 means the sum is over the cap: someone may have funded since this page read the budget.
+            <Text role="alert" c="red" size="sm">
+              {fund.error instanceof BrainError && fund.error.status === 400 ? ceilingSentence : fund.error.message}
+            </Text>
+          ) : null}
           <Group justify="flex-end">
             <Button type="button" variant="default" disabled={fund.isPending} onClick={onClose}>Cancel</Button>
             <Button type="submit" loading={fund.isPending} disabled={problem !== null}>Add funds</Button>
@@ -312,7 +319,6 @@ export function TaskPage() {
   const taskId = typeof params.taskId === "string" ? params.taskId : "";
   const api = useApi();
   const [shareOpen, setShareOpen] = useState(false);
-  const [paused, setPaused] = useState(false);
   const [failTaskId, setFailTaskId] = useState<string | null>(null);
   const [fundTaskId, setFundTaskId] = useState<string | null>(null);
   const [activityView, setActivityView] = useState<"summary" | "events">("summary");
@@ -370,15 +376,18 @@ export function TaskPage() {
       </Text>
     );
   }
-  if (!task || !approvals.data) return null;
+  if (!task || approvals.isPending) return null;
 
   const phase = taskPhase(task);
   const pauseReason = task.runner_owned && task.status === "Working" ? task.pause_reason : null;
-  const isPaused = task.runner_owned ? pauseReason != null : paused;
+  const isPaused = pauseReason != null;
   const status = taskStatus(task, isPaused);
-  const controls = taskControls(task, pending.length > 0);
+  // Fail closed: approvals that could not be read may hold one, so steer as if one is pending.
+  const hasPendingApproval = approvals.data === undefined || pending.length > 0;
+  const controls = taskControls(task, hasPendingApproval);
   // Verifying is the last step. Upmo finishes the task when its checks pass.
-  const checking = controls.pauseToggle && pending.length === 0 && task.phase === "Verifying";
+  const checking = task.runner_owned !== true && task.status === "Working" && !hasPendingApproval
+    && task.phase === "Verifying";
   const live = task.status === "Working" && !isPaused;
   const events = task.events ?? [];
   const messages = events.filter(isMessage);
@@ -410,7 +419,13 @@ export function TaskPage() {
 
   return (
     <Stack gap="md" className="task-screen task-detail-page">
-      <ApprovalAnnouncer pending={pending} />
+      <ApprovalAnnouncer pending={approvals.data ? pending : undefined} />
+      {approvals.isError ? (
+        <Group gap="xs">
+          <Text role="alert" c="red">Approvals could not be loaded.</Text>
+          <Button variant="default" size="xs" onClick={() => void approvals.refetch()}>Retry</Button>
+        </Group>
+      ) : null}
       {pending.map((approval) => (
         <ApprovalCard key={approval.id} approval={approval} />
       ))}
@@ -428,7 +443,6 @@ export function TaskPage() {
         }}
         detail={task.detail}
         paused={isPaused}
-        onTogglePause={controls.pauseToggle ? () => setPaused(!paused) : undefined}
         canAdvance={controls.advance && !next.isPending}
         onNextPhase={task.runner_owned ? undefined : () => next.mutate()}
         onShare={() => setShareOpen(true)}

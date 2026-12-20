@@ -12,31 +12,31 @@ import (
 
 // Ledger funds a root, spends a budget, and marks taint.
 type Ledger interface {
-	Fund(ctx context.Context, access Access, taskID string, budget int64) error
+	Fund(ctx context.Context, access Access, taskID string, add int64) error
 	Spend(ctx context.Context, access Access, taskID string, amount int64) error
 	Taint(ctx context.Context, access Access, taskID string) error
 }
 
-// Fund raises a non-terminal root budget. A child budget comes only from escrow.
-func Fund(ctx context.Context, book Ledger, access Access, taskID string, budget int64) error {
+// Fund adds to a non-terminal root budget. A child budget comes only from escrow.
+func Fund(ctx context.Context, book Ledger, access Access, taskID string, add int64) error {
 	if _, err := uuid.Parse(access.UserID); err != nil || access.Allow == "" {
 		return ErrAccess
 	}
 	if _, err := uuid.Parse(taskID); err != nil {
 		return ErrTask
 	}
-	if err := kernel.CheckRootBudget(budget, domain.TemplateBudgetMax); err != nil {
+	if err := kernel.CheckRootBudget(add, domain.TemplateBudgetMax); err != nil {
 		if errors.Is(err, kernel.ErrBudget) {
 			return domain.ErrBudget
 		}
 		return err
 	}
-	return book.Fund(ctx, access, taskID, budget)
+	return book.Fund(ctx, access, taskID, add)
 }
 
-// FundView funds the task and returns the read model of the result.
-func FundView(ctx context.Context, book Ledger, view Viewer, access Access, taskID string, budget int64) (TaskView, error) {
-	if err := Fund(ctx, book, access, taskID, budget); err != nil {
+// FundView adds to the task budget and returns the read model of the result.
+func FundView(ctx context.Context, book Ledger, view Viewer, access Access, taskID string, add int64) (TaskView, error) {
+	if err := Fund(ctx, book, access, taskID, add); err != nil {
 		return TaskView{}, err
 	}
 	return ViewTask(ctx, view, access, taskID)

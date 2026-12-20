@@ -11,6 +11,7 @@ const planId = "01990000-0000-7000-8000-000000000002";
 const doneId = "01990000-0000-7000-8000-000000000003";
 const unlistedId = "01990000-0000-7000-8000-000000000004";
 const failedId = "01990000-0000-7000-8000-000000000005";
+const fundId = "01990000-0000-7000-8000-000000000006";
 
 type Event = { id: string; time: string; phase: string; type: string; message: string };
 type Stored = {
@@ -90,7 +91,11 @@ function brain(options: { list?: () => Response; refuseCreate?: boolean } = {}) 
     budget_micro_usd: task.budget_micro_usd,
     updated_at: task.updated_at,
   });
-  const find = (id: string) => [...tasks, unlisted].find((task) => task.id === id);
+  // A runner task the caller owns, opened by its link, for the fund dialog.
+  const fundable = stored(fundId, "Fund the research", "Working", "Working", {
+    budget_micro_usd: 2_000_000, runner_owned: true, can_edit: true, can_control: true, run_state: "admitted",
+  });
+  const find = (id: string) => [...tasks, unlisted, fundable].find((task) => task.id === id);
 
   const fetcher = vi.fn<typeof fetch>(async (input, init) => {
     const path = String(input);
@@ -115,7 +120,15 @@ function brain(options: { list?: () => Response; refuseCreate?: boolean } = {}) 
     if (match && !task) return Response.json({ error: "no such task" }, { status: 404 });
     if (task && method === "GET") return Response.json({ ...task, ...head(task) });
     if (task && method === "POST") {
-      const step = body as { kind: string; body?: string };
+      const step = body as { kind: string; body?: string; add?: number };
+      if (step.kind === "fund") {
+        // Like the brain: the add is applied to the stored budget, never a total from the page.
+        if (typeof step.add !== "number" || step.add < 1) {
+          return Response.json({ error: "the task input was refused" }, { status: 400 });
+        }
+        task.budget_micro_usd += step.add;
+        return Response.json({ ...task, ...head(task) });
+      }
       if (step.kind === "chat") {
         serial += 1;
         const posted = event(`ev-${serial}`, task.phase, "message", step.body ?? "");
@@ -137,7 +150,7 @@ function brain(options: { list?: () => Response; refuseCreate?: boolean } = {}) 
     }
     return new Response(null, { status: 404 });
   });
-  return { fetcher, calls, tasks };
+  return { fetcher, calls, tasks, fundable };
 }
 
 function renderAt(path: string) {
@@ -272,6 +285,25 @@ describe("tasks from the brain", () => {
       expect(screen.getByRole("listitem", { current: "step" }).textContent).toBe("Working");
     });
     expect(calls).toContainEqual({ method: "POST", path: `/api/tasks/${planId}`, body: { kind: "advance" } });
+  });
+
+  it("sends the amount to add and shows the budget the brain answers", async () => {
+    const { fetcher, calls, fundable } = brain();
+    vi.stubGlobal("fetch", fetcher);
+    renderAt(`/tasks/${fundId}`);
+    expect(await screen.findByRole("heading", { level: 1, name: "Fund the research" })).toBeTruthy();
+    // Another tab adds 2.00 after this page read the budget.
+    fundable.budget_micro_usd = 4_000_000;
+    fireEvent.click(screen.getByRole("button", { name: "Fund" }));
+    const dialog = within(await screen.findByRole("dialog", { name: "Fund task" }));
+    fireEvent.change(dialog.getByLabelText("Amount to add (USD)"), { target: { value: "1.25" } });
+    fireEvent.click(dialog.getByRole("button", { name: "Add funds" }));
+    await waitFor(() => expect(screen.queryByRole("dialog", { name: "Fund task" })).toBeNull());
+    expect(calls.filter((call) => call.method === "POST")).toEqual([
+      { method: "POST", path: `/api/tasks/${fundId}`, body: { kind: "fund", add: 1_250_000 } },
+    ]);
+    expect(fundable.budget_micro_usd).toBe(5_250_000);
+    expect(await screen.findByText("Limit: US$5.25")).toBeTruthy();
   });
 
   it("does not hide a 401 behind the sample tasks", async () => {

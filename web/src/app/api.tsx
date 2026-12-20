@@ -608,7 +608,8 @@ export interface ApiClient {
   dismissNotification(id: string): Promise<void>;
   nextPhase(taskId: string): Promise<Task>;
   failTask(taskId: string): Promise<Task>;
-  fundTask(taskId: string, budgetMicroUsd: number): Promise<Task>;
+  /** POST /api/tasks/{id} {kind: "fund", add}: the brain adds addMicroUsd to the budget it holds. */
+  fundTask(taskId: string, addMicroUsd: number): Promise<Task>;
   endTask(taskId: string): Promise<Task>;
   resumeTask(taskId: string): Promise<Task>;
   /**
@@ -1867,14 +1868,16 @@ export function createStubApi(options: StubOptions = {}): ApiClient {
       if (task.runner_owned) task.run_state = "ended";
       return copy(task);
     },
-    async fundTask(taskId, budgetMicroUsd) {
+    async fundTask(taskId, addMicroUsd) {
       const task = editableTask(taskId);
       const current = task.budgetMicroUsd;
-      if (current === undefined || !Number.isInteger(budgetMicroUsd) || budgetMicroUsd < Math.max(1, current) || budgetMicroUsd > taskBudgetMax) {
+      if (current === undefined || !Number.isInteger(addMicroUsd) || addMicroUsd < 1) {
         throw new BrainError(400, "invalid budget");
       }
-      if (budgetMicroUsd === current) return copy(task);
       if (task.status === "Done" || task.status === "Failed") throw new BrainError(409, "task is closed");
+      // Like the brain: the add goes on the stored budget, so two adds both count.
+      const budgetMicroUsd = current + addMicroUsd;
+      if (budgetMicroUsd > taskBudgetMax) throw new BrainError(400, "invalid budget");
       task.budgetMicroUsd = budgetMicroUsd;
       task.spendLimit = formatMicroUsd(budgetMicroUsd);
       if (task.pause_reason === "budget" && task.spentMicroUsd !== undefined && task.spentMicroUsd < budgetMicroUsd) {

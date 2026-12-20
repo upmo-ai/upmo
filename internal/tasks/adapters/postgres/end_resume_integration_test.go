@@ -956,7 +956,7 @@ func testVerifyingRunnerResume(t *testing.T) {
 			if action == "Wake" {
 				_, err = app.WakeTask(ctx, store, ownerAccess, task.ID)
 			} else {
-				err = app.Fund(ctx, store, ownerAccess, task.ID, domain.DefaultBudget+1)
+				err = app.Fund(ctx, store, ownerAccess, task.ID, 1)
 			}
 			if err != nil {
 				t.Fatalf("%s Verifying: %v", action, err)
@@ -1914,7 +1914,7 @@ func TestFundRespectsPauseReasonAndConfirmedEnqueue(t *testing.T) {
 			t.Fatal(err)
 		}
 
-		if err := app.Fund(ctx, store, ownerAccess, task.ID, domain.DefaultBudget+1000); !errors.Is(err, app.ErrBusy) {
+		if err := app.Fund(ctx, store, ownerAccess, task.ID, 1000); !errors.Is(err, app.ErrBusy) {
 			t.Fatalf("Fund while job running = %v, want ErrBusy", err)
 		}
 		if !taskBool(t, owner, `SELECT paused FROM tasks.tasks WHERE id = $1::uuid`, task.ID) {
@@ -1927,7 +1927,7 @@ func TestFundRespectsPauseReasonAndConfirmedEnqueue(t *testing.T) {
 		if _, err := owner.Exec(ctx, `UPDATE platform.river_job SET state = 'completed', finalized_at = now() WHERE id = $1`, res.Job.ID); err != nil {
 			t.Fatal(err)
 		}
-		if err := app.Fund(ctx, store, ownerAccess, task.ID, domain.DefaultBudget+1000); err != nil {
+		if err := app.Fund(ctx, store, ownerAccess, task.ID, 1000); err != nil {
 			t.Fatalf("Fund after job completed = %v", err)
 		}
 		if taskBool(t, owner, `SELECT paused FROM tasks.tasks WHERE id = $1::uuid`, task.ID) {
@@ -1947,8 +1947,11 @@ func TestFundRespectsPauseReasonAndConfirmedEnqueue(t *testing.T) {
 		if _, err := store.EndTask(ctx, ownerAccess, endedTask.ID); err != nil {
 			t.Fatal(err)
 		}
-		if err := app.Fund(ctx, store, ownerAccess, endedTask.ID, domain.DefaultBudget+500); err != nil {
+		if err := app.Fund(ctx, store, ownerAccess, endedTask.ID, 1_000_000); err != nil {
 			t.Fatal(err)
+		}
+		if got := taskInt(t, owner, `SELECT budget FROM tasks.tasks WHERE id = $1::uuid`, endedTask.ID); got != domain.DefaultBudget+1_000_000 {
+			t.Fatalf("ended budget after Fund = %d, want %d", got, domain.DefaultBudget+1_000_000)
 		}
 		if !taskBool(t, owner, `SELECT paused FROM tasks.tasks WHERE id = $1::uuid`, endedTask.ID) {
 			t.Fatal("Fund unpaused ended task")
@@ -1972,7 +1975,7 @@ func TestFundRespectsPauseReasonAndConfirmedEnqueue(t *testing.T) {
 		if err := store.PauseLimitRunner(ctx, ownerAccess, limitTask.ID, claim.Token); err != nil {
 			t.Fatal(err)
 		}
-		if err := app.Fund(ctx, store, ownerAccess, limitTask.ID, domain.DefaultBudget+500); err != nil {
+		if err := app.Fund(ctx, store, ownerAccess, limitTask.ID, 500); err != nil {
 			t.Fatal(err)
 		}
 		if !taskBool(t, owner, `SELECT paused FROM tasks.tasks WHERE id = $1::uuid`, limitTask.ID) {
@@ -1998,7 +2001,7 @@ func TestFundRespectsPauseReasonAndConfirmedEnqueue(t *testing.T) {
 
 		noEnqStore := postgres.Store{Pool: appPool, Runner: pgtest.Runner(t, owner)}
 		newBudget := int64(domain.DefaultBudget + 500)
-		if err := app.Fund(ctx, noEnqStore, ownerAccess, task.ID, newBudget); err != nil {
+		if err := app.Fund(ctx, noEnqStore, ownerAccess, task.ID, 500); err != nil {
 			t.Fatalf("Fund without enqueuer = %v", err)
 		}
 		if got := taskInt(t, owner, `SELECT budget FROM tasks.tasks WHERE id = $1::uuid`, task.ID); got != newBudget {
@@ -2017,7 +2020,7 @@ func TestFundRespectsPauseReasonAndConfirmedEnqueue(t *testing.T) {
 		// Also verify RunnerReady false keeps it paused with no job.
 		unreadyStore := store
 		unreadyStore.RunnerReady = func() bool { return false }
-		if err := app.Fund(ctx, unreadyStore, ownerAccess, task.ID, newBudget+500); err != nil {
+		if err := app.Fund(ctx, unreadyStore, ownerAccess, task.ID, 500); err != nil {
 			t.Fatalf("Fund with RunnerReady false = %v", err)
 		}
 		if !taskBool(t, owner, `SELECT paused FROM tasks.tasks WHERE id = $1::uuid`, task.ID) {
@@ -2682,7 +2685,7 @@ func TestConcurrencyResumeVsFund(t *testing.T) {
 				resumeCh <- c
 			}
 			runFund := func() {
-				req := httptest.NewRequest(http.MethodPost, "/api/tasks/"+task.ID, bytes.NewBufferString(fmt.Sprintf(`{"kind":"fund","amount":%d}`, domain.DefaultBudget+1000)))
+				req := httptest.NewRequest(http.MethodPost, "/api/tasks/"+task.ID, bytes.NewBufferString(`{"kind":"fund","add":1000}`))
 				req.Header.Set("X-As", "owner")
 				req.Header.Set("Content-Type", "application/json")
 				rec := httptest.NewRecorder()
