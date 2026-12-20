@@ -42,29 +42,7 @@ const viewChoices: { role: ViewRole; label: string }[] = [
 ];
 
 export function MembersPage() {
-  const probe = useQuery({
-    queryKey: ["members-live"],
-    retry: false,
-    queryFn: async () => {
-      try {
-        const response = await fetch("/api/members", { credentials: "include" });
-        if (!response.ok) return null;
-        const body: unknown = await response.json();
-        return Array.isArray(body) ? (body as LiveMember[]) : null;
-      } catch {
-        return null;
-      }
-    },
-  });
-  if (probe.isPending) {
-    return (
-      <Stack gap="lg" className="settings-content">
-        <PageHeader title="Members" />
-      </Stack>
-    );
-  }
-  if (Array.isArray(probe.data)) return <LiveMembers />;
-  return <StubMembers />;
+  return useApi().live ? <LiveMembers /> : <StubMembers />;
 }
 
 function StubMembers() {
@@ -389,6 +367,16 @@ function LiveMembers() {
   return (
     <Stack gap="lg" className="settings-content">
       <PageHeader title="Members" />
+      {members.isError ? (
+        <Group gap="xs">
+          <Text role="alert" c="red">
+            {members.error.message}
+          </Text>
+          <Button type="button" variant="default" size="xs" onClick={() => void members.refetch()}>
+            Retry
+          </Button>
+        </Group>
+      ) : null}
       {error ? (
         <Text role="alert" c="red">
           {error}

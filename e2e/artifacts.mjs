@@ -1,4 +1,5 @@
 import { createRequire } from "node:module";
+import { routeSampleArtifacts } from "./sample-artifacts.mjs";
 import { signInWithPassword, storagePath } from "./session.mjs";
 
 // The official image ships browsers, not the npm package. e2e/run.sh installs
@@ -11,7 +12,6 @@ if (!url) {
   throw new Error("WEB_URL is not set");
 }
 
-// The artifact screens read the in-memory API, so the state lives in the page.
 const browser = await chromium.launch({
   args: ["--no-sandbox", "--disable-dev-shm-usage"],
 });
@@ -99,13 +99,9 @@ try {
     colorScheme: "light",
     reducedMotion: "reduce",
   });
-  // Artifacts are still sample data kept under the sample task ids until the
-  // artifacts backend package lands, so this script reads the sample tasks too:
-  // the tasks list is answered 404, which is how the web knows to use them.
-  // Everything else is the real brain.
-  await context.route(/\/api\/tasks$/, (route) =>
-    route.fulfill({ status: 404, contentType: "application/json", body: '{"error":"not found"}' }),
-  );
+  // The brain has no artifacts to open, so the sample tasks and their files are
+  // routed in the brain's wire shapes. Everything else is the real brain.
+  await routeSampleArtifacts(context);
   const page = await context.newPage();
   await signInWithPassword(page, url);
 

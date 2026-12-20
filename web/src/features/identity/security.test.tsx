@@ -4,6 +4,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
 import { App } from "../../App";
 import { createStubApi, type ApiClient } from "../../app/api";
+import { createBrainApi } from "../../app/brain-api";
 import { AppProviders } from "../../theme";
 import { lastPasskeyReason, lastPasswordReason } from "./rules";
 
@@ -182,7 +183,9 @@ function stubRefusedStepUp() {
         return Response.json([{ id: "pk-1", name: "Desk key", added: "2026-12-01T10:00:00Z", last_used: null }]);
       }
       if (path === "/api/sessions") return Response.json([]);
-      if (path === "/api/session") return Response.json({ has_password: false });
+      if (path === "/api/session") {
+        return Response.json({ user_id: "ada", has_password: false, sign_in_method: "passkey", passkey_count: 1 });
+      }
       if (path === "/api/passkeys/step-up/options") return Response.json({ publicKey: {} });
       if (path === "/api/passkeys/step-up/finish") return Response.json({ error: "unauthorized" }, { status: 401 });
       if (path === "/api/passkeys/pk-1" || path === "/api/passkeys/options") {
@@ -198,7 +201,7 @@ function renderLive() {
   const history = createMemoryHistory({ initialEntries: ["/security"] });
   render(
     <AppProviders>
-      <App history={history} client={createStubApi()} />
+      <App history={history} client={createBrainApi()} />
     </AppProviders>,
   );
 }
@@ -240,5 +243,49 @@ describe("security on the brain, when step-up refuses the passkey", () => {
     expect(await screen.findByText(refusedSentence)).toBeTruthy();
     expect(screen.queryByText("Try again.")).toBeNull();
     expect(get).toHaveBeenCalledTimes(1);
+  });
+});
+
+describe("security on the brain, when a read fails", () => {
+  beforeEach(() => {
+    localStorage.clear();
+  });
+
+  afterEach(() => {
+    cleanup();
+    vi.unstubAllGlobals();
+  });
+
+  it("UPM-498 shows the error and Retry when the brain cannot list passkeys, never the sample passkey", async () => {
+    let reads = 0;
+    let failing = true;
+    vi.stubGlobal(
+      "fetch",
+      vi.fn<typeof fetch>(async (input, init) => {
+        const path = String(input);
+        if (path === "/api/passkeys" && (init?.method ?? "GET") === "GET") {
+          reads += 1;
+          if (failing) return Response.json({ error: "internal" }, { status: 500 });
+          return Response.json([{ id: "pk-1", name: "Desk key", added: "2026-12-01T10:00:00Z", last_used: null }]);
+        }
+        if (path === "/api/sessions") return Response.json([]);
+        if (path === "/api/session") {
+          return Response.json({ user_id: "ada", has_password: true, sign_in_method: "passkey", passkey_count: 1 });
+        }
+        return new Response(null, { status: 404 });
+      }),
+    );
+    renderLive();
+
+    expect(await screen.findByText("Failed to load passkeys.")).toBeTruthy();
+    expect(screen.queryByText("Laptop")).toBeNull();
+    expect(screen.queryByRole("list", { name: "Passkeys" })).toBeNull();
+    expect(reads).toBe(1);
+
+    failing = false;
+    fireEvent.click(screen.getByRole("button", { name: "Retry" }));
+    expect(await screen.findByText("Desk key")).toBeTruthy();
+    expect(screen.queryByText("Failed to load passkeys.")).toBeNull();
+    expect(reads).toBe(2);
   });
 });

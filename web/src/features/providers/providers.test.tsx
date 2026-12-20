@@ -5,13 +5,14 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
 import { App } from "../../App";
 import { type ProviderAccount, type ProviderVendor } from "../../app/api";
+import { createBrainApi } from "../../app/brain-api";
 import { AppProviders } from "../../theme";
 
 function renderAt(path: string) {
   const history = createMemoryHistory({ initialEntries: [path] });
   render(
     <AppProviders>
-      <App history={history} />
+      <App history={history} client={createBrainApi()} />
     </AppProviders>,
   );
 }
@@ -127,9 +128,8 @@ function pricingView(model: string, override?: { input?: number; output?: number
   };
 }
 
-// Puts the page in live mode: GET /api/tasks answers, so the shared client talks
-// to fetch instead of the in-memory stub. Every request is recorded so tests
-// can assert on the payloads the screens send.
+// A brain for the page on the brain client (renderAt passes createBrainApi()).
+// Every request is recorded so tests can assert on the payloads the screens send.
 function stubProviderApi(
   options: {
     accounts?: ProviderAccount[];
@@ -152,7 +152,7 @@ function stubProviderApi(
       const method = init?.method ?? "GET";
       const body = typeof init?.body === "string" ? (JSON.parse(init.body) as Record<string, unknown>) : null;
       requests.push({ url, method, body });
-      // The shared client asks GET /api/tasks first to decide whether a brain is there.
+      if (url === "/api/session" && method === "GET") return Response.json({ user_id: "ada", sign_in_method: "password", has_password: true });
       if (url === "/api/tasks" && method === "GET") return Response.json([]);
       if (url === "/api/members" && method === "GET") {
         return Response.json([{ id: "m-ada", name: "Ada", email: "ada@example.com", role: { system: "owner" }, teams: [] }]);

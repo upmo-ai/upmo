@@ -3,13 +3,26 @@ import { act, cleanup, fireEvent, render, screen, waitFor, within } from "@testi
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
 import { App } from "../../App";
+import { createBrainApi } from "../../app/brain-api";
 import { AppProviders } from "../../theme";
 
+/** The sample app: no client, so the test default builds the stub. */
 function renderAgents(path = "/agents") {
   const history = createMemoryHistory({ initialEntries: [path] });
   render(
     <AppProviders>
       <App history={history} />
+    </AppProviders>,
+  );
+  return history;
+}
+
+/** The page on the brain client, for a test whose fetch is a brain. */
+function renderLive(path = "/agents") {
+  const history = createMemoryHistory({ initialEntries: [path] });
+  render(
+    <AppProviders>
+      <App history={history} client={createBrainApi()} />
     </AppProviders>,
   );
   return history;
@@ -85,6 +98,7 @@ function brain(rows: Row[], refuse?: (call: Call) => Response | undefined, route
       calls.push({ method, path, body });
       const refused = refuse?.({ method, path, body });
       if (refused) return refused;
+      if (path === "/api/session") return Response.json({ user_id: "ada", sign_in_method: "password", has_password: true });
       if (path === "/api/tasks") return Response.json([]);
       if (path === "/api/providers/sharing") return Response.json({ can_share: false });
       if (path === "/api/shares/teams") return Response.json([]);
@@ -160,7 +174,7 @@ describe("agents page", () => {
 
   it("lists own agents first and marks a workspace agent as shared and read only", async () => {
     brain([mine, house]);
-    renderAgents();
+    renderLive();
 
     expect(await screen.findByRole("heading", { level: 1, name: "Agents" })).toBeTruthy();
     const own = await screen.findByTestId("agent-card-a1");
@@ -181,7 +195,7 @@ describe("agents page", () => {
 
   it("offers edit and delete on a workspace agent only when the brain says the person may change it", async () => {
     brain([managed]);
-    renderAgents();
+    renderLive();
 
     const card = await screen.findByTestId("agent-card-g2");
     expect(within(card).getByText("Workspace")).toBeTruthy();
@@ -191,7 +205,7 @@ describe("agents page", () => {
 
   it("creates an agent with its instructions, route and a model from the person's accounts", async () => {
     const calls = brain([house]);
-    renderAgents();
+    renderLive();
 
     click(await screen.findByRole("button", { name: "New agent" }));
     const dialog = await screen.findByRole("dialog");
@@ -224,7 +238,7 @@ describe("agents page", () => {
         ? Response.json({ error: "An agent with that name already exists." }, { status: 409 })
         : undefined,
     );
-    renderAgents();
+    renderLive();
 
     click(await screen.findByRole("button", { name: "New agent" }));
     const dialog = await screen.findByRole("dialog");
@@ -237,7 +251,7 @@ describe("agents page", () => {
 
   it("edits an agent by sending only the fields that changed", async () => {
     const calls = brain([mine]);
-    renderAgents();
+    renderLive();
 
     click(await screen.findByRole("button", { name: "Edit Writer" }));
     const dialog = await screen.findByRole("dialog");
@@ -255,7 +269,7 @@ describe("agents page", () => {
 
   it("deletes an agent after a confirmation", async () => {
     const calls = brain([mine]);
-    renderAgents();
+    renderLive();
 
     click(await screen.findByRole("button", { name: "Delete Writer" }));
     expect(calls.some((c) => c.method === "DELETE")).toBe(false);
@@ -268,7 +282,7 @@ describe("agents page", () => {
 
   it("filters the list by what the person types", async () => {
     brain([mine, house]);
-    renderAgents();
+    renderLive();
 
     await screen.findByTestId("agent-card-a1");
     fireEvent.change(screen.getByLabelText("Search agents"), { target: { value: "house" } });
@@ -280,13 +294,13 @@ describe("agents page", () => {
 
   it("invites the first agent when there are none", async () => {
     brain([]);
-    renderAgents();
+    renderLive();
     expect(await screen.findByRole("heading", { name: "Add an agent" })).toBeTruthy();
   });
 
   it("omits the sharing choice when the brain says the person may not share", async () => {
     brain([managed]);
-    renderAgents();
+    renderLive();
     click(await screen.findByRole("button", { name: "Edit Managed" }));
     const dialog = await screen.findByRole("dialog");
     await waitFor(() => expect(within(dialog).queryByText("Who can use this agent")).toBeNull());
@@ -302,13 +316,14 @@ describe("agents page", () => {
         calls.push({ method, path, body: undefined });
         if (path === "/api/providers/sharing") return Response.json({ can_share: true });
         if (path === "/api/shares/teams") return Response.json([{ id: "t1", name: "Finance" }]);
+        if (path === "/api/session") return Response.json({ user_id: "ada", sign_in_method: "password", has_password: true });
         if (path === "/api/tasks") return Response.json([]);
         if (path === "/api/providers") return Response.json([]);
         if (path === "/api/agents") return Response.json([]);
         return new Response(null, { status: 404 });
       }),
     );
-    renderAgents();
+    renderLive();
     click(await screen.findByRole("button", { name: "New agent" }));
     const dialog = await screen.findByRole("dialog");
     await waitFor(() => expect(within(dialog).getByText("Who can use this agent")).toBeTruthy());
@@ -319,7 +334,7 @@ describe("agents page", () => {
     brain([], (call) =>
       call.path === "/api/agents" ? Response.json({ error: "pq: relation secret" }, { status: 500 }) : undefined,
     );
-    renderAgents();
+    renderLive();
     expect(await screen.findByText("Agents could not be loaded")).toBeTruthy();
     expect(screen.getByText("Something went wrong. Try again.")).toBeTruthy();
     expect(screen.queryByText(/secret/)).toBeNull();
@@ -375,7 +390,7 @@ describe("UPM-503 the agent route is picked from the person's routes", () => {
 
   it("UPM-503 offers only the routes the person can use, and sends the one picked", async () => {
     const calls = brain([house], undefined, [route("chat"), route("ops", { can_use: false, usable: false })]);
-    renderAgents();
+    renderLive();
 
     click(await screen.findByRole("button", { name: "New agent" }));
     const dialog = await screen.findByRole("dialog");
@@ -397,7 +412,7 @@ describe("UPM-503 the agent route is picked from the person's routes", () => {
       route("emb", { capability: "embed" }),
       route("dead", { usable: false }),
     ]);
-    renderAgents();
+    renderLive();
 
     click(await screen.findByRole("button", { name: "New agent" }));
     await routeSelect(await screen.findByRole("dialog"));
@@ -406,7 +421,7 @@ describe("UPM-503 the agent route is picked from the person's routes", () => {
 
   it("UPM-503 sends an empty route when none is picked", async () => {
     const calls = brain([house], undefined, [route("chat")]);
-    renderAgents();
+    renderLive();
 
     click(await screen.findByRole("button", { name: "New agent" }));
     const dialog = await screen.findByRole("dialog");
@@ -428,7 +443,7 @@ describe("UPM-503 the agent route is picked from the person's routes", () => {
 
   it("UPM-503 keeps a route that is no longer offered and does not send it when only the name changes", async () => {
     const calls = brain([{ ...mine, route: "old" }], undefined, [route("chat")]);
-    renderAgents();
+    renderLive();
 
     click(await screen.findByRole("button", { name: "Edit Writer" }));
     const dialog = await screen.findByRole("dialog");
@@ -446,7 +461,7 @@ describe("UPM-503 the agent route is picked from the person's routes", () => {
 
   it("UPM-503 falls back to typing the route when the routes cannot be loaded", async () => {
     const calls = brain([house], routesDown);
-    renderAgents();
+    renderLive();
 
     click(await screen.findByRole("button", { name: "New agent" }));
     const dialog = await screen.findByRole("dialog");
@@ -465,7 +480,7 @@ describe("UPM-503 the agent route is picked from the person's routes", () => {
 
   it("UPM-503 reads a routes list the chat page could not load as a failed GET", async () => {
     const calls = brain([house], routesDown);
-    const history = renderAgents("/chat");
+    const history = renderLive("/chat");
     await waitFor(() => expect(calls.some((c) => c.path === "/api/gateway/routes")).toBe(true));
     act(() => {
       history.push("/agents");
@@ -514,7 +529,7 @@ describe("agents page when the step-up passkey is refused", () => {
 
   it("says the passkey was not accepted on create", async () => {
     brain([mine], refusedStepUp("POST"));
-    renderAgents();
+    renderLive();
 
     click(await screen.findByRole("button", { name: "New agent" }));
     const dialog = await screen.findByRole("dialog");
@@ -526,7 +541,7 @@ describe("agents page when the step-up passkey is refused", () => {
 
   it("says the passkey was not accepted on edit", async () => {
     brain([mine], refusedStepUp("PATCH"));
-    renderAgents();
+    renderLive();
 
     click(await screen.findByRole("button", { name: "Edit Writer" }));
     const dialog = await screen.findByRole("dialog");
@@ -538,7 +553,7 @@ describe("agents page when the step-up passkey is refused", () => {
 
   it("says the passkey was not accepted on delete", async () => {
     brain([mine], refusedStepUp("DELETE"));
-    renderAgents();
+    renderLive();
 
     click(await screen.findByRole("button", { name: "Delete Writer" }));
     click(await screen.findByRole("button", { name: "Delete agent" }));

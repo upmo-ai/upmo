@@ -19,7 +19,7 @@ Run `make help` for every target.
 
 ## Web app
 
-Start the web dev server with `docker compose run --rm --service-ports web pnpm dev`. It listens on localhost:5173. More in [web/README.md](../web/README.md).
+Start the web dev server with `docker compose run --rm --service-ports web pnpm dev`. It listens on localhost:5173. More in [web/README.md](../web/README.md). To run the web without a brain, start the dev server with `docker compose run --rm --service-ports -e VITE_UPMO_STUB=1 web pnpm dev`; a production build ignores the flag.
 
 ## Code layout
 

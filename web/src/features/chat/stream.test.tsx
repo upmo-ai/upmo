@@ -234,6 +234,7 @@ function brain(
     if (method === "GET" && (path === "/api/approvals" || path.startsWith("/api/notifications"))) {
       return Response.json([]);
     }
+    if (path === "/api/session" && method === "GET") return Response.json({ user_id: "ada", sign_in_method: "password", has_password: true });
     if (path === "/api/tasks" && method === "GET") return Response.json([]);
     if (options.listsFail && method === "GET" && ["/api/gateway/routes", "/api/agents", "/api/providers"].includes(path)) {
       return Response.json({ error: "down" }, { status: options.listsFail });

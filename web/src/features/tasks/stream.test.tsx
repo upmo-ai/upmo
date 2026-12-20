@@ -3,6 +3,7 @@ import { act, cleanup, render, screen, waitFor, within } from "@testing-library/
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
 import { App } from "../../App";
+import { createStubApi, type ApiClient } from "../../app/api";
 import { createBrainApi } from "../../app/brain-api";
 import { AppProviders } from "../../theme";
 import { WORKING_POLL_MS } from "./preparing";
@@ -50,7 +51,7 @@ type Call = { method: string; path: string };
 type StoredApproval = { id: string; task_id: string; title: string; action: string; reason: string; state: string };
 
 /** A brain that keeps its tasks in memory and answers like the real routes. */
-function brain(options: { refuseList?: boolean } = {}) {
+function brain() {
   const tasks = [
     stored(prepId, "Prepare the launch site", "Working", "Preparing", [opened]),
     stored(workId, "Stream the October close", "Working", "Working", [opened, advanced]),
@@ -64,12 +65,11 @@ function brain(options: { refuseList?: boolean } = {}) {
     calls.push({ method, path });
     expect(init?.credentials).toBe("include");
 
-    // The shell's bell and the task page read these too; the brain has no notices here.
+    // The shell reads the session; its bell and the task page read these too. The brain has no notices here.
+    if (method === "GET" && path === "/api/session") return Response.json({ user_id: "ada", sign_in_method: "password", has_password: true });
     if (method === "GET" && path === "/api/approvals") return Response.json(approvals);
     if (method === "GET" && path.startsWith("/api/notifications")) return Response.json([]);
     if (path === "/api/tasks" && method === "GET") {
-      // A missing brain: the probe settles on the stub for the whole session.
-      if (options.refuseList) return new Response(null, { status: 404 });
       return Response.json(tasks.map(({ id, title, status, phase }) => ({ id, title, status, phase })));
     }
     const match = /^\/api\/tasks\/([^/]+)$/.exec(path);
@@ -80,11 +80,11 @@ function brain(options: { refuseList?: boolean } = {}) {
   return { fetcher, calls, tasks, approvals };
 }
 
-function renderAt(path: string) {
+function renderAt(path: string, client: ApiClient = createBrainApi()) {
   const history = createMemoryHistory({ initialEntries: [path] });
   render(
     <AppProviders>
-      <App history={history} client={createBrainApi()} />
+      <App history={history} client={client} />
     </AppProviders>,
   );
 }
@@ -820,10 +820,10 @@ describe("task stream", () => {
   });
 
   it("never streams while the stub brain is used", async () => {
-    const { fetcher } = brain({ refuseList: true });
+    const { fetcher } = brain();
     vi.stubGlobal("fetch", fetcher);
     vi.stubGlobal("EventSource", FakeEventSource);
-    renderAt("/tasks/aster-mail");
+    renderAt("/tasks/aster-mail", createStubApi());
 
     expect(await screen.findByRole("heading", { level: 1, name: "Mail triage" })).toBeTruthy();
     expect(FakeEventSource.instances.length).toBe(0);

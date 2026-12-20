@@ -3,14 +3,15 @@ import { act, cleanup, fireEvent, render, screen, waitFor, within } from "@testi
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
 
 import { App } from "../../App";
-import { createStubApi } from "../../app/api";
+import { createStubApi, type ApiClient } from "../../app/api";
+import { createBrainApi } from "../../app/brain-api";
 import { AppProviders } from "../../theme";
 
-function renderAt(path: string) {
+function renderAt(path: string, client?: ApiClient) {
   const history = createMemoryHistory({ initialEntries: [path] });
   render(
     <AppProviders>
-      <App history={history} />
+      <App history={history} client={client} />
     </AppProviders>,
   );
 }
@@ -144,7 +145,7 @@ describe("live tokens", () => {
       return new Response("missing", { status: 404 });
     }) as typeof fetch;
 
-    renderAt("/tokens");
+    renderAt("/tokens", createBrainApi());
     expect(await screen.findByText("Ship")).toBeTruthy();
     expect(screen.getByText("task:view")).toBeTruthy();
     expect(screen.queryByTestId("token-hint")).toBeNull();
@@ -171,5 +172,45 @@ describe("live tokens", () => {
     expect(posted).toContain("2027-01-15");
     expect(posted).toContain("task:view");
     expect(posted).not.toContain("task:delete");
+  });
+
+  it("UPM-498 shows the error and Retry when the brain cannot list tokens, never a sample token", async () => {
+    let reads = 0;
+    let failing = true;
+    globalThis.fetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
+      const url = String(input);
+      if (url.endsWith("/api/tokens") && (init?.method ?? "GET") === "GET") {
+        reads += 1;
+        if (failing) return Response.json({ error: "internal" }, { status: 500 });
+        return Response.json([
+          {
+            id: "tok-1",
+            name: "Ship",
+            scope: ["task:view"],
+            created_at: "2026-10-01T00:00:00Z",
+            expires_at: "2026-12-30T00:00:00Z",
+            last_used_at: null,
+          },
+        ]);
+      }
+      if (url.endsWith("/api/session")) return Response.json({ user_id: "ada" });
+      if (url.endsWith("/api/members")) return Response.json([{ id: "ada", role: { id: "role-owner" } }]);
+      if (url.endsWith("/api/roles")) return Response.json([{ id: "role-owner", permissions: ["task:view"] }]);
+      return new Response("missing", { status: 404 });
+    }) as typeof fetch;
+
+    renderAt("/tokens", createBrainApi());
+    expect(await screen.findByText("Failed to load tokens.")).toBeTruthy();
+    expect(screen.queryByRole("list", { name: "API tokens" })).toBeNull();
+    expect(screen.queryByText("No API tokens yet.")).toBeNull();
+    expect(screen.queryByTestId("token-hint")).toBeNull();
+    expect(document.body.textContent).not.toContain("upmo_pat_");
+    expect(reads).toBe(1);
+
+    failing = false;
+    fireEvent.click(screen.getByRole("button", { name: "Retry" }));
+    expect(await screen.findByText("Ship")).toBeTruthy();
+    expect(screen.queryByText("Failed to load tokens.")).toBeNull();
+    expect(reads).toBe(2);
   });
 });

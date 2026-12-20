@@ -42,15 +42,19 @@ const passwordCopy: Record<PasswordMode, { title: string; body: string; action: 
 export function SecurityPage() {
   const api = useApi();
   const queryClient = useQueryClient();
+  // The brain is read with fetch and never through api.passkeys or api.password, which only the stub has.
+  const live = api.live;
   const me = useQuery({ queryKey: meQueryKey(), queryFn: () => api.me.current() });
-  const passkeys = useQuery({ queryKey: passkeysQueryKey(), queryFn: () => api.passkeys.list() });
+  const passkeys = useQuery({ queryKey: passkeysQueryKey(), queryFn: () => api.passkeys.list(), enabled: !live });
   const livePasskeys = useQuery({
     queryKey: ["live-passkeys"],
-    queryFn: () => liveJSON<LivePasskey[]>("/api/passkeys"),
+    queryFn: () => liveJSON<LivePasskey[]>("/api/passkeys", "Failed to load passkeys."),
+    enabled: live,
   });
   const liveSessions = useQuery({
     queryKey: ["live-sessions"],
-    queryFn: () => liveJSON<LiveSession[]>("/api/sessions"),
+    queryFn: () => liveJSON<LiveSession[]>("/api/sessions", "Failed to load sessions."),
+    enabled: live,
   });
   const [adding, setAdding] = useState(false);
   const [addName, setAddName] = useState("Passkey");
@@ -60,13 +64,14 @@ export function SecurityPage() {
   const liveAccount = useQuery({
     queryKey: ["live-session"],
     queryFn: () => liveObject<{ has_password?: boolean }>("/api/session"),
+    enabled: live,
   });
   const [passwordMode, setPasswordMode] = useState<PasswordMode | null>(null);
   const [passwordDraft, setPasswordDraft] = useState("");
   const [confirming, setConfirming] = useState(false);
   const [confirmDraft, setConfirmDraft] = useState("");
   const [notice, setNotice] = useState("");
-  const live = livePasskeys.data != null;
+  const passkeyRead = live ? livePasskeys : passkeys;
 
   const refresh = async () => {
     await queryClient.invalidateQueries({ queryKey: passkeysQueryKey() });
@@ -140,8 +145,8 @@ export function SecurityPage() {
       },
     },
   );
-  const list = livePasskeys.data
-    ? livePasskeys.data.map((item) => ({
+  const list = live
+    ? (livePasskeys.data ?? []).map((item) => ({
         id: item.id,
         name: item.name,
         added: item.added,
@@ -151,7 +156,7 @@ export function SecurityPage() {
   const savePassword = useMutation({
     meta: { shown: true },
     mutationFn: async () => {
-      if (liveAccount.data) return saveLivePassword(passwordMode, passwordDraft, list.length);
+      if (live) return saveLivePassword(passwordMode, passwordDraft, list.length);
       if (passwordMode === "set") return api.password.set();
       if (passwordMode === "change") return api.password.change();
       return api.password.remove();
@@ -210,12 +215,19 @@ export function SecurityPage() {
   return (
     <Stack gap="lg">
       <PageHeader title="Security" />
-      {passkeys.isError ? (
-        <Text role="alert" c="red">
-          {passkeys.error?.message ?? "Failed to load passkeys."}
-        </Text>
+      {passkeyRead.isError ? (
+        <Group gap="xs">
+          <Text role="alert" c="red">
+            {passkeyRead.error?.message ?? "Failed to load passkeys."}
+          </Text>
+          {live ? (
+            <Button type="button" variant="default" size="xs" onClick={() => void livePasskeys.refetch()}>
+              Retry
+            </Button>
+          ) : null}
+        </Group>
       ) : null}
-      {me.data && passkeys.data ? (
+      {me.data && passkeyRead.data ? (
         <>
           <Stack gap="sm">
             <Title order={2}>Passkeys</Title>
@@ -424,15 +436,12 @@ async function saveLivePassword(mode: PasswordMode | null, password: string, pas
   throw new Error(message);
 }
 
-async function liveJSON<T>(path: string): Promise<T | null> {
-  try {
-    const response = await fetch(path, { credentials: "include" });
-    if (!response.ok) return null;
-    const body: unknown = await response.json();
-    return Array.isArray(body) ? (body as T) : null;
-  } catch {
-    return null;
-  }
+async function liveJSON<T>(path: string, failure: string): Promise<T> {
+  const response = await fetch(path, { credentials: "include" });
+  if (!response.ok) throw new Error(failure);
+  const body: unknown = await response.json().catch(() => null);
+  if (!Array.isArray(body)) throw new Error(failure);
+  return body as T;
 }
 
 function PasskeyRow({

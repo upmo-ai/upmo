@@ -101,29 +101,7 @@ function daysUntil(day: string): number {
 }
 
 export function TokensPage() {
-  const probe = useQuery({
-    queryKey: ["tokens-live"],
-    retry: false,
-    queryFn: async () => {
-      try {
-        const response = await fetch("/api/tokens", { credentials: "include" });
-        if (!response.ok) return null;
-        const body: unknown = await response.json();
-        return Array.isArray(body) ? (body as LiveToken[]) : null;
-      } catch {
-        return null;
-      }
-    },
-  });
-  if (probe.isPending) {
-    return (
-      <Stack gap="lg" className="settings-content">
-        <PageHeader title="API tokens" />
-      </Stack>
-    );
-  }
-  if (Array.isArray(probe.data)) return <LiveTokens />;
-  return <StubTokens />;
+  return useApi().live ? <LiveTokens /> : <StubTokens />;
 }
 
 function StubTokens() {
@@ -394,9 +372,14 @@ function LiveTokens() {
     <Stack gap="lg" className="settings-content">
       <PageHeader title="API tokens" />
       {tokens.isError ? (
-        <Text role="alert" c="red">
-          {tokens.error instanceof Error ? tokens.error.message : "Failed to load tokens."}
-        </Text>
+        <Group gap="xs">
+          <Text role="alert" c="red">
+            {tokens.error instanceof Error ? tokens.error.message : "Failed to load tokens."}
+          </Text>
+          <Button type="button" variant="default" size="xs" onClick={() => void tokens.refetch()}>
+            Retry
+          </Button>
+        </Group>
       ) : null}
       <div>
         <Button type="button" onClick={() => setOpened(true)}>

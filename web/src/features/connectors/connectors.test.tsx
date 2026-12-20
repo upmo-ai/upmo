@@ -4,6 +4,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
 import { App } from "../../App";
 import { BrainError, createStubApi, type ApiClient } from "../../app/api";
+import { createBrainApi } from "../../app/brain-api";
 import { AppProviders } from "../../theme";
 
 // The first findBy after a route render waits on a lazy chunk and a fetch. The 1000ms default
@@ -26,9 +27,9 @@ interface FetchCall {
   body?: string;
 }
 
-// A live brain: GET /api/connector-grants answers an array and a PUT saves the
-// grant. Every request is recorded. `probe` holds the grants answer back until
-// the test lets it go.
+// A live brain: GET /api/session answers a signed-in person, GET
+// /api/connector-grants answers an array and a PUT saves the grant. Every
+// request is recorded. `probe` holds the grants answer back until the test lets it go.
 function stubLiveFetch(grants: unknown[] = [], probe?: Promise<void>) {
   const calls: FetchCall[] = [];
   vi.stubGlobal(
@@ -38,6 +39,7 @@ function stubLiveFetch(grants: unknown[] = [], probe?: Promise<void>) {
       const method = init?.method ?? "GET";
       const body = typeof init?.body === "string" ? init.body : undefined;
       calls.push({ url, method, body });
+      if (url === "/api/session") return Response.json({ user_id: "ada", sign_in_method: "passkey", passkey_count: 1 });
       if (url === "/api/connector-grants" && method === "GET") {
         if (probe) await probe;
         return Response.json(grants);
@@ -608,15 +610,16 @@ describe("connectors", () => {
     vi.stubGlobal(
       "fetch",
       vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+        if (String(input) === "/api/session") return Response.json({ user_id: "ada" });
         if (String(input) === "/api/connector-grants" && !init?.method) {
           return Response.json([{ connector: "github", resource_scope: "all", resource_ids: [], changes: "ask" }]);
         }
         return new Response(null, { status: 404 });
       }),
     );
-    const stub = createStubApi();
-    const get = vi.fn<ApiClient["connectors"]["rules"]["get"]>(stub.connectors.rules.get);
-    const client: ApiClient = { ...stub, connectors: { ...stub.connectors, rules: { get, put: stub.connectors.rules.put } } };
+    const brain = createBrainApi();
+    const get = vi.fn<ApiClient["connectors"]["rules"]["get"]>(brain.connectors.rules.get);
+    const client: ApiClient = { ...brain, connectors: { ...brain.connectors, rules: { get, put: brain.connectors.rules.put } } };
     renderAt("/connectors", client);
 
     expect(await screen.findByTestId("connector-card-github")).toBeTruthy();
@@ -626,29 +629,23 @@ describe("connectors", () => {
     expect(get).not.toHaveBeenCalled();
   });
 
-  it("UPM-207 fetches the grant list on mount instead of freezing on the probe snapshot", async () => {
+  it("UPM-498 reads the grant list once on mount, with no probe first", async () => {
     let calls = 0;
     vi.stubGlobal(
       "fetch",
       vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+        if (String(input) === "/api/session") return Response.json({ user_id: "ada" });
         if (String(input) === "/api/connector-grants" && !init?.method) {
           calls += 1;
-          return Response.json(
-            calls === 1
-              ? []
-              : [{ connector: "github", resource_scope: "all", resource_ids: [], changes: "ask" }],
-          );
+          return Response.json([{ connector: "github", resource_scope: "all", resource_ids: [], changes: "ask" }]);
         }
         return new Response(null, { status: 404 });
       }),
     );
-    renderAt("/connectors");
+    renderAt("/connectors", createBrainApi());
 
-    // The first call is the live probe and sees an empty workspace. The list
-    // must then fetch for itself; seeding it with the probe snapshot would
-    // count as fresh forever and hide the connector the API now serves.
     expect(await screen.findByTestId("connector-card-github")).toBeTruthy();
-    expect(calls).toBe(2);
+    expect(calls).toBe(1);
   });
 
   it("UPM-207 opens the editor for a connector that was connected in the same session", async () => {
@@ -657,6 +654,7 @@ describe("connectors", () => {
       "fetch",
       vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
         const url = String(input);
+        if (url === "/api/session") return Response.json({ user_id: "ada" });
         if (url === "/api/connector-grants" && !init?.method) {
           return Response.json(grants);
         }
@@ -667,7 +665,7 @@ describe("connectors", () => {
         return new Response(null, { status: 404 });
       }),
     );
-    const history = renderAt("/connectors/new");
+    const history = renderAt("/connectors/new", createBrainApi());
 
     expect(await screen.findByRole("heading", { level: 1, name: "Connect a tool" })).toBeTruthy();
     expect(await screen.findByText("Review", { exact: true })).toBeTruthy();
@@ -692,7 +690,7 @@ describe("connectors", () => {
 
   it("UPM-497 connects a tool on a live brain with no credentials and no connection test", async () => {
     const calls = stubLiveFetch();
-    const history = renderAt("/connectors/new");
+    const history = renderAt("/connectors/new", createBrainApi());
 
     expect(await screen.findByRole("heading", { level: 1, name: "Connect a tool" })).toBeTruthy();
     expect(await screen.findByText("Review", { exact: true })).toBeTruthy();
@@ -748,9 +746,9 @@ describe("connectors", () => {
 
   it("UPM-497 never calls the stub connection test on a live brain", async () => {
     stubLiveFetch();
-    const stub = createStubApi();
-    const test = vi.fn<ApiClient["connectors"]["test"]>(stub.connectors.test);
-    const client: ApiClient = { ...stub, connectors: { ...stub.connectors, test } };
+    const brain = createBrainApi();
+    const test = vi.fn<ApiClient["connectors"]["test"]>(brain.connectors.test);
+    const client: ApiClient = { ...brain, connectors: { ...brain.connectors, test } };
     const history = renderAt("/connectors/new", client);
 
     expect(await screen.findByText("Review", { exact: true })).toBeTruthy();
@@ -772,7 +770,7 @@ describe("connectors", () => {
     const calls = stubLiveFetch([
       { connector: "github", resource_scope: "these", resource_ids: ["o/r"], changes: "allow" },
     ]);
-    const history = renderAt("/connectors/github/edit");
+    const history = renderAt("/connectors/github/edit", createBrainApi());
 
     expect(await screen.findByRole("heading", { level: 1, name: "Edit GitHub permissions" })).toBeTruthy();
     expect(screen.getByText("Permissions & Scope")).toBeTruthy();
@@ -817,7 +815,7 @@ describe("connectors", () => {
 
   it("UPM-497 goes back from live Permissions to Tool in create mode", async () => {
     stubLiveFetch();
-    renderAt("/connectors/new");
+    renderAt("/connectors/new", createBrainApi());
 
     expect(await screen.findByText("Review", { exact: true })).toBeTruthy();
     act(() => {
@@ -830,13 +828,13 @@ describe("connectors", () => {
     expect(await screen.findByText("Select Tool")).toBeTruthy();
   });
 
-  it("UPM-497 shows the loading shell, not the stub wizard, while the live probe is pending", async () => {
+  it("UPM-497 shows the loading shell, not the stub wizard, while the live grants read is pending", async () => {
     let release = () => {};
     const probe = new Promise<void>((resolve) => {
       release = resolve;
     });
     stubLiveFetch([], probe);
-    renderAt("/connectors/new");
+    renderAt("/connectors/new", createBrainApi());
 
     expect(await screen.findByRole("heading", { level: 1, name: "Loading connector..." })).toBeTruthy();
     expect(screen.queryByText("Authentication")).toBeNull();
@@ -909,5 +907,68 @@ describe("connectors", () => {
     fireEvent.change(filter, { target: { value: "notion" } });
     expect(await screen.findByRole("button", { name: "Notion" })).toBeTruthy();
     expect(screen.queryByRole("button", { name: "Slack" })).toBeNull();
+  });
+
+  it("UPM-498 shows the error and Retry when the brain cannot list grants, never the sample connectors", async () => {
+    let reads = 0;
+    let failing = true;
+    vi.stubGlobal(
+      "fetch",
+      vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+        const url = String(input);
+        if (url === "/api/session") return Response.json({ user_id: "ada" });
+        if (url === "/api/connector-grants" && !init?.method) {
+          reads += 1;
+          if (failing) return Response.json({ error: "internal" }, { status: 500 });
+          return Response.json([{ connector: "notion", resource_scope: "all", resource_ids: [], changes: "ask" }]);
+        }
+        return new Response(null, { status: 404 });
+      }),
+    );
+    renderAt("/connectors", createBrainApi());
+
+    expect(await screen.findByText("Failed to load connectors.")).toBeTruthy();
+    expect(screen.queryByTestId("connector-card-github")).toBeNull();
+    expect(screen.queryByTestId("connector-card-slack")).toBeNull();
+    expect(screen.queryByTestId("connector-card-google-drive")).toBeNull();
+    expect(screen.queryByText("Connect your tools")).toBeNull();
+    expect(reads).toBe(1);
+
+    failing = false;
+    fireEvent.click(screen.getByRole("button", { name: "Retry" }));
+    expect(await screen.findByTestId("connector-card-notion")).toBeTruthy();
+    expect(screen.queryByText("Failed to load connectors.")).toBeNull();
+    expect(reads).toBe(2);
+  });
+
+  it("UPM-498 shows the error and Retry when the connector form cannot read grants, never the stub wizard", async () => {
+    let reads = 0;
+    let failing = true;
+    vi.stubGlobal(
+      "fetch",
+      vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+        const url = String(input);
+        if (url === "/api/session") return Response.json({ user_id: "ada" });
+        if (url === "/api/connector-grants" && !init?.method) {
+          reads += 1;
+          if (failing) return Response.json({ error: "internal" }, { status: 500 });
+          return Response.json([{ connector: "github", resource_scope: "all", resource_ids: [], changes: "ask" }]);
+        }
+        return new Response(null, { status: 404 });
+      }),
+    );
+    renderAt("/connectors/github/edit", createBrainApi());
+
+    expect(await screen.findByText("Failed to load connectors.")).toBeTruthy();
+    expect(screen.queryByText("Permissions & Scope")).toBeNull();
+    expect(screen.queryByText("Authentication")).toBeNull();
+    expect(screen.queryByText("Connector not found")).toBeNull();
+    expect(reads).toBe(1);
+
+    failing = false;
+    fireEvent.click(screen.getByRole("button", { name: "Retry" }));
+    expect(await screen.findByRole("heading", { level: 1, name: "Edit GitHub permissions" })).toBeTruthy();
+    expect(screen.queryByText("Failed to load connectors.")).toBeNull();
+    expect(reads).toBe(2);
   });
 });

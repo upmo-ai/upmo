@@ -1,3 +1,4 @@
+import { Text } from "@mantine/core";
 import type { QueryClient } from "@tanstack/react-query";
 import {
   Outlet,
@@ -6,8 +7,10 @@ import {
   createRoute,
   createRouter,
   redirect,
+  useRouter,
   type RouterHistory,
 } from "@tanstack/react-router";
+import { Button } from "@upmo-ai/components";
 
 import { BrainError, sessionQueryKey, type ApiClient } from "./api";
 import { MembersPage } from "../features/identity/members";
@@ -70,6 +73,21 @@ const privacyRoute = createRoute({
   component: PrivacyPage,
 });
 
+/** The session read failed for a reason other than a sign-out. Retry reads it again. */
+function SessionErrorPage() {
+  const router = useRouter();
+  return (
+    <main id="content" className="sign-in">
+      <div className="sign-in-actions">
+        <Text role="alert">Upmo can't reach the server.</Text>
+        <Button type="button" onClick={() => void router.invalidate()}>
+          Retry
+        </Button>
+      </div>
+    </main>
+  );
+}
+
 const shellRoute = createRoute({
   getParentRoute: () => rootRoute,
   id: "shell",
@@ -89,6 +107,7 @@ const shellRoute = createRoute({
       throw err;
     }
   },
+  errorComponent: SessionErrorPage,
   component: Shell,
 });
 

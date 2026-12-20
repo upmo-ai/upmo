@@ -3,6 +3,7 @@ import { useQuery } from "@tanstack/react-query";
 import { useState } from "react";
 import { Badge, Button, Checkbox, ConfirmDialog, Input, PageHeader, Table } from "@upmo-ai/components";
 
+import { useApi } from "../../app/api";
 import { RowAction } from "../../ui/icons";
 import {
   ConfirmPassword,
@@ -220,54 +221,36 @@ export function RolesCard({
 }
 
 export function RolesPage() {
+  const live = useApi().live;
   const roles = useQuery({
     queryKey: ["live-roles"],
-    queryFn: async () => {
-      try {
-        return await liveJSON<LiveRole[]>("/api/roles");
-      } catch {
-        return null;
-      }
-    },
+    queryFn: () => liveJSON<LiveRole[]>("/api/roles"),
+    enabled: live,
   });
   const session = useQuery({
     queryKey: ["live-member-session"],
-    queryFn: async () => {
-      try {
-        return await liveObject<{ user_id: string; has_password: boolean }>("/api/session");
-      } catch {
-        return null;
-      }
-    },
+    queryFn: () => liveObject<{ user_id: string; has_password: boolean }>("/api/session"),
+    enabled: live,
   });
   const members = useQuery({
     queryKey: ["live-members"],
-    queryFn: async () => {
-      try {
-        return await liveJSON<LiveMember[]>("/api/members");
-      } catch {
-        return null;
-      }
-    },
+    queryFn: () => liveJSON<LiveMember[]>("/api/members"),
+    enabled: live,
   });
   const passkeys = useQuery({
     queryKey: ["live-member-passkeys"],
-    queryFn: async () => {
-      try {
-        return await liveJSON<{ id: string }[]>("/api/passkeys");
-      } catch {
-        return [];
-      }
-    },
+    queryFn: () => liveJSON<{ id: string }[]>("/api/passkeys"),
+    enabled: live,
   });
 
   const [error, setError] = useState("");
   const passkeyCount = passkeys.data?.length ?? 0;
-  const roleList = roles.data && roles.data.length > 0 ? roles.data : defaultStubRoles;
+  // The stub has no roles: it shows the default ones to an owner.
+  const roleList = live ? (roles.data ?? []) : defaultStubRoles;
   const actor = members.data?.find((member) => member.id === session.data?.user_id);
-  const actorRoleId = session.data ? actor?.role.id : "role-owner";
+  const actorRoleId = live ? actor?.role.id : "role-owner";
   const held = choicesFor(actorRoleId, roleList);
-  const canManage = canManageRoles(actorRoleId, roleList) || !session.data;
+  const canManage = canManageRoles(actorRoleId, roleList);
 
   async function run(action: () => Promise<void>) {
     try {
@@ -284,6 +267,16 @@ export function RolesPage() {
 
   return (
     <Stack gap="lg" className="settings-content">
+      {roles.isError ? (
+        <Group gap="xs">
+          <Text role="alert" c="red">
+            Failed to load roles.
+          </Text>
+          <Button type="button" variant="default" size="xs" onClick={() => void roles.refetch()}>
+            Retry
+          </Button>
+        </Group>
+      ) : null}
       {error ? (
         <Text role="alert" c="red">
           {error}

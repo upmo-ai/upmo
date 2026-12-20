@@ -1,4 +1,5 @@
 import { createRequire } from "node:module";
+import { routeSampleArtifacts } from "./sample-artifacts.mjs";
 import { signInWithPassword, storagePath } from "./session.mjs";
 
 // The official image ships browsers, not the npm package. e2e/run.sh installs
@@ -40,11 +41,9 @@ try {
     colorScheme: "light",
     reducedMotion: "reduce",
   });
-  // The artifact screens read sample data until the artifacts backend lands:
-  // the tasks list is answered 404, which is how the web knows to use them.
-  await context.route(/\/api\/tasks$/, (route) =>
-    route.fulfill({ status: 404, contentType: "application/json", body: '{"error":"not found"}' }),
-  );
+  // The brain has no artifacts to open, so the sample tasks and their files are
+  // routed in the brain's wire shapes. Everything else is the real brain.
+  await routeSampleArtifacts(context);
 
   // A blocked load is observed in the page, with the directive and the URL.
   await context.exposeFunction("reportViolation", (violation) => violations.push(violation));
@@ -84,7 +83,7 @@ try {
   const list = page.getByRole("table", { name: "Artifacts" });
   await list.waitFor();
 
-  // An image over data: still loads.
+  // An image from the download route still loads.
   await list.getByRole("button", { name: "spend-chart.png", exact: true }).click();
   const picture = page.getByRole("region", { name: "spend-chart.png" }).getByRole("img", { name: "spend-chart.png" });
   await picture.waitFor();

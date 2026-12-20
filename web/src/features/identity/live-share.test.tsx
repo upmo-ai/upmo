@@ -353,24 +353,16 @@ describe("task shares from the brain", () => {
     expect(screen.queryByText("Daily finance digest")).toBeNull();
   });
 
-  it("uses the sample sharing for the whole session when the brain answers 404", async () => {
+  it("UPM-498 opens no sample task or sharing when the brain answers 404", async () => {
     const { fetcher, calls } = brain({ list: () => new Response(null, { status: 404 }) });
     vi.stubGlobal("fetch", fetcher);
     renderAt("/tasks/aster-digest");
-    expect(await screen.findByRole("heading", { level: 1, name: "Daily finance digest" })).toBeTruthy();
 
-    act(() => {
-      screen.getByRole("button", { name: "Share" }).click();
-    });
-    const dialog = await screen.findByRole("dialog", { name: "Share" });
-    await within(dialog).findByRole("list", { name: "Who has access" });
-    expect(within(accessRow(dialog, "Sam Rivera")).getByText("Owner")).toBeTruthy();
-    // The roster, the teams and the share itself stayed on the sample data.
-    expect(
-      calls.filter(
-        (call) => call.path === "/api/members" || call.path === "/api/teams" || call.path.endsWith("/share"),
-      ),
-    ).toEqual([]);
+    expect(await screen.findByText("This task is not in the workspace.")).toBeTruthy();
+    expect(screen.queryByRole("heading", { level: 1, name: "Daily finance digest" })).toBeNull();
+    expect(screen.queryByRole("button", { name: "Share" })).toBeNull();
+    expect(calls.some((call) => call.method === "GET" && call.path === "/api/tasks/aster-digest")).toBe(true);
+    expect(calls.filter((call) => call.path.endsWith("/share"))).toEqual([]);
   });
 
   it("UPM-321: loads and saves chat shares against /api/chats/{id}/share with private_read and 409 handling", async () => {

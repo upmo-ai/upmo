@@ -22,6 +22,15 @@ export async function grantError(res: Response, message: string): Promise<BrainE
   return new BrainError(res.status, code, message);
 }
 
+/** GET /api/connector-grants on the brain. A failed read rejects, so the page shows the error. */
+export async function liveGrants(): Promise<ConnectorGrant[]> {
+  const res = await fetch("/api/connector-grants", { credentials: "include" });
+  if (!res.ok) throw new Error("Failed to load connectors.");
+  const body: unknown = await res.json().catch(() => null);
+  if (!Array.isArray(body)) throw new Error("Failed to load connectors.");
+  return body as ConnectorGrant[];
+}
+
 export const KNOWN_CONNECTORS: KnownConnector[] = [
   { id: "github", name: "GitHub", description: "Repositories, issues and pull requests" },
   { id: "gitlab", name: "GitLab", description: "Repositories, merge requests and pipelines" },
@@ -42,34 +51,7 @@ export const KNOWN_CONNECTORS: KnownConnector[] = [
 ];
 
 export function ConnectorsPage() {
-  const probe = useQuery({
-    queryKey: ["connectors-live"],
-    retry: false,
-    queryFn: async () => {
-      try {
-        const response = await fetch("/api/connector-grants", { credentials: "include" });
-        if (!response.ok) return null;
-        const body: unknown = await response.json();
-        return Array.isArray(body) ? (body as ConnectorGrant[]) : null;
-      } catch {
-        return null;
-      }
-    },
-  });
-
-  if (probe.isPending) {
-    return (
-      <Stack gap="lg" className="identity-page">
-        <Title order={1}>Connectors</Title>
-      </Stack>
-    );
-  }
-
-  if (Array.isArray(probe.data)) {
-    return <ConnectorsView live />;
-  }
-
-  return <ConnectorsView live={false} />;
+  return <ConnectorsView live={useApi().live} />;
 }
 
 function ConnectorsView({ live }: { live: boolean }) {
@@ -77,18 +59,9 @@ function ConnectorsView({ live }: { live: boolean }) {
   const queryClient = useQueryClient();
   const navigate = useNavigate();
 
-  // The list fetches on mount. Seeding it with the probe snapshot would
-  // freeze it there: initialData counts as fresh, and staleTime is 30 s.
   const grantsQuery = useQuery({
     queryKey: live ? ["connectors-live-data"] : connectorsQueryKey(),
-    queryFn: async () => {
-      if (live) {
-        const res = await fetch("/api/connector-grants", { credentials: "include" });
-        if (!res.ok) throw new Error("Failed to fetch connectors");
-        return (await res.json()) as ConnectorGrant[];
-      }
-      return api.connectors.list();
-    },
+    queryFn: () => (live ? liveGrants() : api.connectors.list()),
   });
 
   const grants = grantsQuery.data ?? [];
@@ -168,6 +141,15 @@ function ConnectorsView({ live }: { live: boolean }) {
         <Text c="dimmed" size="sm" role="status">
           Loading connectors
         </Text>
+      ) : grantsQuery.isError ? (
+        <Group gap="xs">
+          <Text role="alert" c="red">
+            {grantsQuery.error.message}
+          </Text>
+          <Button type="button" variant="default" size="xs" onClick={() => void grantsQuery.refetch()}>
+            Retry
+          </Button>
+        </Group>
       ) : grants.length === 0 ? (
         <Card withBorder radius="lg" padding="xl" style={{ borderStyle: "dashed" }}>
           <Stack align="center" gap="sm" py={48}>

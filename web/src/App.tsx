@@ -2,10 +2,11 @@ import { QueryCache, QueryClient, QueryClientProvider } from "@tanstack/react-qu
 import { RouterProvider } from "@tanstack/react-router";
 import { useState } from "react";
 
-import { ApiProvider, BrainError, type ApiClient } from "./app/api";
+import { ApiProvider, BrainError, createStubApi, type ApiClient } from "./app/api";
 import { createBrainApi } from "./app/brain-api";
 import { DEFAULT_STALE_MS } from "./app/live";
 import { createAppRouter, type RouterHistory } from "./app/router";
+import { stubMode } from "./app/stub-mode";
 
 function isUnauthorized(error: unknown): boolean {
   if (error instanceof BrainError) {
@@ -25,7 +26,7 @@ export function App({
   history?: RouterHistory;
   client?: ApiClient;
 } = {}) {
-  const [api] = useState(() => client ?? createBrainApi());
+  const [api] = useState(() => client ?? (stubMode() ? createStubApi() : createBrainApi()));
   const [router] = useState(() => createAppRouter(history));
   const [queryClient] = useState(
     () =>

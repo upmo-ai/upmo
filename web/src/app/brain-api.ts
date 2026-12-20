@@ -1,6 +1,6 @@
 import {
   BrainError,
-  createStubApi,
+  passkeyOffer,
   type AgentChange,
   type AgentInput,
   type AgentProfile,
@@ -60,6 +60,7 @@ import {
 import {
   shareLevels,
   taskVisibilities,
+  type CurrentUser,
   type Member,
   type ShareLevel,
   type ShareMember,
@@ -1366,91 +1367,79 @@ function check(problem: string | null) {
   if (problem) throw new Error(problem);
 }
 
-type Source = "brain" | "stub";
+/** A member with no brain route yet: it refuses, so no sample data stands in. */
+async function notAvailable(): Promise<never> {
+  throw new BrainError(501, "not available");
+}
 
 /**
- * The stub client with its task methods (list, get, advance, create, message),
- * its approvals, its notifications, its member list, its task shares, its
- * chats, its provider accounts, its agents, its artifacts and its knowledge
- * folders answered by the brain instead. Everything else stays on the stub.
- *
- * The first task call asks GET /api/tasks. When that fails the way a missing
- * brain does (no network, or 404), every task method uses the stub for the rest
- * of the session. Any other failure, such as 401 or 5xx, is thrown and the
- * question is asked again on the next call, so a refusal is never hidden by
- * sample data.
+ * The web's client for the brain. Every call goes to the brain, and a failed
+ * call rejects: nothing falls back to sample data. Members with no brain route
+ * yet refuse with 501.
  */
-export function createBrainApi(stub: ApiClient = createStubApi()): ApiClient {
-  let source: Promise<Source> | undefined;
-  // The source the session settled on, once the probe has answered. Until then
-  // no chat has been read, so nothing is awaited yet.
-  let settled: Source | undefined;
+export function createBrainApi(): ApiClient {
+  // The brain has no route for these: the sign-in method this page used, and
+  // whether the person dismissed the passkey offer in this browser.
+  let signIn: CurrentUser["signIn"] = null;
+  let memberId: string | undefined;
+  const offer = passkeyOffer();
 
-  async function probe(): Promise<Source> {
+  /** GET /api/session. A 401 unauthorized is a sign-out; no network is status 0. */
+  async function readSession(): Promise<CurrentUser> {
+    let sent: unknown;
     try {
-      await call("/api/tasks");
-      return "brain";
+      sent = await send("/api/session");
     } catch (cause) {
-      if (cause instanceof BrainError && cause.status !== 404) throw cause;
-      return "stub";
+      // fetch rejects with a TypeError when the brain cannot be reached.
+      if (cause instanceof TypeError) throw new BrainError(0);
+      throw cause;
     }
-  }
-
-  function chosen(): Promise<Source> {
-    source ??= probe().then(
-      (value) => {
-        settled = value;
-        return value;
-      },
-      (cause: unknown) => {
-        source = undefined;
-        throw cause;
-      },
-    );
-    return source;
+    const body = record(sent, "session");
+    const id = text(body, "user_id");
+    memberId = id;
+    const method = body.sign_in_method;
+    if (method === "passkey" || method === "password" || method === "link") signIn = method;
+    else if (method == null && signIn == null) signIn = "password";
+    const count = body.passkey_count;
+    const avatar = body.avatar_url;
+    return {
+      memberId: id,
+      // shortcut: the session names no role, so the shell shows admin as before; UPM-499 reads the real role.
+      view: "admin",
+      signIn,
+      passwordSet: body.has_password === true,
+      ...(typeof count === "number" && count >= 0 ? { passkeyCount: count } : {}),
+      offerDismissed: offer.dismissed(id),
+      avatarUrl: typeof avatar === "string" ? avatar : null,
+    };
   }
 
   return {
-    ...stub,
-    // The brain streams task events (GET /api/tasks/{id}/stream); the stub has
-    // no stream and keeps polling. Says so only once the probe settled.
-    get taskEventsStream() {
-      return settled === "brain";
-    },
-    // The same for a chat's stream (GET /api/chats/{id}/stream).
-    get chatStream() {
-      return settled === "brain";
-    },
+    live: true,
+    taskEventsStream: true,
+    chatStream: true,
     async listTasks() {
-      if ((await chosen()) === "stub") return stub.listTasks();
       return list(await call("/api/tasks"), "tasks").map(toTask);
     },
     async getTask(taskId) {
-      if ((await chosen()) === "stub") return stub.getTask(taskId);
       return toTask(await call(taskPath(taskId)));
     },
     async nextPhase(taskId) {
-      if ((await chosen()) === "stub") return stub.nextPhase(taskId);
       return toTask(await call(taskPath(taskId), { method: "POST", body: { kind: "advance" } }));
     },
     async failTask(taskId) {
-      if ((await chosen()) === "stub") return stub.failTask(taskId);
       return toTask(await call(taskPath(taskId), { method: "POST", body: { kind: "fail" } }));
     },
     async fundTask(taskId, addMicroUsd) {
-      if ((await chosen()) === "stub") return stub.fundTask(taskId, addMicroUsd);
       return toTask(await call(taskPath(taskId), { method: "POST", body: { kind: "fund", add: addMicroUsd } }));
     },
     async endTask(taskId) {
-      if ((await chosen()) === "stub") return stub.endTask(taskId);
       return toTask(await call(`${taskPath(taskId)}/end`, { method: "POST" }));
     },
     async resumeTask(taskId) {
-      if ((await chosen()) === "stub") return stub.resumeTask(taskId);
       return toTask(await call(`${taskPath(taskId)}/resume`, { method: "POST" }));
     },
     async createTask(goal, repo, auto) {
-      if ((await chosen()) === "stub") return auto ? stub.createTask(goal, repo, auto) : stub.createTask(goal, repo);
       if (auto) {
         const task = toTask(await call("/api/tasks", {
           method: "POST",
@@ -1462,198 +1451,185 @@ export function createBrainApi(stub: ApiClient = createStubApi()): ApiClient {
       return toNewTask(await call("/api/tasks", { method: "POST", body: { goal, ...(repo ? { repo } : {}) } }));
     },
     async defaultAgentId() {
-      if ((await chosen()) === "stub") return stub.defaultAgentId();
       return textOrNull(record(await call("/api/workspace"), "workspace"), "default_agent_id");
     },
     async postTaskMessage(taskId, body) {
-      if ((await chosen()) === "stub") return stub.postTaskMessage(taskId, body);
       return toEvent(await call(taskPath(taskId), { method: "POST", body: { kind: "chat", body } }));
     },
     async listNotifications(query) {
-      if ((await chosen()) === "stub") return stub.listNotifications(query);
       const limit = query?.limit;
       const path = limit === undefined ? "/api/notifications" : `/api/notifications?limit=${limit}`;
       return list(await call(path), "notifications").map(toNotification);
     },
     async dismissNotification(id) {
-      if ((await chosen()) === "stub") return stub.dismissNotification(id);
       await call(notificationPath(id), { method: "DELETE" });
     },
     approvals: {
       async list() {
-        if ((await chosen()) === "stub") return stub.approvals.list();
         return list(await call("/api/approvals"), "approvals").map(toApproval);
       },
       async approve(id, answer) {
-        if ((await chosen()) === "stub") return stub.approvals.approve(id, answer);
         const init: WriteRequest = answer === undefined ? { method: "POST" } : { method: "POST", body: { answer } };
         return toApproval(await call(decisionPath(id, "approve"), init));
       },
       async deny(id) {
-        if ((await chosen()) === "stub") return stub.approvals.deny(id);
         return toApproval(await call(decisionPath(id, "deny"), { method: "POST" }));
       },
     },
+    session: {
+      get: readSession,
+    },
     me: {
-      ...stub.me,
+      current: readSession,
+      // Called once POST /api/sign-in/password or a passkey sign-in succeeded: a new sign-in may be offered a passkey again.
+      async signIn(method) {
+        if (method !== "passkey" && method !== "password") throw new Error("Unknown sign-in.");
+        signIn = method;
+        const user = await readSession();
+        offer.clear(user.memberId);
+        return { ...user, offerDismissed: false };
+      },
+      async dismissPasskeyOffer() {
+        if (memberId !== undefined) offer.dismiss(memberId);
+      },
+      viewAs: notAvailable,
       async uploadAvatar(file) {
-        if ((await chosen()) === "stub") return stub.me.uploadAvatar(file);
         const form = new FormData();
         form.append("avatar", file, file.name);
         const body = record(await call("/api/me/avatar", { method: "PUT", body: form }), "avatar");
         return { avatar_url: text(body, "avatar_url") };
       },
       async removeAvatar() {
-        if ((await chosen()) === "stub") return stub.me.removeAvatar();
         await call("/api/me/avatar", { method: "DELETE" });
       },
     },
+    passkeys: { list: notAvailable, add: notAvailable, rename: notAvailable, remove: notAvailable },
+    password: { set: notAvailable, change: notAvailable, remove: notAvailable },
     members: {
-      ...stub.members,
       async list() {
-        if ((await chosen()) === "stub") return stub.members.list();
         return list(await call("/api/members"), "members").map(toMember);
       },
+      invite: notAvailable,
+      setRole: notAvailable,
+      remove: notAvailable,
+    },
+    tokens: { list: notAvailable, create: notAvailable, revoke: notAvailable },
+    connectors: {
+      list: notAvailable,
+      put: notAvailable,
+      remove: notAvailable,
+      test: notAvailable,
+      rules: { get: notAvailable, put: notAvailable },
     },
     shares: {
       async teams() {
-        if ((await chosen()) === "stub") return stub.shares.teams();
         return list(await call("/api/teams"), "teams").map(toTeam);
       },
       async get(taskId) {
-        if ((await chosen()) === "stub") return stub.shares.get(taskId);
         return toTaskShare(await call(sharePath(taskId)));
       },
       async put(taskId, update) {
-        if ((await chosen()) === "stub") return stub.shares.put(taskId, update);
         return toTaskShare(await call(sharePath(taskId), { method: "PUT", body: shareBody(update) }));
       },
     },
     providers: {
       async list() {
-        if ((await chosen()) === "stub") return stub.providers.list();
         return list(await call("/api/providers"), "providers").map(toProvider);
       },
       async add(input) {
-        if ((await chosen()) === "stub") return stub.providers.add(input);
         return toProvider(await call("/api/providers", { method: "POST", body: providerAddBody(input) }));
       },
       async openRouterStart() {
-        if ((await chosen()) === "stub") return stub.providers.openRouterStart();
         const started = record(await call("/api/providers/openrouter/start", { method: "POST" }), "OpenRouter sign-in");
         return { auth_url: text(started, "auth_url"), state: text(started, "state") };
       },
       async openRouterFinish(input) {
-        if ((await chosen()) === "stub") return stub.providers.openRouterFinish(input);
         return toProvider(await call("/api/providers/openrouter/finish", { method: "POST", body: input }));
       },
       async update(id, input) {
-        if ((await chosen()) === "stub") return stub.providers.update(id, input);
         return toProvider(await call(providerPath(id), { method: "PUT", body: providerChangeBody(input) }));
       },
       async remove(id) {
-        if ((await chosen()) === "stub") return stub.providers.remove(id);
         await call(providerPath(id), { method: "DELETE" });
       },
       async test(config) {
-        if ((await chosen()) === "stub") return stub.providers.test(config);
         return toTestResult(await call("/api/providers/test", { method: "POST", body: providerTestBody(config) }));
       },
       async vendors() {
-        if ((await chosen()) === "stub") return stub.providers.vendors();
         return list(await call("/api/providers/vendors"), "vendors").map(toVendor);
       },
       async catalog(vendor) {
-        if ((await chosen()) === "stub") return stub.providers.catalog(vendor);
         const path = `/api/providers/catalog?vendor=${encodeURIComponent(vendor)}`;
         return list(await call(path), "catalog").map(toCatalogModel);
       },
       async models(id) {
-        if ((await chosen()) === "stub") return stub.providers.models(id);
         return list(await call(`${providerPath(id)}/models`), "models").map(toSeenModel);
       },
       async pricing(id, model) {
-        if ((await chosen()) === "stub") return stub.providers.pricing(id, model);
         return toModelPricing(await call(`${providerPath(id)}/pricing?model=${encodeURIComponent(model)}`));
       },
       async uses(id) {
-        if ((await chosen()) === "stub") return stub.providers.uses(id);
         return toProviderUses(await call(`${providerPath(id)}/uses`));
       },
       async setPrice(id, model, rates) {
-        if ((await chosen()) === "stub") return stub.providers.setPrice(id, model, rates);
         const body = priceOverrideBody(model, rates);
         return toModelPricing(await call(`${providerPath(id)}/overrides`, { method: "PUT", body }));
       },
       async clearPrice(id, model) {
-        if ((await chosen()) === "stub") return stub.providers.clearPrice(id, model);
         return toModelPricing(await call(`${providerPath(id)}/overrides`, { method: "DELETE", body: { model } }));
       },
       async setPricingMap(id, pricing_provider, models) {
-        if ((await chosen()) === "stub") return stub.providers.setPricingMap(id, pricing_provider, models);
         await call(`${providerPath(id)}/pricing-map`, { method: "PUT", body: { ...(pricing_provider === undefined ? {} : { pricing_provider }), models } });
       },
     },
     agents: {
       async list() {
-        if ((await chosen()) === "stub") return stub.agents.list();
         return list(await call("/api/agents"), "agents").map(toAgent);
       },
       async create(input: AgentInput) {
-        if ((await chosen()) === "stub") return stub.agents.create(input);
         return toAgent(await call("/api/agents", { method: "POST", body: { ...input } }));
       },
       async update(id: string, input: AgentChange) {
-        if ((await chosen()) === "stub") return stub.agents.update(id, input);
         return toAgent(await call(agentPath(id), { method: "PATCH", body: { ...input } }));
       },
       async remove(id: string) {
-        if ((await chosen()) === "stub") return stub.agents.remove(id);
         await call(agentPath(id), { method: "DELETE" });
       },
     },
     knowledge: {
       folders: {
         async list() {
-          if ((await chosen()) === "stub") return stub.knowledge.folders.list();
           return list(await call("/api/knowledge/folders"), "folders").map(toKnowledgeFolder);
         },
         async create(name) {
-          if ((await chosen()) === "stub") return stub.knowledge.folders.create(name);
           check(folderNameProblem(name));
           const body = record(await call("/api/knowledge/folders", { method: "POST", body: { name: name.trim() } }), "folder");
           return { id: text(body, "id") };
         },
         async rename(id, name) {
-          if ((await chosen()) === "stub") return stub.knowledge.folders.rename(id, name);
           check(folderNameProblem(name));
           await call(knowledgePath(id), { method: "PATCH", body: { name: name.trim() } }).catch((cause) => gone(cause, FOLDER_GONE));
         },
         async remove(id) {
-          if ((await chosen()) === "stub") return stub.knowledge.folders.remove(id);
           await call(knowledgePath(id), { method: "DELETE" }).catch((cause) => gone(cause, FOLDER_GONE));
         },
       },
       sources: {
         async list(folderId) {
-          if ((await chosen()) === "stub") return stub.knowledge.sources.list(folderId);
           const body = await call(`${knowledgePath(folderId)}/sources`).catch((cause) => gone(cause, FOLDER_GONE));
           return list(body, "sources").map(toKnowledgeSource);
         },
         async addMarkdown(folderId, input) {
-          if ((await chosen()) === "stub") return stub.knowledge.sources.addMarkdown(folderId, input);
           check(markdownProblem(input));
           const body = { title: input.title.trim(), body: input.body };
           await call(`${knowledgePath(folderId)}/sources`, { method: "POST", body }).catch((cause) => gone(cause, FOLDER_GONE));
         },
         async addUrl(folderId, input) {
-          if ((await chosen()) === "stub") return stub.knowledge.sources.addUrl(folderId, input);
           check(urlProblem(input.url));
           const body = { url: input.url.trim(), title: input.title ?? "" };
           await call(`${knowledgePath(folderId)}/sources/url`, { method: "POST", body }).catch((cause) => gone(cause, FOLDER_GONE));
         },
         async addFile(folderId, input) {
-          if ((await chosen()) === "stub") return stub.knowledge.sources.addFile(folderId, input);
           check(fileProblem(input.file));
           const form = new FormData();
           form.append("file", input.file, input.file.name);
@@ -1661,18 +1637,15 @@ export function createBrainApi(stub: ApiClient = createStubApi()): ApiClient {
           await call(`${knowledgePath(folderId)}/sources/file`, { method: "POST", body: form }).catch((cause) => gone(cause, FOLDER_GONE));
         },
         async reingest(folderId, sourceId) {
-          if ((await chosen()) === "stub") return stub.knowledge.sources.reingest(folderId, sourceId);
           const path = `${knowledgePath(folderId)}/sources/${encodeURIComponent(sourceId)}/reingest`;
           await call(path, { method: "POST" }).catch((cause) => gone(cause, SOURCE_GONE));
         },
         async remove(folderId, sourceId) {
-          if ((await chosen()) === "stub") return stub.knowledge.sources.remove(folderId, sourceId);
           const path = `${knowledgePath(folderId)}/sources/${encodeURIComponent(sourceId)}`;
           await call(path, { method: "DELETE" }).catch((cause) => gone(cause, SOURCE_GONE));
         },
       },
       async search(folderId, query) {
-        if ((await chosen()) === "stub") return stub.knowledge.search(folderId, query);
         const path = `${knowledgePath(folderId)}/search?q=${encodeURIComponent(query)}`;
         const body = await call(path).catch((cause) => gone(cause, FOLDER_GONE));
         return list(body, "hits").map(toKnowledgeHit);
@@ -1680,63 +1653,48 @@ export function createBrainApi(stub: ApiClient = createStubApi()): ApiClient {
     },
     gateway: {
       async routes() {
-        if ((await chosen()) === "stub") return stub.gateway.routes();
         return list(await call("/api/gateway/routes"), "routes").map(toGatewayRoute);
       },
       async createRoute(input) {
-        if ((await chosen()) === "stub") return stub.gateway.createRoute(input);
         return toGatewayRoute(await call("/api/gateway/routes", { method: "POST", body: input }));
       },
       async updateRoute(id, input) {
-        if ((await chosen()) === "stub") return stub.gateway.updateRoute(id, input);
         const body = { name: input.name, hops: input.hops };
         return toGatewayRoute(await call(routePath(id), { method: "PATCH", body }));
       },
       async shareRoute(id, share) {
-        if ((await chosen()) === "stub") return stub.gateway.shareRoute(id, share);
         return toGatewayRoute(await call(`${routePath(id)}/share`, { method: "PUT", body: share }));
       },
       async removeRoute(id) {
-        if ((await chosen()) === "stub") return stub.gateway.removeRoute(id);
         await call(routePath(id), { method: "DELETE" });
       },
     },
     models: {
       async roles() {
-        if ((await chosen()) === "stub") return stub.models.roles();
         const sent = record(await call("/api/models/roles"), "roles");
         return list(sent.roles, "roles").map(toModelRole);
       },
       async setChatDefault(choice: ChatDefaultChoice) {
-        if ((await chosen()) === "stub") return stub.models.setChatDefault(choice);
         await call("/api/chat/default", { method: "PUT", body: { ...choice } });
       },
       async clearChatDefault() {
-        if ((await chosen()) === "stub") return stub.models.clearChatDefault();
         await call("/api/chat/default", { method: "DELETE" });
       },
     },
     chats: {
-      // The stub plays the assistant a moment later; the brain only stores the
-      // line, so a reply is worth waiting for only while the stub owes one.
-      get repliesLater() {
-        return settled === "stub";
-      },
+      // The brain only stores the line; its reply arrives on the chat stream.
+      repliesLater: false,
       async list(query) {
-        if ((await chosen()) === "stub") return stub.chats.list(query);
         const path = query?.trim() ? `/api/chats?q=${encodeURIComponent(query.trim())}` : "/api/chats";
         return list(await call(path), "chats").map(toChatSummary);
       },
       async create() {
-        if ((await chosen()) === "stub") return stub.chats.create();
         return toChatSummary(await call("/api/chats", { method: "POST" }));
       },
       async get(id) {
-        if ((await chosen()) === "stub") return stub.chats.get(id);
         return toChat(await call(chatPath(id)));
       },
       async send(id, body, picks = {}) {
-        if ((await chosen()) === "stub") return stub.chats.send(id, body, picks);
         if (picks.files && picks.files.length > 0) {
           const form = new FormData();
           form.set("body", body);
@@ -1756,26 +1714,21 @@ export function createBrainApi(stub: ApiClient = createStubApi()): ApiClient {
         await call(chatPath(id), { method: "POST", body: { body, ...jsonPicks } });
       },
       async retry(id, lineId, picks) {
-        if ((await chosen()) === "stub") return stub.chats.retry(id, lineId, picks);
         await call(`${chatPath(id)}/lines/${encodeURIComponent(lineId)}/retry`, { method: "POST", body: { ...picks } });
       },
       async stop(id) {
-        if ((await chosen()) === "stub") return stub.chats.stop(id);
         await call(`${chatPath(id)}/stop`, { method: "POST" });
       },
       async approveHold(id, holdId, allowForChat) {
-        if ((await chosen()) === "stub") return stub.chats.approveHold(id, holdId, allowForChat);
         await call(
           `${chatPath(id)}/holds/${encodeURIComponent(holdId)}/approve`,
           allowForChat ? { method: "POST", body: { allow_for_chat: true } } : { method: "POST" },
         );
       },
       async denyHold(id, holdId) {
-        if ((await chosen()) === "stub") return stub.chats.denyHold(id, holdId);
         await call(`${chatPath(id)}/holds/${encodeURIComponent(holdId)}/deny`, { method: "POST" });
       },
       async branch(id, upToLineId, opts) {
-        if ((await chosen()) === "stub") return stub.chats.branch(id, upToLineId, opts);
         const { files: _files, ...jsonPicks } = opts?.picks ?? {};
         return toChatSummary(await call(`${chatPath(id)}/branch`, {
           method: "POST",
@@ -1783,52 +1736,39 @@ export function createBrainApi(stub: ApiClient = createStubApi()): ApiClient {
         }));
       },
       async getShare(id) {
-        if ((await chosen()) === "stub") return stub.chats.getShare(id);
         return toTaskShare(await call(`${chatPath(id)}/share`));
       },
       async putShare(id, update) {
-        if ((await chosen()) === "stub") return stub.chats.putShare(id, update);
         return toTaskShare(await call(`${chatPath(id)}/share`, { method: "PUT", body: shareBody(update) }));
       },
       async rename(id, title) {
-        if ((await chosen()) === "stub") return stub.chats.rename(id, title);
         return toChatSummary(await call(chatPath(id), { method: "PATCH", body: { title } }));
       },
       async remove(id) {
-        if ((await chosen()) === "stub") return stub.chats.remove(id);
         await call(chatPath(id), { method: "DELETE" });
       },
     },
     async usage(range) {
-      if ((await chosen()) === "stub") return stub.usage(range);
       return toUsage(await call(`/api/usage?${usageQuery(range)}`));
     },
     async usageLimits() {
-      if ((await chosen()) === "stub") return stub.usageLimits();
       return toUsageLimits(await call("/api/usage/limits"));
     },
     async workspaceUsage(range, group) {
-      if ((await chosen()) === "stub") return stub.workspaceUsage(range, group);
       return toWorkspaceUsage(await call(`/api/usage/workspace?${usageQuery(range, group)}`));
     },
     artifacts: {
       async list(taskId) {
-        if ((await chosen()) === "stub") return stub.artifacts.list(taskId);
         return list(await call(`${taskPath(taskId)}/artifacts`), "artifacts").map(toArtifactRecord);
       },
       async text(id) {
-        if ((await chosen()) === "stub") return stub.artifacts.text(id);
         return callText(`${artifactPath(id)}/text`);
       },
       async diff(id) {
-        if ((await chosen()) === "stub") return stub.artifacts.diff(id);
         return toArtifactDiff(await call(`${artifactPath(id)}/diff`));
       },
-      // Synchronous, so it can only use the probe once it has answered. Before
-      // that, and whenever the session stayed on the stub, the sample URL stands.
       downloadUrl(id) {
-        if (settled === "brain") return `${artifactPath(id)}/download`;
-        return stub.artifacts.downloadUrl(id);
+        return `${artifactPath(id)}/download`;
       },
     },
   };

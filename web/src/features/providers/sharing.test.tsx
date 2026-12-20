@@ -3,6 +3,7 @@ import { act, cleanup, render, screen, waitFor, within } from "@testing-library/
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
 import { App } from "../../App";
+import { createBrainApi } from "../../app/brain-api";
 import { AppProviders } from "../../theme";
 import { canManage, sharedNote, type ListedProvider } from "./sharing";
 
@@ -70,7 +71,7 @@ interface Recorded {
   body: Record<string, unknown> | null;
 }
 
-// Puts the app in live mode (GET /api/tasks answers) with a brain that lists
+// A brain for the app on the brain client that lists
 // the accounts, says whether the person may share, and lists the teams.
 function stubBrain(options: { accounts?: Row[]; canShare?: boolean }) {
   const requests: Recorded[] = [];
@@ -82,6 +83,7 @@ function stubBrain(options: { accounts?: Row[]; canShare?: boolean }) {
       const body =
         typeof init?.body === "string" ? (JSON.parse(init.body) as Record<string, unknown>) : null;
       requests.push({ url, method, body });
+      if (url === "/api/session" && method === "GET") return Response.json({ user_id: "ada", sign_in_method: "password", has_password: true });
       if (url === "/api/tasks" && method === "GET") return Response.json([]);
       if (url === "/api/providers" && method === "GET") return Response.json(options.accounts ?? []);
       if (url === "/api/providers/sharing" && method === "GET") {
@@ -117,7 +119,7 @@ function renderAt(path: string) {
   const history = createMemoryHistory({ initialEntries: [path] });
   render(
     <AppProviders>
-      <App history={history} />
+      <App history={history} client={createBrainApi()} />
     </AppProviders>,
   );
 }
