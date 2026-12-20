@@ -9,8 +9,6 @@ import (
 	"testing"
 	"time"
 
-	"github.com/jackc/pgx/v5/pgconn"
-
 	"github.com/upmo-ai/upmo/internal/knowledge/adapters/postgres"
 	"github.com/upmo-ai/upmo/internal/knowledge/app"
 	"github.com/upmo-ai/upmo/internal/testutil/pgtest"
@@ -91,6 +89,26 @@ func TestListFoldersCountsAndEdit(t *testing.T) {
 	}
 }
 
+// TestCreateFolderNeedsCreate pins that a person with folder:view but not
+// folder:create gets ErrAccess (403) from the row security refusal, and no folder.
+func TestCreateFolderNeedsCreate(t *testing.T) {
+	owner := up(t)
+	store := postgres.Store{Pool: pgtest.App(t, owner)}
+	ctx := context.Background()
+	viewOnly := app.Access{UserID: otherUser, Allow: "folder:view"}
+	id, err := app.CreateFolder(ctx, store, viewOnly, "Gamma")
+	if !errors.Is(err, app.ErrAccess) || id != "" {
+		t.Fatalf("create folder = %q, %v, want ErrAccess and no id", id, err)
+	}
+	var count int
+	if err := owner.QueryRow(ctx, `SELECT count(*) FROM knowledge.folders`).Scan(&count); err != nil {
+		t.Fatal(err)
+	}
+	if count != 0 {
+		t.Fatalf("folders = %d, want 0", count)
+	}
+}
+
 // TestViewerCannotWriteSourcesOrFolder pins that the server refuses every
 // write a view-only person tries, whatever can_edit the list sent.
 func TestViewerCannotWriteSourcesOrFolder(t *testing.T) {
@@ -112,21 +130,27 @@ func TestViewerCannotWriteSourcesOrFolder(t *testing.T) {
 	_, err = app.Ingest(ctx, store, viewer, nil, nil, app.Draft{
 		FolderID: beta, Title: "More", Body: "The kettle holds tea for the team.",
 	})
-	// Row security refuses the insert itself; refuse() maps it to 500 "knowledge".
-	var pgErr *pgconn.PgError
-	if !errors.As(err, &pgErr) || pgErr.Code != "42501" {
-		t.Fatalf("add markdown err = %v, want a row security violation", err)
+	// Row security refuses the insert itself; the store answers ErrAccess (403).
+	if !errors.Is(err, app.ErrAccess) {
+		t.Fatalf("add markdown err = %v, want ErrAccess", err)
 	}
 	// A web page add inserts only the source row, so sources_insert alone refuses it.
 	_, err = app.IngestURL(ctx, store, viewer, app.URLDraft{FolderID: beta, URL: "https://unreachable.invalid/"})
-	if !errors.As(err, &pgErr) || pgErr.Code != "42501" {
-		t.Fatalf("add web page err = %v, want a row security violation", err)
+	if !errors.Is(err, app.ErrAccess) {
+		t.Fatalf("add web page err = %v, want ErrAccess", err)
 	}
-	// An unchanged Markdown body matches its hash, so the reingest publishes
-	// nothing and answers ready at revision 1 without writing.
+	// A file add shares the pending insert with the web page.
+	_, err = app.IngestFile(ctx, store, viewer, app.FileDraft{
+		FolderID: beta, Title: "Guide", Name: "guide.md", Bytes: []byte("Ada prefers oolong tea."),
+	})
+	if !errors.Is(err, app.ErrAccess) {
+		t.Fatalf("add file err = %v, want ErrAccess", err)
+	}
+	// An unchanged Markdown body matches its hash, but the viewer may not
+	// edit the folder, so the reingest is refused before the hash check.
 	redo, err := app.Reingest(ctx, store, viewer, nil, nil, nil, nil, nil, beta, notes.ID, nil)
-	if err != nil || redo != (app.ReingestResult{ID: notes.ID, Status: "ready", Revision: 1}) {
-		t.Fatalf("reingest = %+v, %v, want a no-op at revision 1", redo, err)
+	if !errors.Is(err, app.ErrAccess) || redo != (app.ReingestResult{}) {
+		t.Fatalf("reingest = %+v, %v, want ErrAccess and no result", redo, err)
 	}
 	// A failed web page must reset to pending to retry; the edit policy refuses it.
 	page, err := store.CreatePending(ctx, ownerAccess, app.Pending{
@@ -183,5 +207,27 @@ func TestViewerCannotWriteSourcesOrFolder(t *testing.T) {
 	}
 	if want := []row{{"Notes", 1, "ready"}, {"Page", 0, "failed"}}; !reflect.DeepEqual(got, want) {
 		t.Fatalf("sources = %+v, want %+v", got, want)
+	}
+}
+
+// TestEditorReingestUnchangedIsSkipped pins that a person who may edit
+// still gets the unchanged reingest as a no-op at the same revision.
+func TestEditorReingestUnchangedIsSkipped(t *testing.T) {
+	owner := up(t)
+	store := postgres.Store{Pool: pgtest.App(t, owner)}
+	ctx := context.Background()
+	beta, err := app.CreateFolder(ctx, store, ownerAccess, "Beta")
+	if err != nil {
+		t.Fatal(err)
+	}
+	notes, err := app.Ingest(ctx, store, ownerAccess, nil, nil, app.Draft{
+		FolderID: beta, Title: "Notes", Body: "Ada prefers oolong tea.",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	redo, err := app.Reingest(ctx, store, shared(beta, true), nil, nil, nil, nil, nil, beta, notes.ID, nil)
+	if err != nil || redo != (app.ReingestResult{ID: notes.ID, Status: "ready", Revision: 1}) {
+		t.Fatalf("reingest = %+v, %v, want a no-op at revision 1", redo, err)
 	}
 }
