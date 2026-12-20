@@ -89,6 +89,26 @@ func TestListFoldersCountsAndEdit(t *testing.T) {
 	}
 }
 
+// TestCreateFolderNeedsCreate pins that a person with folder:view but not
+// folder:create gets ErrAccess (403) from the row security refusal, and no folder.
+func TestCreateFolderNeedsCreate(t *testing.T) {
+	owner := up(t)
+	store := postgres.Store{Pool: pgtest.App(t, owner)}
+	ctx := context.Background()
+	viewOnly := app.Access{UserID: otherUser, Allow: "folder:view"}
+	id, err := app.CreateFolder(ctx, store, viewOnly, "Gamma")
+	if !errors.Is(err, app.ErrAccess) || id != "" {
+		t.Fatalf("create folder = %q, %v, want ErrAccess and no id", id, err)
+	}
+	var count int
+	if err := owner.QueryRow(ctx, `SELECT count(*) FROM knowledge.folders`).Scan(&count); err != nil {
+		t.Fatal(err)
+	}
+	if count != 0 {
+		t.Fatalf("folders = %d, want 0", count)
+	}
+}
+
 // TestViewerCannotWriteSourcesOrFolder pins that the server refuses every
 // write a view-only person tries, whatever can_edit the list sent.
 func TestViewerCannotWriteSourcesOrFolder(t *testing.T) {

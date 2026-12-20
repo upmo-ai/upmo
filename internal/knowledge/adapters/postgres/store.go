@@ -64,7 +64,7 @@ func (s Store) CreateFolder(ctx context.Context, access app.Access, name string)
 		VALUES ($1::uuid, 'private', $2)
 		RETURNING id::text`, access.UserID, name).Scan(&id)
 	if err != nil {
-		return "", fmt.Errorf("knowledge: folder: %w", err)
+		return "", denied(fmt.Errorf("knowledge: folder: %w", err))
 	}
 	if err := audit.Record(ctx, tx, audit.Event{
 		Action:   audit.FolderCreate,
