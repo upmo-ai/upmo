@@ -20,6 +20,37 @@ function renderAt(path: string, client?: ApiClient) {
   return history;
 }
 
+interface FetchCall {
+  url: string;
+  method: string;
+  body?: string;
+}
+
+// A live brain: GET /api/connector-grants answers an array and a PUT saves the
+// grant. Every request is recorded. `probe` holds the grants answer back until
+// the test lets it go.
+function stubLiveFetch(grants: unknown[] = [], probe?: Promise<void>) {
+  const calls: FetchCall[] = [];
+  vi.stubGlobal(
+    "fetch",
+    vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+      const url = String(input);
+      const method = init?.method ?? "GET";
+      const body = typeof init?.body === "string" ? init.body : undefined;
+      calls.push({ url, method, body });
+      if (url === "/api/connector-grants" && method === "GET") {
+        if (probe) await probe;
+        return Response.json(grants);
+      }
+      if (url === "/api/connector-grants/github" && method === "PUT") {
+        return Response.json({ connector: "github", scope: "own", ...JSON.parse(body ?? "{}") });
+      }
+      return new Response(null, { status: 404 });
+    }),
+  );
+  return calls;
+}
+
 describe("connectors", () => {
   beforeEach(() => {
     localStorage.clear();
@@ -204,6 +235,11 @@ describe("connectors", () => {
     renderAt("/connectors/new");
 
     expect(await screen.findByRole("heading", { level: 1, name: "Connect a tool" })).toBeTruthy();
+    // The stub keeps its four steps and its own copy.
+    for (const label of ["Tool", "Authentication", "Permissions", "Validation"]) {
+      expect(screen.getByText(label, { exact: true })).toBeTruthy();
+    }
+    expect(screen.getByText(/Authenticate, define boundaries, and verify the connection\./)).toBeTruthy();
     act(() => {
       screen.getByRole("button", { name: "Notion" }).click();
     });
@@ -215,12 +251,16 @@ describe("connectors", () => {
       screen.getByRole("button", { name: "Continue" }).click();
     });
     expect(await screen.findByText("Permissions & Scope")).toBeTruthy();
+    expect(
+      screen.getByText("Agents can read and interact with all items accessible to this token."),
+    ).toBeTruthy();
     act(() => {
       screen.getByRole("button", { name: "Continue" }).click();
     });
 
     expect(await screen.findByText("Ready to test")).toBeTruthy();
     expect(screen.getByRole("button", { name: "Connect tool" }).getAttribute("disabled")).not.toBeNull();
+    expect(screen.getByText("You must run a passing connection test before connecting this tool.")).toBeTruthy();
 
     act(() => {
       screen.getByRole("button", { name: "Test connection" }).click();
@@ -243,28 +283,19 @@ describe("connectors", () => {
   });
 
   it("shows the error and keeps Connect disabled when the connection test fails", async () => {
-    vi.stubGlobal(
-      "fetch",
-      vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
-        const url = String(input);
-        if (url === "/api/connectors/test" && init?.method === "POST") {
-          return Response.json({ ok: false, error: "401 Unauthorized: the token was rejected." });
-        }
-        if (url === "/api/connector-grants" && !init?.method) {
-          return Response.json([]);
-        }
-        return new Response(null, { status: 404 });
-      }),
-    );
+    // The stub (no brain) is the only place a connection test runs.
     renderAt("/connectors/new");
 
     expect(await screen.findByRole("heading", { level: 1, name: "Connect a tool" })).toBeTruthy();
-    for (const expected of [/GitHub Authentication/, "Permissions & Scope"]) {
-      act(() => {
-        screen.getByRole("button", { name: "Continue" }).click();
-      });
-      expect(await screen.findByText(expected)).toBeTruthy();
-    }
+    act(() => {
+      screen.getByRole("button", { name: "Continue" }).click();
+    });
+    expect(await screen.findByText(/GitHub Authentication/)).toBeTruthy();
+    fireEvent.change(screen.getByPlaceholderText("ghp_..."), { target: { value: "invalid-token" } });
+    act(() => {
+      screen.getByRole("button", { name: "Continue" }).click();
+    });
+    expect(await screen.findByText("Permissions & Scope")).toBeTruthy();
     act(() => {
       screen.getByRole("button", { name: "Continue" }).click();
     });
@@ -274,7 +305,7 @@ describe("connectors", () => {
     });
 
     expect(await screen.findByText("Connection failed")).toBeTruthy();
-    expect(screen.getByText("401 Unauthorized: the token was rejected.")).toBeTruthy();
+    expect(screen.getByText("Authentication failed: Invalid credentials or token.")).toBeTruthy();
     expect(screen.getByRole("button", { name: "Connect tool" }).getAttribute("disabled")).not.toBeNull();
   });
 
@@ -626,9 +657,6 @@ describe("connectors", () => {
       "fetch",
       vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
         const url = String(input);
-        if (url === "/api/connectors/test" && init?.method === "POST") {
-          return Response.json({ ok: true });
-        }
         if (url === "/api/connector-grants" && !init?.method) {
           return Response.json(grants);
         }
@@ -642,15 +670,12 @@ describe("connectors", () => {
     const history = renderAt("/connectors/new");
 
     expect(await screen.findByRole("heading", { level: 1, name: "Connect a tool" })).toBeTruthy();
-    for (let step = 0; step < 3; step += 1) {
+    expect(await screen.findByText("Review", { exact: true })).toBeTruthy();
+    for (let step = 0; step < 2; step += 1) {
       act(() => {
         screen.getByRole("button", { name: "Continue" }).click();
       });
     }
-    act(() => {
-      screen.getByRole("button", { name: "Test connection" }).click();
-    });
-    expect(await screen.findByText("Connection verified")).toBeTruthy();
     act(() => {
       screen.getByRole("button", { name: "Connect tool" }).click();
     });
@@ -663,6 +688,167 @@ describe("connectors", () => {
     });
     expect(await screen.findByText("Permissions & Scope")).toBeTruthy();
     expect(screen.queryByText("Connector not found")).toBeNull();
+  });
+
+  it("UPM-497 connects a tool on a live brain with no credentials and no connection test", async () => {
+    const calls = stubLiveFetch();
+    const history = renderAt("/connectors/new");
+
+    expect(await screen.findByRole("heading", { level: 1, name: "Connect a tool" })).toBeTruthy();
+    expect(await screen.findByText("Review", { exact: true })).toBeTruthy();
+    expect(
+      screen.getByText("Link tools, APIs, and MCP servers, and choose what agents may do with them."),
+    ).toBeTruthy();
+    expect(screen.queryByText(/Authenticate, define boundaries, and verify the connection\./)).toBeNull();
+    for (const label of ["Tool", "Permissions", "Review"]) {
+      expect(screen.getByText(label, { exact: true })).toBeTruthy();
+    }
+    expect(screen.getByText("Check and save", { exact: true })).toBeTruthy();
+    expect(screen.queryByText("Authentication")).toBeNull();
+    expect(screen.queryByText("Validation")).toBeNull();
+
+    act(() => {
+      screen.getByRole("button", { name: "Continue" }).click();
+    });
+    expect(await screen.findByText("Permissions & Scope")).toBeTruthy();
+    expect(screen.getByText("Agents can read and interact with all items in this tool.")).toBeTruthy();
+    expect(document.querySelector('input[type="password"]')).toBeNull();
+    expect(screen.queryByLabelText(/Token|API Key|Endpoint/i)).toBeNull();
+    act(() => {
+      screen.getByRole("button", { name: "Continue" }).click();
+    });
+
+    expect(await screen.findByText("Review Permissions")).toBeTruthy();
+    expect(
+      screen.getByText("Upmo does not test the connection. Agents get these permissions when you save."),
+    ).toBeTruthy();
+    expect(document.body.textContent).not.toContain("Test connection");
+    expect(document.body.textContent).not.toContain("Connection verified");
+    expect(document.body.textContent).not.toContain("Connection Verification");
+    expect(document.body.textContent).not.toContain("passing connection test");
+    const connect = screen.getByRole("button", { name: "Connect tool" });
+    expect(connect.getAttribute("disabled")).toBeNull();
+
+    act(() => {
+      connect.click();
+    });
+    await waitFor(() => {
+      expect(history.location.pathname).toBe("/connectors");
+    });
+    const puts = calls.filter((call) => call.method === "PUT");
+    expect(puts).toEqual([
+      {
+        url: "/api/connector-grants/github",
+        method: "PUT",
+        body: JSON.stringify({ resource_scope: "all", resource_ids: [], changes: "ask" }),
+      },
+    ]);
+    expect(calls.some((call) => call.url.includes("/api/connectors/test"))).toBe(false);
+  });
+
+  it("UPM-497 never calls the stub connection test on a live brain", async () => {
+    stubLiveFetch();
+    const stub = createStubApi();
+    const test = vi.fn<ApiClient["connectors"]["test"]>(stub.connectors.test);
+    const client: ApiClient = { ...stub, connectors: { ...stub.connectors, test } };
+    const history = renderAt("/connectors/new", client);
+
+    expect(await screen.findByText("Review", { exact: true })).toBeTruthy();
+    for (let step = 0; step < 2; step += 1) {
+      act(() => {
+        screen.getByRole("button", { name: "Continue" }).click();
+      });
+    }
+    act(() => {
+      screen.getByRole("button", { name: "Connect tool" }).click();
+    });
+    await waitFor(() => {
+      expect(history.location.pathname).toBe("/connectors");
+    });
+    expect(test).toHaveBeenCalledTimes(0);
+  });
+
+  it("UPM-497 edits a live grant from Permissions with Cancel, no Back and no token field", async () => {
+    const calls = stubLiveFetch([
+      { connector: "github", resource_scope: "these", resource_ids: ["o/r"], changes: "allow" },
+    ]);
+    const history = renderAt("/connectors/github/edit");
+
+    expect(await screen.findByRole("heading", { level: 1, name: "Edit GitHub permissions" })).toBeTruthy();
+    expect(screen.getByText("Permissions & Scope")).toBeTruthy();
+    expect(screen.getByText("Review", { exact: true })).toBeTruthy();
+    expect(screen.getByRole("link", { name: "Cancel" }).getAttribute("href")).toBe("/connectors");
+    expect(screen.queryByRole("button", { name: "Back" })).toBeNull();
+    expect(document.querySelector('input[type="password"]')).toBeNull();
+    expect(screen.queryByLabelText(/Token|API Key|Endpoint/i)).toBeNull();
+
+    act(() => {
+      screen.getByRole("button", { name: "Continue" }).click();
+    });
+    expect(await screen.findByText("Review Permissions")).toBeTruthy();
+    const save = screen.getByRole("button", { name: "Save permissions" });
+    expect(save.getAttribute("disabled")).toBeNull();
+    expect(document.body.textContent).not.toContain("Test connection");
+
+    // Back on Review goes to Permissions.
+    act(() => {
+      screen.getByRole("button", { name: "Back" }).click();
+    });
+    expect(await screen.findByText("Permissions & Scope")).toBeTruthy();
+    act(() => {
+      screen.getByRole("button", { name: "Continue" }).click();
+    });
+
+    act(() => {
+      screen.getByRole("button", { name: "Save permissions" }).click();
+    });
+    await waitFor(() => {
+      expect(history.location.pathname).toBe("/connectors");
+    });
+    expect(calls.filter((call) => call.method === "PUT")).toEqual([
+      {
+        url: "/api/connector-grants/github",
+        method: "PUT",
+        body: JSON.stringify({ resource_scope: "these", resource_ids: ["o/r"], changes: "allow" }),
+      },
+    ]);
+    expect(calls.some((call) => call.url.includes("/api/connectors/test"))).toBe(false);
+  });
+
+  it("UPM-497 goes back from live Permissions to Tool in create mode", async () => {
+    stubLiveFetch();
+    renderAt("/connectors/new");
+
+    expect(await screen.findByText("Review", { exact: true })).toBeTruthy();
+    act(() => {
+      screen.getByRole("button", { name: "Continue" }).click();
+    });
+    expect(await screen.findByText("Permissions & Scope")).toBeTruthy();
+    act(() => {
+      screen.getByRole("button", { name: "Back" }).click();
+    });
+    expect(await screen.findByText("Select Tool")).toBeTruthy();
+  });
+
+  it("UPM-497 shows the loading shell, not the stub wizard, while the live probe is pending", async () => {
+    let release = () => {};
+    const probe = new Promise<void>((resolve) => {
+      release = resolve;
+    });
+    stubLiveFetch([], probe);
+    renderAt("/connectors/new");
+
+    expect(await screen.findByRole("heading", { level: 1, name: "Loading connector..." })).toBeTruthy();
+    expect(screen.queryByText("Authentication")).toBeNull();
+    expect(document.querySelector('input[type="password"]')).toBeNull();
+    expect(screen.queryByRole("button", { name: "Continue" })).toBeNull();
+
+    await act(async () => {
+      release();
+    });
+    expect(await screen.findByText("Review", { exact: true })).toBeTruthy();
+    expect(screen.getByRole("heading", { level: 1, name: "Connect a tool" })).toBeTruthy();
+    expect(screen.queryByText("Authentication")).toBeNull();
   });
 
   it("UPM-103 links each rule control to its description", async () => {

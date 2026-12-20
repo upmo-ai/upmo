@@ -36,12 +36,24 @@ interface ConnectorFormProps {
   live: boolean;
 }
 
+type StepKey = "tool" | "auth" | "permissions" | "review";
+
 export function ConnectorForm({ mode, existing, live }: ConnectorFormProps) {
   const api = useApi();
   const queryClient = useQueryClient();
   const navigate = useNavigate();
 
-  const [activeStep, setActiveStep] = useState<number>(mode === "edit" ? 2 : 0);
+  // A live brain has no connection test and stores no credentials, so it has no
+  // Authentication step. Every step index comes from this list.
+  const stepKeys: StepKey[] = live
+    ? ["tool", "permissions", "review"]
+    : ["tool", "auth", "permissions", "review"];
+
+  const [activeStep, setActiveStep] = useState<number>(
+    mode === "edit" ? stepKeys.indexOf("permissions") : 0,
+  );
+  const goNext = (from: StepKey) => setActiveStep(stepKeys.indexOf(from) + 1);
+  const goBack = (from: StepKey) => setActiveStep(stepKeys.indexOf(from) - 1);
   const [selectedTool, setSelectedTool] = useState<string>(existing?.connector ?? "github");
   const [toolSearch, setToolSearch] = useState<string>("");
 
@@ -95,32 +107,11 @@ export function ConnectorForm({ mode, existing, live }: ConnectorFormProps) {
     setTestResult(null);
   };
 
+  // The stub only: a live brain has no test route, so the wizard never offers one there.
   const runTestConnection = async () => {
     setIsTesting(true);
     setSubmitError("");
     try {
-      if (live) {
-        try {
-          const res = await fetch("/api/connectors/test", {
-            method: "POST",
-            credentials: "include",
-            headers: { "Content-Type": "application/json" },
-            body: JSON.stringify({
-              connector: selectedTool,
-              token: authToken.trim() || undefined,
-              endpoint: serverEndpoint.trim() || undefined,
-            }),
-          });
-          if (res.ok) {
-            const data = (await res.json()) as TestResult;
-            setTestResult(data);
-            return;
-          }
-        } catch {
-          // Fall through to stub api
-        }
-      }
-
       const result = await api.connectors.test({
         connector: selectedTool,
         token: authToken.trim() || undefined,
@@ -190,7 +181,7 @@ export function ConnectorForm({ mode, existing, live }: ConnectorFormProps) {
   const canProceedStep1 = mode === "edit" || Boolean(selectedTool);
   const canProceedStep2 = true;
   const canProceedStep3 = reach === "all" || resourceIdsInput.trim().length > 0;
-  const canSubmit = testResult?.ok === true && !saveMutation.isPending;
+  const canSubmit = (live || testResult?.ok === true) && !saveMutation.isPending;
 
   const testState: TestConnectionState = isTesting
     ? "testing"
@@ -245,7 +236,7 @@ export function ConnectorForm({ mode, existing, live }: ConnectorFormProps) {
           </Button>
           <Button
             disabled={!canProceedStep1}
-            onClick={() => setActiveStep(1)}
+            onClick={() => goNext("tool")}
           >
             Continue
           </Button>
@@ -525,7 +516,7 @@ export function ConnectorForm({ mode, existing, live }: ConnectorFormProps) {
             <Button
               variant="subtle"
               leftSection={<IconArrowLeft size={16} />}
-              onClick={() => setActiveStep(0)}
+              onClick={() => goBack("auth")}
             >
               Back
             </Button>
@@ -536,7 +527,7 @@ export function ConnectorForm({ mode, existing, live }: ConnectorFormProps) {
           )}
           <Button
             disabled={!canProceedStep2}
-            onClick={() => setActiveStep(2)}
+            onClick={() => goNext("auth")}
           >
             Continue
           </Button>
@@ -570,7 +561,11 @@ export function ConnectorForm({ mode, existing, live }: ConnectorFormProps) {
               <Radio
                 value="all"
                 label="All resources in this tool"
-                description="Agents can read and interact with all items accessible to this token."
+                description={
+                  live
+                    ? "Agents can read and interact with all items in this tool."
+                    : "Agents can read and interact with all items accessible to this token."
+                }
               />
               <Radio
                 value="these"
@@ -630,16 +625,23 @@ export function ConnectorForm({ mode, existing, live }: ConnectorFormProps) {
         </div>
 
         <Group justify="space-between" mt="md">
-          <Button
-            variant="subtle"
-            leftSection={<IconArrowLeft size={16} />}
-            onClick={() => setActiveStep(1)}
-          >
-            Back
-          </Button>
+          {live && mode === "edit" ? (
+            // Permissions is the first step of a live edit: nothing to go back to.
+            <Button component={Link} to="/connectors" variant="subtle">
+              Cancel
+            </Button>
+          ) : (
+            <Button
+              variant="subtle"
+              leftSection={<IconArrowLeft size={16} />}
+              onClick={() => goBack("permissions")}
+            >
+              Back
+            </Button>
+          )}
           <Button
             disabled={!canProceedStep3}
-            onClick={() => setActiveStep(3)}
+            onClick={() => goNext("permissions")}
           >
             Continue
           </Button>
@@ -686,31 +688,37 @@ export function ConnectorForm({ mode, existing, live }: ConnectorFormProps) {
         </Stack>
       </Card>
 
-      <Card withBorder radius="lg" padding="lg">
-        <Stack gap="md">
-          <div>
-            <Text fw={600} size="sm">
-              Connection Verification
-            </Text>
-            <Text size="xs" c="dimmed">
-              Verify connectivity and credentials with {selectedToolInfo.name} before saving.
-            </Text>
-          </div>
+      {live ? (
+        <Text size="sm" c="dimmed">
+          Upmo does not test the connection. Agents get these permissions when you save.
+        </Text>
+      ) : (
+        <Card withBorder radius="lg" padding="lg">
+          <Stack gap="md">
+            <div>
+              <Text fw={600} size="sm">
+                Connection Verification
+              </Text>
+              <Text size="xs" c="dimmed">
+                Verify connectivity and credentials with {selectedToolInfo.name} before saving.
+              </Text>
+            </div>
 
-          <TestConnectionPanel
-            state={testState}
-            onTest={runTestConnection}
-            latencyMs={testResult?.latency_ms}
-            error={testResult?.ok === false ? testErrorMessage : undefined}
-          />
-        </Stack>
-      </Card>
+            <TestConnectionPanel
+              state={testState}
+              onTest={runTestConnection}
+              latencyMs={testResult?.latency_ms}
+              error={testResult?.ok === false ? testErrorMessage : undefined}
+            />
+          </Stack>
+        </Card>
+      )}
 
       <Group justify="space-between" mt="md">
         <Button
           variant="subtle"
           leftSection={<IconArrowLeft size={16} />}
-          onClick={() => setActiveStep(2)}
+          onClick={() => goBack("review")}
         >
           Back
         </Button>
@@ -729,7 +737,7 @@ export function ConnectorForm({ mode, existing, live }: ConnectorFormProps) {
         </Group>
       </Group>
 
-      {!canSubmit && (
+      {!live && !canSubmit && (
         <Text size="xs" c="dimmed" ta="right">
           {testResult?.ok !== true
             ? "You must run a passing connection test before connecting this tool."
@@ -738,6 +746,15 @@ export function ConnectorForm({ mode, existing, live }: ConnectorFormProps) {
       )}
     </Stack>
   );
+
+  const wizardSteps = {
+    tool: { label: "Tool", description: "Select service", disabled: mode === "edit", content: toolStep },
+    auth: { label: "Authentication", description: "Credentials & URL", content: authStep },
+    permissions: { label: "Permissions", description: "Scope & changes", content: permissionsStep },
+    review: live
+      ? { label: "Review", description: "Check and save", content: validationStep }
+      : { label: "Validation", description: "Test connection", content: validationStep },
+  };
 
   return (
     <Stack gap="xl" className="identity-page" w="100%">
@@ -748,7 +765,9 @@ export function ConnectorForm({ mode, existing, live }: ConnectorFormProps) {
           </Title>
           <Text c="dimmed" size="sm">
             {mode === "create"
-              ? "Link tools, APIs, and MCP servers. Authenticate, define boundaries, and verify the connection."
+              ? live
+                ? "Link tools, APIs, and MCP servers, and choose what agents may do with them."
+                : "Link tools, APIs, and MCP servers. Authenticate, define boundaries, and verify the connection."
               : "Control what resources agents can access and how changes are authorized."}
           </Text>
         </Stack>
@@ -763,12 +782,7 @@ export function ConnectorForm({ mode, existing, live }: ConnectorFormProps) {
       <ConnectWizard
         active={activeStep}
         onStepChange={setActiveStep}
-        steps={[
-          { label: "Tool", description: "Select service", disabled: mode === "edit", content: toolStep },
-          { label: "Authentication", description: "Credentials & URL", content: authStep },
-          { label: "Permissions", description: "Scope & changes", content: permissionsStep },
-          { label: "Validation", description: "Test connection", content: validationStep },
-        ]}
+        steps={stepKeys.map((key) => wizardSteps[key])}
       />
     </Stack>
   );
@@ -803,6 +817,15 @@ export function ConnectorFormPage({ mode }: ConnectorFormPageProps) {
 
   const grants = (live ? probe.data : stubGrants.data) ?? [];
   const existing = mode === "edit" ? grants.find((g) => g.connector === connectorId) : undefined;
+
+  // Wait for the probe in both modes, so a live brain never paints the stub wizard first.
+  if (probe.isPending) {
+    return (
+      <Stack gap="md" className="identity-page">
+        <Title order={1}>Loading connector...</Title>
+      </Stack>
+    );
+  }
 
   if (mode === "edit" && !existing && !stubGrants.isPending && !probe.isPending) {
     return (
