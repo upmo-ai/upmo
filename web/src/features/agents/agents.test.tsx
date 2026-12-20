@@ -1,17 +1,18 @@
 import { createMemoryHistory } from "@tanstack/react-router";
-import { cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
+import { act, cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
 import { App } from "../../App";
 import { AppProviders } from "../../theme";
 
-function renderAgents() {
-  const history = createMemoryHistory({ initialEntries: ["/agents"] });
+function renderAgents(path = "/agents") {
+  const history = createMemoryHistory({ initialEntries: [path] });
   render(
     <AppProviders>
       <App history={history} />
     </AppProviders>,
   );
+  return history;
 }
 
 type Row = {
@@ -70,9 +71,9 @@ type Call = { method: string; path: string; body: Record<string, unknown> | unde
 /**
  * A brain that keeps agents in memory and answers the agent routes the way
  * the real ones do, with every request recorded. A refusal is a status with
- * {"error": ...}.
+ * {"error": ...}. Without routes, GET /api/gateway/routes is a 404, a failed GET.
  */
-function brain(rows: Row[], refuse?: (call: Call) => Response | undefined) {
+function brain(rows: Row[], refuse?: (call: Call) => Response | undefined, routes?: unknown[]) {
   const agents = [...rows];
   const calls: Call[] = [];
   vi.stubGlobal(
@@ -87,6 +88,7 @@ function brain(rows: Row[], refuse?: (call: Call) => Response | undefined) {
       if (path === "/api/tasks") return Response.json([]);
       if (path === "/api/providers/sharing") return Response.json({ can_share: false });
       if (path === "/api/shares/teams") return Response.json([]);
+      if (path === "/api/gateway/routes" && method === "GET" && routes) return Response.json(routes);
       if (path === "/api/providers") {
         return Response.json([
           {
@@ -196,7 +198,7 @@ describe("agents page", () => {
     expect(within(dialog).getByRole("button", { name: "Create agent" }).hasAttribute("disabled")).toBe(true);
     fireEvent.change(within(dialog).getByLabelText(/^Name/), { target: { value: "  Research  " } });
     fireEvent.change(within(dialog).getByLabelText(/^Instructions/), { target: { value: "Answer as a researcher." } });
-    fireEvent.change(within(dialog).getByLabelText(/^Route/), { target: { value: "deep" } });
+    fireEvent.change(await within(dialog).findByRole("textbox", { name: "Route" }), { target: { value: "deep" } });
     const listbox = await waitFor(() => screen.getByRole("listbox", { name: "Model", hidden: true }));
     await waitFor(() => within(listbox).getByRole("option", { name: "gpt-y", hidden: true }));
     click(within(listbox).getByRole("option", { name: "gpt-y", hidden: true }));
@@ -240,7 +242,7 @@ describe("agents page", () => {
     click(await screen.findByRole("button", { name: "Edit Writer" }));
     const dialog = await screen.findByRole("dialog");
     expect((within(dialog).getByLabelText(/^Name/) as HTMLInputElement).value).toBe("Writer");
-    fireEvent.change(within(dialog).getByLabelText(/^Route/), { target: { value: "" } });
+    fireEvent.change(await within(dialog).findByRole("textbox", { name: "Route" }), { target: { value: "" } });
     fireEvent.click(within(dialog).getByLabelText("Available to pick"));
     click(within(dialog).getByRole("button", { name: "Save agent" }));
 
@@ -324,6 +326,160 @@ describe("agents page", () => {
   });
 });
 
+/** A route as GET /api/gateway/routes sends it: a usable chat route unless told otherwise. */
+function route(name: string, over: Record<string, unknown> = {}) {
+  return {
+    id: `r-${name}`,
+    name,
+    capability: "chat",
+    decision: "",
+    usable: true,
+    can_use: true,
+    hops: [],
+    installed: false,
+    visibility: "everyone",
+    team_ids: [],
+    team_names: [],
+    can_manage: false,
+    is_owner: false,
+    ...over,
+  };
+}
+
+const routesDown = (call: Call) =>
+  call.path === "/api/gateway/routes" ? Response.json({ error: "down" }, { status: 500 }) : undefined;
+
+/** The Route select once the routes have loaded: it is disabled while they load. */
+async function routeSelect(dialog: HTMLElement) {
+  const select = (await within(dialog).findByRole("combobox", { name: "Route" })) as HTMLInputElement;
+  await waitFor(() => expect(select.disabled).toBe(false));
+  return select;
+}
+
+function routeListbox() {
+  return screen.getByRole("listbox", { name: "Route", hidden: true });
+}
+
+function routeOptions() {
+  return within(routeListbox())
+    .getAllByRole("option", { hidden: true })
+    .map((option) => option.textContent);
+}
+
+describe("UPM-503 the agent route is picked from the person's routes", () => {
+  beforeEach(() => localStorage.clear());
+  afterEach(() => {
+    cleanup();
+    vi.unstubAllGlobals();
+  });
+
+  it("UPM-503 offers only the routes the person can use, and sends the one picked", async () => {
+    const calls = brain([house], undefined, [route("chat"), route("ops", { can_use: false, usable: false })]);
+    renderAgents();
+
+    click(await screen.findByRole("button", { name: "New agent" }));
+    const dialog = await screen.findByRole("dialog");
+    const select = await routeSelect(dialog);
+    expect(select.placeholder).toBe("Default route");
+    expect(routeOptions()).toEqual(["chat"]);
+    fireEvent.change(within(dialog).getByLabelText(/^Name/), { target: { value: "Research" } });
+    click(within(routeListbox()).getByRole("option", { name: "chat", hidden: true }));
+    click(within(dialog).getByRole("button", { name: "Create agent" }));
+
+    await waitFor(() => expect(calls.some((c) => c.method === "POST")).toBe(true));
+    expect(calls.find((c) => c.method === "POST")?.body?.route).toBe("chat");
+    expect(within(await screen.findByTestId("agent-card-new1")).getByText("Route: chat")).toBeTruthy();
+  });
+
+  it("UPM-503 leaves out embed routes and routes that are not usable", async () => {
+    brain([house], undefined, [
+      route("chat"),
+      route("emb", { capability: "embed" }),
+      route("dead", { usable: false }),
+    ]);
+    renderAgents();
+
+    click(await screen.findByRole("button", { name: "New agent" }));
+    await routeSelect(await screen.findByRole("dialog"));
+    expect(routeOptions()).toEqual(["chat"]);
+  });
+
+  it("UPM-503 sends an empty route when none is picked", async () => {
+    const calls = brain([house], undefined, [route("chat")]);
+    renderAgents();
+
+    click(await screen.findByRole("button", { name: "New agent" }));
+    const dialog = await screen.findByRole("dialog");
+    expect((await routeSelect(dialog)).value).toBe("");
+    fireEvent.change(within(dialog).getByLabelText(/^Name/), { target: { value: "Plain" } });
+    click(within(dialog).getByRole("button", { name: "Create agent" }));
+
+    await waitFor(() => expect(calls.some((c) => c.method === "POST")).toBe(true));
+    expect(calls.find((c) => c.method === "POST")?.body).toEqual({
+      name: "Plain",
+      description: "",
+      prompt_overlay: "",
+      route: "",
+      model_provider: "",
+      model_id: "",
+      enabled: true,
+    });
+  });
+
+  it("UPM-503 keeps a route that is no longer offered and does not send it when only the name changes", async () => {
+    const calls = brain([{ ...mine, route: "old" }], undefined, [route("chat")]);
+    renderAgents();
+
+    click(await screen.findByRole("button", { name: "Edit Writer" }));
+    const dialog = await screen.findByRole("dialog");
+    expect((await routeSelect(dialog)).value).toBe("old (not available)");
+    expect(routeOptions()).toEqual(["chat", "old (not available)"]);
+    fireEvent.change(within(dialog).getByLabelText(/^Name/), { target: { value: "Writer 2" } });
+    click(within(dialog).getByRole("button", { name: "Save agent" }));
+
+    await waitFor(() => expect(calls.some((c) => c.method === "PATCH")).toBe(true));
+    expect(calls.find((c) => c.method === "PATCH")?.body).toEqual({ name: "Writer 2" });
+    const card = await screen.findByTestId("agent-card-a1");
+    await waitFor(() => expect(within(card).getByText("Writer 2")).toBeTruthy());
+    expect(within(card).getByText("Route: old")).toBeTruthy();
+  });
+
+  it("UPM-503 falls back to typing the route when the routes cannot be loaded", async () => {
+    const calls = brain([house], routesDown);
+    renderAgents();
+
+    click(await screen.findByRole("button", { name: "New agent" }));
+    const dialog = await screen.findByRole("dialog");
+    const input = await within(dialog).findByRole("textbox", { name: "Route" });
+    expect(within(dialog).queryByRole("combobox", { name: "Route" })).toBeNull();
+    fireEvent.change(within(dialog).getByLabelText(/^Name/), { target: { value: "Research" } });
+    fireEvent.change(input, { target: { value: "has space" } });
+    expect(within(dialog).getByText("The route is not a valid route name.")).toBeTruthy();
+    expect(within(dialog).getByRole("button", { name: "Create agent" }).hasAttribute("disabled")).toBe(true);
+    fireEvent.change(input, { target: { value: "deep" } });
+    click(within(dialog).getByRole("button", { name: "Create agent" }));
+
+    await waitFor(() => expect(calls.some((c) => c.method === "POST")).toBe(true));
+    expect(calls.find((c) => c.method === "POST")?.body?.route).toBe("deep");
+  });
+
+  it("UPM-503 reads a routes list the chat page could not load as a failed GET", async () => {
+    const calls = brain([house], routesDown);
+    const history = renderAgents("/chat");
+    await waitFor(() => expect(calls.some((c) => c.path === "/api/gateway/routes")).toBe(true));
+    act(() => {
+      history.push("/agents");
+    });
+
+    click(await screen.findByRole("button", { name: "New agent" }));
+    const dialog = await screen.findByRole("dialog");
+    expect(await within(dialog).findByRole("textbox", { name: "Route" })).toBeTruthy();
+    expect(within(dialog).queryByRole("combobox", { name: "Route" })).toBeNull();
+    // The dialog read the null chat left in the cache; it asked for no routes itself.
+    expect(calls.filter((c) => c.path === "/api/gateway/routes")).toHaveLength(1);
+  });
+});
+
 /**
  * The brain asks for a fresh passkey on the agent write (403 "sign in again")
  * and step-up finish refuses the passkey with 401. The browser hands over a
@@ -374,7 +530,7 @@ describe("agents page when the step-up passkey is refused", () => {
 
     click(await screen.findByRole("button", { name: "Edit Writer" }));
     const dialog = await screen.findByRole("dialog");
-    fireEvent.change(within(dialog).getByLabelText(/^Route/), { target: { value: "" } });
+    fireEvent.change(await within(dialog).findByRole("textbox", { name: "Route" }), { target: { value: "" } });
     click(within(dialog).getByRole("button", { name: "Save agent" }));
 
     expect((await within(dialog).findByRole("alert")).textContent).toBe(notAccepted);
