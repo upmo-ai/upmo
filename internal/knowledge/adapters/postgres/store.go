@@ -9,6 +9,7 @@ import (
 	"time"
 
 	"github.com/jackc/pgx/v5"
+	"github.com/jackc/pgx/v5/pgconn"
 	"github.com/jackc/pgx/v5/pgxpool"
 
 	"github.com/upmo-ai/upmo/internal/knowledge/app"
@@ -36,9 +37,19 @@ func (s Store) InTx(ctx context.Context, access app.Access, fn func(app.Tx) erro
 	}
 	defer func() { _ = tx.Rollback(ctx) }()
 	if err := fn(rowTx{tx: tx, store: &s, access: access}); err != nil {
-		return err
+		return denied(err)
 	}
-	return tx.Commit(ctx)
+	return denied(tx.Commit(ctx))
+}
+
+// denied turns a row security refusal (SQLSTATE 42501) into app.ErrAccess and
+// returns any other error unchanged.
+func denied(err error) error {
+	var pgErr *pgconn.PgError
+	if errors.As(err, &pgErr) && pgErr.Code == "42501" {
+		return app.ErrAccess
+	}
+	return err
 }
 
 func (s Store) CreateFolder(ctx context.Context, access app.Access, name string) (string, error) {
@@ -173,7 +184,7 @@ func (s Store) CreatePending(ctx context.Context, access app.Access, pending app
 		pending.FolderID, pending.Title, zero, time.Now().UTC(),
 		pending.Kind, pending.SourceRef, pending.Provenance).Scan(&id)
 	if err != nil {
-		return "", fmt.Errorf("knowledge: pending: %w", err)
+		return "", denied(fmt.Errorf("knowledge: pending: %w", err))
 	}
 	if err := audit.Record(ctx, tx, audit.Event{
 		Action:   audit.SourceAdd,
@@ -424,10 +435,13 @@ func (t rowTx) Current(ctx context.Context, folderID, sourceID string) (app.Curr
 	var folder string
 	var revision int
 	var hash []byte
+	var mayEdit bool
 	err := t.tx.QueryRow(ctx, `
-		SELECT folder_id::text, revision, sha256
-		FROM knowledge.sources
-		WHERE id = $1::uuid`, sourceID).Scan(&folder, &revision, &hash)
+		SELECT source.folder_id::text, source.revision, source.sha256,
+		       identity.may('edit', folder.object_type, folder.owner_user_id, folder.visibility, folder.visibility_team_id, folder.id)
+		FROM knowledge.sources AS source
+		JOIN knowledge.folders AS folder ON folder.id = source.folder_id
+		WHERE source.id = $1::uuid`, sourceID).Scan(&folder, &revision, &hash, &mayEdit)
 	if errors.Is(err, pgx.ErrNoRows) {
 		return app.Current{}, nil
 	}
@@ -436,6 +450,10 @@ func (t rowTx) Current(ctx context.Context, folderID, sourceID string) (app.Curr
 	}
 	if folder != folderID {
 		return app.Current{}, app.ErrFolder
+	}
+	// A viewer must not get an unchanged re-add answered as a skipped success.
+	if !mayEdit {
+		return app.Current{}, app.ErrAccess
 	}
 	if len(hash) != 32 {
 		return app.Current{}, fmt.Errorf("knowledge: source hash")
