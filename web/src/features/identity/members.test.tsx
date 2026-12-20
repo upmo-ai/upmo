@@ -4,14 +4,15 @@ import { afterEach, beforeEach, describe, expect, it } from "vitest";
 
 import { App } from "../../App";
 import { createStubApi, type ApiClient } from "../../app/api";
+import { createBrainApi } from "../../app/brain-api";
 import { AppProviders } from "../../theme";
 import { lastOwnerReason } from "./rules";
 
-function renderAt(path: string) {
+function renderAt(path: string, client?: ApiClient) {
   const history = createMemoryHistory({ initialEntries: [path] });
   render(
     <AppProviders>
-      <App history={history} />
+      <App history={history} client={client} />
     </AppProviders>,
   );
 }
@@ -215,7 +216,7 @@ describe("live members", () => {
       return new Response("missing", { status: 404 });
     }) as typeof fetch;
 
-    renderAt("/admin");
+    renderAt("/admin", createBrainApi());
     expect(await screen.findByLabelText("Name")).toBeTruthy();
     expect(screen.queryByRole("group", { name: "View as" })).toBeNull();
     expect(screen.queryByLabelText("Role for Ada")).toBeNull();
@@ -242,13 +243,14 @@ describe("live members", () => {
     });
 
     cleanup();
-    renderAt("/admin/teams");
+    renderAt("/admin/teams", createBrainApi());
     expect(await screen.findByRole("button", { name: "New team" })).toBeTruthy();
 
     cleanup();
-    renderAt("/admin/roles");
+    renderAt("/admin/roles", createBrainApi());
     expect(await screen.findByRole("heading", { name: "Roles" })).toBeTruthy();
-    expect(screen.getByRole("button", { name: "New role" })).toBeTruthy();
+    // Role management waits for the session and the members: the brain names the role.
+    expect(await screen.findByRole("button", { name: "New role" })).toBeTruthy();
     expect(screen.getByRole("button", { name: "Duplicate Owner" })).toBeTruthy();
     const ownerRow = screen.getByRole("button", { name: "Duplicate Owner" }).closest("tr")!;
     expect(within(ownerRow).queryByRole("button", { name: "Delete" })).toBeNull();
@@ -293,15 +295,59 @@ describe("live members", () => {
       }) as typeof fetch;
 
     globalThis.fetch = live(["members:manage", "task:view"]);
-    renderAt("/admin");
+    renderAt("/admin", createBrainApi());
     expect(await screen.findAllByLabelText("Role for Bob")).toBeTruthy();
     expect(screen.getByRole("button", { name: "Invite" })).toBeTruthy();
     cleanup();
 
     globalThis.fetch = live(["task:view"]);
-    renderAt("/admin");
+    renderAt("/admin", createBrainApi());
     expect(await screen.findByText("Bob")).toBeTruthy();
     expect(screen.queryByLabelText("Role for Bob")).toBeNull();
     expect(screen.queryByRole("button", { name: "Invite" })).toBeNull();
+  });
+
+  it("UPM-498 shows the error and Retry when the brain cannot list members, never the sample members", async () => {
+    let reads = 0;
+    let failing = true;
+    globalThis.fetch = (async (input: RequestInfo | URL) => {
+      const url = String(input);
+      if (url.endsWith("/api/members")) {
+        reads += 1;
+        if (failing) return Response.json({ error: "internal" }, { status: 500 });
+        return Response.json([
+          {
+            id: "ada",
+            name: "Ada",
+            email: "ada@example.com",
+            invited: false,
+            teams: [],
+            role: { id: "role-owner", name: "Owner", system: "owner" },
+          },
+        ]);
+      }
+      if (url.endsWith("/api/teams")) return Response.json([]);
+      if (url.endsWith("/api/roles")) {
+        return Response.json([{ id: "role-owner", name: "Owner", system: "owner", permissions: ["members:manage"] }]);
+      }
+      if (url.endsWith("/api/session")) {
+        return Response.json({ user_id: "ada", has_password: true, sign_in_method: "passkey" });
+      }
+      if (url.endsWith("/api/passkeys")) return Response.json([{ id: "passkey" }]);
+      return new Response("missing", { status: 404 });
+    }) as typeof fetch;
+
+    renderAt("/admin", createBrainApi());
+    expect(await screen.findByText("Failed to load members.")).toBeTruthy();
+    expect(screen.queryByText("Ada Okonkwo")).toBeNull();
+    expect(screen.queryByText("ada@aster.example")).toBeNull();
+    expect(screen.queryByRole("group", { name: "View as" })).toBeNull();
+    const before = reads;
+
+    failing = false;
+    fireEvent.click(screen.getByRole("button", { name: "Retry" }));
+    expect(await screen.findByText("ada@example.com")).toBeTruthy();
+    expect(screen.queryByText("Failed to load members.")).toBeNull();
+    expect(reads).toBe(before + 1);
   });
 });

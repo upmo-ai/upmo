@@ -697,6 +697,7 @@ describe("app shell", () => {
           detail: "A custom task.",
         };
       },
+      live: false,
       taskEventsStream: false,
       chatStream: false,
       approvals: {
@@ -975,6 +976,7 @@ describe("app shell", () => {
       async nextPhase() {
         throw new Error("task missing");
       },
+      live: false,
       taskEventsStream: false,
       chatStream: false,
       approvals: {

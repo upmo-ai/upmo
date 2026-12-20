@@ -63,6 +63,7 @@ function brain(
       typeof init?.body === "string" ? (JSON.parse(init.body) as Record<string, unknown>) : undefined;
     calls.push({ method, path, body, search: window.location.search });
 
+    if (path === "/api/session" && method === "GET") return Response.json({ user_id: "ada", sign_in_method: "password", has_password: true });
     if (path === "/api/tasks" && method === "GET") return Response.json([]);
     if (path === "/api/providers/sharing") return Response.json({ can_share: options.canShare ?? false });
     if (path === "/api/teams") return Response.json([{ id: "finance", name: "Finance" }]);

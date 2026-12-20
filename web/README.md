@@ -1,6 +1,6 @@
 # Upmo web
 
-React app on Mantine 9, built with Vite and tested with Vitest. Run it through Docker from the repository root. For example: `make web` or `docker compose run --rm --service-ports web pnpm dev`.
+React app on Mantine 9, built with Vite and tested with Vitest. Run it through Docker from the repository root. For example: `make web` or `docker compose run --rm --service-ports web pnpm dev`. To run the web without a brain, start the dev server with `docker compose run --rm --service-ports -e VITE_UPMO_STUB=1 web pnpm dev`; a production build ignores the flag.
 
 Code is grouped by feature, matching the bounded contexts of the Go module. Everything for one context lives under `src/features/<context>/`.
 

@@ -17,93 +17,61 @@ import {
 
 import "./identity.css";
 
-const defaultStubTeams = [
-  { id: "team-finance", name: "Finance" },
-  { id: "team-ops", name: "Ops" },
-];
-
 export function TeamsPage() {
   const api = useApi();
+  const live = api.live;
   const teams = useQuery({
     queryKey: ["live-teams"],
-    queryFn: async () => {
-      try {
-        return await liveJSON<LiveTeam[]>("/api/teams");
-      } catch {
-        return null;
-      }
-    },
+    queryFn: () => liveJSON<LiveTeam[]>("/api/teams"),
+    enabled: live,
   });
   const members = useQuery({
     queryKey: ["live-members"],
-    queryFn: async () => {
-      try {
-        return await liveJSON<LiveMember[]>("/api/members");
-      } catch {
-        return null;
-      }
-    },
+    queryFn: () => liveJSON<LiveMember[]>("/api/members"),
+    enabled: live,
   });
   const roles = useQuery({
     queryKey: ["live-roles"],
-    queryFn: async () => {
-      try {
-        return await liveJSON<LiveRole[]>("/api/roles");
-      } catch {
-        return null;
-      }
-    },
+    queryFn: () => liveJSON<LiveRole[]>("/api/roles"),
+    enabled: live,
   });
   const session = useQuery({
     queryKey: ["live-member-session"],
-    queryFn: async () => {
-      try {
-        return await liveObject<{ user_id: string; has_password: boolean }>("/api/session");
-      } catch {
-        return null;
-      }
-    },
+    queryFn: () => liveObject<{ user_id: string; has_password: boolean }>("/api/session"),
+    enabled: live,
   });
   const passkeys = useQuery({
     queryKey: ["live-member-passkeys"],
-    queryFn: async () => {
-      try {
-        return await liveJSON<{ id: string }[]>("/api/passkeys");
-      } catch {
-        return [];
-      }
-    },
+    queryFn: () => liveJSON<{ id: string }[]>("/api/passkeys"),
+    enabled: live,
   });
 
   const stubMembers = useQuery({
     queryKey: ["stub-members-teams"],
-    queryFn: () => (api.members?.list ? api.members.list() : Promise.resolve([])),
-    enabled: !members.data,
+    queryFn: () => api.members.list(),
+    enabled: !live,
   });
 
   const stubTeams = useQuery({
     queryKey: ["stub-teams"],
-    queryFn: () => (api.shares?.teams ? api.shares.teams() : Promise.resolve([])),
-    enabled: !teams.data,
+    queryFn: () => api.shares.teams(),
+    enabled: !live,
   });
 
   const [teamName, setTeamName] = useState("");
   const [error, setError] = useState("");
 
   const passkeyCount = passkeys.data?.length ?? 0;
-  const memberList: { id: string; name: string; teams: string[] }[] =
-    members.data ?? (stubMembers.data ?? []).map((m) => ({ id: m.id, name: m.name, teams: m.teams }));
+  const memberList: { id: string; name: string; teams: string[] }[] = live
+    ? (members.data ?? [])
+    : (stubMembers.data ?? []).map((m) => ({ id: m.id, name: m.name, teams: m.teams }));
 
   const actor = members.data?.find((member) => member.id === session.data?.user_id);
   const held = choicesFor(actor?.role.id, roles.data ?? []);
-  const canTeams = held.length === 0 || held.includes("teams:manage");
+  const canTeams = !live || held.includes("teams:manage");
 
-  const teamList: LiveTeam[] =
-    teams.data && teams.data.length > 0
-      ? teams.data
-      : (stubTeams.data && stubTeams.data.length > 0
-          ? stubTeams.data
-          : defaultStubTeams);
+  const teamList: LiveTeam[] = live ? (teams.data ?? []) : (stubTeams.data ?? []);
+  const failed = [teams, members].filter((read) => read.isError);
 
   async function run(action: () => Promise<void>) {
     try {
@@ -121,6 +89,23 @@ export function TeamsPage() {
   return (
     <Stack gap="lg" className="settings-content">
       <PageHeader title="Teams" />
+      {failed.length > 0 ? (
+        <Group gap="xs">
+          <Text role="alert" c="red">
+            Failed to load teams.
+          </Text>
+          <Button
+            type="button"
+            variant="default"
+            size="xs"
+            onClick={() => {
+              for (const read of failed) void read.refetch();
+            }}
+          >
+            Retry
+          </Button>
+        </Group>
+      ) : null}
       {error ? (
         <Text role="alert" c="red">
           {error}

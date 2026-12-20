@@ -3,13 +3,15 @@ import { cleanup, render, screen } from "@testing-library/react";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
 
 import { App } from "../../App";
+import { type ApiClient } from "../../app/api";
+import { createBrainApi } from "../../app/brain-api";
 import { AppProviders } from "../../theme";
 
-function renderAt(path: string) {
+function renderAt(path: string, client?: ApiClient) {
   const history = createMemoryHistory({ initialEntries: [path] });
   render(
     <AppProviders>
-      <App history={history} />
+      <App history={history} client={client} />
     </AppProviders>,
   );
 }
@@ -99,7 +101,7 @@ describe("identity page headings", () => {
 
   it.each(pages)("$name exposes exactly one level-1 heading", async ({ path, title, live, settled }) => {
     if (live) globalThis.fetch = liveFetch();
-    renderAt(path);
+    renderAt(path, live ? createBrainApi() : undefined);
     await screen.findByRole("heading", { level: 1, name: title });
     expect(screen.getAllByRole("heading", { level: 1 })).toHaveLength(1);
 

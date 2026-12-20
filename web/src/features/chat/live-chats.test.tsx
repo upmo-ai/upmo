@@ -3,6 +3,7 @@ import { cleanup, fireEvent, render, screen, waitFor, within } from "@testing-li
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
 import { App } from "../../App";
+import { createStubApi } from "../../app/api";
 import { createBrainApi } from "../../app/brain-api";
 import { AppProviders } from "../../theme";
 
@@ -45,7 +46,7 @@ function line(id: string, role: StoredLine["role"], body: string, extra: Partial
  * its newest line, a send stores the user line and answers 202 with no body,
  * and no assistant line is ever written.
  */
-function brain(options: { readOnlyChat?: string; tasks?: () => Response } = {}) {
+function brain(options: { readOnlyChat?: string; list?: () => Response } = {}) {
   const chats: StoredChat[] = [
     {
       id: closeId,
@@ -100,13 +101,13 @@ function brain(options: { readOnlyChat?: string; tasks?: () => Response } = {}) 
     calls.push({ method, path, body });
     expect(init?.credentials).toBe("include");
 
-    // The page and the bell read these too; the brain has no approvals or notices here.
-    if (method === "GET" && (path === "/api/approvals" || path.startsWith("/api/notifications"))) {
+    // The shell reads the session; the page and the bell read these too. The brain has no tasks, approvals or notices here.
+    if (method === "GET" && path === "/api/session") return Response.json({ user_id: "ada", sign_in_method: "password", has_password: true });
+    if (method === "GET" && (path === "/api/tasks" || path === "/api/approvals" || path.startsWith("/api/notifications"))) {
       return Response.json([]);
     }
-    if (path === "/api/tasks" && method === "GET") return options.tasks?.() ?? Response.json([]);
 
-    if (path === "/api/chats" && method === "GET") return Response.json(sorted().map(summary));
+    if (path === "/api/chats" && method === "GET") return options.list?.() ?? Response.json(sorted().map(summary));
     if (path === "/api/chats" && method === "POST") {
       serial += 1;
       const chat: StoredChat = { id: `chat-${serial}`, createdAt: new Date(nowMs).toISOString(), lines: [] };
@@ -291,7 +292,7 @@ describe("chats from the brain", () => {
   it("does not hide a 401 behind the sample chats", async () => {
     vi.stubGlobal(
       "fetch",
-      brain({ tasks: () => Response.json({ error: "unauthorized" }, { status: 401 }) }).fetcher,
+      brain({ list: () => Response.json({ error: "unauthorized" }, { status: 401 }) }).fetcher,
     );
     const history = renderChatAt("/chat");
 
@@ -301,10 +302,19 @@ describe("chats from the brain", () => {
     expect(screen.queryByText("Roadmap priorities")).toBeNull();
   });
 
-  it("uses the sample chats, wait included, when there is no brain", async () => {
-    const { fetcher, calls } = brain({ tasks: () => new Response(null, { status: 404 }) });
+  it("UPM-498 says the chats could not be loaded when the brain answers 404, with no sample chats", async () => {
+    const { fetcher } = brain({ list: () => new Response(null, { status: 404 }) });
     vi.stubGlobal("fetch", fetcher);
     renderChatAt("/chat");
+    const list = await chatList();
+    expect(await within(list).findByText("Chats could not be loaded.")).toBeTruthy();
+    expect(within(list).queryByRole("button", { name: /Roadmap priorities/ })).toBeNull();
+  });
+
+  it("uses the sample chats, wait included, on the stub client", async () => {
+    const { fetcher, calls } = brain();
+    vi.stubGlobal("fetch", fetcher);
+    renderChatAt("/chat", createStubApi());
     const list = await chatList();
     await within(list).findByRole("button", { name: /Roadmap priorities/ });
     expect(calls.filter((call) => call.path.startsWith("/api/chats"))).toEqual([]);

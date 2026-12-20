@@ -104,7 +104,8 @@ function brain(options: { list?: () => Response; refuseCreate?: boolean } = {}) 
     calls.push({ method, path, body });
     expect(init?.credentials).toBe("include");
 
-    // The page and the bell read these too; the brain has no approvals or notices here.
+    // The shell reads the session first; the page and the bell read approvals and notices.
+    if (method === "GET" && path === "/api/session") return Response.json({ user_id: "ada", sign_in_method: "password", has_password: true });
     if (method === "GET" && (path === "/api/approvals" || path.startsWith("/api/notifications"))) {
       return Response.json([]);
     }
@@ -329,32 +330,29 @@ describe("tasks from the brain", () => {
     expect(screen.queryByText("Daily finance digest")).toBeNull();
   });
 
-  it("uses the sample tasks for the whole session when the brain answers 404", async () => {
-    const { fetcher, calls } = brain({ list: () => new Response(null, { status: 404 }) });
+  it("UPM-498 shows the list error when the brain answers 404, never the sample tasks", async () => {
+    const { fetcher, calls } = brain({ list: () => Response.json({ error: "not found" }, { status: 404 }) });
     vi.stubGlobal("fetch", fetcher);
-    renderAt("/tasks/aster-mail");
+    renderAt("/tasks");
 
-    expect(await screen.findByRole("heading", { level: 1, name: "Mail triage" })).toBeTruthy();
-    act(() => {
-      screen.getByRole("button", { name: "Next phase" }).click();
-    });
-    await waitFor(() => {
-      expect(screen.getByRole("listitem", { current: "step" }).textContent).toBe("Planning");
-    });
-    expect(calls.filter((call) => call.path.startsWith("/api/tasks/"))).toEqual([]);
+    expect((await screen.findAllByRole("alert")).map((alert) => alert.textContent)).toContain("not found");
+    expect(screen.queryByText("Daily finance digest")).toBeNull();
+    expect(screen.queryByText("Mail triage")).toBeNull();
     expect(calls.filter((call) => call.method === "POST")).toEqual([]);
   });
 
-  it("uses the sample tasks when there is no network", async () => {
-    const fetcher = vi.fn<typeof fetch>(async (input) => {
-      if (String(input).startsWith("/api/tasks")) throw new TypeError("Failed to fetch");
-      return new Response(null, { status: 404 });
+  it("UPM-498 shows the list error when there is no network, never the sample tasks", async () => {
+    const { fetcher } = brain({
+      list: () => {
+        throw new TypeError("Failed to fetch");
+      },
     });
     vi.stubGlobal("fetch", fetcher);
     renderAt("/tasks");
 
-    expect(await screen.findByText("Daily finance digest")).toBeTruthy();
-    expect(screen.getByTestId("task-count").textContent).toBe("5 tasks");
+    expect((await screen.findAllByRole("alert")).map((alert) => alert.textContent)).toContain("Failed to fetch");
+    expect(screen.queryByText("Daily finance digest")).toBeNull();
+    expect(screen.queryByText("Mail triage")).toBeNull();
   });
 
   it("shows the task a refused create left Failed, without a reload", async () => {
@@ -501,7 +499,7 @@ describe("tasks from the brain", () => {
 
     await expect(client.listTasks()).rejects.toMatchObject({ status });
     expect(await client.listTasks()).toEqual([]);
-    // The second call probed again (GET /api/tasks) and then read the list: three reads in all.
-    expect(calls.filter((call) => call.method === "GET" && call.path === "/api/tasks")).toHaveLength(3);
+    // Each call reads the list once: two reads in all, with no probe before them.
+    expect(calls.filter((call) => call.method === "GET" && call.path === "/api/tasks")).toHaveLength(2);
   });
 });

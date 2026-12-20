@@ -242,7 +242,6 @@ describe("createBrainApi usage", () => {
     expect((await api.usageLimits()).own.spent_micro_usd).toBe(0);
     expect((await api.workspaceUsage(90, "agent")).group).toBe("agent");
     expect(calls).toEqual([
-      "/api/tasks",
       "/api/usage?range=today",
       "/api/usage?range=30",
       "/api/usage/limits",

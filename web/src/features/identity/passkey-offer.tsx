@@ -3,6 +3,7 @@ import { useQuery, useQueryClient } from "@tanstack/react-query";
 import { Button } from "@upmo-ai/components";
 
 import { meQueryKey, passkeysQueryKey, useApi } from "../../app/api";
+import { addPasskey } from "../../app/passkeys";
 import { showPasskeyOffer } from "./rules";
 
 import "./identity.css";
@@ -21,10 +22,13 @@ export function PasskeyOffer() {
   };
 
   const accept = () => {
-    void api.passkeys.add("This device").then(async () => {
+    // The brain makes a real passkey; the stub keeps a sample one. A failed or
+    // canceled add keeps the offer up.
+    const add = api.live ? addPasskey() : api.passkeys.add("This device");
+    void add.then(async () => {
       await api.me.dismissPasskeyOffer();
       await refresh();
-    });
+    }, () => undefined);
   };
 
   const dismiss = () => {

@@ -24,7 +24,7 @@ import {
   type TestResult,
 } from "../../app/api";
 import { withStepUp } from "../../app/passkeys";
-import { grantError, KNOWN_CONNECTORS } from "./connectors";
+import { grantError, KNOWN_CONNECTORS, liveGrants } from "./connectors";
 
 interface ConnectorFormPageProps {
   mode: "create" | "edit";
@@ -792,34 +792,17 @@ export function ConnectorFormPage({ mode }: ConnectorFormPageProps) {
   const api = useApi();
   const { connectorId } = useParams({ strict: false }) as { connectorId?: string };
 
-  const probe = useQuery({
-    queryKey: ["connectors-live"],
-    retry: false,
-    queryFn: async () => {
-      try {
-        const response = await fetch("/api/connector-grants", { credentials: "include" });
-        if (!response.ok) return null;
-        const body: unknown = await response.json();
-        return Array.isArray(body) ? (body as ConnectorGrant[]) : null;
-      } catch {
-        return null;
-      }
-    },
+  const live = api.live;
+  const grantsQuery = useQuery({
+    queryKey: live ? ["connectors-live"] : connectorsQueryKey(),
+    queryFn: () => (live ? liveGrants() : api.connectors.list()),
   });
 
-  const live = Array.isArray(probe.data);
-
-  const stubGrants = useQuery({
-    queryKey: connectorsQueryKey(),
-    queryFn: () => api.connectors.list(),
-    enabled: !live,
-  });
-
-  const grants = (live ? probe.data : stubGrants.data) ?? [];
+  const grants = grantsQuery.data ?? [];
   const existing = mode === "edit" ? grants.find((g) => g.connector === connectorId) : undefined;
 
-  // Wait for the probe in both modes, so a live brain never paints the stub wizard first.
-  if (probe.isPending) {
+  // Wait for the grants in both modes, so a live brain never paints the stub wizard first.
+  if (grantsQuery.isPending) {
     return (
       <Stack gap="md" className="identity-page">
         <Title order={1}>Loading connector...</Title>
@@ -827,7 +810,23 @@ export function ConnectorFormPage({ mode }: ConnectorFormPageProps) {
     );
   }
 
-  if (mode === "edit" && !existing && !stubGrants.isPending && !probe.isPending) {
+  if (grantsQuery.isError) {
+    return (
+      <Stack gap="md" className="identity-page">
+        <Title order={1}>{mode === "edit" ? "Edit connector" : "Connect a tool"}</Title>
+        <Group gap="xs">
+          <Text role="alert" c="red">
+            {grantsQuery.error.message}
+          </Text>
+          <Button type="button" variant="default" size="xs" onClick={() => void grantsQuery.refetch()}>
+            Retry
+          </Button>
+        </Group>
+      </Stack>
+    );
+  }
+
+  if (mode === "edit" && !existing) {
     return (
       <Stack gap="md" className="identity-page">
         <Title order={1}>Connector not found</Title>
@@ -851,14 +850,6 @@ export function ConnectorFormPage({ mode }: ConnectorFormPageProps) {
             Back to Connectors
           </Button>
         </div>
-      </Stack>
-    );
-  }
-
-  if (mode === "edit" && !existing) {
-    return (
-      <Stack gap="md" className="identity-page">
-        <Title order={1}>Loading connector...</Title>
       </Stack>
     );
   }

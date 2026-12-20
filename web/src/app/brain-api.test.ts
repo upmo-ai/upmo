@@ -1,6 +1,6 @@
 import { afterEach, describe, expect, it, vi } from "vitest";
 
-import { BrainError, createStubApi } from "./api";
+import { BrainError } from "./api";
 import {
   causeSentence,
   createBrainApi,
@@ -221,7 +221,7 @@ describe("toApproval", () => {
       }),
     );
     try {
-      const api = createBrainApi(createStubApi());
+      const api = createBrainApi();
       await api.approvals.approve("a-question", "Use EUR");
       await api.approvals.approve("a-plan");
       const posts = requests.filter((r) => r.path.startsWith("/api/approvals/"));
@@ -498,7 +498,7 @@ describe("toChat and toChatLine", () => {
       }),
     );
     try {
-      const api = createBrainApi(createStubApi());
+      const api = createBrainApi();
       const file = new File(["Launch is Friday"], "notes.md", { type: "text/markdown" });
       await api.chats.send("chat-1", "Review this", {
         route: "fast",
@@ -1025,7 +1025,6 @@ describe("createBrainApi gateway routes", () => {
     });
     expect(saved.hops[0]?.link_id).toBe("01990000-0000-7000-8000-0000000000a9");
     expect(calls).toEqual([
-      "GET /api/tasks",
       `PATCH /api/gateway/routes/${stored.id} {"name":"mine","hops":[{"link_id":"01990000-0000-7000-8000-0000000000a8","position":1},{"account_id":"01990000-0000-7000-8000-0000000000e1","model":"m1","position":2}]}`,
     ]);
   });
@@ -1071,7 +1070,6 @@ describe("createBrainApi gateway routes", () => {
     expect((await api.gateway.shareRoute(stored.id, { visibility: "everyone", team_ids: [] })).visibility).toBe("everyone");
     await api.gateway.removeRoute(stored.id);
     expect(calls).toEqual([
-      "GET /api/tasks",
       'POST /api/gateway/routes {"name":"mine","capability":"chat","decision":"","hops":[{"account_id":"01990000-0000-7000-8000-0000000000e1","model":"m1","position":1}]}',
       `PUT /api/gateway/routes/${stored.id}/share {"visibility":"everyone","team_ids":[]}`,
       `DELETE /api/gateway/routes/${stored.id}`,
@@ -1111,7 +1109,6 @@ describe("createBrainApi models", () => {
     await api.models.setChatDefault({ route_id: "r1" });
     await api.models.clearChatDefault();
     expect(calls).toEqual([
-      "GET /api/tasks",
       "GET /api/models/roles",
       'PUT /api/chat/default {"route_id":"r1"}',
       "DELETE /api/chat/default",
@@ -1231,7 +1228,7 @@ describe("createBrainApi artifacts", () => {
     vi.unstubAllGlobals();
   });
 
-  it("reads the live routes once the brain answers, and maps an unknown kind to a file", async () => {
+  it("reads the live routes, and maps an unknown kind to a file", async () => {
     const record = {
       id: artifactId,
       name: "run-notes.txt",
@@ -1262,9 +1259,8 @@ describe("createBrainApi artifacts", () => {
       }),
     );
 
-    const stub = createStubApi();
-    const api = createBrainApi(stub);
-    expect(api.artifacts.downloadUrl("run-notes")).toBe(stub.artifacts.downloadUrl("run-notes"));
+    const api = createBrainApi();
+    expect(api.artifacts.downloadUrl("run-notes")).toBe("/api/artifacts/run-notes/download");
 
     const listed = await api.artifacts.list(taskId);
     expect(listed[0]).toEqual(record);
@@ -1275,7 +1271,6 @@ describe("createBrainApi artifacts", () => {
     expect(api.artifacts.downloadUrl(artifactId)).toBe(`/api/artifacts/${artifactId}/download`);
     expect(api.artifacts.downloadUrl("a/b")).toBe("/api/artifacts/a%2Fb/download");
     expect(calls).toEqual([
-      "GET /api/tasks",
       `GET /api/tasks/${taskId}/artifacts`,
       "GET /api/tasks/empty/artifacts",
       `GET /api/artifacts/${artifactId}/text`,
@@ -1300,19 +1295,20 @@ describe("createBrainApi artifacts", () => {
     await expect(api.artifacts.diff(artifactId)).rejects.toMatchObject({ status: 415, error: "artifact is not a diff" });
   });
 
-  it("stays on the stub before the probe settles and when GET /api/tasks is 404", async () => {
+  it("UPM-498 rejects every artifact read when the brain answers 404, with no sample files", async () => {
     const fetcher = vi.fn<typeof fetch>(async () => Response.json({ error: "missing" }, { status: 404 }));
     vi.stubGlobal("fetch", fetcher);
-    const stub = createStubApi();
-    const api = createBrainApi(stub);
+    const api = createBrainApi();
 
-    expect(api.artifacts.downloadUrl("run-notes")).toBe(stub.artifacts.downloadUrl("run-notes"));
-    expect(await api.artifacts.list("aster-digest")).toEqual(await stub.artifacts.list("aster-digest"));
-    expect(await api.artifacts.text("run-notes")).toBe(await stub.artifacts.text("run-notes"));
-    expect(await api.artifacts.diff("triage-changes")).toEqual(await stub.artifacts.diff("triage-changes"));
-    expect(api.artifacts.downloadUrl("run-notes")).toBe(stub.artifacts.downloadUrl("run-notes"));
-    expect(fetcher).toHaveBeenCalledTimes(1);
-    expect(String(fetcher.mock.calls[0]?.[0])).toBe("/api/tasks");
+    expect(api.artifacts.downloadUrl("run-notes")).toBe("/api/artifacts/run-notes/download");
+    await expect(api.artifacts.list("aster-digest")).rejects.toMatchObject({ name: "BrainError", status: 404 });
+    await expect(api.artifacts.text("run-notes")).rejects.toMatchObject({ name: "BrainError", status: 404 });
+    await expect(api.artifacts.diff("triage-changes")).rejects.toMatchObject({ name: "BrainError", status: 404 });
+    expect(fetcher.mock.calls.map(([input]) => String(input))).toEqual([
+      "/api/tasks/aster-digest/artifacts",
+      "/api/artifacts/run-notes/text",
+      "/api/artifacts/triage-changes/diff",
+    ]);
   });
 
   it("uploads and removes avatars against /api/me/avatar", async () => {
@@ -1342,7 +1338,6 @@ describe("createBrainApi artifacts", () => {
     await api.me.removeAvatar();
 
     expect(calls).toEqual([
-      { method: "GET", path: "/api/tasks", hasAvatarFile: false },
       { method: "PUT", path: "/api/me/avatar", hasAvatarFile: true },
       { method: "DELETE", path: "/api/me/avatar", hasAvatarFile: false },
     ]);
@@ -1389,7 +1384,6 @@ describe("createBrainApi chats", () => {
     expect(renameBody).toBe(JSON.stringify({ title: "Q4 Planning" }));
     await api.chats.remove(summary.id);
     expect(calls).toEqual([
-      "GET /api/tasks",
       "GET /api/chats?q=Roadmap",
       `PATCH /api/chats/${summary.id}`,
       `DELETE /api/chats/${summary.id}`,
@@ -1422,17 +1416,14 @@ describe("createBrainApi knowledge", () => {
     return `${init?.method ?? "GET"} ${path} ${shown}`.trim();
   }
 
-  /** Fakes only fetch. The probe answers brain (or 404 for stub); answer decides the rest. */
-  function fakeBrain(answer: (method: string, path: string) => Response | undefined, probe: "brain" | "stub" = "brain") {
+  /** Fakes only fetch; answer decides each reply, and anything it leaves is 404. */
+  function fakeBrain(answer: (method: string, path: string) => Response | undefined) {
     const calls: string[] = [];
     vi.stubGlobal(
       "fetch",
       vi.fn<typeof fetch>(async (input: RequestInfo | URL, init?: RequestInit) => {
         const path = String(input);
         calls.push(logLine(path, init));
-        if (path === "/api/tasks") {
-          return probe === "brain" ? Response.json([]) : Response.json({ error: "not found" }, { status: 404 });
-        }
         return answer(init?.method ?? "GET", path) ?? Response.json({ error: "not found" }, { status: 404 });
       }),
     );
@@ -1460,7 +1451,7 @@ describe("createBrainApi knowledge", () => {
     { id: F2, title: "unreachable.invalid", kind: "url", source_ref: "https://unreachable.invalid/", provenance: "web", status: "failed", revision: 0, updated_at: "2026-12-02T11:31:00Z", error: "fetch failed" },
   ];
 
-  it("UPM-494 reads and writes knowledge on the brain once the probe says brain", async () => {
+  it("UPM-494 reads and writes knowledge on the brain", async () => {
     const calls = fakeBrain((method, path) => {
       const key = `${method} ${path}`;
       if (key === "GET /api/knowledge/folders") return Response.json([folderRow]);
@@ -1502,7 +1493,6 @@ describe("createBrainApi knowledge", () => {
     expect(await api.knowledge.sources.remove(F, S)).toBeUndefined();
     expect(await api.knowledge.folders.remove(F)).toBeUndefined();
     expect(calls).toEqual([
-      "GET /api/tasks",
       "GET /api/knowledge/folders",
       'POST /api/knowledge/folders {"name":"Plans"}',
       `PATCH ${base} {"name":"Specs 2"}`,
@@ -1517,28 +1507,23 @@ describe("createBrainApi knowledge", () => {
     ]);
   });
 
-  it("UPM-494 keeps every knowledge call on the stub when the probe gets 404", async () => {
-    const calls = fakeBrain(() => undefined, "stub");
-    const stub = createStubApi({ knowledgeIngestMs: 0 });
-    const api = createBrainApi(stub);
-    const folders = await api.knowledge.folders.list();
-    expect(folders).toEqual(await stub.knowledge.folders.list());
-    expect(folders).toHaveLength(6);
-    expect(folders.every((folder) => folder.can_edit)).toBe(true);
-    const made = await api.knowledge.folders.create("Plans");
-    expect((await stub.knowledge.folders.list()).map((folder) => folder.id)).toContain(made.id);
-    await api.knowledge.folders.rename("folder-product", "Product 2");
-    expect((await api.knowledge.sources.list("folder-product")).map((item) => item.id)).toEqual(["src-handbook", "src-pricing"]);
-    await api.knowledge.sources.addMarkdown("folder-product", { title: "Standup", body: "Bring the ledger." });
-    await api.knowledge.sources.addUrl("folder-product", { url: "https://example.com/plan" });
-    await api.knowledge.sources.addFile("folder-product", { file: fileOf("Rota.txt") });
-    await api.knowledge.sources.reingest("folder-product", "src-handbook");
-    expect(await api.knowledge.search("folder-product", "ledger")).toEqual([
-      { source_id: expect.stringMatching(/^source-/) as string, seq: 0, body: "Bring the ledger." },
+  it("UPM-498 refuses knowledge calls when the brain answers 404, with no sample folders", async () => {
+    const calls = fakeBrain(() => undefined);
+    const api = createBrainApi();
+    await expect(api.knowledge.folders.list()).rejects.toMatchObject({ name: "BrainError", status: 404 });
+    await expect(api.knowledge.folders.create("Plans")).rejects.toMatchObject({ name: "BrainError", status: 404 });
+    await expect(api.knowledge.sources.list("folder-product")).rejects.toMatchObject({
+      name: "BrainError",
+      status: 404,
+      message: "That folder is not in the workspace.",
+    });
+    await expect(api.knowledge.search("folder-product", "ledger")).rejects.toMatchObject({ name: "BrainError", status: 404 });
+    expect(calls).toEqual([
+      "GET /api/knowledge/folders",
+      'POST /api/knowledge/folders {"name":"Plans"}',
+      "GET /api/knowledge/folders/folder-product/sources",
+      "GET /api/knowledge/folders/folder-product/search?q=ledger",
     ]);
-    await api.knowledge.sources.remove("folder-product", "src-pricing");
-    await api.knowledge.folders.remove(made.id);
-    expect(calls).toEqual(["GET /api/tasks"]);
   });
 
   it("UPM-494 shows today's sentence before any request and the brain's text after", async () => {
@@ -1602,5 +1587,100 @@ describe("createBrainApi knowledge", () => {
     const partial: Record<string, unknown> = { ...folderRow };
     delete partial.can_edit;
     expect(() => toKnowledgeFolder(partial)).toThrow("The brain sent no can_edit.");
+  });
+});
+
+describe("createBrainApi with no brain", () => {
+  afterEach(() => {
+    vi.unstubAllGlobals();
+  });
+
+  it("UPM-498 rejects the task list with the brain's 404 and never shows sample tasks", async () => {
+    const fetcher = vi.fn<typeof fetch>(async () => Response.json({ error: "missing" }, { status: 404 }));
+    vi.stubGlobal("fetch", fetcher);
+    const api = createBrainApi();
+
+    await expect(api.listTasks()).rejects.toMatchObject({ name: "BrainError", status: 404, error: "missing" });
+    await expect(api.listTasks()).rejects.toMatchObject({ name: "BrainError", status: 404 });
+    expect(fetcher.mock.calls.map(([input]) => String(input))).toEqual(["/api/tasks", "/api/tasks"]);
+  });
+
+  it("UPM-498 rejects tasks and chats when there is no network, with no sample data", async () => {
+    const fetcher = vi.fn<typeof fetch>(async () => {
+      throw new TypeError("Failed to fetch");
+    });
+    vi.stubGlobal("fetch", fetcher);
+    const api = createBrainApi();
+
+    await expect(api.listTasks()).rejects.toThrow("Failed to fetch");
+    await expect(api.chats.list()).rejects.toThrow("Failed to fetch");
+    expect(fetcher.mock.calls.map(([input]) => String(input))).toEqual(["/api/tasks", "/api/chats"]);
+  });
+});
+
+describe("createBrainApi session", () => {
+  afterEach(() => {
+    vi.unstubAllGlobals();
+    localStorage.clear();
+  });
+
+  function answer(response: () => Response) {
+    const fetcher = vi.fn<typeof fetch>(async () => response());
+    vi.stubGlobal("fetch", fetcher);
+    return fetcher;
+  }
+
+  const html = "<html><body>Bad gateway</body></html>";
+
+  it("UPM-498 reads the signed-in person the brain names", async () => {
+    const fetcher = answer(() => Response.json({ user_id: "ada", sign_in_method: "password", has_password: true }));
+    const api = createBrainApi();
+    expect(await api.session.get()).toEqual({
+      memberId: "ada",
+      view: "admin",
+      signIn: "password",
+      passwordSet: true,
+      offerDismissed: false,
+      avatarUrl: null,
+    });
+    expect(await api.me.current()).toMatchObject({ memberId: "ada" });
+    expect(fetcher.mock.calls.map(([input]) => String(input))).toEqual(["/api/session", "/api/session"]);
+  });
+
+  it("UPM-498 rejects a 401 unauthorized as a sign-out", async () => {
+    answer(() => Response.json({ error: "unauthorized" }, { status: 401 }));
+    await expect(createBrainApi().session.get()).rejects.toMatchObject({ name: "BrainError", status: 401, error: "unauthorized" });
+  });
+
+  it("UPM-498 rejects a 401 with an empty body with no error text", async () => {
+    answer(() => new Response(null, { status: 401 }));
+    const cause = await createBrainApi().session.get().catch((error: unknown) => error);
+    expect(cause).toBeInstanceOf(BrainError);
+    expect(cause).toMatchObject({ status: 401, error: undefined });
+  });
+
+  it("UPM-498 rejects a 503", async () => {
+    answer(() => Response.json({ error: "unavailable" }, { status: 503 }));
+    await expect(createBrainApi().session.get()).rejects.toMatchObject({ name: "BrainError", status: 503 });
+  });
+
+  it("UPM-498 rejects a 502 proxy page", async () => {
+    answer(() => new Response(html, { status: 502, headers: { "content-type": "text/html" } }));
+    await expect(createBrainApi().session.get()).rejects.toMatchObject({ name: "BrainError", status: 502, error: undefined });
+  });
+
+  it("UPM-498 rejects a 200 that is not JSON", async () => {
+    answer(() => new Response(html, { status: 200, headers: { "content-type": "text/html" } }));
+    await expect(createBrainApi().session.get()).rejects.toThrow("The brain sent no JSON.");
+  });
+
+  it("UPM-498 rejects a network failure as status 0", async () => {
+    vi.stubGlobal(
+      "fetch",
+      vi.fn<typeof fetch>(async () => {
+        throw new TypeError("Failed to fetch");
+      }),
+    );
+    await expect(createBrainApi().session.get()).rejects.toMatchObject({ name: "BrainError", status: 0 });
   });
 });

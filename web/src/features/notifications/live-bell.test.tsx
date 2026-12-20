@@ -3,6 +3,7 @@ import { act, cleanup, render, screen, waitFor, within } from "@testing-library/
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
 import { App } from "../../App";
+import { createStubApi, type ApiClient } from "../../app/api";
 import { createBrainApi } from "../../app/brain-api";
 import { AppProviders } from "../../theme";
 
@@ -50,6 +51,7 @@ function brain(options: { refuseDecide?: boolean; refuseNotices?: () => Response
     calls.push({ method, path, body });
     expect(init?.credentials).toBe("include");
 
+    if (path === "/api/session" && method === "GET") return Response.json({ user_id: "ada", sign_in_method: "password", has_password: true });
     if (path === "/api/tasks" && method === "GET") {
       return Response.json(tasks);
     }
@@ -90,11 +92,11 @@ function brain(options: { refuseDecide?: boolean; refuseNotices?: () => Response
   return { fetcher, calls, approvals };
 }
 
-function renderAt(path: string) {
+function renderAt(path: string, client: ApiClient = createBrainApi()) {
   const history = createMemoryHistory({ initialEntries: [path] });
   render(
     <AppProviders>
-      <App history={history} client={createBrainApi()} />
+      <App history={history} client={client} />
     </AppProviders>,
   );
   return history;
@@ -248,14 +250,29 @@ describe("approvals and notifications from the brain", () => {
     expect(screen.queryByText("Question about the budget")).toBeNull();
   });
 
-  it("keeps the sample notifications when the brain is absent", async () => {
+  it("UPM-498 shows no sample notifications when the brain answers 404", async () => {
+    const calls: string[] = [];
+    const fetcher = vi.fn<typeof fetch>(async (input) => {
+      calls.push(String(input));
+      if (String(input) === "/api/session") return Response.json({ user_id: "ada", sign_in_method: "password", has_password: true });
+      return new Response(null, { status: 404 });
+    });
+    vi.stubGlobal("fetch", fetcher);
+    renderAt("/tasks");
+
+    await waitFor(() => expect(calls).toContain("/api/approvals"));
+    expect(await screen.findByRole("button", { name: /^Notifications$/ })).toBeTruthy();
+    expect(screen.queryByRole("button", { name: /^Notifications, \d+ unread$/ })).toBeNull();
+  });
+
+  it("keeps the sample notifications on the stub client", async () => {
     const calls: string[] = [];
     const fetcher = vi.fn<typeof fetch>(async (input) => {
       calls.push(String(input));
       return new Response(null, { status: 404 });
     });
     vi.stubGlobal("fetch", fetcher);
-    renderAt("/tasks");
+    renderAt("/tasks", createStubApi());
 
     expect(await screen.findByRole("button", { name: "Notifications, 5 unread" })).toBeTruthy();
     expect(calls.some((path) => path.startsWith("/api/notifications") || path.startsWith("/api/approvals"))).toBe(

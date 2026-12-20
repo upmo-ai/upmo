@@ -3,16 +3,17 @@ import { act, cleanup, render, screen, waitFor, within } from "@testing-library/
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
 import { App } from "../../App";
-import { createStubApi, passkeyOfferStorageKey } from "../../app/api";
+import { createStubApi, passkeyOfferStorageKey, type ApiClient } from "../../app/api";
+import { createBrainApi } from "../../app/brain-api";
 import { AppProviders } from "../../theme";
 
 const offerName = "Add a passkey for next time";
 
-function renderHome() {
+function renderHome(client?: ApiClient) {
   const history = createMemoryHistory({ initialEntries: ["/"] });
   render(
     <AppProviders>
-      <App history={history} />
+      <App history={history} client={client} />
     </AppProviders>,
   );
 }
@@ -204,5 +205,43 @@ describe("passkey offer", () => {
       expect(screen.queryByRole("region", { name: offerName })).toBeNull();
     });
     expect(screen.getByRole("heading", { level: 1, name: "Home" })).toBeTruthy();
+  });
+
+  it("UPM-498 passkey offer: Add passkey on the brain makes a real passkey and the offer stays hidden", async () => {
+    vi.stubGlobal("PublicKeyCredential", {
+      parseRequestOptionsFromJSON: (value: unknown) => value,
+      parseCreationOptionsFromJSON: (value: unknown) => value,
+    });
+    const { platform, userAgent } = navigator;
+    const create = vi.fn<() => Promise<unknown>>(async () => ({ toJSON: () => ({ id: "cred-1" }) }));
+    vi.stubGlobal("navigator", { platform, userAgent, credentials: { get: create, create } });
+    const fetcher = vi.fn<typeof fetch>(async (input) => {
+      const path = String(input);
+      if (path === "/api/session") {
+        return Response.json({ user_id: "ada", sign_in_method: "password", has_password: true, passkey_count: 0 });
+      }
+      if (path === "/api/passkeys/options") return Response.json({ publicKey: {} });
+      if (path === "/api/passkeys/finish") return new Response(null, { status: 204 });
+      return new Response("missing", { status: 404 });
+    });
+    vi.stubGlobal("fetch", fetcher);
+
+    renderHome(createBrainApi());
+    const offer = await screen.findByRole("region", { name: offerName });
+    act(() => {
+      within(offer).getByRole("button", { name: "Add passkey" }).click();
+    });
+    await waitFor(() => {
+      expect(screen.queryByRole("region", { name: offerName })).toBeNull();
+    });
+    const posts = fetcher.mock.calls
+      .filter(([, init]) => init?.method === "POST")
+      .map(([input]) => String(input));
+    expect(posts).toEqual(["/api/passkeys/options", "/api/passkeys/finish"]);
+    expect(create).toHaveBeenCalledTimes(1);
+
+    cleanup();
+    renderHome(createBrainApi());
+    expect(await offerAppears()).toBe(false);
   });
 });

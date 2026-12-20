@@ -106,7 +106,6 @@ const listed = [{ id: "model-a" }, { id: "model-b" }];
 function brain(
   options: {
     accounts?: Row[];
-    tasks?: () => Response;
     providers?: () => Response;
     refuse?: (call: Call) => Response | undefined;
     testReply?: () => Response;
@@ -126,7 +125,8 @@ function brain(
     calls.push(call);
     expect(init?.credentials).toBe("include");
 
-    if (path === "/api/tasks" && method === "GET") return options.tasks?.() ?? Response.json([]);
+    if (path === "/api/session" && method === "GET") return Response.json({ user_id: "ada", sign_in_method: "password", has_password: true });
+    if (path === "/api/tasks" && method === "GET") return Response.json([]);
     if (path === "/api/passkeys/step-up/options" && method === "POST") return Response.json({ publicKey: {} });
     if (path === "/api/passkeys/step-up/finish" && method === "POST") {
       return options.stepUpFinish?.() ?? new Response(null, { status: 204 });
@@ -695,9 +695,10 @@ describe("providers from the brain", () => {
   });
 
   it("does not hide a 401 from the brain's first answer behind the sample accounts", async () => {
+    // The page's own first read is the list; no probe asks GET /api/tasks first any more.
     vi.stubGlobal(
       "fetch",
-      brain({ tasks: () => Response.json({ error: "unauthorized" }, { status: 401 }) }).fetcher,
+      brain({ providers: () => Response.json({ error: "unauthorized" }, { status: 401 }) }).fetcher,
     );
     const history = renderAt("/settings/providers");
 
@@ -715,14 +716,13 @@ describe("providers from the brain", () => {
     expect(screen.queryByRole("heading", { level: 3, name: "Connect a provider" })).toBeNull();
   });
 
-  it("uses the sample accounts for the whole session when no brain is there", async () => {
-    const { fetcher, calls } = brain({ tasks: () => new Response(null, { status: 404 }) });
-    vi.stubGlobal("fetch", fetcher);
+  it("UPM-498 says the list could not be loaded when the brain answers 404, with no sample accounts", async () => {
+    vi.stubGlobal("fetch", brain({ providers: () => new Response(null, { status: 404 }) }).fetcher);
     renderAt("/settings/providers");
 
-    expect(await screen.findByTestId("provider-card-provider-anthropic")).toBeTruthy();
-    expect(screen.getByTestId("provider-card-provider-ollama")).toBeTruthy();
-    expect(calls.filter((call) => call.path.startsWith("/api/providers"))).toEqual([]);
+    expect(await screen.findByText("Providers could not be loaded")).toBeTruthy();
+    expect(screen.queryByTestId("provider-card-provider-anthropic")).toBeNull();
+    expect(screen.queryByTestId("provider-card-provider-ollama")).toBeNull();
   });
 
   it("UPM-496 reads a page again on focus once its data is 30 s old", async () => {

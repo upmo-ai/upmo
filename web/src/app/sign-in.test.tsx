@@ -4,14 +4,17 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
 import { App } from "../App";
 import { AppProviders } from "../theme";
+import type { ApiClient } from "./api";
+import { createBrainApi } from "./brain-api";
 
-function renderAt(path: string) {
+function renderAt(path: string, client?: ApiClient) {
   const history = createMemoryHistory({ initialEntries: [path] });
   render(
     <AppProviders>
-      <App history={history} />
+      <App history={history} client={client} />
     </AppProviders>,
   );
+  return history;
 }
 
 function stubPassword(offer: boolean | (() => boolean)) {
@@ -193,6 +196,44 @@ describe("sign in", () => {
     const call = fetchMock.mock.calls.find((item) => String(item[0]).includes("/api/sign-in/password"));
     const body = JSON.parse(String(call?.[1]?.body)) as { email: string; password: string };
     expect(body).toEqual({ email: "ada@example.com", password: "correct horse battery" });
+  });
+
+  it("UPM-498 password sign-in on the brain lands signed in on Home", async () => {
+    let signedIn = false;
+    const fetchMock = vi.fn<typeof fetch>(async (input, init) => {
+      const url = String(input);
+      if (url === "/api/sign-in/password" && init?.method === "POST") {
+        signedIn = true;
+        return Response.json({ offer_passkey: false });
+      }
+      if (url === "/api/session") {
+        if (!signedIn) return Response.json({ error: "unauthorized" }, { status: 401 });
+        return Response.json({ user_id: "ada", sign_in_method: "password", has_password: true, passkey_count: 1 });
+      }
+      if (url === "/api/members") {
+        return Response.json([
+          {
+            id: "ada",
+            name: "Ada Lovelace",
+            email: "ada@example.com",
+            invited: false,
+            teams: [],
+            role: { id: "role-owner", name: "Owner", system: "owner" },
+          },
+        ]);
+      }
+      return new Response("missing", { status: 404 });
+    });
+    vi.stubGlobal("fetch", fetchMock);
+    const history = renderAt("/login", createBrainApi());
+    await submitPassword();
+
+    expect(await screen.findByRole("heading", { level: 1, name: "Home" })).toBeTruthy();
+    expect(history.location.pathname).toBe("/");
+    expect(await screen.findByRole("button", { name: /Ada Lovelace/ })).toBeTruthy();
+    expect(screen.queryByText("Upmo can't reach the server.")).toBeNull();
+    expect(screen.queryByRole("region", { name: offerName })).toBeNull();
+    expect(fetchMock.mock.calls.filter(([input]) => String(input) === "/api/sign-in/password")).toHaveLength(1);
   });
 
   it("stays on the page when the password is wrong", async () => {

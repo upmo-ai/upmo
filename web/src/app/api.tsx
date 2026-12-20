@@ -601,6 +601,8 @@ export interface TestResult {
 }
 
 export interface ApiClient {
+  /** True for the brain client, false for the stub. Only a dev build with VITE_UPMO_STUB=1 builds the stub. */
+  readonly live: boolean;
   /**
    * GET /api/tasks and GET /api/tasks/{id}. A task whose sandbox is prepared
    * carries `preparing: {steps, runtime}`: clone, toolchain and probe steps with
@@ -1403,6 +1405,42 @@ export function passkeyOfferStorageKey(memberId: string): string {
   return `upmo-passkey-offer-dismissed:${memberId}`;
 }
 
+/**
+ * Whether a person dismissed the passkey offer in this browser. There is no
+ * brain route for it, so both clients keep it here. A dismissal is kept in
+ * memory too, for when storage is blocked.
+ */
+export function passkeyOffer() {
+  const dismissedHere = new Set<string>();
+  return {
+    dismissed(memberId: string): boolean {
+      if (dismissedHere.has(memberId)) return true;
+      try {
+        return localStorage.getItem(passkeyOfferStorageKey(memberId)) === "1";
+      } catch {
+        return false;
+      }
+    },
+    dismiss(memberId: string) {
+      dismissedHere.add(memberId);
+      try {
+        localStorage.setItem(passkeyOfferStorageKey(memberId), "1");
+      } catch {
+        // Storage is blocked: the offer stays dismissed for this page only.
+      }
+    },
+    // A new sign-in starts fresh: the brain decides again whether to offer a passkey.
+    clear(memberId: string) {
+      dismissedHere.delete(memberId);
+      try {
+        localStorage.removeItem(passkeyOfferStorageKey(memberId));
+      } catch {
+        // Storage is blocked: only the in-page flag was kept.
+      }
+    },
+  };
+}
+
 export interface StubOptions {
   /** How long the stub takes to write an assistant reply, in milliseconds. */
   replyDelayMs?: number;
@@ -1641,42 +1679,13 @@ export function createStubApi(options: StubOptions = {}): ApiClient {
   let serial = 0;
   let passwordSet = false;
   let signIn: CurrentUser["signIn"] = null;
-  // Members whose offer was dismissed in this page, for when storage is blocked.
-  const dismissedHere = new Set<string>();
+  const offer = passkeyOffer();
   let view: ViewRole = "admin";
   let currentMemberId: string = viewPersona.admin;
 
   function nextId(prefix: string) {
     serial += 1;
     return `${prefix}-${serial}`;
-  }
-
-  function offerDismissed(): boolean {
-    if (dismissedHere.has(currentMemberId)) return true;
-    try {
-      return localStorage.getItem(passkeyOfferStorageKey(currentMemberId)) === "1";
-    } catch {
-      return false;
-    }
-  }
-
-  function dismissOffer() {
-    dismissedHere.add(currentMemberId);
-    try {
-      localStorage.setItem(passkeyOfferStorageKey(currentMemberId), "1");
-    } catch {
-      // Storage is blocked: the offer stays dismissed for this page only.
-    }
-  }
-
-  // A new sign-in starts fresh: the brain decides again whether to offer a passkey.
-  function clearOffer() {
-    dismissedHere.delete(currentMemberId);
-    try {
-      localStorage.removeItem(passkeyOfferStorageKey(currentMemberId));
-    } catch {
-      // Storage is blocked: only the in-page flag was kept.
-    }
   }
 
   // passkeyCount is only ever what /api/session reported; unknown stays undefined.
@@ -1688,7 +1697,7 @@ export function createStubApi(options: StubOptions = {}): ApiClient {
       signIn,
       passwordSet,
       ...(passkeyCount === undefined ? {} : { passkeyCount }),
-      offerDismissed: offerDismissed(),
+      offerDismissed: offer.dismissed(currentMemberId),
       avatarUrl: resolvedAvatar,
     };
   }
@@ -1996,6 +2005,7 @@ export function createStubApi(options: StubOptions = {}): ApiClient {
       task.events = [...(task.events ?? []), event];
       return copy(event);
     },
+    live: false,
     taskEventsStream: false,
     chatStream: false,
     approvals: {
@@ -2017,11 +2027,11 @@ export function createStubApi(options: StubOptions = {}): ApiClient {
       async signIn(method) {
         if (method !== "passkey" && method !== "password") throw new Error("Unknown sign-in.");
         signIn = method;
-        clearOffer();
+        offer.clear(currentMemberId);
         return copy(currentUser());
       },
       async dismissPasskeyOffer() {
-        dismissOffer();
+        offer.dismiss(currentMemberId);
       },
       async viewAs(role) {
         if (!isViewRole(role)) throw new Error("You cannot view as the owner.");
