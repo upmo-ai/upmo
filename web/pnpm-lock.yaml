@@ -15,8 +15,8 @@ importers:
         specifier: 5.3.1
         version: 5.3.1
       '@fontsource/fira-code':
-        specifier: 5.3.0
-        version: 5.3.0
+        specifier: 5.3.1
+        version: 5.3.1
       '@fontsource/manrope':
         specifier: 5.3.2
         version: 5.3.2
@@ -164,8 +164,8 @@ packages:
   '@fontsource/familjen-grotesk@5.3.1':
     resolution: {integrity: sha512-m89bd+kcczZU6IYjamEyjqSOfawIF4E3X0lnhcKsWCVRJRM1O90pBZW82fs9Ck8fq1oV7k7BtGwoD8TeK5tk7w==}
 
-  '@fontsource/fira-code@5.3.0':
-    resolution: {integrity: sha512-EJL968RJRkakubAj/coU8pSUaeTE5UNoRjtzAr6kGiSZ3jWuN8/AKWHwym/PFUaQL1q7IL/H+EXs4358YhrTBQ==}
+  '@fontsource/fira-code@5.3.1':
+    resolution: {integrity: sha512-8wNl/W7XnXCLCK7NP53+Va3MMfiyrynTX9Zqx08U3GRYmVpZgXM5lCFdFM/9cfsHJ/b8tIpSVzKnch502O7cBQ==}
 
   '@fontsource/manrope@5.3.2':
     resolution: {integrity: sha512-XoKwTV3pk08nYlKOwqAIbKeqVUvAy5pmnZU2QzV4L7Jg1V9oyhGeXK23/+OeW80BEdmssChwp+uw1Tl2FGtJDQ==}
@@ -1346,7 +1346,7 @@ snapshots:
 
   '@fontsource/familjen-grotesk@5.3.1': {}
 
-  '@fontsource/fira-code@5.3.0': {}
+  '@fontsource/fira-code@5.3.1': {}
 
   '@fontsource/manrope@5.3.2': {}
 
