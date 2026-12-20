@@ -75,7 +75,7 @@ try {
     await send(firstMessage);
     await list.first().waitFor();
     if ((await list.count()) !== 1) throw new Error("the first message should create one chat");
-    await log.getByText("Tried  (no usable model yet: add a provider and enable a model).", { exact: true }).waitFor();
+    await log.getByText("No usable model yet: add a provider and enable a model.", { exact: true }).waitFor();
 
     await page.goto(pageUrl("/settings/providers"), { waitUntil: "domcontentloaded" });
     await page.getByRole("link", { name: "Add provider" }).first().click();
