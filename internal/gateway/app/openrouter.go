@@ -153,14 +153,16 @@ func (o *OpenRouter) Finish(ctx context.Context, user string, in OpenRouterFinis
 	if name == "" {
 		name = "OpenRouter"
 	}
-	accounts, err := providers.List(ctx, user)
-	if err != nil {
-		return domain.Provider{}, err
-	}
-	for _, account := range accounts {
-		if account.Name == name && account.OwnerUserID == user && visibilityOf(account) == domain.VisibilityPrivate {
-			// shortcut: a race between the check and Add can still orphan one key, acceptable because Add stays the final guard.
-			return domain.Provider{}, ErrDuplicate
+	if in.Visibility == "" || in.Visibility == domain.VisibilityPrivate {
+		accounts, err := providers.List(ctx, user)
+		if err != nil {
+			return domain.Provider{}, err
+		}
+		for _, account := range accounts {
+			if account.Name == name && account.OwnerUserID == user && visibilityOf(account) == domain.VisibilityPrivate {
+				// shortcut: a race between the check and Add can still orphan one key; shared names are left to Add.
+				return domain.Provider{}, ErrDuplicate
+			}
 		}
 	}
 	key, err := o.Exchange(ctx, in.Code, sign.verifier)

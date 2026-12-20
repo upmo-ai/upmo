@@ -329,6 +329,35 @@ func TestOpenRouterFinishRefusesDuplicateNameBeforeExchange(t *testing.T) {
 	}
 }
 
+func TestOpenRouterFinishAllowsSharedNameAfterPrivateName(t *testing.T) {
+	c := newCrowd(t)
+	fake := newFakeOpenRouter(t)
+	c.mountOpenRouter(openRouterSignIn(fake), orStepUp)
+
+	private := map[string]any{
+		"provider": "openrouter", "name": "OpenRouter", "adapter": domain.AdapterOpenAI,
+		"plan_kind": "metered", "base_url": "https://openrouter.ai/api", "api_key": adaKey,
+	}
+	if code, raw := c.add(c.admin, private); code != http.StatusCreated {
+		t.Fatalf("private add = %d %s, want 201", code, raw)
+	}
+
+	state, _ := c.openRouterStart(t, c.admin)
+	code, raw := c.openRouterFinish(c.admin, state, map[string]any{
+		"name": "OpenRouter", "visibility": domain.VisibilityEveryone,
+	})
+	if code != http.StatusCreated {
+		t.Fatalf("shared finish = %d %s, want 201", code, raw)
+	}
+	made := decode[account](t, raw)
+	if made.Name != "OpenRouter" || made.Visibility != domain.VisibilityEveryone {
+		t.Fatalf("made = %+v, want the shared OpenRouter account", made)
+	}
+	if fake.hits.Load() != 1 {
+		t.Fatalf("OpenRouter was asked %d times, want 1", fake.hits.Load())
+	}
+}
+
 // A blank name is "OpenRouter", and the sharing choices reach Add as they are:
 // an admin's account can be everyone's or a team's.
 func TestOpenRouterFinishNameAndSharing(t *testing.T) {
