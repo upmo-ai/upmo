@@ -85,21 +85,6 @@
   }
 }
 
-.task-tab-badge {
-  display: inline-flex;
-  align-items: center;
-  justify-content: center;
-  height: 16px;
-  min-width: 16px;
-  padding: 0 5px;
-  margin-left: 6px;
-  border-radius: 9999px;
-  background: var(--surface-200);
-  color: var(--ink-secondary);
-  font-size: 11px;
-  font-weight: 600;
-  line-height: 1;
-}
 
 /* Task Detail Page */
 .task-detail-page {
