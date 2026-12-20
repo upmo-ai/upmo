@@ -111,7 +111,7 @@ jobs:
           policy='^(README\.md|LICENSE|SECURITY\.md|CONTRIBUTING\.md|\.gitignore)$|^web/package\.json$|(^|/)(\.env(\.[^/]*)?|AGENTS\.md|CLAUDE\.md)$|(^|/)\.(claude|cursor|kiro|gemini)/'
           on() { if [ "$all" = true ] || has "$2" || [[ " $extra " == *" $1 "* ]]; then echo "$1=true"; else echo "$1=false"; fi; }
           {
-            on gotest "$gocode|$policy|^\.githooks/"
+            on gotest "$gocode|$policy|^\.githooks/|^web/src/"
             on gocode "$gocode"
             on integration "$gocode"
             on golint "$gocode|^\.golangci\.yml$"

@@ -117,9 +117,23 @@ func compare(registered map[string]bool, table Table) (missing, gone []string) {
 var changingMethods = map[string]bool{"POST": true, "PUT": true, "PATCH": true, "DELETE": true}
 
 // scanRegistrations walks the roots and returns every changing route pattern
-// registered on a mux. Patterns built from package constants are resolved; a
-// route built over a range over a map of constants contributes all of them.
+// registered on a mux.
 func scanRegistrations(t *testing.T, roots ...string) map[string]bool {
+	t.Helper()
+	registered := map[string]bool{}
+	for pattern := range scanAllRegistrations(t, roots...) {
+		if method, _, found := strings.Cut(pattern, " "); found && changingMethods[method] {
+			registered[pattern] = true
+		}
+	}
+	return registered
+}
+
+// scanAllRegistrations walks the roots and returns every route pattern
+// registered on a mux, any method or none. Patterns built from package
+// constants are resolved; a route built over a range over a map of constants
+// contributes all of them.
+func scanAllRegistrations(t *testing.T, roots ...string) map[string]bool {
 	t.Helper()
 	registered := map[string]bool{}
 	for _, root := range roots {
@@ -148,9 +162,8 @@ func scanRegistrations(t *testing.T, roots ...string) map[string]bool {
 	return registered
 }
 
-// registrationsIn parses one file and returns the changing patterns it
-// registers on mux.Handle or mux.HandleFunc. A pattern it cannot resolve
-// fails the scan.
+// registrationsIn parses one file and returns the patterns it registers on
+// mux.Handle or mux.HandleFunc. A pattern it cannot resolve fails the scan.
 func registrationsIn(t *testing.T, path string) map[string]bool {
 	t.Helper()
 	src, err := os.ReadFile(path) //nolint:gosec // the path comes from a walk of this module
@@ -205,9 +218,7 @@ func registrationsIn(t *testing.T, path string) map[string]bool {
 				return true
 			}
 			for _, pattern := range patterns {
-				if method, _, found := strings.Cut(pattern, " "); found && changingMethods[method] {
-					registered[pattern] = true
-				}
+				registered[pattern] = true
 			}
 		}
 		return true
@@ -221,7 +232,7 @@ func registrationsIn(t *testing.T, path string) map[string]bool {
 // routePattern resolves the first argument of a registration into every
 // pattern it can stand for: a string literal "METHOD /path", or "METHOD "
 // added to a package constant or to the keys of a map literal ranged over in
-// a loop. Read-only patterns resolve too; the caller filters them out. It
+// a loop. Read-only patterns resolve too; scanRegistrations filters them out. It
 // fails only when the pattern cannot be resolved at all.
 func routePattern(expr ast.Expr, consts map[string]string, rangeKeys map[string][]string) ([]string, bool) {
 	if lit, ok := expr.(*ast.BasicLit); ok {
