@@ -24,6 +24,12 @@ try {
   const page = await context.newPage();
   // A password session on a passkey account: grant writes need the step-up prompt.
   const stepUps = [];
+  const connectionTests = [];
+  page.on("request", (request) => {
+    if (new URL(request.url()).pathname.startsWith("/api/connectors/test")) {
+      connectionTests.push(`${request.method()} ${request.url()}`);
+    }
+  });
   page.on("response", (response) => {
     if (response.request().method() === "POST" && new URL(response.url()).pathname === "/api/passkeys/step-up/finish") {
       stepUps.push(response.status());
@@ -31,20 +37,30 @@ try {
   });
   await signInWithPassword(page, url);
 
-  // Connect GitHub through the wizard. Against the live brain the rules routes
-  // do not exist yet, so the page must say so instead of inventing rules.
+  // Connect GitHub through the wizard. The live brain has no connection test and
+  // takes no credentials, so the wizard is Tool, Permissions and Review. Against
+  // the live brain the rules routes do not exist yet, so the page must say so
+  // instead of inventing rules.
   await page.goto(new URL("/connectors/new", url).href, { waitUntil: "domcontentloaded", timeout: 30_000 });
   await page.getByRole("heading", { level: 1, name: "Connect a tool" }).waitFor();
-  for (let step = 0; step < 3; step += 1) {
+  // The live stepper, not the stub wizard painted before the probe answers.
+  await page.getByText("Review", { exact: true }).waitFor();
+  for (let step = 0; step < 2; step += 1) {
     await page.getByRole("button", { name: "Continue" }).click();
   }
-  await page.getByRole("button", { name: "Test connection", exact: true }).click();
-  await page.getByText("Connection verified").waitFor();
+  await page.getByText("Upmo does not test the connection. Agents get these permissions when you save.").waitFor();
+  const testTexts = await page.getByText("Test connection").count();
+  if (testTexts !== 0) {
+    throw new Error(`live connector wizard shows "Test connection" ${testTexts} time(s), want 0`);
+  }
   const saved = page.waitForResponse(
     (response) => response.request().method() === "PUT" && new URL(response.url()).pathname === "/api/connector-grants/github" && response.ok(),
   );
   await page.getByRole("button", { name: "Connect tool" }).click();
   await saved;
+  if (connectionTests.length !== 0) {
+    throw new Error(`live connector wizard called the connection test: ${connectionTests.join(", ")}`);
+  }
   if (stepUps.length !== 1 || stepUps[0] !== 204) {
     throw new Error(`Connect tool ran the step-up prompt ${stepUps.length} time(s) (${stepUps.join(", ")}), want once with 204`);
   }
