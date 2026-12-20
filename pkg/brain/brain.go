@@ -1143,9 +1143,10 @@ func buildHandler(
 	})
 
 	gateway.ProvidersHandler{
-		Service: ideps.providers,
-		Log:     log,
-		StepUp:  stepUp,
+		Service:    ideps.providers,
+		OpenRouter: gateway.NewOpenRouter(cfg.PublicURL),
+		Log:        log,
+		StepUp:     stepUp,
 		Access: func(r *http.Request) (string, bool) {
 			person, ok := identity.SessionFrom(r.Context())
 			if !ok {

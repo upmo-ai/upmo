@@ -7,6 +7,7 @@ import { Badge, Button, ConfirmDialog, Dialog, Input, Select, StatusAlert, Switc
 import {
   AGENTS_KEY,
   agentsQueryKey,
+  gatewayRoutesQueryKey,
   PROVIDERS_KEY,
   providersQueryKey,
   teamsQueryKey,
@@ -14,6 +15,7 @@ import {
   useWrite,
   type AgentProfile,
 } from "../../app/api";
+import { chatRoutes } from "../chat/picks";
 import { fetchCanShare, sharedNote } from "../providers/sharing";
 import {
   agentProblem,
@@ -263,6 +265,19 @@ function AgentDialog({ agent, onClose }: { agent?: AgentProfile; onClose: () => 
       .map((choice) => ({ value: choiceValue(choice), label: choice.model })),
   }));
 
+  // The routes a reply can be written on, the same set chat offers. Chat caches a routes list it could
+  // not load as null under the same key, which reads as a failed GET: the route is typed instead.
+  const routesQuery = useQuery({ queryKey: gatewayRoutesQueryKey(), queryFn: () => api.gateway.routes() });
+  const typeRoute = routesQuery.isError || routesQuery.data === null;
+  const routeOptions = chatRoutes(routesQuery.data ?? []).map((route) => ({ value: route.name, label: route.name }));
+  // The agent's own route stays offered when it is gone or no longer usable, so opening the form never drops it.
+  if (agent?.route && !routeOptions.some((option) => option.value === agent.route)) {
+    routeOptions.push({
+      value: agent.route,
+      label: routesQuery.isPending ? agent.route : `${agent.route} (not available)`,
+    });
+  }
+
   const payload = (): AgentDraft => {
     const base = trimmedDraft(draft);
     if (!offerSharing || shareScope === "private") return base;
@@ -333,14 +348,27 @@ function AgentDialog({ agent, onClose }: { agent?: AgentProfile; onClose: () => 
             error={overlayProblem(draft.prompt_overlay) ?? undefined}
             onChange={(event) => set({ prompt_overlay: event.currentTarget.value })}
           />
-          <Input
-            label="Route"
-            description="Optional. The chain of models used when you pick none in the composer. Empty uses the default."
-            placeholder="chat"
-            value={draft.route}
-            error={routeProblem(draft.route) ?? undefined}
-            onChange={(event) => set({ route: event.currentTarget.value })}
-          />
+          {typeRoute ? (
+            <Input
+              label="Route"
+              description="Optional. The chain of models used when you pick none in the composer. Empty uses the default."
+              placeholder="chat"
+              value={draft.route}
+              error={routeProblem(draft.route) ?? undefined}
+              onChange={(event) => set({ route: event.currentTarget.value })}
+            />
+          ) : (
+            <Select
+              label="Route"
+              description="Optional. The chain of models used when you pick none in the composer. Empty uses the default."
+              placeholder="Default route"
+              clearable
+              disabled={routesQuery.isPending}
+              data={routeOptions}
+              value={draft.route || null}
+              onChange={(value) => set({ route: value ?? "" })}
+            />
+          )}
           <Select
             label="Model"
             description="Optional. Tried first, on your own account of the provider or else the workspace's."

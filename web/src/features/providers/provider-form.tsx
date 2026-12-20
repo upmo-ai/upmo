@@ -156,6 +156,7 @@ function ProviderForm({ mode, vendors, existing }: ProviderFormProps) {
   const [testResult, setTestResult] = useState<TestResult | null>(null);
   const [isTesting, setIsTesting] = useState<boolean>(false);
   const [submitError, setSubmitError] = useState<string>("");
+  const [openRouterError, setOpenRouterError] = useState<string>("");
 
   const selectedMeta = vendorOf(vendors, existing, selectedProviderId);
   // The brain keeps a key for every account that is not local, so only a
@@ -170,6 +171,8 @@ function ProviderForm({ mode, vendors, existing }: ProviderFormProps) {
   // A key typed while the field was shown is not sent once it is hidden.
   const typedKey = showKey ? apiKey.trim() : "";
   const savedKeyLine = existing ? keyLine(existing, formatDate) : null;
+  const connectsOpenRouter = mode === "create" && selectedProviderId === "openrouter";
+  const canConnectOpenRouter = name.trim().length > 0 && (!sharedWithTeams || shareTeams.length > 0);
 
   // What the provider listed: the last test's answer, or for a saved account
   // the list its last saved test stored. Prices come from the provider's own
@@ -302,6 +305,27 @@ function ProviderForm({ mode, vendors, existing }: ProviderFormProps) {
     onError: (err: Error) => {
       setSubmitError(providerProblem(err));
     },
+  });
+
+  const openRouterMutation = useMutation({
+    meta: { shown: true },
+    mutationFn: () => api.providers.openRouterStart(),
+    onSuccess: ({ auth_url, state }) => {
+      try {
+        sessionStorage.setItem(
+          `upmo.openrouter.${state}`,
+          JSON.stringify({
+            name: name.trim(),
+            visibility: shareScope,
+            team_ids: shareScope === "team" ? shareTeams : [],
+          }),
+        );
+        window.location.assign(auth_url);
+      } catch {
+        setOpenRouterError("OpenRouter sign-in could not start. Try again.");
+      }
+    },
+    onError: (error: unknown) => setOpenRouterError(providerProblem(error)),
   });
 
   const filteredProviders = vendors.filter((p) => {
@@ -466,6 +490,23 @@ function ProviderForm({ mode, vendors, existing }: ProviderFormProps) {
               }}
             />
           )
+        ) : null}
+
+        {connectsOpenRouter ? (
+          <Stack gap="xs">
+            <Button
+              type="button"
+              disabled={!canConnectOpenRouter}
+              loading={openRouterMutation.isPending}
+              onClick={() => {
+                setOpenRouterError("");
+                openRouterMutation.mutate();
+              }}
+            >
+              Connect with OpenRouter
+            </Button>
+            {openRouterError ? <StatusAlert tone="critical">{openRouterError}</StatusAlert> : null}
+          </Stack>
         ) : null}
 
         <Input

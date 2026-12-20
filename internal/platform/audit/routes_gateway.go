@@ -9,6 +9,8 @@ func gatewayRoutes() []entry {
 	exempt := Route{Exempt: exemptService}
 	return []entry{
 		{pattern: "POST /api/providers", route: Route{Action: ProviderCreate}},
+		{pattern: "POST /api/providers/openrouter/start", route: Route{Exempt: "starts an OpenRouter sign-in; nothing is stored until finish, which records provider.create"}},
+		{pattern: "POST /api/providers/openrouter/finish", route: Route{Action: ProviderCreate}},
 		{pattern: "POST /api/providers/test", route: Route{Action: ProviderTest}},
 		{pattern: "GET /api/providers/{id}/models", route: Route{Action: ProviderModelsRead}},
 		{pattern: "GET /api/providers/{id}/uses", route: Route{Action: ProviderUsesRead}},

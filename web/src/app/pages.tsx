@@ -66,7 +66,6 @@ export function AutomationsPage() {
       title="Automations"
       emptyTitle="Run tasks on a schedule"
       emptyBody="A daily digest, a weekly review, a check every hour."
-      emptyAction={{ label: "Add automation", to: "/automations" }}
     />
   );
 }
