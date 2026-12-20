@@ -212,6 +212,26 @@ func TestClipDedupesByNormalizedURL(t *testing.T) {
 	}
 }
 
+// TestViewerClipUnchangedIsRefused pins that a view-only person re-adding
+// the same clip gets ErrAccess, never a skipped success.
+func TestViewerClipUnchangedIsRefused(t *testing.T) {
+	owner := up(t)
+	store := postgres.Store{Pool: pgtest.App(t, owner)}
+	ctx := context.Background()
+	folder, err := app.CreateFolder(ctx, store, ownerAccess, "Clips")
+	if err != nil {
+		t.Fatal(err)
+	}
+	clip := app.ClipDraft{FolderID: folder, URL: "https://example.com/doc", Title: "Doc", Markdown: "Clip body."}
+	if _, err := app.IngestClip(ctx, store, ownerAccess, nil, nil, clip); err != nil {
+		t.Fatal(err)
+	}
+	got, err := app.IngestClip(ctx, store, shared(folder, false), nil, nil, clip)
+	if !errors.Is(err, app.ErrAccess) || got != (app.Result{}) {
+		t.Fatalf("clip = %+v, %v, want ErrAccess and no result", got, err)
+	}
+}
+
 func TestReingestFailedURLReachesReady(t *testing.T) {
 	owner := up(t)
 	store := postgres.Store{Pool: pgtest.App(t, owner)}

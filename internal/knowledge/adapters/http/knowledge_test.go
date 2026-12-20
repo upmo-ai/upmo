@@ -190,6 +190,14 @@ func TestIngestSource(t *testing.T) {
 	}
 }
 
+func TestIngestSourceAccessIsForbidden(t *testing.T) {
+	store := &fakeStore{err: app.ErrAccess}
+	rec := call(t, store, nil, http.MethodPost, "/api/knowledge/folders/"+folderID+"/sources", `{"title":"Guide","body":"Hello world"}`, true)
+	if rec.Code != http.StatusForbidden || rec.Body.String() != "{\"error\":\"unauthorized\"}\n" {
+		t.Fatalf("status %d body %q", rec.Code, rec.Body.String())
+	}
+}
+
 func TestSearchReturnsHits(t *testing.T) {
 	store := &fakeStore{}
 	finder := &fakeFinder{hits: []app.Lexical{{SourceID: sourceID, Seq: 1, Body: "Hello world"}}}
