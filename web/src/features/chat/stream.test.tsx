@@ -169,6 +169,15 @@ describe("chat stream rules", () => {
     expect(attemptsText([])).toBe("");
     expect(attemptsText(undefined)).toBe("");
   });
+
+  it("UPM-502 never writes an empty model in the tried line", () => {
+    expect(attemptsText([{ model: "", reason: "no usable model yet" }])).toBe("No usable model yet.");
+    expect(
+      attemptsText([{ model: "", reason: "no usable model yet: add a provider and enable a model" }]),
+    ).toBe("No usable model yet: add a provider and enable a model.");
+    expect(attemptsText([{ model: "a", reason: "x" }, { model: "", reason: "y" }])).toBe("Tried a (x).");
+    expect(attemptsText([{ model: "a", reason: "x" }, { model: "b", reason: "y" }])).toBe("Tried a (x), then b (y).");
+  });
 });
 
 type Call = { method: string; path: string; body: unknown };

@@ -3,7 +3,6 @@ import { useQuery } from "@tanstack/react-query";
 import { Link, useParams } from "@tanstack/react-router";
 import { useState, type FormEvent, type ReactNode } from "react";
 import {
-  ArtifactViewer,
   Badge,
   BudgetCard,
   Button,
@@ -51,13 +50,13 @@ import { budgetProblem, messageMax, messageProblem, taskBudgetMax } from "./rule
 import { taskPhase, taskStatus } from "./status";
 import { useTaskStream } from "./stream";
 import {
+  failedResult,
   isTaskFilter,
   messageEventType,
   noResult,
   pendingResult,
   type Subtask,
   type Task,
-  type TaskArtifact,
   type TaskEvent,
   type TaskFilter,
 } from "./types";
@@ -324,7 +323,6 @@ export function TaskPage() {
   const [activityView, setActivityView] = useState<"summary" | "events">("summary");
   const [following, setFollowing] = useState(true);
   const [taskMessage, setTaskMessage] = useState("");
-  const [selectedArtifactId, setSelectedArtifactId] = useState<string>("");
   const [tab, setTab] = useState<string | null>("activity");
 
   // The stream carries status and events, so while it is open a working task
@@ -397,12 +395,6 @@ export function TaskPage() {
     post.mutate(taskMessage.trim());
     setTaskMessage("");
   };
-
-  const artifacts: TaskArtifact[] = task.artifacts ?? [];
-  const currentArtifactId =
-    selectedArtifactId && artifacts.some((a) => a.id === selectedArtifactId)
-      ? selectedArtifactId
-      : artifacts[0]?.id ?? "";
 
   const budget =
     task.cost !== undefined &&
@@ -490,14 +482,7 @@ export function TaskPage() {
           <Tabs defaultValue="activity" onChange={setTab}>
             <Tabs.List>
               <Tabs.Tab value="activity">Activity</Tabs.Tab>
-              <Tabs.Tab value="result">
-                Result
-                {artifacts.length > 0 ? (
-                  <span aria-hidden="true" className="task-tab-badge">
-                    {artifacts.length}
-                  </span>
-                ) : null}
-              </Tabs.Tab>
+              <Tabs.Tab value="result">Result</Tabs.Tab>
               <Tabs.Tab value="artifacts">Artifacts</Tabs.Tab>
             </Tabs.List>
 
@@ -617,23 +602,11 @@ export function TaskPage() {
                   </Title>
                   <div className="u-card task-result-card">
                     <Text data-testid="task-result">
-                      {task.status !== "Done" ? pendingResult : task.result || noResult}
+                      {task.status === "Done" ? task.result || noResult
+                        : task.status === "Failed" ? failedResult : pendingResult}
                     </Text>
                   </div>
                 </section>
-
-                {artifacts.length > 0 ? (
-                  <section>
-                    <Title order={2} className="task-section-heading">
-                      Artifacts
-                    </Title>
-                    <ArtifactViewer
-                      artifacts={artifacts}
-                      selectedId={currentArtifactId}
-                      onSelect={setSelectedArtifactId}
-                    />
-                  </section>
-                ) : null}
               </Stack>
             </Tabs.Panel>
 

@@ -374,6 +374,21 @@ export type ProviderProbe = {
   id?: string;
 };
 
+/** POST /api/providers/openrouter/start: where the browser signs in to OpenRouter, and the state its callback carries back. */
+export type OpenRouterStart = { auth_url: string; state: string };
+
+/**
+ * POST /api/providers/openrouter/finish. The provider, adapter, plan, address and key are
+ * the brain's, from the code OpenRouter returned; the name and the sharing are the form's.
+ */
+export type OpenRouterFinish = {
+  state: string;
+  code: string;
+  name: string;
+  visibility: ProviderVisibility;
+  team_ids: string[];
+};
+
 // Usage: GET /api/usage?range=today|7|30|90
 //
 // Everything is the signed-in person's own usage. Global providers and models
@@ -724,6 +739,16 @@ export interface ApiClient {
      * 503 means the server holds no master key, so keys cannot be saved.
      */
     add(input: ProviderAdd): Promise<ProviderAccount>;
+    /**
+     * POST /api/providers/openrouter/start. 503 when the server cannot save keys or has no
+     * public address for OpenRouter to return the browser to.
+     */
+    openRouterStart(): Promise<OpenRouterStart>;
+    /**
+     * POST /api/providers/openrouter/finish. 400 when the sign-in is unknown, spent, expired
+     * or another person's; 502 when OpenRouter issued no key.
+     */
+    openRouterFinish(input: OpenRouterFinish): Promise<ProviderAccount>;
     /** PUT /api/providers/{id}. 403 for a workspace account. */
     update(id: string, input: ProviderChange): Promise<ProviderAccount>;
     /** DELETE /api/providers/{id}. 409 "Used by route ..." while a route links to it. */
@@ -1516,6 +1541,8 @@ export function createStubApi(options: StubOptions = {}): ApiClient {
     const usable_models = on ? [...account.models] : [];
     return { ...account, usable: usable_models.length > 0, usable_models };
   };
+  // The stub has no OpenRouter to sign in to, and refuses as a server with no public address does.
+  const noOpenRouter = () => Promise.reject(new BrainError(503, "OpenRouter sign-in is not set up on this server."));
   // Sample vendors for a session with no brain. The brain's GET
   // /api/providers/vendors is the real list.
   const providerVendors: ProviderVendor[] = [
@@ -2259,6 +2286,8 @@ export function createStubApi(options: StubOptions = {}): ApiClient {
         providerAccounts.push(made);
         return copy(made);
       },
+      openRouterStart: noOpenRouter,
+      openRouterFinish: noOpenRouter,
       async update(id, input) {
         const account = providerAccounts.find((item) => item.id === id);
         if (!account) throw new Error("Provider missing.");

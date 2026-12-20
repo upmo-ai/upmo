@@ -17,6 +17,7 @@ import (
 	"github.com/upmo-ai/upmo/internal/gateway/adapters/fake"
 	httpapi "github.com/upmo-ai/upmo/internal/gateway/adapters/http"
 	"github.com/upmo-ai/upmo/internal/gateway/adapters/openai"
+	"github.com/upmo-ai/upmo/internal/gateway/adapters/openrouter"
 	"github.com/upmo-ai/upmo/internal/gateway/adapters/postgres"
 	"github.com/upmo-ai/upmo/internal/gateway/adapters/vertex"
 	"github.com/upmo-ai/upmo/internal/gateway/app"
@@ -248,6 +249,13 @@ func NewProviders(pool *pgxpool.Pool, keys app.CredentialSealer, log *slog.Logge
 		Limiter: app.NewTestLimiter(10, time.Minute),
 		Log:     log,
 	}
+}
+
+// NewOpenRouter is the OpenRouter sign-in behind the provider routes: the key
+// exchange on its guarded client, and publicURL as the browser origin
+// OpenRouter returns the browser to.
+func NewOpenRouter(publicURL string) *app.OpenRouter {
+	return &app.OpenRouter{PublicURL: publicURL, Exchange: openrouter.NewKeys().Exchange}
 }
 
 // NewRouteBook reads routing rows for settings screens. It never resolves secrets.

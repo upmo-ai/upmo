@@ -1538,6 +1538,15 @@ export function createBrainApi(stub: ApiClient = createStubApi()): ApiClient {
         if ((await chosen()) === "stub") return stub.providers.add(input);
         return toProvider(await call("/api/providers", { method: "POST", body: providerAddBody(input) }));
       },
+      async openRouterStart() {
+        if ((await chosen()) === "stub") return stub.providers.openRouterStart();
+        const started = record(await call("/api/providers/openrouter/start", { method: "POST" }), "OpenRouter sign-in");
+        return { auth_url: text(started, "auth_url"), state: text(started, "state") };
+      },
+      async openRouterFinish(input) {
+        if ((await chosen()) === "stub") return stub.providers.openRouterFinish(input);
+        return toProvider(await call("/api/providers/openrouter/finish", { method: "POST", body: input }));
+      },
       async update(id, input) {
         if ((await chosen()) === "stub") return stub.providers.update(id, input);
         return toProvider(await call(providerPath(id), { method: "PUT", body: providerChangeBody(input) }));

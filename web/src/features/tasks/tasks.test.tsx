@@ -396,20 +396,52 @@ describe("tasks", () => {
     expect(within(stream).getByText("Arguments")).toBeTruthy();
   });
 
-  it("shows the artifacts and where the result goes", async () => {
+  it("UPM-502 says a Failed task wrote no result, and keeps the pending and done copy", async () => {
+    renderAt("/tasks/aster-failed");
+    expect(await screen.findByRole("heading", { level: 1, name: "Weekly close" })).toBeTruthy();
+    act(() => {
+      screen.getByRole("tab", { name: "Result" }).click();
+    });
+    expect(screen.getByTestId("task-result").textContent).toBe(
+      "This task failed before it wrote a result. The Activity tab shows what happened.",
+    );
+    cleanup();
+
+    renderAt("/tasks/aster-mail");
+    expect(await screen.findByRole("heading", { level: 1, name: "Mail triage" })).toBeTruthy();
+    act(() => {
+      screen.getByRole("tab", { name: "Result" }).click();
+    });
+    expect(screen.getByTestId("task-result").textContent).toBe(placeholder);
+    cleanup();
+
+    renderAt("/tasks/aster-done");
+    expect(await screen.findByRole("heading", { level: 1, name: "File the receipts" })).toBeTruthy();
+    act(() => {
+      screen.getByRole("tab", { name: "Result" }).click();
+    });
+    expect(screen.getByTestId("task-result").textContent).toBe("The receipts are filed.");
+  });
+
+  it("UPM-502 shows only the summary under Result and the files under Artifacts", async () => {
     renderAt("/tasks/aster-digest");
     expect(await screen.findByRole("heading", { level: 1, name: "Daily finance digest" })).toBeTruthy();
     expect(screen.getByText("#finance on Slack")).toBeTruthy();
     expect(screen.queryByRole("button", { name: "Change delivery channel" })).toBeNull();
+    const resultTab = screen.getByRole("tab", { name: "Result" });
+    expect(resultTab.textContent).toBe("Result");
     act(() => {
-      screen.getByRole("tab", { name: "Result" }).click();
+      resultTab.click();
     });
-    const list = screen.getByRole("tablist", { name: "Artifacts" });
+    const panel = screen.getByRole("tabpanel", { name: "Result" });
+    expect(within(panel).getAllByRole("heading").map((heading) => heading.textContent)).toEqual(["Summary"]);
+    expect(within(panel).queryByRole("tablist", { name: "Artifacts" })).toBeNull();
+
     act(() => {
-      within(list).getByRole("tab", { name: /invoices-oct.csv/ }).click();
+      screen.getByRole("tab", { name: "Artifacts" }).click();
     });
-    expect(screen.getByRole("columnheader", { name: "Vendor" })).toBeTruthy();
-    expect(screen.getByRole("cell", { name: "Hetzner" })).toBeTruthy();
+    const table = await screen.findByRole("table", { name: "Artifacts" });
+    expect(within(table).getByRole("button", { name: "invoices-oct.csv" })).toBeTruthy();
   });
 
   it("UPM-199 creates a task from the New task dialog and opens it", async () => {
@@ -608,6 +640,23 @@ describe("tasks", () => {
     expect(alert.textContent).not.toContain("503");
     expect(screen.getByRole("dialog", { name: "New task" })).toBeTruthy();
     expect(screen.getByRole("heading", { level: 1, name: "Tasks" })).toBeTruthy();
+  });
+
+  it("UPM-502 says a large budget needs the passkey when the step-up is canceled", async () => {
+    const stub = createStubApi();
+    const createTask = vi.fn<ApiClient["createTask"]>(async () => {
+      throw new BrainError(403, "sign in again");
+    });
+    renderAt("/tasks", { ...stub, createTask });
+    const dialog = await openNewTask();
+    await waitFor(() => expect(dialog.getByRole<HTMLInputElement>("switch", { name: /^Auto run\b/ }).checked).toBe(true));
+    fireEvent.change(dialog.getByLabelText(/Goal/), { target: { value: "Fix the build" } });
+    fireEvent.change(dialog.getByLabelText(/Budget/), { target: { value: "5.00" } });
+    fireEvent.click(dialog.getByRole("button", { name: "Create task" }));
+    const alert = await dialog.findByRole("alert");
+    expect(alert.textContent).toBe("A budget above 2.00 USD needs your passkey. The task was not created.");
+    expect(createTask).toHaveBeenCalledTimes(1);
+    expect(screen.getByRole("dialog", { name: "New task" })).toBeTruthy();
   });
 
   it("disables Auto run with a repository and leaves it off when cleared", async () => {
