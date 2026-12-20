@@ -324,6 +324,74 @@ describe("agents page", () => {
   });
 });
 
+/**
+ * The brain asks for a fresh passkey on the agent write (403 "sign in again")
+ * and step-up finish refuses the passkey with 401. The browser hands over a
+ * passkey without a prompt.
+ */
+function refusedStepUp(write: string) {
+  vi.stubGlobal("PublicKeyCredential", { parseRequestOptionsFromJSON: (value: unknown) => value });
+  const { platform, userAgent } = navigator;
+  vi.stubGlobal("navigator", {
+    platform,
+    userAgent,
+    credentials: { get: async () => ({ toJSON: () => ({ id: "cred-1" }) }) },
+  });
+  return (call: Call): Response | undefined => {
+    if (call.path === "/api/passkeys/step-up/options") return Response.json({ publicKey: {} });
+    if (call.path === "/api/passkeys/step-up/finish") return Response.json({ error: "unauthorized" }, { status: 401 });
+    if (call.method === write && call.path.startsWith("/api/agents")) {
+      return Response.json({ error: "sign in again" }, { status: 403 });
+    }
+    return undefined;
+  };
+}
+
+const notAccepted = "That passkey was not accepted. Use a passkey saved for this account.";
+
+describe("agents page when the step-up passkey is refused", () => {
+  beforeEach(() => localStorage.clear());
+  afterEach(() => {
+    cleanup();
+    vi.unstubAllGlobals();
+  });
+
+  it("says the passkey was not accepted on create", async () => {
+    brain([mine], refusedStepUp("POST"));
+    renderAgents();
+
+    click(await screen.findByRole("button", { name: "New agent" }));
+    const dialog = await screen.findByRole("dialog");
+    fireEvent.change(within(dialog).getByLabelText(/^Name/), { target: { value: "Research" } });
+    click(within(dialog).getByRole("button", { name: "Create agent" }));
+
+    expect((await within(dialog).findByRole("alert")).textContent).toBe(notAccepted);
+  });
+
+  it("says the passkey was not accepted on edit", async () => {
+    brain([mine], refusedStepUp("PATCH"));
+    renderAgents();
+
+    click(await screen.findByRole("button", { name: "Edit Writer" }));
+    const dialog = await screen.findByRole("dialog");
+    fireEvent.change(within(dialog).getByLabelText(/^Route/), { target: { value: "" } });
+    click(within(dialog).getByRole("button", { name: "Save agent" }));
+
+    expect((await within(dialog).findByRole("alert")).textContent).toBe(notAccepted);
+  });
+
+  it("says the passkey was not accepted on delete", async () => {
+    brain([mine], refusedStepUp("DELETE"));
+    renderAgents();
+
+    click(await screen.findByRole("button", { name: "Delete Writer" }));
+    click(await screen.findByRole("button", { name: "Delete agent" }));
+
+    expect(await screen.findByText(notAccepted)).toBeTruthy();
+    expect(screen.getByTestId("agent-card-a1")).toBeTruthy();
+  });
+});
+
 describe("agents page without a brain", () => {
   beforeEach(() => localStorage.clear());
   afterEach(() => cleanup());

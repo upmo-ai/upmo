@@ -14,6 +14,7 @@ import {
   type RouteShare,
   type RouteUpdate,
 } from "../../app/api";
+import { StepUpRefused } from "../../app/passkeys";
 import { AppProviders } from "../../theme";
 import { buildRouteHops, type StepRow } from "./route-form";
 
@@ -128,6 +129,13 @@ function clientWith(routes: GatewayRoute[], refusal?: Error) {
     },
   };
   return { client, saves, creates, shares, removed };
+}
+
+/** The page's own alert reads the text; the shell banner (.shell-message) does not count. */
+async function pageSays(text: string) {
+  await waitFor(() =>
+    expect(screen.getAllByText(text).filter((element) => !element.closest(".shell-message"))).toHaveLength(1),
+  );
 }
 
 /** Picks a model in a step row's searchable picker. */
@@ -337,6 +345,37 @@ describe("UPM-477 route form", () => {
     expect(saves).toHaveLength(1);
     expect((screen.getByRole("combobox", { name: "Step 1" }) as HTMLInputElement).value).toBe(before);
     expect(screen.queryByText("Route saved.")).toBeNull();
+  });
+
+  it("UPM-510 says the passkey was not accepted when the step-up before a route save is refused", async () => {
+    const { client, saves } = clientWith([clone(mine)], new StepUpRefused());
+    renderAt("/settings/models/routes/route-mine/edit", client);
+    const steps = await screen.findByRole("list", { name: "Steps" });
+    act(() => {
+      fireEvent.click(within(steps).getByRole("button", { name: "Move step 2 up" }));
+    });
+    act(() => {
+      fireEvent.click(screen.getByRole("button", { name: "Save" }));
+    });
+    await pageSays("That passkey was not accepted. Use a passkey saved for this account.");
+    expect(saves).toHaveLength(1);
+    expect(screen.queryByText("Could not save the route.")).toBeNull();
+  });
+
+  it("UPM-510 says the passkey was not accepted when the step-up before a route share is refused", async () => {
+    sharingAnswers(true);
+    const { client, shares } = clientWith([clone(mine)], new StepUpRefused());
+    renderAt("/settings/models/routes/route-mine/edit", client);
+    const everyone = await screen.findByRole("radio", { name: "Everyone" });
+    act(() => {
+      fireEvent.click(everyone);
+    });
+    act(() => {
+      fireEvent.click(screen.getByRole("button", { name: "Save sharing" }));
+    });
+    await pageSays("That passkey was not accepted. Use a passkey saved for this account.");
+    expect(shares).toEqual([{ visibility: "everyone", team_ids: [] }]);
+    expect(screen.queryByText("Could not share the route.")).toBeNull();
   });
 
   it("UPM-477 create sends chat and no decision, edit sends neither", async () => {
