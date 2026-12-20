@@ -21,6 +21,13 @@ const maxProviderBody = 64 << 10
 // maxPricingMapBody allows a full map request while the service enforces its smaller stored-map limit.
 const maxPricingMapBody = 128 << 10
 
+// maxOpenRouterCode and maxOpenRouterState bound the two values the OpenRouter
+// callback sends back. A longer one is refused before its sign-in is looked up.
+const (
+	maxOpenRouterCode  = 512
+	maxOpenRouterState = 128
+)
+
 // ProvidersHandler serves a signed-in person's own provider accounts and the
 // ones shared with them beside them: their teams' and the workspace's. A key
 // is accepted but never returned.
@@ -37,6 +44,9 @@ type ProvidersHandler struct {
 	// saved-key test hands the worker to prove the person. Nil sends none,
 	// and the worker refuses.
 	ActorTokenHash func(r *http.Request) []byte
+	// OpenRouter is the OpenRouter sign-in. Nil leaves its two routes
+	// unmounted.
+	OpenRouter *app.OpenRouter
 }
 
 // MountProviders registers the provider routes. guard runs first.
@@ -61,6 +71,10 @@ func (h ProvidersHandler) MountProviders(mux *http.ServeMux, guard func(http.Han
 	mux.Handle("PUT /api/providers/{id}/overrides", wrap(h.setOverride))
 	mux.Handle("PUT /api/providers/{id}/pricing-map", wrap(h.setPricingMap))
 	mux.Handle("DELETE /api/providers/{id}/overrides", wrap(h.deleteOverride))
+	if h.OpenRouter != nil {
+		mux.Handle("POST /api/providers/openrouter/start", wrap(h.openRouterStart))
+		mux.Handle("POST /api/providers/openrouter/finish", wrap(h.openRouterFinish))
+	}
 }
 
 type providerJSON struct {
@@ -514,6 +528,67 @@ func (h ProvidersHandler) add(w http.ResponseWriter, r *http.Request) {
 	writeRouteJSON(w, http.StatusCreated, providerBody(made))
 }
 
+// openRouterStart begins an OpenRouter sign-in and answers the address the
+// browser opens. Nothing is stored.
+func (h ProvidersHandler) openRouterStart(w http.ResponseWriter, r *http.Request) {
+	user, ok := h.person(w, r)
+	if !ok || !h.stepUp(w, r) {
+		return
+	}
+	if !h.Service.Keys.Ready() {
+		h.refuse(w, app.ErrNoMasterKey)
+		return
+	}
+	started, err := h.OpenRouter.Start(user)
+	if err != nil {
+		h.refuse(w, err)
+		return
+	}
+	writeRouteJSON(w, http.StatusOK, started)
+}
+
+// openRouterFinish trades the callback's code for the key OpenRouter minted
+// and adds the account with it, as add would. The body names what the person
+// chose; provider, adapter, plan, base URL, models and the key are the
+// server's.
+func (h ProvidersHandler) openRouterFinish(w http.ResponseWriter, r *http.Request) {
+	user, ok := h.person(w, r)
+	if !ok || !h.stepUp(w, r) {
+		return
+	}
+	if !h.Service.Keys.Ready() {
+		h.refuse(w, app.ErrNoMasterKey)
+		return
+	}
+	var body struct {
+		State      string   `json:"state"`
+		Code       string   `json:"code"`
+		Name       string   `json:"name"`
+		Visibility string   `json:"visibility"`
+		TeamIDs    []string `json:"team_ids"`
+	}
+	if !decodeProvider(w, r, &body) {
+		return
+	}
+	// Refused before the sign-in is looked up, so it stays pending.
+	if len(body.Code) > maxOpenRouterCode || len(body.State) > maxOpenRouterState {
+		writeRouteError(w, http.StatusBadRequest, "bad request")
+		return
+	}
+	made, err := h.OpenRouter.Finish(r.Context(), user, app.OpenRouterFinish{
+		State:      body.State,
+		Code:       body.Code,
+		Name:       body.Name,
+		Visibility: body.Visibility,
+		TeamIDs:    body.TeamIDs,
+	}, h.Service)
+	if err != nil {
+		h.refuse(w, err)
+		return
+	}
+	writeRouteJSON(w, http.StatusCreated, providerBody(made))
+}
+
 func (h ProvidersHandler) change(w http.ResponseWriter, r *http.Request) {
 	user, ok := h.person(w, r)
 	if !ok || !h.stepUp(w, r) {
@@ -638,6 +713,12 @@ func (h ProvidersHandler) refuse(w http.ResponseWriter, err error) {
 		writeRouteError(w, http.StatusConflict, text)
 	case errors.Is(err, app.ErrNoMasterKey):
 		writeRouteError(w, http.StatusServiceUnavailable, "Saving provider keys is not set up on this server.")
+	case errors.Is(err, app.ErrOpenRouterNotSetUp):
+		writeRouteError(w, http.StatusServiceUnavailable, "OpenRouter sign-in is not set up on this server.")
+	case errors.Is(err, app.ErrOpenRouterExpired):
+		writeRouteError(w, http.StatusBadRequest, "That OpenRouter sign-in expired. Start again.")
+	case errors.Is(err, app.ErrOpenRouterNoKey):
+		writeRouteError(w, http.StatusBadGateway, "OpenRouter did not issue a key. Start again.")
 	case errors.Is(err, app.ErrKeysUnavailable):
 		writeRouteError(w, http.StatusServiceUnavailable, "Provider keys cannot be saved right now. Try again.")
 	case errors.Is(err, app.ErrRate):

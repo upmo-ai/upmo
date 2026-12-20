@@ -21,6 +21,7 @@ import { EditConnectorPage, NewConnectorPage } from "../features/connectors/conn
 import { AgentsPage } from "../features/agents/agents";
 import { ProvidersPage } from "../features/providers/providers";
 import { EditProviderPage, NewProviderPage } from "../features/providers/provider-form";
+import { OpenRouterCallbackPage } from "../features/providers/openrouter-callback";
 import { ProviderPricesPage } from "../features/providers/prices";
 import { TaskPage, TasksPage } from "../features/tasks/tasks";
 import { KnowledgeFolderPage } from "../features/knowledge/folder";
@@ -297,6 +298,12 @@ const newProviderRoute = createRoute({
   component: NewProviderPage,
 });
 
+const openRouterCallbackRoute = createRoute({
+  getParentRoute: () => providersRoute,
+  path: "openrouter/callback",
+  component: OpenRouterCallbackPage,
+});
+
 const editProviderRoute = createRoute({
   getParentRoute: () => providersRoute,
   path: "$providerId/edit",
@@ -399,6 +406,7 @@ const routeTree = rootRoute.addChildren([
       providersRoute.addChildren([
         providersIndexRoute,
         newProviderRoute,
+        openRouterCallbackRoute,
         editProviderRoute,
         providerPricesRoute,
       ]),
