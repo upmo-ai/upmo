@@ -139,6 +139,50 @@ func TestWebRoutesResolvesPathHelpers(t *testing.T) {
 	wantProblems(t, problems, filepath.Join(other, "other.ts")+":1 builds an /api path the scan cannot read: `${otherPath(id)}/x`")
 }
 
+// TestWebRoutesLexerEdgeCases proves a regex literal, JSX text with an
+// apostrophe, a nested template and a multi-line template do not hide the
+// unserved call after them.
+func TestWebRoutesLexerEdgeCases(t *testing.T) {
+	cases := []struct {
+		name, file, src string
+		line            int
+		path            string
+	}{
+		{
+			name: "regex literal with quotes and slashes", file: "regex.ts",
+			src:  "const re = /[\"'`]\\/api\\//g;\nfetch(\"/api/missing/1\");\n",
+			line: 2, path: "/api/missing/1",
+		},
+		{
+			name: "JSX text with an apostrophe", file: "count.tsx",
+			src: "export const Count = ({ count }: { count: number }) => (\n" +
+				"  <p>\n" +
+				"    {count} item's\n" +
+				"  </p>\n" +
+				");\n" +
+				"fetch(\"/api/missing/2\");\n",
+			line: 6, path: "/api/missing/2",
+		},
+		{
+			name: "nested template", file: "nested.ts",
+			src:  "const s = `a ${`b ${c}`} d`;\nfetch(\"/api/missing/3\");\n",
+			line: 2, path: "/api/missing/3",
+		},
+		{
+			name: "multi-line template", file: "multi.ts",
+			src:  "const s = `line one\nline two ${x}\nline three`;\nfetch(\"/api/missing/4\");\n",
+			line: 4, path: "/api/missing/4",
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			web := plantFiles(t, map[string]string{tc.file: tc.src})
+			_, problems := webRouteProblems(t, web, map[string]bool{}, nil)
+			wantProblems(t, problems, fmt.Sprintf("%s:%d calls %s, which no Go route serves", filepath.Join(web, tc.file), tc.line, tc.path))
+		})
+	}
+}
+
 func plantFiles(t *testing.T, files map[string]string) string {
 	t.Helper()
 	dir := t.TempDir()
