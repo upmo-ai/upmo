@@ -34,7 +34,7 @@ func TestSoftCeremony(t *testing.T) {
 	}
 	account.Credentials = []domain.Credential{credential}
 
-	_, loginSession, err := ceremony.BeginDiscoverable()
+	_, loginSession, err := ceremony.BeginDiscoverable(nil)
 	if err != nil {
 		t.Fatal(err)
 	}

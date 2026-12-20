@@ -36,9 +36,17 @@ func New(rpID, origin string) (Ceremony, error) {
 	return Ceremony{wa: wa}, nil
 }
 
-// BeginDiscoverable starts a passkey sign-in with no username.
-func (c Ceremony) BeginDiscoverable() (options, session []byte, err error) {
-	assertion, data, err := c.wa.BeginDiscoverableLogin(wan.WithUserVerification(protocol.VerificationRequired))
+// BeginDiscoverable starts a passkey sign-in with no username. A non-empty
+// allow list offers only those credentials and refuses any other at finish.
+func (c Ceremony) BeginDiscoverable(allow [][]byte) (options, session []byte, err error) {
+	var list []protocol.CredentialDescriptor
+	for _, id := range allow {
+		list = append(list, protocol.CredentialDescriptor{Type: protocol.PublicKeyCredentialType, CredentialID: id})
+	}
+	assertion, data, err := c.wa.BeginDiscoverableLogin(
+		wan.WithUserVerification(protocol.VerificationRequired),
+		wan.WithAllowedCredentials(list),
+	)
 	if err != nil {
 		return nil, nil, err
 	}

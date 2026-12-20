@@ -191,7 +191,14 @@ async function stepUp(): Promise<void> {
   if (!credential) {
     throw new Error("canceled");
   }
-  await postRaw("/api/passkeys/step-up/finish", credentialJSON(credential));
+  try {
+    await postRaw("/api/passkeys/step-up/finish", credentialJSON(credential));
+  } catch (err) {
+    if (err instanceof PasskeyRejected && err.status === 401) {
+      throw new StepUpRefused();
+    }
+    throw err;
+  }
 }
 
 type CredentialSignal = {
@@ -253,6 +260,14 @@ export class PasskeyRejected extends Error {
     this.name = "PasskeyRejected";
     this.status = status;
     this.code = code;
+  }
+}
+
+// A passkey the server would not take at step-up. The session stays signed in.
+export class StepUpRefused extends Error {
+  constructor() {
+    super("That passkey was not accepted. Use a passkey saved for this account.");
+    this.name = "StepUpRefused";
   }
 }
 

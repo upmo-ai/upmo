@@ -22,11 +22,13 @@ var (
 	ErrChallenge = errors.New("identity: challenge")
 	// ErrExists refuses a second bootstrap.
 	ErrExists = errors.New("identity: someone already exists")
+
+	errNoPasskey = errors.New("identity: no passkey")
 )
 
 // Ceremonies is the WebAuthn relying party.
 type Ceremonies interface {
-	BeginDiscoverable() (options, session []byte, err error)
+	BeginDiscoverable(allow [][]byte) (options, session []byte, err error)
 	FinishDiscoverable(session, body []byte, lookup func(credentialID, userHandle []byte) (domain.Account, error)) (domain.Account, domain.Credential, error)
 	BeginRegistration(account domain.Account) (options, session []byte, err error)
 	FinishRegistration(account domain.Account, session, body []byte) (domain.Credential, error)
@@ -348,29 +350,55 @@ func (p Passkeys) RemovePasskey(ctx context.Context, user domain.UserID, keep, i
 	return credID, p.Sessions.EndOthers(ctx, user, keep)
 }
 
-// BeginStepUp asks for the passkey again.
+// BeginStepUp asks for one of the person's own passkeys again. The challenge
+// is bound to the person and lists only their passkeys.
 func (p Passkeys) BeginStepUp(ctx context.Context, user domain.UserID) (cookie string, options []byte, err error) {
 	if _, err := p.Store.Account(ctx, user); err != nil {
 		return "", nil, err
 	}
-	return p.BeginSignIn(ctx)
+	rows, err := p.Store.ListPasskeys(ctx, user)
+	if err != nil {
+		return "", nil, err
+	}
+	// An empty allow list would let any passkey through, so no passkey is no ceremony.
+	if len(rows) == 0 {
+		return "", nil, errNoPasskey
+	}
+	allow := make([][]byte, 0, len(rows))
+	for _, row := range rows {
+		allow = append(allow, row.CredentialID)
+	}
+	options, session, err := p.Ceremony.BeginDiscoverable(allow)
+	if err != nil {
+		return "", nil, err
+	}
+	cookie, err = p.save(ctx, session, "step-up", &user)
+	return cookie, options, err
 }
 
-// FinishStepUp refreshes the session that asked.
+// FinishStepUp refreshes the session that asked. Only a missing or disabled
+// person signs out: a passkey the server does not know is a wrong passkey.
 func (p Passkeys) FinishStepUp(ctx context.Context, user domain.UserID, sessionID, cookie string, body []byte) error {
 	if _, err := p.Store.Account(ctx, user); err != nil {
 		return err
 	}
-	session, _, _, err := p.take(ctx, cookie, "sign-in")
+	session, _, owner, err := p.take(ctx, cookie, "step-up")
 	if err != nil {
 		audit.Annotate(ctx, audit.Event{Reason: "bad_credential"})
 		return err
+	}
+	if owner != user {
+		audit.Annotate(ctx, audit.Event{Reason: "bad_credential", TargetType: "user", TargetID: user.String()})
+		return ErrChallenge
 	}
 	account, credential, err := p.Ceremony.FinishDiscoverable(session, body, func(credentialID, userHandle []byte) (domain.Account, error) {
 		return p.Store.AccountByCredential(ctx, credentialID, userHandle)
 	})
 	if err != nil {
 		p.annotateAttempt(ctx, err)
+		if errors.Is(err, ErrNotSignedIn) {
+			return ErrChallenge
+		}
 		return err
 	}
 	if account.ID != user {
@@ -443,7 +471,7 @@ func (p Passkeys) begin(ctx context.Context, purpose string, user *domain.UserID
 	var options, session []byte
 	var err error
 	if purpose == "sign-in" {
-		options, session, err = p.Ceremony.BeginDiscoverable()
+		options, session, err = p.Ceremony.BeginDiscoverable(nil)
 	} else {
 		account, accountErr := p.account(ctx, *user)
 		if accountErr != nil {

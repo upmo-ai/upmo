@@ -1,4 +1,5 @@
 import { BrainError, type ProviderAccount, type ProviderPlanKind, type ProviderStatus } from "../../app/api";
+import { StepUpRefused } from "../../app/passkeys";
 
 /**
  * The brain dispatches to four adapters: `fake`, which has no network,
@@ -78,6 +79,7 @@ const plainStatuses: ReadonlySet<number> = new Set([403, 404, 409, 422, 429]);
  * (and never a key) reaches the screen.
  */
 export function providerProblem(error: unknown): string {
+  if (error instanceof StepUpRefused) return error.message;
   if (!(error instanceof BrainError)) return unknownSentence;
   if (error.status === 503) return keysOffSentence;
   if (plainStatuses.has(error.status) && error.error) return error.error;
