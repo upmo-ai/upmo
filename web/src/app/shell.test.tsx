@@ -390,6 +390,33 @@ describe("app shell", () => {
     expect(within(dialog).getByRole("link", { name: "Tasks" }).getAttribute("href")).toBe("/tasks");
   });
 
+  it("UPM-503 reaches Models and routes from the command launcher", async () => {
+    renderAt("/");
+    await screen.findByRole("heading", { level: 1, name: "Home" });
+    await act(async () => {
+      window.dispatchEvent(new KeyboardEvent("keydown", { key: "k", metaKey: true, bubbles: true }));
+    });
+    const dialog = await screen.findByRole("dialog", { name: "Go to" });
+    const search = within(dialog).getByRole("textbox", { name: "Search or jump to" });
+    fireEvent.change(search, { target: { value: "models" } });
+    const links = within(dialog).getAllByRole("link");
+    expect(links.map((link) => [link.textContent, link.getAttribute("href")])).toEqual([
+      ["Models and routesGo to", "/settings/models"],
+    ]);
+    fireEvent.keyDown(search, { key: "Enter" });
+    expect(await screen.findByRole("heading", { level: 1, name: "Models and routes" })).toBeTruthy();
+  });
+
+  it("UPM-503 offers no Add automation button on the empty Automations page", async () => {
+    renderAt("/automations");
+    expect(await screen.findByRole("heading", { level: 3, name: "Run tasks on a schedule" })).toBeTruthy();
+    expect(screen.getByText("A daily digest, a weekly review, a check every hour.")).toBeTruthy();
+    expect(screen.queryByRole("link", { name: "Add automation" })).toBeNull();
+    expect(screen.queryByRole("button", { name: "Add automation" })).toBeNull();
+    const main = screen.getByRole("main");
+    expect(within(main).queryAllByRole("link").filter((link) => link.getAttribute("href") === "/automations")).toEqual([]);
+  });
+
   it("lists the primary items, the Workspace section and a closed Management group", async () => {
     vi.stubEnv("VITE_VERSION", "");
     renderAt("/");
