@@ -522,7 +522,7 @@ export function Shell() {
         .slice(0, 2)
         .toUpperCase() || "U",
     roleName: api.live ? (liveRow?.roleName ?? "") : stubRole.charAt(0).toUpperCase() + stubRole.slice(1),
-    management: api.live ? liveRow !== null && canManageMembers(liveRow.role) : canManageMembers(stubRole),
+    management: api.live ? !workspace.isError && liveRow !== null && canManageMembers(liveRow.role) : canManageMembers(stubRole),
     avatarUrl: session.data?.avatarUrl ?? currentMember?.avatarUrl ?? null,
   };
 

@@ -1828,6 +1828,7 @@ describe("the live shell", () => {
     await home();
     expect(await screen.findByText("Failed to load workspace.")).toBeTruthy();
     expect(screen.getByRole("button", { name: "Retry" })).toBeTruthy();
+    expect(management()).toBeNull();
     expect(document.body.textContent).not.toContain("Kodeeo Limited");
 
     answers.workspace = northwind;
@@ -1837,6 +1838,7 @@ describe("the live shell", () => {
     });
     expect(screen.queryByText("Failed to load workspace.")).toBeNull();
     expect(summary()).toBe("Owner · Northwind");
+    expect(management()).not.toBeNull();
   });
 
   it("UPM-499 refuses a blank workspace name", async () => {
@@ -1844,6 +1846,7 @@ describe("the live shell", () => {
     await home();
     expect(await screen.findByText("Failed to load workspace.")).toBeTruthy();
     expect(screen.getByRole("button", { name: "Retry" })).toBeTruthy();
+    expect(management()).toBeNull();
     expect(document.body.textContent).not.toContain("Kodeeo Limited");
   });
 
@@ -1935,6 +1938,7 @@ describe("the live shell", () => {
     readAgainOnFocus();
     expect(await screen.findByText("Failed to load workspace.")).toBeTruthy();
     expect(workspaceLabel()).toBe("");
+    expect(management()).toBeNull();
     expect(document.body.textContent).not.toContain("Kodeeo Limited");
 
     answers.workspace = northwind;
@@ -1943,5 +1947,6 @@ describe("the live shell", () => {
       expect(workspaceLabel()).toBe("Northwind");
     });
     expect(screen.queryByText("Failed to load workspace.")).toBeNull();
+    expect(management()).not.toBeNull();
   });
 });
