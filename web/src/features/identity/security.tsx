@@ -436,11 +436,11 @@ async function saveLivePassword(mode: PasswordMode | null, password: string, pas
   throw new Error(message);
 }
 
-async function liveJSON<T>(path: string, failure: string): Promise<T> {
+export async function liveJSON<T>(path: string, failure: string): Promise<T> {
   const response = await fetch(path, { credentials: "include" });
-  if (!response.ok) throw new Error(failure);
+  // Read the body even on a refusal: an unread body keeps the request open.
   const body: unknown = await response.json().catch(() => null);
-  if (!Array.isArray(body)) throw new Error(failure);
+  if (!response.ok || !Array.isArray(body)) throw new Error(failure);
   return body as T;
 }
 

@@ -73,7 +73,7 @@ function brain(
     if (path === FINISH && method === "POST") return options.finish?.() ?? Response.json(connected, { status: 201 });
     if (path === "/api/providers/test" && method === "POST") return Response.json({ ok: true, models: [] });
     if (path === "/api/providers" && method === "GET") return Response.json(options.accounts ?? []);
-    return new Response(null, { status: 404 });
+    return shellRead(String(input)) ?? new Response(null, { status: 404 });
   });
   return { fetcher, calls };
 }
@@ -342,3 +342,21 @@ describe("connect OpenRouter", () => {
     expect(sessionStorage.length).toBe(0);
   });
 });
+
+/** The reads every live shell makes: ada as Owner, and the workspace name. */
+function shellRead(path: string): Response | undefined {
+  if (path.endsWith("/api/members")) {
+    return Response.json([
+      {
+        id: "ada",
+        name: "Ada Lovelace",
+        email: "ada@example.com",
+        invited: false,
+        teams: [],
+        role: { id: "role-owner", name: "Owner", system: "owner" },
+      },
+    ]);
+  }
+  if (path.endsWith("/api/workspace")) return Response.json({ name: "Northwind" });
+  return undefined;
+}

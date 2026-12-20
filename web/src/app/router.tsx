@@ -13,6 +13,7 @@ import {
 import { Button } from "@upmo-ai/components";
 
 import { BrainError, sessionQueryKey, type ApiClient } from "./api";
+import { canManageMembers } from "../features/identity/rules";
 import { MembersPage } from "../features/identity/members";
 import { RolesPage } from "../features/identity/roles";
 import { TeamsPage } from "../features/identity/teams";
@@ -37,7 +38,7 @@ import { validateUsageSearch } from "../features/usage/range";
 import { PrivacyPage, TermsPage } from "./legal";
 import { LinkPage } from "./link";
 import { SignInPage } from "./sign-in";
-import { Shell } from "./shell";
+import { Shell, membersQuery, signedInRow } from "./shell";
 import { AutomationsPage, ChatPage, HomePage } from "./pages";
 
 export interface RouterContext {
@@ -362,6 +363,25 @@ const editRouteRoute = createRoute({
 const adminRoute = createRoute({
   getParentRoute: () => shellRoute,
   path: "/admin",
+  // Admin Settings are for owner and admin. On a live brain the members row decides; a failed
+  // read or a missing row is sent Home too, where the shell shows the error and Retry.
+  beforeLoad: async ({ context }) => {
+    const { api, queryClient } = context;
+    const session = await queryClient.ensureQueryData({
+      queryKey: sessionQueryKey(),
+      queryFn: () => api.session.get(),
+    });
+    if (!api.live) {
+      if (!canManageMembers(session.view)) throw redirect({ to: "/" });
+      return;
+    }
+    const query = membersQuery(api);
+    // A cached list from before a failed read does not count.
+    const failed = queryClient.getQueryState(query.queryKey)?.status === "error";
+    const members = failed ? undefined : await queryClient.ensureQueryData(query).catch(() => undefined);
+    const row = signedInRow(members, session.memberId);
+    if (row === null || !canManageMembers(row.role)) throw redirect({ to: "/" });
+  },
   component: AdminSettingsLayout,
 });
 

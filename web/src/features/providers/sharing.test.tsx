@@ -109,7 +109,7 @@ function stubBrain(options: { accounts?: Row[]; canShare?: boolean }) {
         const current = (options.accounts ?? []).find((account) => account.id === id);
         return Response.json({ ...(current ?? personal), ...body, id });
       }
-      return new Response(null, { status: 404 });
+      return shellRead(String(input)) ?? new Response(null, { status: 404 });
     }),
   );
   return requests;
@@ -410,3 +410,21 @@ describe("sharing a provider", () => {
     expect(sent).not.toHaveProperty("team_ids");
   });
 });
+
+/** The reads every live shell makes: ada as Owner, and the workspace name. */
+function shellRead(path: string): Response | undefined {
+  if (path.endsWith("/api/members")) {
+    return Response.json([
+      {
+        id: "ada",
+        name: "Ada Lovelace",
+        email: "ada@example.com",
+        invited: false,
+        teams: [],
+        role: { id: "role-owner", name: "Owner", system: "owner" },
+      },
+    ]);
+  }
+  if (path.endsWith("/api/workspace")) return Response.json({ name: "Northwind" });
+  return undefined;
+}

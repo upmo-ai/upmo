@@ -66,7 +66,7 @@ function highlightMatch(text: string, query: string): ReactNode {
   );
 }
 
-export function CommandLauncher() {
+export function CommandLauncher({ management }: { management: boolean }) {
   const [opened, { open, close, toggle }] = useDisclosure(false);
   const [query, setQuery] = useState("");
   const [selectedIndex, setSelectedIndex] = useState(0);
@@ -74,12 +74,14 @@ export function CommandLauncher() {
   const navigate = useNavigate();
 
   const filtered = useMemo(() => {
-    if (!query.trim()) return items;
+    // Members, Teams and Roles are Admin Settings: owner and admin only. Security and API tokens stay.
+    const shown = management ? items : items.filter((item) => !item.to.startsWith("/admin/"));
+    if (!query.trim()) return shown;
     const q = query.toLowerCase().trim();
-    return items.filter(
+    return shown.filter(
       (item) => item.label.toLowerCase().includes(q) || item.group.toLowerCase().includes(q),
     );
-  }, [query]);
+  }, [query, management]);
 
   useEffect(() => {
     const onKeyDown = (event: KeyboardEvent) => {

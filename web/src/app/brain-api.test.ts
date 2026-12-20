@@ -316,6 +316,7 @@ describe("toMember", () => {
       name: "Ada Lovelace",
       email: "ada@example.com",
       role: "owner",
+      roleName: "Owner",
       teams: ["Finance"],
     });
     expect(toMember({ ...sent, teams: [] }).teams).toEqual([]);
@@ -323,9 +324,11 @@ describe("toMember", () => {
     expect(toMember({ ...sent, avatar_url: null }).avatarUrl).toBeNull();
   });
 
-  it("reads a role the web does not know as a member", () => {
+  it("reads a role the web does not know as a member and keeps its name", () => {
     expect(toMember({ ...sent, role: { ...sent.role, system: "" } }).role).toBe("member");
+    expect(toMember({ ...sent, role: { ...sent.role, name: "Auditor", system: "" } }).roleName).toBe("Auditor");
     expect(toMember({ ...sent, role: { ...sent.role, system: "billing" } }).role).toBe("member");
+    expect(toMember({ ...sent, role: { id: sent.role.id, system: "owner" } }).roleName).toBeUndefined();
   });
 
   it("refuses a member with no team list", () => {

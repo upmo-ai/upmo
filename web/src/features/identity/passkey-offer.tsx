@@ -5,8 +5,11 @@ import { Button } from "@upmo-ai/components";
 import { meQueryKey, passkeysQueryKey, useApi } from "../../app/api";
 import { addPasskey } from "../../app/passkeys";
 import { showPasskeyOffer } from "./rules";
+import { liveJSON } from "./security";
 
 import "./identity.css";
+
+const LIVE_PASSKEYS_KEY = ["live-passkeys"] as const;
 
 export function PasskeyOffer() {
   const api = useApi();
@@ -15,10 +18,17 @@ export function PasskeyOffer() {
     queryKey: meQueryKey(),
     queryFn: () => api.me.current(),
   });
+  // The session sends no passkey count, so the brain's own list says whether there is one.
+  const livePasskeys = useQuery({
+    queryKey: LIVE_PASSKEYS_KEY,
+    queryFn: () => liveJSON<unknown[]>("/api/passkeys", "Failed to load passkeys."),
+    enabled: api.live,
+  });
 
   const refresh = async () => {
     await queryClient.invalidateQueries({ queryKey: meQueryKey() });
     await queryClient.invalidateQueries({ queryKey: passkeysQueryKey() });
+    await queryClient.invalidateQueries({ queryKey: LIVE_PASSKEYS_KEY });
   };
 
   const accept = () => {
@@ -38,12 +48,14 @@ export function PasskeyOffer() {
   };
 
   const data = me.data;
+  // Live: hidden while the list is read; a failed list leaves the count unknown, which keeps the offer.
+  if (!data || (api.live && livePasskeys.isPending)) return null;
+  const passkeyCount = api.live ? (livePasskeys.isSuccess ? livePasskeys.data.length : undefined) : data.passkeyCount;
   if (
-    !data ||
     !showPasskeyOffer({
       method: data.signIn,
       dismissed: data.offerDismissed,
-      passkeyCount: data.passkeyCount,
+      passkeyCount,
     })
   ) {
     return null;

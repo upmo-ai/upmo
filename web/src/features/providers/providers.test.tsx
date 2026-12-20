@@ -152,10 +152,10 @@ function stubProviderApi(
       const method = init?.method ?? "GET";
       const body = typeof init?.body === "string" ? (JSON.parse(init.body) as Record<string, unknown>) : null;
       requests.push({ url, method, body });
-      if (url === "/api/session" && method === "GET") return Response.json({ user_id: "ada", sign_in_method: "password", has_password: true });
+      if (url === "/api/session" && method === "GET") return Response.json({ user_id: "m-ada", sign_in_method: "password", has_password: true });
       if (url === "/api/tasks" && method === "GET") return Response.json([]);
       if (url === "/api/members" && method === "GET") {
-        return Response.json([{ id: "m-ada", name: "Ada", email: "ada@example.com", role: { system: "owner" }, teams: [] }]);
+        return Response.json([{ id: "m-ada", name: "Ada", email: "ada@example.com", role: { id: "role-owner", name: "Owner", system: "owner" }, teams: [] }]);
       }
       if (url === "/api/providers/sharing") return Response.json({ can_share: options.canShare ?? false });
       if (url === "/api/providers/vendors") return Response.json(vendors);
@@ -203,7 +203,7 @@ function stubProviderApi(
           return Response.json(options.pricing?.(url, method, body) ?? pricingView(model));
         }
       }
-      return new Response(null, { status: 404 });
+      return shellRead(String(input)) ?? new Response(null, { status: 404 });
     }),
   );
   return requests;
@@ -991,3 +991,21 @@ describe("providers", () => {
     expect(unknown.classList.contains("tabler-icon-server")).toBe(true);
   });
 });
+
+/** The reads every live shell makes: ada as Owner, and the workspace name. */
+function shellRead(path: string): Response | undefined {
+  if (path.endsWith("/api/members")) {
+    return Response.json([
+      {
+        id: "ada",
+        name: "Ada Lovelace",
+        email: "ada@example.com",
+        invited: false,
+        teams: [],
+        role: { id: "role-owner", name: "Owner", system: "owner" },
+      },
+    ]);
+  }
+  if (path.endsWith("/api/workspace")) return Response.json({ name: "Northwind" });
+  return undefined;
+}

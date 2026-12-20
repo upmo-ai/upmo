@@ -218,8 +218,11 @@ describe("passkey offer", () => {
     const fetcher = vi.fn<typeof fetch>(async (input) => {
       const path = String(input);
       if (path === "/api/session") {
-        return Response.json({ user_id: "ada", sign_in_method: "password", has_password: true, passkey_count: 0 });
+        return Response.json({ user_id: "ada", sign_in_method: "password", has_password: true });
       }
+      const live = liveRead(path);
+      if (live) return live;
+      if (path === "/api/passkeys") return Response.json([]);
       if (path === "/api/passkeys/options") return Response.json({ publicKey: {} });
       if (path === "/api/passkeys/finish") return new Response(null, { status: 204 });
       return new Response("missing", { status: 404 });
@@ -244,4 +247,67 @@ describe("passkey offer", () => {
     renderHome(createBrainApi());
     expect(await offerAppears()).toBe(false);
   });
+
+  /** A live brain for ada after a password sign-in; GET /api/passkeys gives `passkeys()`. The session sends no passkey count. */
+  function brain(passkeys: () => Response | Promise<Response>) {
+    vi.stubGlobal(
+      "fetch",
+      vi.fn<typeof fetch>(async (input) => {
+        const path = String(input);
+        if (path === "/api/session") {
+          return Response.json({ user_id: "ada", sign_in_method: "password", signed_in_at: "2026-12-20T09:00:00Z", has_password: true });
+        }
+        if (path === "/api/passkeys") return passkeys();
+        return liveRead(path) ?? Response.json({ error: "not found" }, { status: 404 });
+      }),
+    );
+  }
+
+  it("UPM-499 passkey offer: a live password sign-in with a passkey in GET /api/passkeys shows no offer", async () => {
+    brain(() => Response.json([{ id: "pk" }]));
+    renderHome(createBrainApi());
+    expect(await offerAppears()).toBe(false);
+  });
+
+  it("UPM-499 passkey offer: a failed GET /api/passkeys keeps Home and still shows the offer", async () => {
+    brain(() => Response.json({ error: "unavailable" }, { status: 500 }));
+    renderHome(createBrainApi());
+    expect(await screen.findByRole("heading", { level: 1, name: "Home" })).toBeTruthy();
+    expect(await screen.findByRole("region", { name: offerName })).toBeTruthy();
+    expect(screen.queryByText("Upmo can't reach the server.")).toBeNull();
+  });
+
+  it("UPM-499 passkey offer: no offer while GET /api/passkeys is pending, and none once it lists a passkey", async () => {
+    let release!: (response: Response) => void;
+    const pending = new Promise<Response>((resolve) => {
+      release = resolve;
+    });
+    brain(() => pending);
+    renderHome(createBrainApi());
+    expect(await offerAppears()).toBe(false);
+
+    release(Response.json([{ id: "pk" }]));
+    expect(await offerAppears()).toBe(false);
+  });
 });
+
+/** The live reads every App shell makes: ada as Owner, and the workspace. Null for any other path. */
+function liveRead(path: string): Response | null {
+  if (path === "/api/members") {
+    return Response.json([
+      {
+        id: "ada",
+        name: "Ada Lovelace",
+        email: "ada@example.com",
+        invited: false,
+        teams: [],
+        role: { id: "role-owner", name: "Owner", system: "owner" },
+      },
+    ]);
+  }
+  if (path === "/api/workspace") return Response.json({ name: "Northwind" });
+  if (path === "/api/tasks" || path === "/api/approvals" || path === "/api/providers" || path.startsWith("/api/notifications")) {
+    return Response.json([]);
+  }
+  return null;
+}

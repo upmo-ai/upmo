@@ -155,7 +155,7 @@ function brain(rows: Row[], refuse?: (call: Call) => Response | undefined, route
         agents.splice(agents.indexOf(target), 1);
         return new Response(null, { status: 204 });
       }
-      return new Response(null, { status: 404 });
+      return shellRead(path) ?? new Response(null, { status: 404 });
     }),
   );
   return calls;
@@ -320,7 +320,7 @@ describe("agents page", () => {
         if (path === "/api/tasks") return Response.json([]);
         if (path === "/api/providers") return Response.json([]);
         if (path === "/api/agents") return Response.json([]);
-        return new Response(null, { status: 404 });
+        return shellRead(String(input)) ?? new Response(null, { status: 404 });
       }),
     );
     renderLive();
@@ -585,3 +585,21 @@ describe("agents page without a brain", () => {
     await waitFor(() => expect(screen.queryByRole("button", { name: "Delete Mine" })).toBeNull());
   });
 });
+
+/** The reads every live shell makes: ada as Owner, and the workspace name. */
+function shellRead(path: string): Response | undefined {
+  if (path.endsWith("/api/members")) {
+    return Response.json([
+      {
+        id: "ada",
+        name: "Ada Lovelace",
+        email: "ada@example.com",
+        invited: false,
+        teams: [],
+        role: { id: "role-owner", name: "Owner", system: "owner" },
+      },
+    ]);
+  }
+  if (path.endsWith("/api/workspace")) return Response.json({ name: "Northwind" });
+  return undefined;
+}

@@ -15,14 +15,17 @@ function renderAt(path: string) {
   );
 }
 
-const roles = [
-  { id: "role-people", name: "People lead", system: "", permissions: ["roles:manage", "task:view"], members: 1 },
+// Only owner and admin open Admin Settings, so the actor cy is an Admin; the
+// permissions the brain lists for that role decide the controls.
+const roles = (adminPermissions: string[]) => [
+  { id: "role-admin", name: "Admin", system: "admin", permissions: adminPermissions, members: 1 },
+  { id: "role-people", name: "People lead", system: "", permissions: ["roles:manage", "task:view"], members: 0 },
   { id: "role-member", name: "Member", system: "member", permissions: ["task:view", "task:create"], members: 1 },
 ];
 
 // The live roles are answered last, after the session and the members, so the
 // live role names only reach the table once the actor's own role is resolvable.
-function live(userId: string) {
+function live(adminPermissions: string[]) {
   let release: () => void = () => {};
   const actorServed = new Promise<void>((resolve) => {
     release = resolve;
@@ -35,9 +38,9 @@ function live(userId: string) {
     if (served.has("/api/session") && served.has("/api/members")) release();
     if (path === "/api/roles") {
       await actorServed;
-      return Response.json(roles);
+      return Response.json(roles(adminPermissions));
     }
-    if (path === "/api/session") return Response.json({ user_id: userId, has_password: true, sign_in_method: "passkey" });
+    if (path === "/api/session") return Response.json({ user_id: "cy", has_password: true, sign_in_method: "passkey" });
     if (path === "/api/passkeys") return Response.json([{ id: "passkey" }]);
     if (path === "/api/members") {
       return Response.json([
@@ -47,7 +50,7 @@ function live(userId: string) {
           email: "cy@example.com",
           invited: false,
           teams: [],
-          role: { id: "role-people", name: "People lead", system: "" },
+          role: { id: "role-admin", name: "Admin", system: "admin" },
         },
         {
           id: "bob",
@@ -59,7 +62,7 @@ function live(userId: string) {
         },
       ]);
     }
-    return new Response("missing", { status: 404 });
+    return shellRead(String(input)) ?? new Response("missing", { status: 404 });
   }) as typeof fetch;
   return { fetcher };
 }
@@ -82,7 +85,7 @@ describe("roles page", () => {
   });
 
   it("offers role management to a person whose own role holds roles:manage", async () => {
-    const { fetcher } = live("cy");
+    const { fetcher } = live(["roles:manage", "task:view"]);
     globalThis.fetch = fetcher;
     renderAt("/admin/roles");
     await settled();
@@ -94,7 +97,7 @@ describe("roles page", () => {
   });
 
   it("locks the permissions the person's own role does not hold", async () => {
-    const { fetcher } = live("cy");
+    const { fetcher } = live(["roles:manage", "task:view"]);
     globalThis.fetch = fetcher;
     renderAt("/admin/roles");
     await settled();
@@ -110,7 +113,7 @@ describe("roles page", () => {
   });
 
   it("hides role management from a person whose own role lacks roles:manage", async () => {
-    const { fetcher } = live("bob");
+    const { fetcher } = live(["task:view"]);
     globalThis.fetch = fetcher;
     renderAt("/admin/roles");
     await settled();
@@ -125,7 +128,7 @@ describe("roles page", () => {
   it("UPM-498 shows the error and Retry when the brain cannot list roles, never the default roles", async () => {
     let reads = 0;
     let failing = true;
-    const { fetcher } = live("cy");
+    const { fetcher } = live(["roles:manage", "task:view"]);
     globalThis.fetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
       if (String(input).endsWith("/api/roles")) {
         reads += 1;
@@ -150,3 +153,21 @@ describe("roles page", () => {
     expect(reads).toBe(2);
   });
 });
+
+/** The reads every live shell makes: ada as Owner, and the workspace name. */
+function shellRead(path: string): Response | undefined {
+  if (path.endsWith("/api/members")) {
+    return Response.json([
+      {
+        id: "ada",
+        name: "Ada Lovelace",
+        email: "ada@example.com",
+        invited: false,
+        teams: [],
+        role: { id: "role-owner", name: "Owner", system: "owner" },
+      },
+    ]);
+  }
+  if (path.endsWith("/api/workspace")) return Response.json({ name: "Northwind" });
+  return undefined;
+}

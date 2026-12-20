@@ -245,12 +245,18 @@ try {
   // The server offers a passkey once per account, and e2e/passkeys.mjs has
   // used that offer. Sign in through the form as it does, and mark the offer
   // as due in the browser's copy of the response. The request itself is real,
-  // so the server still sees a same-origin browser sign-in.
+  // so the server still sees a same-origin browser sign-in. The page shows no
+  // offer to a person who holds a passkey, and ada keeps hers for later step
+  // up, so the browser alone reads an empty passkey list.
   await page.addInitScript(() => {
     const send = window.fetch.bind(window);
     window.fetch = async (input, init) => {
-      const response = await send(input, init);
       const target = typeof input === "string" ? input : input instanceof URL ? input.href : input.url;
+      const method = (init?.method ?? (input instanceof Request ? input.method : "GET")).toUpperCase();
+      if (method === "GET" && new URL(target, window.location.href).pathname === "/api/passkeys") {
+        return new Response("[]", { status: 200, headers: { "Content-Type": "application/json" } });
+      }
+      const response = await send(input, init);
       if (!response.ok || !target.includes("/api/sign-in/password")) return response;
       const body = await response.clone().json();
       return new Response(JSON.stringify({ ...body, offer_passkey: true }), {
@@ -267,6 +273,12 @@ try {
   await page.getByRole("heading", { level: 1, name: "Home" }).waitFor({ timeout: 15_000 });
   const offer = page.getByRole("region", { name: "Add a passkey for next time" });
   await offer.waitFor();
+  // Only the page's copy is empty: the brain still holds ada's passkey.
+  const stored = await page.request.get(new URL("/api/passkeys", url).href);
+  const storedList = stored.ok() ? await stored.json() : null;
+  if (!Array.isArray(storedList) || storedList.length === 0) {
+    throw new Error(`UPM-499: the brain lists no passkey for ada, ${stored.status()} ${JSON.stringify(storedList)}`);
+  }
 
   // Client-side navigation keeps the offer, which lives in page memory.
   await page.getByRole("navigation", { name: "Main" }).getByRole("link", { name: "Chat" }).click();

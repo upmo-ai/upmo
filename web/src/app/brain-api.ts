@@ -336,13 +336,15 @@ export function toMember(value: unknown): Member {
   const source = record(value, "member");
   const teams = list(source.teams, "teams");
   if (teams.some((team) => typeof team !== "string")) throw new Error("The brain sent no teams.");
+  const role = record(source.role, "role");
   const member: Member = {
     id: text(source, "id"),
     name: text(source, "name"),
     email: text(source, "email"),
-    role: workspaceRole(record(source.role, "role").system),
+    role: workspaceRole(role.system),
     teams: teams as string[],
   };
+  if (typeof role.name === "string" && role.name.trim() !== "") member.roleName = role.name;
   if (source.avatar_url === null || typeof source.avatar_url === "string") {
     member.avatarUrl = source.avatar_url;
   }
@@ -1404,7 +1406,7 @@ export function createBrainApi(): ApiClient {
     const avatar = body.avatar_url;
     return {
       memberId: id,
-      // shortcut: the session names no role, so the shell shows admin as before; UPM-499 reads the real role.
+      // The session names no role; the live shell takes the role from the GET /api/members row.
       view: "admin",
       signIn,
       passwordSet: body.has_password === true,
@@ -1452,6 +1454,11 @@ export function createBrainApi(): ApiClient {
     },
     async defaultAgentId() {
       return textOrNull(record(await call("/api/workspace"), "workspace"), "default_agent_id");
+    },
+    async workspaceName() {
+      const name = text(record(await call("/api/workspace"), "workspace"), "name");
+      if (name.trim() === "") throw new Error("The brain sent no name.");
+      return name;
     },
     async postTaskMessage(taskId, body) {
       return toEvent(await call(taskPath(taskId), { method: "POST", body: { kind: "chat", body } }));

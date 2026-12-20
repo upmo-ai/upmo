@@ -1,4 +1,4 @@
-import { Text, UnstyledButton, useMantineTheme } from "@mantine/core";
+import { Group, Text, UnstyledButton, useMantineTheme } from "@mantine/core";
 import { useMediaQuery } from "@mantine/hooks";
 import { useMutationState, useQuery, useQueryClient } from "@tanstack/react-query";
 import { Link, Outlet, useNavigate, useRouterState } from "@tanstack/react-router";
@@ -18,6 +18,7 @@ import {
 import {
   AppFrame,
   Breadcrumbs,
+  Button,
   IconButton,
   Menu,
   NavItem,
@@ -30,8 +31,10 @@ import {
   type BreadcrumbItem,
 } from "@upmo-ai/components";
 
-import { sessionQueryKey, useApi } from "./api";
+import { membersQueryKey, sessionQueryKey, useApi, type ApiClient } from "./api";
 import { PasskeyOffer } from "../features/identity/passkey-offer";
+import { canManageMembers } from "../features/identity/rules";
+import type { Member } from "../features/identity/types";
 import { NotificationsBell } from "../features/notifications/bell";
 import { TasksLiveness } from "../features/tasks/liveness";
 import { adminSections, settingsSections } from "../features/settings/settings";
@@ -72,6 +75,22 @@ const managementSubItems = [
   { to: "/admin/teams", label: "Teams" },
   { to: "/admin/roles", label: "Roles" },
 ] as const;
+
+const WORKSPACE_KEY = ["workspace"] as const;
+
+/** The members read the shell and the /admin guard share, so one GET /api/members serves both. */
+export function membersQuery(api: ApiClient) {
+  return {
+    queryKey: membersQueryKey(),
+    queryFn: () => (api.members?.list ? api.members.list() : Promise.resolve<Member[]>([])),
+  };
+}
+
+/** On a live brain, the signed-in person's row. Null when it is missing or names no role: a failed members read. */
+export function signedInRow(members: Member[] | undefined, memberId: string | undefined): Member | null {
+  const row = members?.find((member) => member.id === memberId);
+  return row?.roleName ? row : null;
+}
 
 function isCurrent(pathname: string, to: string) {
   if (to === "/") return pathname === "/";
@@ -187,14 +206,14 @@ type ShellUser = {
   avatarUrl?: string | null;
 };
 
-function ShellHeader() {
+function ShellHeader({ workspace }: { workspace: string }) {
   const { rail, closeDrawer } = useAppFrame();
   return (
     <>
       <Link to="/" className="wordmark-link" aria-label="Upmo" onClick={closeDrawer}>
         <Wordmark decorative compact={rail} height={rail ? 22 : 20} />
       </Link>
-      {rail ? null : <WorkspaceName />}
+      {rail ? null : <WorkspaceName name={workspace} />}
     </>
   );
 }
@@ -274,13 +293,13 @@ function ShellNavigation({
   );
 }
 
-function ShellTopBar({ pathname }: { pathname: string }) {
+function ShellTopBar({ pathname, management }: { pathname: string; management: boolean }) {
   return (
     <div className="shell-top-bar">
       <div className="shell-top-bar-start">
         <Breadcrumbs items={shellCrumbs(pathname)} />
       </div>
-      <CommandLauncher />
+      <CommandLauncher management={management} />
       <div className="shell-top-bar-end">
         <TasksLiveness />
         <NotificationsBell />
@@ -289,7 +308,21 @@ function ShellTopBar({ pathname }: { pathname: string }) {
   );
 }
 
-function ShellFooter({ user }: { user: ShellUser }) {
+/** A failed live read: the shell stays, and Retry reads it again. */
+function ReadError({ message, onRetry }: { message: string; onRetry: () => void }) {
+  return (
+    <Group gap="xs" className="shell-message">
+      <Text role="alert" c="red">
+        {message}
+      </Text>
+      <Button type="button" variant="default" size="xs" onClick={onRetry}>
+        Retry
+      </Button>
+    </Group>
+  );
+}
+
+function ShellFooter({ user, workspace }: { user: ShellUser; workspace: string }) {
   const { rail, closeDrawer } = useAppFrame();
   const queryClient = useQueryClient();
   const navigate = useNavigate();
@@ -297,7 +330,7 @@ function ShellFooter({ user }: { user: ShellUser }) {
   const resolvedTheme = useUpmoTheme();
   const [failedAvatarUrl, setFailedAvatarUrl] = useState<string | null>(null);
   const showAvatar = Boolean(user.avatarUrl) && failedAvatarUrl !== user.avatarUrl;
-  const summary = `${user.roleName} · ${workspaceName}`;
+  const summary = [user.roleName, workspace].filter(Boolean).join(" · ");
 
   const renderAvatar = () => (
     <span className="shell-avatar" aria-hidden="true">
@@ -463,13 +496,21 @@ export function Shell() {
     queryKey: sessionQueryKey(),
     queryFn: () => api.session.get(),
   });
-  const members = useQuery({
-    queryKey: ["members"],
-    queryFn: () => (api.members?.list ? api.members.list() : Promise.resolve([])),
+  const members = useQuery(membersQuery(api));
+  const workspace = useQuery({
+    queryKey: WORKSPACE_KEY,
+    queryFn: () => api.workspaceName(),
+    enabled: api.live,
   });
-  const currentMember = members.data?.find((m) => m.id === session.data?.memberId);
+  const memberId = session.data?.memberId;
+  // Live, the role comes from the member row and never from session.view. A failed
+  // read drops what it cached: no role name, no Management, no workspace name.
+  const liveRow = members.isError ? null : signedInRow(members.data, memberId);
+  const membersFailed = api.live && (members.isError || (members.isSuccess && liveRow === null));
+  const currentMember = api.live ? liveRow : members.data?.find((m) => m.id === memberId);
   const userName = currentMember?.name ?? "You";
-  const userRole = session.data?.view ?? currentMember?.role ?? "owner";
+  const stubRole = session.data?.view ?? currentMember?.role ?? "owner";
+  const workspaceLabel = api.live ? (workspace.isError ? "" : (workspace.data ?? "")) : workspaceName;
   const user: ShellUser = {
     name: userName,
     initials:
@@ -480,8 +521,8 @@ export function Shell() {
         .join("")
         .slice(0, 2)
         .toUpperCase() || "U",
-    roleName: userRole.charAt(0).toUpperCase() + userRole.slice(1),
-    management: userRole === "owner" || userRole === "admin",
+    roleName: api.live ? (liveRow?.roleName ?? "") : stubRole.charAt(0).toUpperCase() + stubRole.slice(1),
+    management: api.live ? !workspace.isError && liveRow !== null && canManageMembers(liveRow.role) : canManageMembers(stubRole),
     avatarUrl: session.data?.avatarUrl ?? currentMember?.avatarUrl ?? null,
   };
 
@@ -524,10 +565,10 @@ export function Shell() {
       onDrawerOpenedChange={setDrawerOpened}
       fill={fillMain}
       mainClassName={fillMain ? "shell-main-fill" : undefined}
-      header={<ShellHeader />}
+      header={<ShellHeader workspace={workspaceLabel} />}
       navigation={<ShellNavigation pathname={pathname} management={user.management} />}
-      topBar={<ShellTopBar pathname={pathname} />}
-      footer={<ShellFooter user={user} />}
+      topBar={<ShellTopBar pathname={pathname} management={user.management} />}
+      footer={<ShellFooter user={user} workspace={workspaceLabel} />}
     >
       {errorMessage ? (
         <StatusAlert
@@ -537,6 +578,10 @@ export function Shell() {
         >
           {errorMessage}
         </StatusAlert>
+      ) : null}
+      {membersFailed ? <ReadError message="Failed to load members." onRetry={() => void members.refetch()} /> : null}
+      {api.live && workspace.isError ? (
+        <ReadError message="Failed to load workspace." onRetry={() => void workspace.refetch()} />
       ) : null}
       <PasskeyOffer />
       <Outlet />

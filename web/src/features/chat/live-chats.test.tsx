@@ -139,7 +139,7 @@ function brain(options: { readOnlyChat?: string; list?: () => Response } = {}) {
       // Accepted: the line is stored, and the answer carries no body to read.
       return new Response(null, { status: 202 });
     }
-    return new Response(null, { status: 404 });
+    return shellRead(String(input)) ?? new Response(null, { status: 404 });
   });
   return { fetcher, calls, chats };
 }
@@ -330,3 +330,21 @@ describe("chats from the brain", () => {
     expect(within(messageLog()).queryByText("Thinking")).toBeNull();
   });
 });
+
+/** The reads every live shell makes: ada as Owner, and the workspace name. */
+function shellRead(path: string): Response | undefined {
+  if (path.endsWith("/api/members")) {
+    return Response.json([
+      {
+        id: "ada",
+        name: "Ada Lovelace",
+        email: "ada@example.com",
+        invited: false,
+        teams: [],
+        role: { id: "role-owner", name: "Owner", system: "owner" },
+      },
+    ]);
+  }
+  if (path.endsWith("/api/workspace")) return Response.json({ name: "Northwind" });
+  return undefined;
+}

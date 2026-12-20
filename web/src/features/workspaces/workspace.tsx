@@ -1,12 +1,12 @@
 import { Text } from "@mantine/core";
 
-/** The word people read for this install. One install, so the name is a label. */
+/** The stub's workspace name. The brain's comes from GET /api/workspace. */
 export const workspaceName = "Kodeeo Limited";
 
-export function WorkspaceName() {
+export function WorkspaceName({ name }: { name: string }) {
   return (
-    <Text className="shell-workspace" fw={600} title={workspaceName}>
-      {workspaceName}
+    <Text className="shell-workspace" fw={600} title={name}>
+      {name}
     </Text>
   );
 }

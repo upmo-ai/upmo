@@ -271,7 +271,7 @@ function brain(
       return (await options.decide?.(path)) ?? new Response(null, { status: 202 });
     }
     if (/^\/api\/chats\/[^/]+\/stop$/.test(path) && method === "POST") return new Response(null, { status: 202 });
-    return new Response(null, { status: 404 });
+    return shellRead(String(input)) ?? new Response(null, { status: 404 });
   });
   return { fetcher, calls, chats, headers };
 }
@@ -1289,4 +1289,22 @@ function stubPasskeyPrompt(answer: () => Promise<unknown>) {
   vi.stubGlobal("PublicKeyCredential", { parseRequestOptionsFromJSON: (value: unknown) => value });
   Object.defineProperty(navigator, "credentials", { configurable: true, value: { get } });
   return get;
+}
+
+/** The reads every live shell makes: ada as Owner, and the workspace name. */
+function shellRead(path: string): Response | undefined {
+  if (path.endsWith("/api/members")) {
+    return Response.json([
+      {
+        id: "ada",
+        name: "Ada Lovelace",
+        email: "ada@example.com",
+        invited: false,
+        teams: [],
+        role: { id: "role-owner", name: "Owner", system: "owner" },
+      },
+    ]);
+  }
+  if (path.endsWith("/api/workspace")) return Response.json({ name: "Northwind" });
+  return undefined;
 }

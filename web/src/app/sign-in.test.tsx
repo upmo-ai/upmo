@@ -222,6 +222,7 @@ describe("sign in", () => {
           },
         ]);
       }
+      if (url === "/api/workspace") return Response.json({ name: "Northwind" });
       return new Response("missing", { status: 404 });
     });
     vi.stubGlobal("fetch", fetchMock);
