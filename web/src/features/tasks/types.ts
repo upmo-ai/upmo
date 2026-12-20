@@ -139,6 +139,9 @@ export interface Task {
 
 export const pendingResult = "The final result shows up here when the task is done.";
 
+/** Shown for a Failed task, which never wrote a result. */
+export const failedResult = "This task failed before it wrote a result. The Activity tab shows what happened.";
+
 /** Shown for a finished task that recorded no result. */
 export const noResult = "This task finished without a written result.";
 

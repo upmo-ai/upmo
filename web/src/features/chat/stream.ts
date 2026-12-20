@@ -155,10 +155,13 @@ export function noticeText(notice: ChatNotice): string {
   return notice.next_model === "" ? failed : `${failed}, trying ${notice.next_model}`;
 }
 
-/** The models a failed reply tried, each with why it failed. */
-export function attemptsText(attempts: readonly ChatAttempt[] | undefined): string {
-  if (!attempts || attempts.length === 0) return "";
-  return `Tried ${attempts.map((attempt) => `${attempt.model} (${attempt.reason})`).join(", then ")}.`;
+/** The models a failed reply tried, each with why it failed. An attempt with no model is not a model tried. */
+export function attemptsText(attempts: readonly ChatAttempt[] = []): string {
+  const [first] = attempts;
+  if (!first) return "";
+  const tried = attempts.filter((attempt) => attempt.model !== "");
+  if (tried.length === 0) return `${first.reason.charAt(0).toUpperCase()}${first.reason.slice(1)}.`;
+  return `Tried ${tried.map((attempt) => `${attempt.model} (${attempt.reason})`).join(", then ")}.`;
 }
 
 /**
