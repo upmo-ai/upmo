@@ -756,7 +756,11 @@ describe("UPM-201 chats from the API", () => {
     const input = screen.getByRole("textbox", { name: "New chat title" }) as HTMLInputElement;
     expect(input.value).toBe("Roadmap priorities");
     fireEvent.change(input, { target: { value: "Q4 Planning" } });
-    fireEvent.click(screen.getByRole("button", { name: "Save" }));
+    // UPM-507: Save is a check icon button, so no text can be clipped in the field.
+    const save = screen.getByRole("button", { name: "Save" });
+    expect(save.textContent).toBe("");
+    expect(save.querySelector("svg.tabler-icon-check")).not.toBeNull();
+    fireEvent.click(save);
 
     await waitFor(() => expect(rename).toHaveBeenCalledWith("roadmap-priorities", "Q4 Planning"));
     expect(await screen.findByRole("heading", { level: 2, name: "Q4 Planning" })).toBeTruthy();
