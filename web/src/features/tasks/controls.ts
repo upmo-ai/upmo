@@ -10,7 +10,6 @@ export function taskControls(task: Task, hasPendingApproval: boolean) {
 
   return {
     advance: manual && working && task.phase !== "Verifying" && !hasPendingApproval,
-    pauseToggle: manual && working,
     composer: manual,
     fund: owner && open,
     resume: canSteer && task.pause_reason != null && !hasPendingApproval

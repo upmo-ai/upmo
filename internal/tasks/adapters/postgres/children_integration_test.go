@@ -83,9 +83,6 @@ func TestSpawnCeilings(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if err := app.Fund(ctx, store, other, otherParent.ID, domain.DefaultBudget); err != nil {
-		t.Fatal(err)
-	}
 	if _, err := app.Spawn(ctx, store, other, otherParent.ID, "Pull the figures", 1, "task:view"); err != nil {
 		t.Fatal(err)
 	}
@@ -257,9 +254,6 @@ func openRoot(t *testing.T, store postgres.Store, goal string) app.Task {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if err := app.Fund(context.Background(), store, ownerAccess, task.ID, domain.DefaultBudget); err != nil {
-		t.Fatal(err)
-	}
 	return task
 }
 
@@ -370,9 +364,6 @@ func TestDirectChildInsertCountsParentSpent(t *testing.T) {
 	ctx := context.Background()
 	parent, err := app.ApplyTransition(ctx, store, ownerAccess, "", domain.Input{Kind: domain.Open, Goal: "File the receipts"})
 	if err != nil {
-		t.Fatal(err)
-	}
-	if err := app.Fund(ctx, store, ownerAccess, parent.ID, 2_000_000); err != nil {
 		t.Fatal(err)
 	}
 	if err := app.Spend(ctx, store, ownerAccess, parent.ID, 1_700_000); err != nil {

@@ -486,7 +486,7 @@ func TestHTTPServesTheReadModel(t *testing.T) {
 		t.Fatalf("other chat = %d %s", code, body)
 	}
 
-	code, body = do(owned, http.MethodPost, path, `{"kind":"fund","amount":2500000}`)
+	code, body = do(owned, http.MethodPost, path, `{"kind":"fund","add":500000}`)
 	if code != http.StatusOK {
 		t.Fatalf("fund = %d %s", code, body)
 	}

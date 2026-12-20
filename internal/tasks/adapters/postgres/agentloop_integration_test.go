@@ -407,7 +407,7 @@ func TestTasksCommitTurnAndEnqueue(t *testing.T) {
 	if _, err := app.ApplyTransition(ctx, store, ownerAccess, task.ID, domain.Input{Kind: domain.Advance}); err != nil {
 		t.Fatal(err)
 	}
-	if err := app.Fund(ctx, store, ownerAccess, task.ID, 5_000_000); err != nil {
+	if err := app.Fund(ctx, store, ownerAccess, task.ID, 3_000_000); err != nil {
 		t.Fatal(err)
 	}
 	run, err := app.Admit(ctx, store, ownerAccess, task.ID, "")

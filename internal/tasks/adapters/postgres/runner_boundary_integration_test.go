@@ -185,7 +185,7 @@ func TestRunnerOwnedManualTransitionsRefused(t *testing.T) {
 	}
 
 	// Fund allowed on runner_owned task.
-	if err := app.Fund(ctx, store, ownerAccess, prepOwned.ID, 3_000_000); err != nil {
+	if err := app.Fund(ctx, store, ownerAccess, prepOwned.ID, 1_000_000); err != nil {
 		t.Fatalf("Fund on runner_owned task = %v", err)
 	}
 	if got := taskInt(t, owner, `SELECT budget FROM tasks.tasks WHERE id = $1::uuid`, prepOwned.ID); got != 3_000_000 {

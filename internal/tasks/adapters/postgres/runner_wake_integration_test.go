@@ -90,7 +90,7 @@ func TestRunnerWakeAndFundEnqueue(t *testing.T) {
 		if _, err := owner.Exec(ctx, `UPDATE tasks.tasks SET paused=true WHERE id=$1::uuid`, task.ID); err != nil {
 			t.Fatal(err)
 		}
-		if err := taskapp.Fund(ctx, store, ownerAccess, task.ID, domain.DefaultBudget+1); err != nil {
+		if err := taskapp.Fund(ctx, store, ownerAccess, task.ID, 1); err != nil {
 			t.Fatal(err)
 		}
 		if taskBool(t, owner, `SELECT paused FROM tasks.tasks WHERE id=$1::uuid`, task.ID) {

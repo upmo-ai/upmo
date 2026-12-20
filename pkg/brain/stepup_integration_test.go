@@ -188,19 +188,19 @@ func TestStepUpTaskFund(t *testing.T) {
 	}
 
 	e.as(t, "passkey", stepUpPast)
-	refusedStepUp(t, "stale fund", e.call(http.MethodPost, "/api/tasks/"+id, `{"kind":"fund","amount":3000000}`))
+	refusedStepUp(t, "stale fund", e.call(http.MethodPost, "/api/tasks/"+id, `{"kind":"fund","add":1000000}`))
 	if got := state(); got != "2000000 true" {
 		t.Fatalf("after stale fund = %s, want 2000000 true", got)
 	}
 
 	e.as(t, "password", stepUpTen)
-	refusedStepUp(t, "password fund", e.call(http.MethodPost, "/api/tasks/"+id, `{"kind":"fund","amount":3000000}`))
+	refusedStepUp(t, "password fund", e.call(http.MethodPost, "/api/tasks/"+id, `{"kind":"fund","add":1000000}`))
 	if got := state(); got != "2000000 true" {
 		t.Fatalf("after password fund = %s, want 2000000 true", got)
 	}
 
 	e.as(t, "passkey", stepUpTen)
-	if rec := e.call(http.MethodPost, "/api/tasks/"+id, `{"kind":"fund","amount":3000000}`); rec.Code != http.StatusOK {
+	if rec := e.call(http.MethodPost, "/api/tasks/"+id, `{"kind":"fund","add":1000000}`); rec.Code != http.StatusOK {
 		t.Fatalf("fresh fund = %d %s", rec.Code, rec.Body.String())
 	}
 	if got := state(); got != "3000000 false" {
