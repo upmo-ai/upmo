@@ -3,7 +3,6 @@ import { useQuery } from "@tanstack/react-query";
 import { Link, useParams } from "@tanstack/react-router";
 import { useState, type FormEvent, type ReactNode } from "react";
 import {
-  ArtifactViewer,
   Badge,
   BudgetCard,
   Button,
@@ -51,13 +50,13 @@ import { budgetProblem, messageMax, messageProblem, taskBudgetMax } from "./rule
 import { taskPhase, taskStatus } from "./status";
 import { useTaskStream } from "./stream";
 import {
+  failedResult,
   isTaskFilter,
   messageEventType,
   noResult,
   pendingResult,
   type Subtask,
   type Task,
-  type TaskArtifact,
   type TaskEvent,
   type TaskFilter,
 } from "./types";
@@ -71,6 +70,8 @@ const filters: { label: string; value: TaskFilter }[] = [
   { label: "Done", value: "Done" },
   { label: "Failed", value: "Failed" },
 ];
+
+const ceilingSentence = "The budget cannot go above 1000.00 USD.";
 
 const pauseSentences = {
   budget: "Paused: the budget is spent. Add funds to continue.",
@@ -266,7 +267,7 @@ function FundTaskDialog({ task, onClose }: { task: Task; onClose: () => void }) 
   const api = useApi();
   const [amount, setAmount] = useState("2.00");
   const fund = useWrite(
-    (total: number) => api.fundTask(task.id, total),
+    (add: number) => api.fundTask(task.id, add),
     [TASKS_KEY],
     { shown: true, onSuccess: onClose },
   );
@@ -275,10 +276,10 @@ function FundTaskDialog({ task, onClose }: { task: Task; onClose: () => void }) 
   const total = addition === null || current === undefined ? null : current + addition;
   const problem = budgetProblem(amount)
     ?? (current === undefined ? "The current budget is unavailable." : null)
-    ?? (total !== null && total > taskBudgetMax ? "The budget cannot go above 1000.00 USD." : null);
+    ?? (total !== null && total > taskBudgetMax ? ceilingSentence : null);
   const submit = (event: FormEvent) => {
     event.preventDefault();
-    if (!problem && total !== null && !fund.isPending) fund.mutate(total);
+    if (!problem && addition !== null && !fund.isPending) fund.mutate(addition);
   };
 
   return (
@@ -296,7 +297,12 @@ function FundTaskDialog({ task, onClose }: { task: Task; onClose: () => void }) 
               if (fund.isError) fund.reset();
             }}
           />
-          {fund.isError ? <Text role="alert" c="red" size="sm">{fund.error.message}</Text> : null}
+          {fund.isError ? (
+            // A 400 means the sum is over the cap: someone may have funded since this page read the budget.
+            <Text role="alert" c="red" size="sm">
+              {fund.error instanceof BrainError && fund.error.status === 400 ? ceilingSentence : fund.error.message}
+            </Text>
+          ) : null}
           <Group justify="flex-end">
             <Button type="button" variant="default" disabled={fund.isPending} onClick={onClose}>Cancel</Button>
             <Button type="submit" loading={fund.isPending} disabled={problem !== null}>Add funds</Button>
@@ -312,13 +318,11 @@ export function TaskPage() {
   const taskId = typeof params.taskId === "string" ? params.taskId : "";
   const api = useApi();
   const [shareOpen, setShareOpen] = useState(false);
-  const [paused, setPaused] = useState(false);
   const [failTaskId, setFailTaskId] = useState<string | null>(null);
   const [fundTaskId, setFundTaskId] = useState<string | null>(null);
   const [activityView, setActivityView] = useState<"summary" | "events">("summary");
   const [following, setFollowing] = useState(true);
   const [taskMessage, setTaskMessage] = useState("");
-  const [selectedArtifactId, setSelectedArtifactId] = useState<string>("");
   const [tab, setTab] = useState<string | null>("activity");
 
   // The stream carries status and events, so while it is open a working task
@@ -370,15 +374,18 @@ export function TaskPage() {
       </Text>
     );
   }
-  if (!task || !approvals.data) return null;
+  if (!task || approvals.isPending) return null;
 
   const phase = taskPhase(task);
   const pauseReason = task.runner_owned && task.status === "Working" ? task.pause_reason : null;
-  const isPaused = task.runner_owned ? pauseReason != null : paused;
+  const isPaused = pauseReason != null;
   const status = taskStatus(task, isPaused);
-  const controls = taskControls(task, pending.length > 0);
+  // Fail closed: approvals that could not be read may hold one, so steer as if one is pending.
+  const hasPendingApproval = approvals.data === undefined || pending.length > 0;
+  const controls = taskControls(task, hasPendingApproval);
   // Verifying is the last step. Upmo finishes the task when its checks pass.
-  const checking = controls.pauseToggle && pending.length === 0 && task.phase === "Verifying";
+  const checking = task.runner_owned !== true && task.status === "Working" && !hasPendingApproval
+    && task.phase === "Verifying";
   const live = task.status === "Working" && !isPaused;
   const events = task.events ?? [];
   const messages = events.filter(isMessage);
@@ -388,12 +395,6 @@ export function TaskPage() {
     post.mutate(taskMessage.trim());
     setTaskMessage("");
   };
-
-  const artifacts: TaskArtifact[] = task.artifacts ?? [];
-  const currentArtifactId =
-    selectedArtifactId && artifacts.some((a) => a.id === selectedArtifactId)
-      ? selectedArtifactId
-      : artifacts[0]?.id ?? "";
 
   const budget =
     task.cost !== undefined &&
@@ -410,7 +411,13 @@ export function TaskPage() {
 
   return (
     <Stack gap="md" className="task-screen task-detail-page">
-      <ApprovalAnnouncer pending={pending} />
+      <ApprovalAnnouncer pending={approvals.data ? pending : undefined} />
+      {approvals.isError ? (
+        <Group gap="xs">
+          <Text role="alert" c="red">Approvals could not be loaded.</Text>
+          <Button variant="default" size="xs" onClick={() => void approvals.refetch()}>Retry</Button>
+        </Group>
+      ) : null}
       {pending.map((approval) => (
         <ApprovalCard key={approval.id} approval={approval} />
       ))}
@@ -428,7 +435,6 @@ export function TaskPage() {
         }}
         detail={task.detail}
         paused={isPaused}
-        onTogglePause={controls.pauseToggle ? () => setPaused(!paused) : undefined}
         canAdvance={controls.advance && !next.isPending}
         onNextPhase={task.runner_owned ? undefined : () => next.mutate()}
         onShare={() => setShareOpen(true)}
@@ -476,14 +482,7 @@ export function TaskPage() {
           <Tabs defaultValue="activity" onChange={setTab}>
             <Tabs.List>
               <Tabs.Tab value="activity">Activity</Tabs.Tab>
-              <Tabs.Tab value="result">
-                Result
-                {artifacts.length > 0 ? (
-                  <span aria-hidden="true" className="task-tab-badge">
-                    {artifacts.length}
-                  </span>
-                ) : null}
-              </Tabs.Tab>
+              <Tabs.Tab value="result">Result</Tabs.Tab>
               <Tabs.Tab value="artifacts">Artifacts</Tabs.Tab>
             </Tabs.List>
 
@@ -603,23 +602,11 @@ export function TaskPage() {
                   </Title>
                   <div className="u-card task-result-card">
                     <Text data-testid="task-result">
-                      {task.status !== "Done" ? pendingResult : task.result || noResult}
+                      {task.status === "Done" ? task.result || noResult
+                        : task.status === "Failed" ? failedResult : pendingResult}
                     </Text>
                   </div>
                 </section>
-
-                {artifacts.length > 0 ? (
-                  <section>
-                    <Title order={2} className="task-section-heading">
-                      Artifacts
-                    </Title>
-                    <ArtifactViewer
-                      artifacts={artifacts}
-                      selectedId={currentArtifactId}
-                      onSelect={setSelectedArtifactId}
-                    />
-                  </section>
-                ) : null}
               </Stack>
             </Tabs.Panel>
 

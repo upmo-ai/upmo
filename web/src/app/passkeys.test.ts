@@ -108,7 +108,8 @@ describe("withStepUp()", () => {
   let paths: string[];
 
   // The brain's step-up routes answer; every request is recorded by path.
-  const stubFetch = () => {
+  // finish is the step-up finish answer.
+  const stubFetch = (finish: () => Response = () => new Response("{}", { status: 200 })) => {
     paths = [];
     vi.stubGlobal(
       "fetch",
@@ -121,6 +122,7 @@ describe("withStepUp()", () => {
             headers: { "content-type": "application/json" },
           });
         }
+        if (path === "/api/passkeys/step-up/finish") return finish();
         return new Response("{}", { status: 200 });
       }),
     );
@@ -175,6 +177,21 @@ describe("withStepUp()", () => {
     ).rejects.toBe(stale);
     expect(runs).toBe(1);
     expect(paths).toEqual(["/api/passkeys/step-up/options"]);
+  });
+
+  it("says the passkey was not accepted when step-up finish answers 401", async () => {
+    stubFetch(() => Response.json({ error: "unauthorized" }, { status: 401 }));
+    const get = stubPrompt(async () => ({ toJSON: () => ({ id: "cred-1" }) }));
+    let runs = 0;
+    await expect(
+      withStepUp(async () => {
+        runs += 1;
+        throw new BrainError(403, "sign in again");
+      }),
+    ).rejects.toHaveProperty("message", "That passkey was not accepted. Use a passkey saved for this account.");
+    expect(runs).toBe(1);
+    expect(get).toHaveBeenCalledTimes(1);
+    expect(paths).toEqual(["/api/passkeys/step-up/options", "/api/passkeys/step-up/finish"]);
   });
 
   it.each([

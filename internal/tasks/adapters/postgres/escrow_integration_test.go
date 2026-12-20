@@ -15,7 +15,9 @@ import (
 	"time"
 
 	"github.com/jackc/pgx/v5/pgxpool"
+	"github.com/riverqueue/river"
 
+	"github.com/upmo-ai/upmo/internal/platform/jobs"
 	"github.com/upmo-ai/upmo/internal/tasks"
 	"github.com/upmo-ai/upmo/internal/tasks/adapters/postgres"
 	"github.com/upmo-ai/upmo/internal/tasks/app"
@@ -29,9 +31,6 @@ func TestEscrowHoldsTheChildBudgetAndReleasesIt(t *testing.T) {
 	ctx := context.Background()
 	parent, err := app.ApplyTransition(ctx, store, ownerAccess, "", domain.Input{Kind: domain.Open, Goal: "File the receipts"})
 	if err != nil {
-		t.Fatal(err)
-	}
-	if err := app.Fund(ctx, store, ownerAccess, parent.ID, 2_000_000); err != nil {
 		t.Fatal(err)
 	}
 
@@ -287,20 +286,29 @@ func TestFundTopUpIncreasesRootBudgetClearsPausedAndRejectsInvalidUpdates(t *tes
 	if err := owner.QueryRow(ctx, `SELECT updated_at FROM tasks.tasks WHERE id = $1`, parent.ID).Scan(&updated); err != nil {
 		t.Fatal(err)
 	}
-	if err := app.Fund(ctx, store, ownerAccess, parent.ID, 2_000_000); err != nil {
-		t.Fatalf("equal fund = %v", err)
+	audits := fundAudits(t, owner, parent.ID)
+	for _, add := range []int64{0, -1} {
+		if err := app.Fund(ctx, store, ownerAccess, parent.ID, add); !errors.Is(err, domain.ErrBudget) {
+			t.Fatalf("fund add %d = %v, want %v", add, err, domain.ErrBudget)
+		}
+		if err := store.Fund(ctx, ownerAccess, parent.ID, add); !errors.Is(err, domain.ErrBudget) {
+			t.Fatalf("store fund add %d = %v, want %v", add, err, domain.ErrBudget)
+		}
 	}
 	var updatedAgain time.Time
 	if err := owner.QueryRow(ctx, `SELECT updated_at FROM tasks.tasks WHERE id = $1`, parent.ID).Scan(&updatedAgain); err != nil {
 		t.Fatal(err)
 	}
 	if !updatedAgain.Equal(updated) || !taskBool(t, owner, `SELECT paused FROM tasks.tasks WHERE id = $1`, parent.ID) {
-		t.Fatal("equal fund changed the row")
+		t.Fatal("refused fund changed the row")
 	}
-	if err := app.Fund(ctx, store, ownerAccess, parent.ID, 1_900_000); !errors.Is(err, domain.ErrBudget) {
-		t.Fatalf("decrease = %v, want %v", err, domain.ErrBudget)
+	if budget := taskInt(t, owner, `SELECT budget FROM tasks.tasks WHERE id = $1`, parent.ID); budget != 2_000_000 {
+		t.Fatalf("budget after refused fund = %d, want 2000000", budget)
 	}
-	if err := app.Fund(ctx, store, ownerAccess, parent.ID, 2_250_000); err != nil {
+	if got := fundAudits(t, owner, parent.ID); got != audits {
+		t.Fatalf("refused fund audit rows = %d, want %d", got, audits)
+	}
+	if err := app.Fund(ctx, store, ownerAccess, parent.ID, 250_000); err != nil {
 		t.Fatal(err)
 	}
 	if !taskBool(t, owner, `SELECT paused FROM tasks.tasks WHERE id = $1`, parent.ID) {
@@ -316,7 +324,7 @@ func TestFundTopUpIncreasesRootBudgetClearsPausedAndRejectsInvalidUpdates(t *tes
 		SharedView: "{" + parent.ID + "}",
 		SharedEdit: "{" + parent.ID + "}",
 	}
-	code, raw := postFund(t, store, editor, parent.ID, `{"kind":"fund","amount":3000000}`)
+	code, raw := postFund(t, store, editor, parent.ID, `{"kind":"fund","add":750000}`)
 	if code != http.StatusOK {
 		t.Fatalf("shared editor fund = %d %s", code, raw)
 	}
@@ -339,7 +347,7 @@ func TestFundTopUpIncreasesRootBudgetClearsPausedAndRejectsInvalidUpdates(t *tes
 		Allow:      "task:view",
 		SharedView: "{" + parent.ID + "}",
 	}
-	code, raw = postFund(t, store, viewer, parent.ID, `{"kind":"fund","amount":4000000}`)
+	code, raw = postFund(t, store, viewer, parent.ID, `{"kind":"fund","add":1000000}`)
 	if code != http.StatusNotFound || strings.TrimSpace(string(raw)) != `{"error":"no such task"}` {
 		t.Fatalf("view-only fund = %d %s", code, raw)
 	}
@@ -350,8 +358,15 @@ func TestFundTopUpIncreasesRootBudgetClearsPausedAndRejectsInvalidUpdates(t *tes
 	if _, err := app.ApplyTransition(ctx, store, ownerAccess, parent.ID, domain.Input{Kind: domain.Fail}); err != nil {
 		t.Fatal(err)
 	}
-	if err := app.Fund(ctx, store, ownerAccess, parent.ID, 4_000_000); !errors.Is(err, domain.ErrTerminal) {
+	if err := app.Fund(ctx, store, ownerAccess, parent.ID, 1_000_000); !errors.Is(err, domain.ErrTerminal) {
 		t.Fatalf("terminal fund = %v, want %v", err, domain.ErrTerminal)
+	}
+	// The terminal check comes before the sum check, so an over-cap add on a Failed task is still 409.
+	if err := app.Fund(ctx, store, ownerAccess, parent.ID, 999_000_000); !errors.Is(err, domain.ErrTerminal) {
+		t.Fatalf("terminal over-cap fund = %v, want %v", err, domain.ErrTerminal)
+	}
+	if budget := taskInt(t, owner, `SELECT budget FROM tasks.tasks WHERE id = $1`, parent.ID); budget != 3_000_000 {
+		t.Fatalf("budget after terminal fund = %d, want 3000000", budget)
 	}
 	if _, err := owner.Exec(ctx, `UPDATE tasks.tasks SET budget = budget - 1 WHERE id = $1::uuid`, parent.ID); err == nil || !containsTask(err, "tasks: budget") {
 		t.Fatalf("sql decrease = %v", err)
@@ -397,7 +412,7 @@ func TestFundWithSpentNearMaxInt64AndLiveHoldStaysPaused(t *testing.T) {
 		t.Fatalf("before fund budget=%d held=%d spent=%d paused=%v, want budget=%d held=%d spent=%d paused=true", budget, held, gotSpent, paused, openedBudget, childBudget, spent)
 	}
 
-	if err := app.Fund(ctx, store, ownerAccess, parent.ID, raisedBudget); err != nil {
+	if err := app.Fund(ctx, store, ownerAccess, parent.ID, raisedBudget-openedBudget); err != nil {
 		t.Fatal(err)
 	}
 	if err := owner.QueryRow(ctx, `SELECT budget, held, spent, paused FROM tasks.tasks WHERE id = $1`, parent.ID).Scan(&budget, &held, &gotSpent, &paused); err != nil {
@@ -423,9 +438,6 @@ func TestChildBudgetCannotBeRaisedDirectly(t *testing.T) {
 	ctx := context.Background()
 	parent, err := app.ApplyTransition(ctx, store, ownerAccess, "", domain.Input{Kind: domain.Open, Goal: "File the receipts"})
 	if err != nil {
-		t.Fatal(err)
-	}
-	if err := app.Fund(ctx, store, ownerAccess, parent.ID, 2_000_000); err != nil {
 		t.Fatal(err)
 	}
 	child, err := app.Spawn(ctx, store, ownerAccess, parent.ID, "File them", 1, "task:view")
@@ -683,6 +695,188 @@ func TestSpendUpdatesTaskTimestamp(t *testing.T) {
 	if spentAgain != 1 || !again.Equal(updated) {
 		t.Fatalf("after refusal spent = %d updated = %s, want %s", spentAgain, again, updated)
 	}
+}
+
+func TestFundAddRaisesBudgetAndAudits(t *testing.T) {
+	owner := up(t)
+	store := postgres.Store{Pool: pgtest.App(t, owner), Runner: pgtest.Runner(t, owner)}
+	ctx := context.Background()
+	task, err := app.ApplyTransition(ctx, store, ownerAccess, "", domain.Input{Kind: domain.Open, Goal: "File the receipts"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := app.Fund(ctx, store, ownerAccess, task.ID, 1_250_000); err != nil {
+		t.Fatalf("fund add 1250000 = %v", err)
+	}
+	if budget := taskInt(t, owner, `SELECT budget FROM tasks.tasks WHERE id = $1`, task.ID); budget != 3_250_000 {
+		t.Fatalf("budget = %d, want 3250000", budget)
+	}
+	if got := taskInt(t, owner, `
+		SELECT count(*) FROM audit.pending
+		WHERE action = 'task.update' AND target_id = $1
+		  AND changes->'values'->'budget'->>'from' = '2000000'
+		  AND changes->'values'->'budget'->>'to' = '3250000'`, task.ID); got != 1 {
+		t.Fatalf("budget audit rows 2000000 -> 3250000 = %d, want 1", got)
+	}
+
+	// An add below the current budget is an increment, not a refused decrease.
+	other, err := app.ApplyTransition(ctx, store, ownerAccess, "", domain.Input{Kind: domain.Open, Goal: "Close the week"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if code, raw := postFund(t, store, ownerAccess, other.ID, `{"kind":"fund","add":1000000}`); code != http.StatusOK {
+		t.Fatalf("fund add 1000000 on 2000000 = %d %s", code, raw)
+	}
+	code, raw := postFund(t, store, ownerAccess, other.ID, `{"kind":"fund","add":1000000}`)
+	if code != http.StatusOK {
+		t.Fatalf("fund add 1000000 on 3000000 = %d %s", code, raw)
+	}
+	var funded struct {
+		Budget int64 `json:"budget_micro_usd"`
+	}
+	if err := json.Unmarshal(raw, &funded); err != nil {
+		t.Fatal(err)
+	}
+	if funded.Budget != 4_000_000 {
+		t.Fatalf("response budget = %d, want 4000000", funded.Budget)
+	}
+	if budget := taskInt(t, owner, `SELECT budget FROM tasks.tasks WHERE id = $1`, other.ID); budget != 4_000_000 {
+		t.Fatalf("budget = %d, want 4000000", budget)
+	}
+}
+
+func TestFundConcurrentAddsBothApply(t *testing.T) {
+	owner := up(t)
+	store := postgres.Store{Pool: pgtest.App(t, owner), Runner: pgtest.Runner(t, owner)}
+	ctx := context.Background()
+	task, err := app.ApplyTransition(ctx, store, ownerAccess, "", domain.Input{Kind: domain.Open, Goal: "File the receipts"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	// Hold the row lock so both adds queue on FOR UPDATE and each reads the budget the other wrote.
+	holder, err := owner.Begin(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = holder.Rollback(ctx) }()
+	var holderPID int32
+	if err := holder.QueryRow(ctx, `SELECT pg_backend_pid()`).Scan(&holderPID); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := holder.Exec(ctx, `SELECT 1 FROM tasks.tasks WHERE id = $1::uuid FOR UPDATE`, task.ID); err != nil {
+		t.Fatal(err)
+	}
+	start := make(chan struct{})
+	done := make(chan struct{})
+	errs := make(chan error, 2)
+	var wg sync.WaitGroup
+	for range 2 {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			<-start
+			errs <- app.Fund(context.Background(), store, ownerAccess, task.ID, 2_000_000)
+		}()
+	}
+	go func() { wg.Wait(); close(done) }()
+	close(start)
+	waitUntilBlockedCount(t, owner, holderPID, 2, done)
+	if err := holder.Rollback(ctx); err != nil {
+		t.Fatal(err)
+	}
+	<-done
+	close(errs)
+	for err := range errs {
+		if err != nil {
+			t.Fatalf("concurrent fund = %v", err)
+		}
+	}
+	if budget := taskInt(t, owner, `SELECT budget FROM tasks.tasks WHERE id = $1`, task.ID); budget != 6_000_000 {
+		t.Fatalf("budget = %d, want 6000000", budget)
+	}
+	if got := fundAudits(t, owner, task.ID); got != 2 {
+		t.Fatalf("budget audit rows = %d, want 2", got)
+	}
+}
+
+func TestFundOverTheCapWritesNothing(t *testing.T) {
+	owner := up(t)
+	store := postgres.Store{Pool: pgtest.App(t, owner), Runner: pgtest.Runner(t, owner)}
+	ctx := context.Background()
+	task, err := app.ApplyTransition(ctx, store, ownerAccess, "", domain.Input{Kind: domain.Open, Goal: "File the receipts"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := owner.Exec(ctx, `UPDATE tasks.tasks SET budget = 999000000 WHERE id = $1::uuid`, task.ID); err != nil {
+		t.Fatal(err)
+	}
+	var updated time.Time
+	if err := owner.QueryRow(ctx, `SELECT updated_at FROM tasks.tasks WHERE id = $1`, task.ID).Scan(&updated); err != nil {
+		t.Fatal(err)
+	}
+	if err := app.Fund(ctx, store, ownerAccess, task.ID, 2_000_000); !errors.Is(err, domain.ErrBudget) {
+		t.Fatalf("over-cap fund = %v, want %v", err, domain.ErrBudget)
+	}
+	if code, raw := postFund(t, store, ownerAccess, task.ID, `{"kind":"fund","add":2000000}`); code != http.StatusBadRequest {
+		t.Fatalf("over-cap HTTP fund = %d %s, want 400", code, raw)
+	}
+	var budget int64
+	var updatedAgain time.Time
+	if err := owner.QueryRow(ctx, `SELECT budget, updated_at FROM tasks.tasks WHERE id = $1`, task.ID).Scan(&budget, &updatedAgain); err != nil {
+		t.Fatal(err)
+	}
+	if budget != 999_000_000 || !updatedAgain.Equal(updated) {
+		t.Fatalf("after over-cap fund budget = %d updated = %s, want 999000000 %s", budget, updatedAgain, updated)
+	}
+	if got := fundAudits(t, owner, task.ID); got != 0 {
+		t.Fatalf("over-cap fund audit rows = %d, want 0", got)
+	}
+	// The cap itself is reachable.
+	if err := app.Fund(ctx, store, ownerAccess, task.ID, 1_000_000); err != nil {
+		t.Fatalf("fund to the cap = %v", err)
+	}
+	if budget := taskInt(t, owner, `SELECT budget FROM tasks.tasks WHERE id = $1`, task.ID); budget != domain.TemplateBudgetMax {
+		t.Fatalf("budget = %d, want %d", budget, domain.TemplateBudgetMax)
+	}
+}
+
+func TestFundUnpausesSpentBudgetPausedRunner(t *testing.T) {
+	ctx := context.Background()
+	owner, store, task, _, _ := setupRunnerTask(t, domain.DefaultBudget, domain.Planning)
+	workers := river.NewWorkers()
+	app.AddRunWorker(workers, wakeTestRunner{})
+	enqueuer, err := jobs.Open(owner, jobs.WithWorkers(workers))
+	if err != nil {
+		t.Fatal(err)
+	}
+	store.Enqueuer = enqueuer
+	store.RunnerReady = func() bool { return true }
+	if err := app.Spend(ctx, store, ownerAccess, task.ID, domain.DefaultBudget); err != nil {
+		t.Fatal(err)
+	}
+	if !taskBool(t, owner, `SELECT paused AND pause_reason = 'budget' AND spent = budget FROM tasks.tasks WHERE id = $1::uuid`, task.ID) {
+		t.Fatal("spending the budget did not pause for budget")
+	}
+	if err := app.Fund(ctx, store, ownerAccess, task.ID, 0); !errors.Is(err, domain.ErrBudget) {
+		t.Fatalf("fund add 0 = %v, want %v", err, domain.ErrBudget)
+	}
+	if !taskBool(t, owner, `SELECT paused AND budget = 2000000 FROM tasks.tasks WHERE id = $1::uuid`, task.ID) {
+		t.Fatal("refused fund add 0 changed the task")
+	}
+	if err := app.Fund(ctx, store, ownerAccess, task.ID, 2_000_000); err != nil {
+		t.Fatalf("fund add 2000000 = %v", err)
+	}
+	if !taskBool(t, owner, `SELECT NOT paused AND pause_reason IS NULL AND budget = 4000000 FROM tasks.tasks WHERE id = $1::uuid`, task.ID) {
+		t.Fatal("fund add 2000000 on spent 2000000 did not unpause with budget 4000000")
+	}
+	if got := taskInt(t, owner, `SELECT count(*) FROM platform.river_job WHERE kind = 'task_run' AND args->>'task_id' = $1`, task.ID); got != 1 {
+		t.Fatalf("task_run jobs = %d, want 1", got)
+	}
+}
+
+func fundAudits(t *testing.T, owner *pgxpool.Pool, id string) int64 {
+	t.Helper()
+	return taskInt(t, owner, `SELECT count(*) FROM audit.pending WHERE action = 'task.update' AND target_id = $1 AND changes->'values' ? 'budget'`, id)
 }
 
 func insertOpenChild(t *testing.T, owner *pgxpool.Pool, parent, goal string, budget int64) string {

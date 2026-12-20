@@ -689,8 +689,12 @@ func TestFailedPasskeySignInAnnotates(t *testing.T) {
 		t.Fatal(err)
 	}
 	cookies := map[string]string{httpapi.ChallengeCookie: cookieValue(t, rec, httpapi.ChallengeCookie)}
-	if finish := k.call(http.MethodPost, "/api/passkeys/sign-in/finish", cookies, json.RawMessage(assertion)); finish.Code != http.StatusUnauthorized {
-		t.Fatalf("stranger finish = %d, want 401", finish.Code)
+	strangerFinish := k.call(http.MethodPost, "/api/passkeys/sign-in/finish", cookies, json.RawMessage(assertion))
+	if strangerFinish.Code != http.StatusUnauthorized {
+		t.Fatalf("stranger finish = %d, want 401", strangerFinish.Code)
+	}
+	if !clearsSession(strangerFinish) {
+		t.Fatal("stranger sign-in finish did not clear the session cookie")
 	}
 	row, _ := lastEvent(t, k.owner)
 	if row.Outcome != audit.Denied || row.Reason != "unknown_account" {
@@ -715,6 +719,81 @@ func TestFailedPasskeySignInAnnotates(t *testing.T) {
 	row, _ = lastEvent(t, k.owner)
 	if row.Outcome != audit.Denied || row.Reason != "bad_credential" {
 		t.Fatalf("event = %s %q", row.Outcome, row.Reason)
+	}
+}
+
+// clearsSession reports whether the answer clears the session cookie.
+func clearsSession(rec *httptest.ResponseRecorder) bool {
+	for _, item := range rec.Result().Cookies() {
+		if item.Name == httpapi.CookieName && item.Value == "" && item.MaxAge <= 0 {
+			return true
+		}
+	}
+	return false
+}
+
+func TestStepUpUnknownCredentialAudited(t *testing.T) {
+	k := newKit(t)
+	cookie := k.signInOwner(t, "ada@example.com")
+	soft, err := webauthn.NewSoft()
+	if err != nil {
+		t.Fatal(err)
+	}
+	k.addPasskey(t, cookie, soft)
+	stepUp := func(label string, signer *webauthn.Soft, handle []byte) {
+		t.Helper()
+		rec := k.sessionCall(http.MethodPost, "/api/passkeys/step-up/options", cookie, nil)
+		if rec.Code != http.StatusOK {
+			t.Fatalf("%s options = %d %s", label, rec.Code, rec.Body.String())
+		}
+		assertion, err := signer.Login("localhost", "http://localhost:5173", challengeOf(t, rec.Body.Bytes()), handle)
+		if err != nil {
+			t.Fatal(err)
+		}
+		cookies := map[string]string{
+			httpapi.CookieName:      cookie,
+			httpapi.ChallengeCookie: cookieValue(t, rec, httpapi.ChallengeCookie),
+		}
+		finish := k.call(http.MethodPost, "/api/passkeys/step-up/finish", cookies, json.RawMessage(assertion))
+		if finish.Code != http.StatusUnauthorized || clearsSession(finish) {
+			t.Fatalf("%s finish = %d, cleared %v, want 401 with the session kept", label, finish.Code, clearsSession(finish))
+		}
+	}
+
+	// A passkey the server never stored is an unknown account.
+	stranger, err := webauthn.NewSoft()
+	if err != nil {
+		t.Fatal(err)
+	}
+	stepUp("stranger", stranger, adaHandle(t, k.owner))
+	row, _ := lastEvent(t, k.owner)
+	if row.Action != audit.AuthStepUp || row.Outcome != audit.Denied || row.Reason != "unknown_account" {
+		t.Fatalf("stranger event = %s %s %q, want auth.step_up denied unknown_account", row.Action, row.Outcome, row.Reason)
+	}
+
+	// Another person's real passkey is a bad credential.
+	bob := seedJoinedMember(t, k.owner, "bob@example.com", "Bob")
+	bobID, err := identity.ParseUserID(bob)
+	if err != nil {
+		t.Fatal(err)
+	}
+	token, err := k.passkeys.IssueLink(context.Background(), bobID, "recover")
+	if err != nil {
+		t.Fatal(err)
+	}
+	bobSoft, err := webauthn.NewSoft()
+	if err != nil {
+		t.Fatal(err)
+	}
+	k.finishLink(t, bobSoft, token)
+	var bobHandle []byte
+	if err := k.owner.QueryRow(context.Background(), `SELECT webauthn_handle FROM identity.users WHERE id = $1`, bob).Scan(&bobHandle); err != nil {
+		t.Fatal(err)
+	}
+	stepUp("bob", bobSoft, bobHandle)
+	row, _ = lastEvent(t, k.owner)
+	if row.Action != audit.AuthStepUp || row.Outcome != audit.Denied || row.Reason != "bad_credential" {
+		t.Fatalf("bob event = %s %s %q, want auth.step_up denied bad_credential", row.Action, row.Outcome, row.Reason)
 	}
 }
 

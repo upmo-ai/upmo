@@ -1,6 +1,6 @@
 import { createMemoryHistory } from "@tanstack/react-router";
 import { act, cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
-import { afterEach, beforeEach, describe, expect, it } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
 import { App } from "../../App";
 import { createStubApi, type ApiClient } from "../../app/api";
@@ -158,5 +158,87 @@ describe("security", () => {
     expect(await screen.findByText("Desktop")).toBeTruthy();
     expect(passkeyListCalls).toBe(initialPasskeyListCalls + 1);
     expect(sessionCalls).toBe(initialSessionCalls);
+  });
+});
+
+const refusedSentence = "That passkey was not accepted. Use a passkey saved for this account.";
+
+// A brain with one passkey on a stale session: the passkey changes answer
+// "sign in again" and the step-up finish refuses the passkey with 401.
+function stubRefusedStepUp() {
+  vi.stubGlobal("PublicKeyCredential", {
+    parseRequestOptionsFromJSON: (value: unknown) => value,
+    parseCreationOptionsFromJSON: (value: unknown) => value,
+  });
+  const { platform, userAgent } = navigator;
+  const get = vi.fn<() => Promise<unknown>>(async () => ({ toJSON: () => ({ id: "cred-1" }) }));
+  vi.stubGlobal("navigator", { platform, userAgent, credentials: { get, create: get } });
+  vi.stubGlobal(
+    "fetch",
+    vi.fn<typeof fetch>(async (input, init) => {
+      const path = String(input);
+      const method = init?.method ?? "GET";
+      if (path === "/api/passkeys" && method === "GET") {
+        return Response.json([{ id: "pk-1", name: "Desk key", added: "2026-12-01T10:00:00Z", last_used: null }]);
+      }
+      if (path === "/api/sessions") return Response.json([]);
+      if (path === "/api/session") return Response.json({ has_password: false });
+      if (path === "/api/passkeys/step-up/options") return Response.json({ publicKey: {} });
+      if (path === "/api/passkeys/step-up/finish") return Response.json({ error: "unauthorized" }, { status: 401 });
+      if (path === "/api/passkeys/pk-1" || path === "/api/passkeys/options") {
+        return Response.json({ error: "sign in again" }, { status: 403 });
+      }
+      return new Response(null, { status: 404 });
+    }),
+  );
+  return get;
+}
+
+function renderLive() {
+  const history = createMemoryHistory({ initialEntries: ["/security"] });
+  render(
+    <AppProviders>
+      <App history={history} client={createStubApi()} />
+    </AppProviders>,
+  );
+}
+
+describe("security on the brain, when step-up refuses the passkey", () => {
+  beforeEach(() => {
+    localStorage.clear();
+  });
+
+  afterEach(() => {
+    cleanup();
+    vi.unstubAllGlobals();
+  });
+
+  it("says the passkey was not accepted when a rename's step-up is refused", async () => {
+    const get = stubRefusedStepUp();
+    renderLive();
+    // The brain's passkey, not the sample one, so the page is on the live path.
+    const item = (await screen.findByText("Desk key")).closest("li")!;
+    act(() => {
+      within(item).getByRole("button", { name: "Edit" }).click();
+    });
+    fireEvent.change(screen.getByLabelText("New name for Desk key"), { target: { value: "Desk" } });
+    act(() => {
+      screen.getByRole("button", { name: "Save name" }).click();
+    });
+    expect(await screen.findByText(refusedSentence)).toBeTruthy();
+    expect(get).toHaveBeenCalledTimes(1);
+  });
+
+  it("says the passkey was not accepted when adding a passkey on a stale session", async () => {
+    const get = stubRefusedStepUp();
+    renderLive();
+    expect(await screen.findByText("Desk key")).toBeTruthy();
+    const section = screen.getByRole("list", { name: "Passkeys" }).parentElement!;
+    act(() => {
+      within(section).getByRole("button", { name: "Add passkey" }).click();
+    });
+    expect(await screen.findByText(refusedSentence)).toBeTruthy();
+    expect(screen.queryByText("Try again.")).toBeNull();
+    expect(get).toHaveBeenCalledTimes(1);
   });
 });

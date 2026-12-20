@@ -1,6 +1,7 @@
 import { describe, expect, it } from "vitest";
 
 import { BrainError, type AgentProfile, type ProviderAccount } from "../../app/api";
+import { StepUpRefused } from "../../app/passkeys";
 import {
   agentProblem,
   changesOf,
@@ -161,5 +162,9 @@ describe("agent rules", () => {
     expect(agentProblem(new BrainError(422, "Give the agent a name."))).toBe("Give the agent a name.");
     expect(agentProblem(new BrainError(500, "boom with secrets"))).toBe("Something went wrong. Try again.");
     expect(agentProblem(new Error("network down"))).toBe("Something went wrong. Try again.");
+  });
+
+  it("says the passkey was not accepted when the step-up before a write is refused", () => {
+    expect(agentProblem(new StepUpRefused())).toBe("That passkey was not accepted. Use a passkey saved for this account.");
   });
 });

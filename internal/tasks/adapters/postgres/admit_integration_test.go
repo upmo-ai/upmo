@@ -288,14 +288,13 @@ func TestRunnerOwnedControlsAreOwnerOnly(t *testing.T) {
 		want   error
 	}{{"shared editor", editor, app.ErrAccess}, {"admin", adminEditor, app.ErrAccess}, {"unshared admin", adminAccess, app.ErrGone}, {"stranger", stranger, app.ErrGone}} {
 		t.Run(person.name, func(t *testing.T) {
-			budget := taskInt(t, owner, `SELECT budget FROM tasks.tasks WHERE id = $1::uuid`, working.ID)
-			for _, amount := range []int64{budget, budget + 1} {
-				if err := app.Fund(ctx, store, person.access, working.ID, amount); !errors.Is(err, person.want) {
-					t.Errorf("Fund(%d) = %v, want %v", amount, err, person.want)
+			for _, add := range []int64{1, 1_000_000} {
+				if err := app.Fund(ctx, store, person.access, working.ID, add); !errors.Is(err, person.want) {
+					t.Errorf("Fund(%d) = %v, want %v", add, err, person.want)
 				}
 			}
 			if person.name == "shared editor" {
-				if code, _ := postFund(t, store, person.access, working.ID, `{"kind":"fund","amount":3000000}`); code != 403 {
+				if code, _ := postFund(t, store, person.access, working.ID, `{"kind":"fund","add":1000000}`); code != 403 {
 					t.Errorf("HTTP Fund = %d, want 403", code)
 				}
 				h := approvalServer(store, map[string]app.Access{"editor": person.access})
@@ -337,10 +336,7 @@ func TestRunnerOwnedControlsAreOwnerOnly(t *testing.T) {
 	if got := taskStatus(t, owner, resume.ID); got != string(domain.NeedsApproval) {
 		t.Fatalf("denied Resume changed status to %s", got)
 	}
-	if err := app.Fund(ctx, store, ownerAccess, working.ID, initialBudget); err != nil {
-		t.Fatalf("member owner equal Fund = %v", err)
-	}
-	if err := app.Fund(ctx, store, ownerAccess, working.ID, initialBudget+123); err != nil {
+	if err := app.Fund(ctx, store, ownerAccess, working.ID, 123); err != nil {
 		t.Fatalf("member owner Fund raise = %v", err)
 	}
 	if got := taskInt(t, owner, `SELECT budget FROM tasks.tasks WHERE id = $1::uuid`, working.ID); got != initialBudget+123 {
@@ -370,10 +366,7 @@ func TestRunnerOwnedControlsAreOwnerOnly(t *testing.T) {
 	}
 	markTaskRunnerOwned(t, owner, adminTask.ID)
 	adminBudget := taskInt(t, owner, `SELECT budget FROM tasks.tasks WHERE id = $1::uuid`, adminTask.ID)
-	if err := app.Fund(ctx, store, adminAccess, adminTask.ID, adminBudget); err != nil {
-		t.Fatalf("admin owner equal Fund = %v", err)
-	}
-	if err := app.Fund(ctx, store, adminAccess, adminTask.ID, adminBudget+456); err != nil {
+	if err := app.Fund(ctx, store, adminAccess, adminTask.ID, 456); err != nil {
 		t.Fatalf("admin owner Fund raise = %v", err)
 	}
 	if got := taskInt(t, owner, `SELECT budget FROM tasks.tasks WHERE id = $1::uuid`, adminTask.ID); got != adminBudget+456 {
@@ -432,8 +425,11 @@ func TestRunnerOwnedControlsAreOwnerOnly(t *testing.T) {
 	manualEditor := app.Access{UserID: otherUser, Allow: otherAccess.Allow,
 		SharedView: "{" + manual.ID + "}", SharedEdit: "{" + manual.ID + "}"}
 	manualBudget := taskInt(t, owner, `SELECT budget FROM tasks.tasks WHERE id = $1::uuid`, manual.ID)
-	if err := app.Fund(ctx, store, manualEditor, manual.ID, manualBudget+1); err != nil {
+	if err := app.Fund(ctx, store, manualEditor, manual.ID, 1); err != nil {
 		t.Fatalf("shared manual Fund = %v", err)
+	}
+	if got := taskInt(t, owner, `SELECT budget FROM tasks.tasks WHERE id = $1::uuid`, manual.ID); got != manualBudget+1 {
+		t.Fatalf("shared manual Fund budget = %d, want %d", got, manualBudget+1)
 	}
 	if _, err := app.ApplyTransition(ctx, store, manualEditor, manual.ID, domain.Input{Kind: domain.Resume}); err != nil {
 		t.Fatalf("shared manual Resume = %v", err)

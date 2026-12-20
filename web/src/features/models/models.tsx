@@ -24,6 +24,7 @@ import {
   type ChatDefaultChoice,
   type GatewayRoute,
 } from "../../app/api";
+import { StepUpRefused } from "../../app/passkeys";
 import { ShellIcon } from "../../ui/icons";
 import { AUTOMATIC, chatValue, defaultRoutes, modelRows, modelValue, roleLine, routeValue, type ModelRow } from "./rules";
 
@@ -118,7 +119,13 @@ function RoutesTable({ routes }: { routes: GatewayRoute[] }) {
       await queryClient.invalidateQueries({ queryKey: gatewayRoutesQueryKey() });
     },
     onError: (error: Error) =>
-      setRemoveProblem(error instanceof BrainError && error.error ? error.error : "Could not delete the route."),
+      setRemoveProblem(
+        error instanceof StepUpRefused
+          ? error.message
+          : error instanceof BrainError && error.error
+            ? error.error
+            : "Could not delete the route.",
+      ),
   });
 
   function toggle(name: string) {
@@ -297,6 +304,7 @@ function ModelsTable({
 
 /** Why a save or clear was refused, in the words the brain sent when it sent some. */
 function saveProblem(error: Error): string {
+  if (error instanceof StepUpRefused) return error.message;
   if (error instanceof BrainError && error.error) return error.error;
   return "Could not save your chat default.";
 }

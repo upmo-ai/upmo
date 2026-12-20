@@ -60,7 +60,7 @@ func setupRunnerTask(t *testing.T, budget int64, status domain.Status) (*pgxpool
 		t.Fatal(err)
 	}
 	if budget > domain.DefaultBudget {
-		if err := taskapp.Fund(ctx, store, ownerAccess, task.ID, budget); err != nil {
+		if err := taskapp.Fund(ctx, store, ownerAccess, task.ID, budget-domain.DefaultBudget); err != nil {
 			t.Fatal(err)
 		}
 	}
@@ -944,7 +944,7 @@ func TestWakeAndFundRequeueCompletedSeqOne(t *testing.T) {
 				t.Fatal(err)
 			}
 			if mode == "reserve" {
-				if err := taskapp.Fund(ctx, store, ownerAccess, task.ID, domain.DefaultBudget+1); err != nil {
+				if err := taskapp.Fund(ctx, store, ownerAccess, task.ID, 1); err != nil {
 					t.Fatal(err)
 				}
 				planKind = "subscription"

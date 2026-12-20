@@ -1437,9 +1437,9 @@ export function createBrainApi(stub: ApiClient = createStubApi()): ApiClient {
       if ((await chosen()) === "stub") return stub.failTask(taskId);
       return toTask(await call(taskPath(taskId), { method: "POST", body: { kind: "fail" } }));
     },
-    async fundTask(taskId, budgetMicroUsd) {
-      if ((await chosen()) === "stub") return stub.fundTask(taskId, budgetMicroUsd);
-      return toTask(await call(taskPath(taskId), { method: "POST", body: { kind: "fund", amount: budgetMicroUsd } }));
+    async fundTask(taskId, addMicroUsd) {
+      if ((await chosen()) === "stub") return stub.fundTask(taskId, addMicroUsd);
+      return toTask(await call(taskPath(taskId), { method: "POST", body: { kind: "fund", add: addMicroUsd } }));
     },
     async endTask(taskId) {
       if ((await chosen()) === "stub") return stub.endTask(taskId);
@@ -1537,6 +1537,15 @@ export function createBrainApi(stub: ApiClient = createStubApi()): ApiClient {
       async add(input) {
         if ((await chosen()) === "stub") return stub.providers.add(input);
         return toProvider(await call("/api/providers", { method: "POST", body: providerAddBody(input) }));
+      },
+      async openRouterStart() {
+        if ((await chosen()) === "stub") return stub.providers.openRouterStart();
+        const started = record(await call("/api/providers/openrouter/start", { method: "POST" }), "OpenRouter sign-in");
+        return { auth_url: text(started, "auth_url"), state: text(started, "state") };
+      },
+      async openRouterFinish(input) {
+        if ((await chosen()) === "stub") return stub.providers.openRouterFinish(input);
+        return toProvider(await call("/api/providers/openrouter/finish", { method: "POST", body: input }));
       },
       async update(id, input) {
         if ((await chosen()) === "stub") return stub.providers.update(id, input);

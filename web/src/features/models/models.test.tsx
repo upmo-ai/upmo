@@ -4,6 +4,7 @@ import { afterEach, beforeEach, describe, expect, it } from "vitest";
 
 import { App } from "../../App";
 import { BrainError, createStubApi, type ApiClient, type GatewayRoute, type ModelRole } from "../../app/api";
+import { StepUpRefused } from "../../app/passkeys";
 import { AppProviders } from "../../theme";
 import { sampleRoutes } from "./sample";
 
@@ -23,6 +24,13 @@ function rowFor(table: HTMLElement, first: string): HTMLTableRowElement {
     .find((candidate) => (candidate as HTMLTableRowElement).cells[0]?.textContent === first);
   if (!row) throw new Error(`no row starting with ${first}`);
   return row as HTMLTableRowElement;
+}
+
+/** The page's own alert reads the text; the shell banner (.shell-message) does not count. */
+async function pageSays(text: string) {
+  await waitFor(() =>
+    expect(screen.getAllByText(text).filter((element) => !element.closest(".shell-message"))).toHaveLength(1),
+  );
 }
 
 function cellTexts(row: HTMLTableRowElement): string[] {
@@ -295,6 +303,48 @@ describe("UPM-202 models and routes", () => {
     });
   });
 
+  it("UPM-510 says the passkey was not accepted when the step-up before a route delete is refused", async () => {
+    const stub = createStubApi();
+    const route: GatewayRoute = {
+      id: "r-mine",
+      name: "mine",
+      scope: "global",
+      capability: "chat",
+      decision: "",
+      usable: true,
+      hops: [],
+      installed: false,
+      can_manage: true,
+      is_owner: true,
+      visibility: "private",
+      team_ids: [],
+      team_names: [],
+    };
+    const client: ApiClient = {
+      ...stub,
+      gateway: {
+        ...stub.gateway,
+        async routes() {
+          return [{ ...route }];
+        },
+        async removeRoute() {
+          throw new StepUpRefused();
+        },
+      },
+    };
+    renderAt("/settings/models", client);
+    const table = await screen.findByRole("table", { name: "Routes" });
+    act(() => {
+      fireEvent.click(within(rowFor(table, "mine")).getByRole("button", { name: "Delete mine" }));
+    });
+    const dialog = await screen.findByRole("dialog", { name: "Delete route mine?" });
+    act(() => {
+      fireEvent.click(within(dialog).getByRole("button", { name: "Delete route" }));
+    });
+    expect(await within(dialog).findByText("That passkey was not accepted. Use a passkey saved for this account.")).toBeTruthy();
+    expect(screen.queryByText("Could not delete the route.")).toBeNull();
+  });
+
   it("UPM-202 shows an empty state when there are no routes", async () => {
     const stub = createStubApi();
     renderAt("/settings/models", { ...stub, gateway: { ...stub.gateway, routes: async () => [] } });
@@ -348,7 +398,7 @@ describe("UPM-483 Models settings", () => {
   ];
   const automatic: ModelRole = { role: "chat", source: "automatic", state: "ready", route: { id: "r1", name: "chat" }, model: null };
 
-  function settingsClient(fail?: string) {
+  function settingsClient(fail?: string | Error) {
     const stub = createStubApi();
     let current = automatic;
     const saves: unknown[] = [];
@@ -372,6 +422,7 @@ describe("UPM-483 Models settings", () => {
         },
         async setChatDefault(choice) {
           saves.push(choice);
+          if (fail instanceof Error) throw fail;
           if (fail) throw new BrainError(400, fail);
           if ("account_id" in choice) {
             current = { role: "chat", source: "saved", state: "ready", route: null, model: { ...choice } };
@@ -442,6 +493,18 @@ describe("UPM-483 Models settings", () => {
     expect(await screen.findByText("You cannot use that model for chat.")).toBeTruthy();
     expect(screen.getByText("Chat: Default (automatic), route chat")).toBeTruthy();
     expect(screen.queryByRole("button", { name: "Clear" })).toBeNull();
+  });
+
+  it("UPM-510 says the passkey was not accepted when the step-up before a chat default save is refused", async () => {
+    const { client } = settingsClient(new StepUpRefused());
+    renderAt("/settings/models", client);
+    const table = await screen.findByRole("table", { name: "Models" });
+    await screen.findByRole("list", { name: "Roles" });
+    act(() => {
+      fireEvent.click(within(table).getByRole("button", { name: "Set m1 on Own as default" }));
+    });
+    await pageSays("That passkey was not accepted. Use a passkey saved for this account.");
+    expect(screen.queryByText("Could not save your chat default.")).toBeNull();
   });
 
   it("UPM-483 keeps the routes and their hops under Advanced, after the models", async () => {

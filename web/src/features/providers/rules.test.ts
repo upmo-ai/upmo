@@ -1,6 +1,7 @@
 import { describe, expect, it } from "vitest";
 
 import { BrainError } from "../../app/api";
+import { StepUpRefused } from "../../app/passkeys";
 import {
   adapterKey,
   adapterLabel,
@@ -106,6 +107,12 @@ describe("providerProblem", () => {
     );
     expect(providerProblem(new BrainError(429, "Too many tests. Try again in a minute."))).toBe(
       "Too many tests. Try again in a minute.",
+    );
+  });
+
+  it("says the passkey was not accepted when the step-up before a save is refused", () => {
+    expect(providerProblem(new StepUpRefused())).toBe(
+      "That passkey was not accepted. Use a passkey saved for this account.",
     );
   });
 
