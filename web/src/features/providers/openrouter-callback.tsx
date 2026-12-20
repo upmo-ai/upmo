@@ -1,7 +1,7 @@
 import { Stack, Text } from "@mantine/core";
 import { useQueryClient } from "@tanstack/react-query";
 import { Link, useNavigate } from "@tanstack/react-router";
-import { useEffect, useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import { StatusAlert } from "@upmo-ai/components";
 
 import { PROVIDERS_KEY, useApi, type OpenRouterFinish, type ProviderVisibility } from "../../app/api";
@@ -37,6 +37,7 @@ export function OpenRouterCallbackPage() {
   const queryClient = useQueryClient();
   const navigate = useNavigate();
   const [error, setError] = useState(false);
+  const finished = useRef(false);
   const [callback] = useState(() => {
     const query = new URLSearchParams(window.location.search);
     const state = query.get("state");
@@ -46,6 +47,8 @@ export function OpenRouterCallbackPage() {
   const invalid = !callback.state || !callback.code || !callback.form;
 
   useEffect(() => {
+    if (finished.current) return;
+    finished.current = true;
     const { state, code, form } = callback;
     window.history.replaceState(null, "", callbackPath);
     if (!state || !code || !form) {

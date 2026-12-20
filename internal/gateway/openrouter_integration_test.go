@@ -296,6 +296,39 @@ func TestOpenRouterFinishSealsMintedKey(t *testing.T) {
 	c.assertNoSecrets(orKey, adaKey)
 }
 
+// Finish checks an already-used name before it mints a key. Add remains the
+// final guard if another request takes the name between this check and Create.
+func TestOpenRouterFinishRefusesDuplicateNameBeforeExchange(t *testing.T) {
+	r := newRig(t, masterKeys(t, 'a'))
+	fake := newFakeOpenRouter(t)
+	r.mountOpenRouter(openRouterSignIn(fake), orStepUp)
+
+	first := map[string]any{
+		"provider": "openrouter", "name": "OpenRouter", "adapter": domain.AdapterOpenAI,
+		"plan_kind": "metered", "base_url": "https://openrouter.ai/api", "api_key": adaKey,
+	}
+	if code, raw := r.add(ada, first); code != http.StatusCreated {
+		t.Fatalf("first add = %d %s, want 201", code, raw)
+	}
+	addCode, addRaw := r.add(ada, first)
+	if addCode != http.StatusConflict {
+		t.Fatalf("duplicate add = %d %s, want 409", addCode, addRaw)
+	}
+
+	state, _ := r.openRouterStart(t, ada)
+	beforeRows := r.count(`SELECT count(*) FROM gateway.provider_accounts`)
+	code, raw := r.openRouterFinish(ada, state, map[string]any{"name": "OpenRouter"})
+	if code != addCode || message(t, raw) != message(t, addRaw) {
+		t.Fatalf("finish = %d %s, add = %d %s; want the duplicate add response", code, raw, addCode, addRaw)
+	}
+	if fake.hits.Load() != 0 {
+		t.Fatalf("duplicate finish reached OpenRouter %d times, want 0", fake.hits.Load())
+	}
+	if rows := r.count(`SELECT count(*) FROM gateway.provider_accounts`); rows != beforeRows {
+		t.Fatalf("duplicate finish made %d rows, want %d", rows, beforeRows)
+	}
+}
+
 // A blank name is "OpenRouter", and the sharing choices reach Add as they are:
 // an admin's account can be everyone's or a team's.
 func TestOpenRouterFinishNameAndSharing(t *testing.T) {
@@ -513,7 +546,7 @@ func TestOpenRouterExchangeRules(t *testing.T) {
 
 			state, _ := r.openRouterStart(t, ada)
 			before := r.count(`SELECT count(*) FROM gateway.provider_accounts`)
-			code, raw := r.openRouterFinish(ada, state, map[string]any{"name": "Within the limit"})
+			code, raw := r.openRouterFinish(ada, state, map[string]any{"name": "Within the limit " + tc.name})
 			if code != tc.want {
 				t.Fatalf("finish = %d %s, want %d", code, raw, tc.want)
 			}

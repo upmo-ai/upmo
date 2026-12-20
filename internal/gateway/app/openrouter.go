@@ -147,15 +147,25 @@ func (o *OpenRouter) Finish(ctx context.Context, user string, in OpenRouterFinis
 	if err != nil {
 		return domain.Provider{}, err
 	}
-	key, err := o.Exchange(ctx, in.Code, sign.verifier)
-	if err != nil {
-		return domain.Provider{}, ErrOpenRouterNoKey
-	}
 	// A missing row fails closed: Add refuses an unknown adapter.
 	vendor, _ := domain.VendorFor("openrouter")
 	name := strings.TrimSpace(in.Name)
 	if name == "" {
 		name = "OpenRouter"
+	}
+	accounts, err := providers.List(ctx, user)
+	if err != nil {
+		return domain.Provider{}, err
+	}
+	for _, account := range accounts {
+		if account.Name == name && account.OwnerUserID == user && visibilityOf(account) == domain.VisibilityPrivate {
+			// shortcut: a race between the check and Add can still orphan one key, acceptable because Add stays the final guard.
+			return domain.Provider{}, ErrDuplicate
+		}
+	}
+	key, err := o.Exchange(ctx, in.Code, sign.verifier)
+	if err != nil {
+		return domain.Provider{}, ErrOpenRouterNoKey
 	}
 	return providers.Add(ctx, user, NewProvider{
 		Provider:   vendor.Key,

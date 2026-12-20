@@ -1,5 +1,6 @@
 import { createMemoryHistory } from "@tanstack/react-router";
 import { act, cleanup, configure, fireEvent, render, screen, waitFor } from "@testing-library/react";
+import { StrictMode } from "react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
 import { App } from "../../App";
@@ -269,6 +270,27 @@ describe("connect OpenRouter", () => {
     expect(order.indexOf("/api/providers/test")).toBeLessThan(order.lastIndexOf("/api/providers"));
     expect(calls.find((call) => call.path === "/api/providers/test")?.body).toEqual({ provider: "openrouter", id: "made-1" });
     expect(await screen.findByText("OpenRouter Credentials & Plan")).toBeTruthy();
+  });
+
+  it("finishes the OpenRouter sign-in once in StrictMode", async () => {
+    const { fetcher, calls } = brain({ accounts: [connected] });
+    vi.stubGlobal("fetch", fetcher);
+    sessionStorage.setItem(ENTRY, JSON.stringify({ name: "Team OpenRouter", visibility: "team", team_ids: ["finance"] }));
+    window.history.replaceState(null, "", `${CALLBACK}?state=s1&code=c1`);
+    const history = createMemoryHistory({ initialEntries: [`${CALLBACK}?state=s1&code=c1`] });
+    render(
+      <StrictMode>
+        <AppProviders>
+          <App history={history} client={createBrainApi()} />
+        </AppProviders>
+      </StrictMode>,
+    );
+
+    await waitFor(() => {
+      expect(history.location.pathname).toBe("/settings/providers/made-1/edit");
+    });
+    expect(calls.filter((call) => call.path === FINISH)).toHaveLength(1);
+    expect(screen.queryByText(FAILED)).toBeNull();
   });
 
   it("shows an error when OpenRouter sends no code", async () => {
