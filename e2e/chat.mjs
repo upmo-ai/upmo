@@ -219,6 +219,107 @@ async function expectNoSideScroll(page, label) {
   );
 }
 
+// UPM-507: focused Search chats fills its wrapper, and its focus ring (the
+// design-system 2px outline at 2px offset) is drawn whole: no ancestor that
+// clips its overflow cuts the ring on any side, so it does not look shifted.
+async function expectSearchRing(page, label) {
+  await until(`${label} search ring`, () =>
+    page.evaluate(() => {
+      const input = document.querySelector(".chat-search input");
+      const box = input.getBoundingClientRect();
+      const wrap = document.querySelector(".chat-search").getBoundingClientRect();
+      const style = getComputedStyle(input);
+      const reach = parseFloat(style.outlineWidth) + parseFloat(style.outlineOffset);
+      const ring = { left: box.left - reach, top: box.top - reach, right: box.right + reach, bottom: box.bottom + reach };
+      const clipped = [];
+      for (let el = input.parentElement; el && el !== document.body; el = el.parentElement) {
+        const s = getComputedStyle(el);
+        if (s.overflowX === "visible" && s.overflowY === "visible") continue;
+        const r = el.getBoundingClientRect();
+        const left = r.left + el.clientLeft;
+        const top = r.top + el.clientTop;
+        const cut = [
+          ring.left < left - 0.5 ? "left" : null,
+          ring.top < top - 0.5 ? "top" : null,
+          ring.right > left + el.clientWidth + 0.5 ? "right" : null,
+          ring.bottom > top + el.clientHeight + 0.5 ? "bottom" : null,
+        ].filter(Boolean);
+        if (cut.length > 0) clipped.push({ el: el.className, cut });
+      }
+      const fits = ["left", "top", "right", "bottom"].every((side) => Math.abs(box[side] - wrap[side]) <= 1);
+      const designRing = style.outlineStyle === "solid" && style.outlineWidth === "2px" && style.outlineOffset === "2px";
+      return {
+        ok: document.activeElement === input && designRing && fits && clipped.length === 0,
+        focused: document.activeElement === input,
+        outline: [style.outlineStyle, style.outlineWidth, style.outlineOffset],
+        input: [box.left, box.top, box.right, box.bottom].map(Math.round),
+        wrap: [wrap.left, wrap.top, wrap.right, wrap.bottom].map(Math.round),
+        clipped,
+      };
+    }),
+  );
+}
+
+// UPM-507: rename Save is a check icon button named Save. It holds no text
+// that could be clipped, and the whole control sits inside the title field.
+async function expectSaveWhole(page, label) {
+  const save = page.getByRole("button", { name: "Save", exact: true });
+  await save.waitFor();
+  await until(`${label} Save`, () =>
+    save.evaluate((button) => {
+      const box = button.getBoundingClientRect();
+      const field = document.querySelector("input[aria-label='New chat title']").getBoundingClientRect();
+      const inside =
+        box.left >= field.left - 0.5 &&
+        box.right <= field.right + 0.5 &&
+        box.top >= field.top - 0.5 &&
+        box.bottom <= field.bottom + 0.5;
+      const icon = Boolean(button.querySelector("svg.tabler-icon-check"));
+      return {
+        ok: button.scrollWidth <= button.clientWidth && inside && button.innerText.trim() === "" && icon,
+        scroll: [button.scrollWidth, button.clientWidth],
+        button: [box.left, box.top, box.right, box.bottom].map(Math.round),
+        field: [field.left, field.top, field.right, field.bottom].map(Math.round),
+        text: button.innerText,
+        icon,
+      };
+    }),
+  );
+}
+
+// UPM-507: the rules capped at --chat-container-width, with where to put a probe
+// for the ones that show only now and then (a fallback notice, a send error,
+// picked files), so every rule is read in its real place.
+const cappedRules = [
+  [".chat-thread-header", null],
+  [".chat-thread > .chat-messages", null],
+  [".chat-notices", ".chat-messages"],
+  [".chat-send-error", ".chat-composer-wrap"],
+  [".chat-attachments-pending", ".chat-composer-wrap"],
+  [".chat-composer-wrap > .upmo-composer", null],
+];
+
+async function threadWidths(page) {
+  return page.evaluate((rules) => {
+    const maxWidths = rules.map(([selector, home]) => {
+      let el = document.querySelector(selector);
+      let probe = null;
+      if (!el && home) {
+        probe = document.createElement("div");
+        probe.className = selector.slice(1);
+        document.querySelector(home).append(probe);
+        el = probe;
+      }
+      const value = el ? getComputedStyle(el).maxWidth : "missing";
+      probe?.remove();
+      return value;
+    });
+    const header = document.querySelector(".chat-thread-header").getBoundingClientRect().width;
+    const thread = document.querySelector(".chat-thread").getBoundingClientRect().width;
+    return { maxWidths, header: Math.round(header), thread: Math.round(thread) };
+  }, cappedRules);
+}
+
 async function openChat(page, name) {
   await page.getByRole("navigation", { name: "Chat list" }).getByRole("button", { name }).click();
   await page.getByRole("heading", { level: 2, name }).waitFor();
@@ -403,6 +504,8 @@ try {
   // Server search: "lead times" appears only in the assistant line of the
   // supplier-prices chat, so the sidebar button returns for the query.
   const searchBox = () => page.getByRole("textbox", { name: "Search chats" });
+  await searchBox().click();
+  await expectSearchRing(page, "UPM-507 at 1280x900");
   await searchBox().fill("lead times");
   await until("UPM-320 search returns the body-matched chat", async () => {
     const found = await list.getByRole("button", { name: "Summarize the supplier prices" }).count();
@@ -415,6 +518,7 @@ try {
   // Rename through the thread header: the heading and the sidebar show the new title.
   await page.getByRole("button", { name: "Rename chat" }).click();
   await page.getByRole("textbox", { name: "New chat title" }).fill("Q4 Offsite Plan");
+  await expectSaveWhole(page, "UPM-507 at 1280x900");
   await page.getByRole("button", { name: "Save" }).click();
   await page.getByRole("heading", { level: 2, name: "Q4 Offsite Plan" }).waitFor();
   await page.reload({ waitUntil: "domcontentloaded", timeout: 30_000 });
@@ -436,6 +540,24 @@ try {
     return { ok: gone };
   });
 
+  // UPM-507: with the list open the thread is capped at 880px. Collapsed, every
+  // capped part uses the full thread width; shown again, the cap is back.
+  const capped = (w) => w.maxWidths.every((value) => value === "880px");
+  await until("UPM-507 open list caps the thread", async () => {
+    const w = await threadWidths(page);
+    return { ok: capped(w), ...w };
+  });
+  await page.getByRole("button", { name: "Collapse sidebar" }).click();
+  await until("UPM-507 collapsed list frees the thread", async () => {
+    const w = await threadWidths(page);
+    return { ok: w.maxWidths.every((value) => value === "none") && Math.abs(w.header - w.thread) <= 1, ...w };
+  });
+  await page.getByRole("button", { name: "Show chats" }).click();
+  await until("UPM-507 shown list caps the thread again", async () => {
+    const w = await threadWidths(page);
+    return { ok: capped(w), ...w };
+  });
+
   // Phone width: the list is a drawer that starts shut, opens from the thread
   // header, and shuts again once a chat is picked.
   await page.setViewportSize({ width: 390, height: 800 });
@@ -444,6 +566,10 @@ try {
     const d = await drawer(page);
     return { ok: drawerShut(d), ...d };
   });
+  const phoneHeader = await page.evaluate(() => getComputedStyle(document.querySelector(".chat-thread-header")).maxWidth);
+  if (phoneHeader !== "none") {
+    throw new Error(`UPM-507: at 390x800 with the list shut the thread header max-width is ${phoneHeader}`);
+  }
   await expectNoSideScroll(page, "UPM-201 at 390x800");
   await expectComposerOnScreen(page, "UPM-201 at 390x800");
   await page.getByRole("button", { name: "Show chats" }).click();
@@ -451,11 +577,17 @@ try {
     const d = await drawer(page);
     return { ok: drawerOpen(d), ...d };
   });
+  await expectSearchRing(page, "UPM-507 at 390x800");
   await openChat(page, pricesTitle);
   await until("UPM-201 drawer shuts after a pick", async () => {
     const d = await drawer(page);
     return { ok: drawerShut(d), ...d };
   });
+  await page.getByRole("button", { name: "Rename chat" }).click();
+  await expectSaveWhole(page, "UPM-507 at 390x800");
+  await page.getByRole("button", { name: "Save" }).click();
+  await page.getByRole("textbox", { name: "New chat title" }).waitFor({ state: "hidden" });
+  await page.getByRole("heading", { level: 2, name: pricesTitle }).waitFor();
   await messageLog(page).getByText("llama3.3:70b · 58 tokens · Unknown").waitFor();
   await send(page, "Asked on a phone");
   await expectComposerOnScreen(page, "UPM-201 at 390x800 after a line");

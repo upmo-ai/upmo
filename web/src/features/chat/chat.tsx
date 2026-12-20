@@ -1,6 +1,6 @@
 import { Anchor, Card, Stack, Text, ThemeIcon, Title, useMantineTheme } from "@mantine/core";
 import { useMediaQuery } from "@mantine/hooks";
-import { IconLayoutSidebar, IconPencil, IconPlus, IconSearch, IconServer, IconTrash } from "@tabler/icons-react";
+import { IconCheck, IconLayoutSidebar, IconPencil, IconPlus, IconSearch, IconServer, IconTrash } from "@tabler/icons-react";
 import { useQuery, useQueryClient } from "@tanstack/react-query";
 import { Link } from "@tanstack/react-router";
 import { Fragment, useCallback, useEffect, useLayoutEffect, useRef, useState, type ChangeEvent } from "react";
@@ -723,9 +723,16 @@ export function ChatPage() {
                     value={renameText}
                     onChange={(event) => setRenameText(event.currentTarget.value)}
                     rightSection={
-                      <Button type="submit" size="xs" variant="filled" disabled={!renameText.trim() || rename.isPending}>
-                        Save
-                      </Button>
+                      <IconButton
+                        type="submit"
+                        aria-label="Save"
+                        variant="subtle"
+                        size={28}
+                        className="chat-head-btn"
+                        disabled={!renameText.trim() || rename.isPending}
+                      >
+                        <IconCheck size={16} stroke={1.75} aria-hidden="true" />
+                      </IconButton>
                     }
                   />
                   {renameError ? <Text c="red" size="xs">{renameError}</Text> : null}
