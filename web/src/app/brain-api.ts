@@ -1643,6 +1643,14 @@ export function createBrainApi(): ApiClient {
           form.append("title", input.title ?? "");
           await call(`${knowledgePath(folderId)}/sources/file`, { method: "POST", body: form }).catch((cause) => gone(cause, FOLDER_GONE));
         },
+        async addClip(folderId, input) {
+          const sent = { url: input.url, title: input.title, markdown: input.markdown };
+          const answer = await call(`${knowledgePath(folderId)}/sources/clip`, { method: "POST", body: sent }).catch((cause) =>
+            gone(cause, FOLDER_GONE),
+          );
+          const body = record(answer, "clip");
+          return { id: text(body, "id"), revision: whole(body, "revision"), chunks: whole(body, "chunks"), skipped: flag(body, "skipped") };
+        },
         async reingest(folderId, sourceId) {
           const path = `${knowledgePath(folderId)}/sources/${encodeURIComponent(sourceId)}/reingest`;
           await call(path, { method: "POST" }).catch((cause) => gone(cause, SOURCE_GONE));

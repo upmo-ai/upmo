@@ -28,6 +28,7 @@ import { EditProviderPage, NewProviderPage } from "../features/providers/provide
 import { OpenRouterCallbackPage } from "../features/providers/openrouter-callback";
 import { ProviderPricesPage } from "../features/providers/prices";
 import { TaskPage, TasksPage } from "../features/tasks/tasks";
+import { ClipPage, rememberClipReturn } from "../features/knowledge/clip";
 import { KnowledgeFolderPage } from "../features/knowledge/folder";
 import { KnowledgePage } from "../features/knowledge/knowledge";
 import { ModelsPage } from "../features/models/models";
@@ -92,7 +93,7 @@ function SessionErrorPage() {
 const shellRoute = createRoute({
   getParentRoute: () => rootRoute,
   id: "shell",
-  beforeLoad: async ({ context }) => {
+  beforeLoad: async ({ context, location }) => {
     try {
       await context.queryClient.ensureQueryData({
         queryKey: sessionQueryKey(),
@@ -103,6 +104,7 @@ const shellRoute = createRoute({
         (err instanceof BrainError && err.status === 401 && err.error === "unauthorized") ||
         (err && typeof err === "object" && (err as { status?: unknown }).status === 401 && (err as { error?: unknown }).error === "unauthorized")
       ) {
+        if (location.pathname === "/clip") rememberClipReturn();
         throw redirect({ to: "/login" });
       }
       throw err;
@@ -170,6 +172,12 @@ const knowledgeFolderRoute = createRoute({
   getParentRoute: () => knowledgeRoute,
   path: "$folderId",
   component: KnowledgeFolderPage,
+});
+
+const clipRoute = createRoute({
+  getParentRoute: () => shellRoute,
+  path: "/clip",
+  component: ClipPage,
 });
 
 const usageRoute = createRoute({
@@ -423,6 +431,7 @@ const routeTree = rootRoute.addChildren([
     automationsRoute,
     agentsRoute,
     knowledgeRoute.addChildren([knowledgeIndexRoute, knowledgeFolderRoute]),
+    clipRoute,
     usageRoute,
     connectorsRoute.addChildren([
       connectorsIndexRoute,

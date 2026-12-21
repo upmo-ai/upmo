@@ -8,6 +8,7 @@ import { Button, StatusAlert } from "@upmo-ai/components";
 import { LoginAgreement } from "./agreement";
 import { BrandLink } from "./brand";
 import { createPasskeyFromLink, isCanceled } from "./passkeys";
+import { takeSignInReturn } from "../features/knowledge/clip";
 
 import "./sign-in.css";
 
@@ -22,7 +23,7 @@ export function LinkPage() {
     try {
       await createPasskeyFromLink(token);
       queryClient.clear();
-      await navigate({ to: "/" });
+      await navigate({ to: takeSignInReturn() });
     } catch (err) {
       setMessage(
         isCanceled(err)
