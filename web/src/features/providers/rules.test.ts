@@ -78,6 +78,7 @@ describe("baseUrlRequired", () => {
     expect(baseUrlRequired("lmstudio", "http://localhost:1234")).toBe(true);
     expect(baseUrlRequired("deepseek")).toBe(true);
     expect(baseUrlRequired("openai_compat", undefined)).toBe(true);
+    expect(baseUrlRequired("openai_compat", "")).toBe(true);
   });
 
   it("does not require one when the provider has a hosted default", () => {

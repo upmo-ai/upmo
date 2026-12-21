@@ -443,6 +443,10 @@ func (s Providers) Add(ctx context.Context, user string, in NewProvider) (domain
 	if err != nil {
 		return domain.Provider{}, err
 	}
+	// Custom has no default address, so an account without one could reach nothing.
+	if base == "" && domain.VendorKey(in.Provider) == "custom" {
+		return domain.Provider{}, domain.Invalid("A base URL is required.")
+	}
 	key, err := domain.CleanKeyForAdapter(in.Adapter, in.APIKey)
 	if err != nil {
 		return domain.Provider{}, err
@@ -567,6 +571,11 @@ func (s Providers) Change(ctx context.Context, user, id string, in ProviderChang
 	if in.BaseURL != nil || in.PlanKind != nil {
 		if next.BaseURL, err = domain.CleanBaseURLForAdapter(next.Adapter, next.PlanKind, next.BaseURL); err != nil {
 			return domain.Provider{}, err
+		}
+		// PUT carries no provider label, so the saved one says whether this is
+		// Custom. Only a sent base_url is refused: a legacy empty URL may stay.
+		if in.BaseURL != nil && next.BaseURL == "" && domain.VendorKey(cur.Provider) == "custom" {
+			return domain.Provider{}, domain.Invalid("A base URL is required.")
 		}
 		reset = reset || next.BaseURL != cur.BaseURL
 	}

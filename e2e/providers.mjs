@@ -64,7 +64,8 @@ try {
     await heading("Connect a provider").waitFor();
     await button(vendor).click();
     await button("Continue").click();
-    await page.getByText(new RegExp(`${vendor} Credentials & Plan`)).waitFor();
+    // The vendor name may hold regex characters: "Custom (OpenAI-compatible)".
+    await page.getByText(new RegExp(`${vendor.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")} Credentials & Plan`)).waitFor();
     const base = page.getByLabel(/Base URL/);
     if ((await base.getAttribute("placeholder")) !== placeholder) {
       throw new Error(`${vendor} base URL placeholder is ${await base.getAttribute("placeholder")}`);
@@ -156,6 +157,7 @@ try {
   // can continue. The placeholder key is never submitted to the server.
   await checkTemplateEndpoint("Azure OpenAI", "https://{resource}.openai.azure.com/openai/v1", "https://example.openai.azure.com/openai/v1");
   await checkTemplateEndpoint("Bedrock Mantle", "https://bedrock-mantle.{region}.api.aws/v1", "https://bedrock-mantle.us-east-1.api.aws/v1");
+  await checkTemplateEndpoint("Custom (OpenAI-compatible)", "https://api.example.com", "https://llm.example.com");
   await page.getByRole("link", { name: "Cancel" }).click();
   await heading("Providers").waitFor();
 

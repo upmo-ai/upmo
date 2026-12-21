@@ -34,6 +34,7 @@ const vendors: ProviderVendor[] = [
   { key: "bedrock-mantle", name: "Bedrock Mantle", adapter: "openai_compat", default_base_url: "", suggested_plan: "metered" },
   { key: "vertex", name: "Google Vertex AI", adapter: "vertex", default_base_url: "", suggested_plan: "metered" },
   { key: "ollama", name: "Ollama", adapter: "openai_compat", default_base_url: "http://localhost:11434", suggested_plan: "local" },
+  { key: "custom", name: "Custom (OpenAI-compatible)", adapter: "openai_compat", default_base_url: "", suggested_plan: "metered" },
 ];
 
 const catalogRow = {
@@ -391,13 +392,13 @@ describe("providers", () => {
     expect(screen.queryByRole("button", { name: "Anthropic" })).toBeNull();
   });
 
-  it("has a brand mark for every vendor", () => {
+  it("has a brand mark for every vendor but Custom, which shows the generic glyph", () => {
     const aliasOf: Record<string, string> = aliases;
     const missing = vendors
       .map(({ key }) => key)
       .filter((key) => !Object.hasOwn(marks, aliasOf[key] ?? key));
 
-    expect(missing).toEqual([]);
+    expect(missing).toEqual(["custom"]);
   });
 
   it("suggests the vendor's plan with one line under each choice", async () => {
@@ -524,6 +525,44 @@ describe("providers", () => {
       expect(isDisabled(continueButton())).toBe(true);
       fireEvent.change(baseUrl, { target: { value: endpoint } });
       expect(isDisabled(continueButton())).toBe(false);
+    });
+
+    it("requires a base URL for Custom (OpenAI-compatible) and adds the models it does not list by id", async () => {
+      const requests = stubProviderApi({ testResponse: { ok: true, latency_ms: 12 } });
+      renderAt("/settings/providers/new");
+      click(await screen.findByRole("button", { name: "Custom (OpenAI-compatible)" }));
+      await continueTo(/Custom \(OpenAI-compatible\) Credentials & Plan/);
+
+      const baseUrl = screen.getByLabelText(/Base URL/) as HTMLInputElement;
+      expect(baseUrl.value).toBe("");
+      expect(baseUrl.placeholder).toBe("https://api.example.com");
+      expect(
+        screen.getByText(
+          "Required. Address of the provider's API as its documentation gives it, for example https://api.example.com, without the chat path.",
+        ),
+      ).toBeTruthy();
+      expect(isDisabled(continueButton())).toBe(true);
+      fireEvent.change(screen.getByLabelText(/^API Key/), { target: { value: "sk-test-key-12" } });
+      expect(isDisabled(continueButton())).toBe(true);
+      fireEvent.change(baseUrl, { target: { value: "https://llm.example.com" } });
+      expect(isDisabled(continueButton())).toBe(false);
+
+      await continueTo("Connection Verification");
+      await passTest();
+      expect(screen.getByText("The provider listed no models. Add the ones you use by id.")).toBeTruthy();
+      await continueTo(/Models & Pricing for Custom \(OpenAI-compatible\)/);
+      fireEvent.change(screen.getByPlaceholderText("e.g. my-org/fine-tuned-model"), { target: { value: "m1" } });
+      clickButton("Add");
+      clickButton("Connect provider");
+
+      const addBody = await sentBody(requests, "POST", "/api/providers");
+      expect([addBody.provider, addBody.adapter, addBody.plan_kind, addBody.base_url, addBody.models]).toEqual([
+        "custom",
+        "openai_compat",
+        "metered",
+        "https://llm.example.com",
+        ["m1"],
+      ]);
     });
 
     it("names the general API and the Coding Plan base URL for Z.AI", async () => {
@@ -994,6 +1033,7 @@ describe("providers", () => {
         account("a6", "bedrock-mantle"),
         account("a7", "vertex"),
         account("a8", "zai"),
+        account("a9", "custom"),
       ],
     });
     renderAt("/settings/providers");
@@ -1020,8 +1060,9 @@ describe("providers", () => {
     for (const mark of [anthropic, openai, gemini, nebius, bedrockMantle, vertex, zai]) {
       expect(mark.classList.contains("tabler-icon")).toBe(false);
     }
-    // A provider without a mark gets the generic server glyph.
+    // A provider without a mark, Custom among them, gets the generic server glyph.
     expect(unknown.classList.contains("tabler-icon-server")).toBe(true);
+    expect(cardMark(screen.getByTestId("provider-card-a9")).classList.contains("tabler-icon-server")).toBe(true);
   });
 });
 
