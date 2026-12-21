@@ -48,6 +48,13 @@ const vertex: ProviderVendor = {
   default_base_url: "",
   suggested_plan: "metered",
 };
+const custom: ProviderVendor = {
+  key: "custom",
+  name: "Custom (OpenAI-compatible)",
+  adapter: "openai_compat",
+  default_base_url: "",
+  suggested_plan: "metered",
+};
 
 describe("the picker's vendors", () => {
   it("are the brain's vendors in its order, with the test provider only in a dev build", () => {
@@ -91,8 +98,8 @@ describe("the picker's vendors", () => {
     expect(baseUrlRequired(TEST_VENDOR.adapter, TEST_VENDOR.defaultBaseUrl)).toBe(false);
   });
 
-  it("requires an entered endpoint for Azure, Bedrock Mantle, and Vertex AI", () => {
-    for (const row of [azure, mantle, vertex]) {
+  it("requires an entered endpoint for Azure, Bedrock Mantle, Vertex AI, and Custom", () => {
+    for (const row of [azure, mantle, vertex, custom]) {
       const vendor = pickerVendor(row);
       expect([vendor.id, adapterKey(vendor.adapter), baseUrlRequired(vendor.adapter, vendor.defaultBaseUrl)]).toEqual([
         row.key,

@@ -399,6 +399,11 @@ func TestFeature_UPM363_VendorAndCatalogRoutes(t *testing.T) {
 		vendors[0].SuggestedPlan != domain.PlanMetered {
 		t.Fatalf("vendors = %+v", vendors)
 	}
+	if last := vendors[len(vendors)-1]; last != (vendorResp{
+		Key: "custom", Name: "Custom (OpenAI-compatible)", Adapter: domain.AdapterOpenAI, DefaultBaseURL: "", SuggestedPlan: domain.PlanMetered,
+	}) {
+		t.Fatalf("last vendor = %+v", last)
+	}
 
 	// When a signed-in person requests GET /api/providers/catalog?vendor=openai via the app pool.
 	code, raw = r.call(ada, http.MethodGet, "/api/providers/catalog?vendor=openai", nil)
@@ -449,7 +454,8 @@ func TestFeature_UPM363_VendorAndCatalogRoutes(t *testing.T) {
 	}
 
 	// Empty or unknown vendor returns an empty array (never the '' fallback rows).
-	for _, q := range []string{"", "unknown-vendor"} {
+	// Custom is a picker vendor with no catalog of its own.
+	for _, q := range []string{"", "unknown-vendor", "custom"} {
 		code, raw = r.call(ada, http.MethodGet, "/api/providers/catalog?vendor="+q, nil)
 		if code != http.StatusOK || strings.TrimSpace(string(raw)) != "[]" {
 			t.Fatalf("catalog?vendor=%q = %d %s, want []", q, code, raw)

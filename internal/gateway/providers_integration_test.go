@@ -477,6 +477,243 @@ func TestOwnerAddsListsUpdatesAndRemoves(t *testing.T) {
 	r.assertNoSecrets(adaKey)
 }
 
+func TestFeature_UPM509_MemberAddsACustomProviderWithARequiredBaseURL(t *testing.T) {
+	r := newRig(t, masterKeys(t, 'a'))
+	if _, err := r.owner.Exec(context.Background(), `
+		INSERT INTO identity.users (id, email, email_hash, email_hash_key_id, name, role_id, joined_at)
+		VALUES
+		  ($1::uuid, 'eve@example.test', sha256('eve@example.test'::bytea), 'k1', 'Eve', (SELECT id FROM identity.roles WHERE key = 'owner'), now()),
+		  ($2::uuid, 'ada@example.test', sha256('ada@example.test'::bytea), 'k1', 'Ada', (SELECT id FROM identity.roles WHERE key = 'member'), now())`, eve, ada); err != nil {
+		t.Fatal(err)
+	}
+	custom := func(baseURL string) map[string]any {
+		return map[string]any{
+			"provider": "custom", "name": "Proxy", "adapter": "openai_compat", "plan_kind": "metered",
+			"base_url": baseURL, "api_key": "sk-test-key-12", "models": []string{"m1"},
+		}
+	}
+
+	// An empty or blank address is refused, and nothing is stored.
+	for _, blank := range []string{"", "   "} {
+		code, raw := r.add(ada, custom(blank))
+		if code != http.StatusUnprocessableEntity || message(t, raw) != "A base URL is required." {
+			t.Errorf("base_url %q = %d %s, want 422 A base URL is required.", blank, code, raw)
+		}
+	}
+	if n := r.count(`SELECT count(*) FROM gateway.provider_accounts WHERE name = 'Proxy'`); n != 0 {
+		t.Fatalf("%d accounts after refused adds, want 0", n)
+	}
+
+	made := r.mustAdd(ada, custom("https://llm.example.com"))
+	var stored string
+	if err := r.owner.QueryRow(context.Background(), `SELECT base_url FROM gateway.provider_accounts WHERE id = $1::uuid`, made.ID).Scan(&stored); err != nil {
+		t.Fatal(err)
+	}
+	if made.Provider != "custom" || made.BaseURL != "https://llm.example.com" || stored != "https://llm.example.com" {
+		t.Fatalf("made = %+v, stored base URL %q", made, stored)
+	}
+
+	// A local Custom row with a saved URL, the shape body() saves, still lists.
+	prov := newFakeProvider(t)
+	r.mustAdd(ada, body("Alpha local", prov.url(), ""))
+	rows := r.list(ada)
+	if len(rows) != 2 || rows[0].Provider != "custom" || rows[0].BaseURL != prov.url() ||
+		rows[1].Provider != "custom" || rows[1].BaseURL != "https://llm.example.com" {
+		t.Fatalf("list = %+v", rows)
+	}
+}
+
+// vic is the seeded viewer in the UPM-509 role tests.
+const vic = "44444444-4444-4444-8444-444444444444"
+
+// newRoleRig seeds eve as owner, bob as admin, ada as member and vic as
+// viewer, and wires LocalPlan and Allow the way brain does, so each role
+// meets the gates it meets live.
+func newRoleRig(t *testing.T) *rig {
+	t.Helper()
+	r := newRig(t, masterKeys(t, 'a'))
+	if _, err := r.owner.Exec(context.Background(), `
+		INSERT INTO identity.users (id, email, email_hash, email_hash_key_id, name, role_id, joined_at)
+		VALUES
+		  ($1::uuid, 'eve@example.test', sha256('eve@example.test'::bytea), 'k1', 'Eve', (SELECT id FROM identity.roles WHERE key = 'owner'), now()),
+		  ($2::uuid, 'bob@example.test', sha256('bob@example.test'::bytea), 'k1', 'Bob', (SELECT id FROM identity.roles WHERE key = 'admin'), now()),
+		  ($3::uuid, 'ada@example.test', sha256('ada@example.test'::bytea), 'k1', 'Ada', (SELECT id FROM identity.roles WHERE key = 'member'), now()),
+		  ($4::uuid, 'vic@example.test', sha256('vic@example.test'::bytea), 'k1', 'Vic', (SELECT id FROM identity.roles WHERE key = 'viewer'), now())`,
+		eve, bob, ada, vic); err != nil {
+		t.Fatal(err)
+	}
+	members := identity.Members(r.app, nil, "", nil, nil)
+	settingsAllow := func(ctx context.Context, user string) (string, error) {
+		person, err := identity.ParseUserID(user)
+		if err != nil {
+			return "", err
+		}
+		return members.SettingsAllow(ctx, person)
+	}
+	r.svc.LocalPlan = func(ctx context.Context, user string) bool {
+		allow, err := settingsAllow(ctx, user)
+		return err == nil && allow != ""
+	}
+	r.svc.Allow = settingsAllow
+	r.mount(slog.New(slog.NewJSONHandler(r.logs, nil)))
+	return r
+}
+
+// customBody is the UPM-509 example 2.a account: a metered Custom provider.
+func customBody(name, baseURL string) map[string]any {
+	return map[string]any{
+		"provider": "custom", "name": name, "adapter": "openai_compat", "plan_kind": "metered",
+		"base_url": baseURL, "api_key": "sk-test-key-12", "models": []string{"m1"},
+	}
+}
+
+func (r *rig) storedBaseURL(id string) string {
+	r.t.Helper()
+	var base string
+	if err := r.owner.QueryRow(context.Background(), `SELECT base_url FROM gateway.provider_accounts WHERE id = $1::uuid`, id).Scan(&base); err != nil {
+		r.t.Fatal(err)
+	}
+	return base
+}
+
+func TestFeature_UPM509_ChangeRefusesAnEmptyCustomBaseURL(t *testing.T) {
+	r := newRoleRig(t)
+	made := r.mustAdd(ada, customBody("Proxy", "https://llm.example.com"))
+
+	// The PUT has no provider field: the saved Custom label decides.
+	code, raw := r.call(ada, http.MethodPut, "/api/providers/"+made.ID, map[string]any{"base_url": ""})
+	if code != http.StatusUnprocessableEntity || message(t, raw) != "A base URL is required." {
+		t.Fatalf("empty base_url = %d %s, want 422 A base URL is required.", code, raw)
+	}
+	if got := r.storedBaseURL(made.ID); got != "https://llm.example.com" {
+		t.Fatalf("stored base URL after refused change = %q", got)
+	}
+
+	// A PUT that omits base_url keeps the saved URL.
+	code, raw = r.call(ada, http.MethodPut, "/api/providers/"+made.ID, map[string]any{"name": "Proxy renamed"})
+	if code != http.StatusOK || decode[account](t, raw).BaseURL != "https://llm.example.com" || r.storedBaseURL(made.ID) != "https://llm.example.com" {
+		t.Fatalf("rename = %d %s, stored %q", code, raw, r.storedBaseURL(made.ID))
+	}
+
+	// A legacy Custom row whose saved URL is already empty takes a plan-only
+	// PUT and keeps its empty URL.
+	if _, err := r.owner.Exec(context.Background(), `UPDATE gateway.provider_accounts SET base_url = '' WHERE id = $1::uuid`, made.ID); err != nil {
+		t.Fatal(err)
+	}
+	code, raw = r.call(ada, http.MethodPut, "/api/providers/"+made.ID, map[string]any{"plan_kind": "subscription"})
+	if code != http.StatusOK {
+		t.Fatalf("plan-only PUT of a legacy empty-URL Custom row = %d %s, want 200", code, raw)
+	}
+	if got := decode[account](t, raw); got.PlanKind != "subscription" || got.BaseURL != "" || r.storedBaseURL(made.ID) != "" {
+		t.Fatalf("legacy row after plan-only PUT = %+v, stored %q", got, r.storedBaseURL(made.ID))
+	}
+}
+
+func TestFeature_UPM509_CustomUsesThePlanAddressAndKeyRules(t *testing.T) {
+	r := newRoleRig(t)
+	noKey := customBody("No key", "https://llm.example.com")
+	delete(noKey, "api_key")
+	emptyKey := customBody("Empty key", "https://llm.example.com")
+	emptyKey["api_key"] = ""
+	for _, tc := range []struct {
+		name string
+		body map[string]any
+		want string
+	}{
+		{"2.c metered http", customBody("Plain http", "http://llm.example.com"), "The base URL must start with https://."},
+		{"2.d metered private", customBody("Private", "https://10.0.0.5"), "The base URL points at a private or internal address. Use the local plan for a provider on your own network."},
+		{"2.e metered empty key", emptyKey, "An API key is required."},
+		{"2.e metered no key", noKey, "An API key is required."},
+		{"2.k metered metadata", customBody("Metadata", "https://169.254.169.254"), "The base URL points at a blocked address."},
+	} {
+		code, raw := r.add(ada, tc.body)
+		if code != http.StatusUnprocessableEntity || message(t, raw) != tc.want {
+			t.Errorf("%s = %d %s, want 422 %q", tc.name, code, raw, tc.want)
+		}
+	}
+	if n := r.count(`SELECT count(*) FROM gateway.provider_accounts`); n != 0 {
+		t.Fatalf("%d accounts after refused adds, want 0", n)
+	}
+}
+
+func TestFeature_UPM509_EveryRoleAddsAPrivateCustomAndOnlyManagersGoLocalOrShare(t *testing.T) {
+	r := newRoleRig(t)
+	local := func(name string) map[string]any {
+		b := customBody(name, "http://127.0.0.1:8080")
+		b["plan_kind"] = "local"
+		delete(b, "api_key")
+		return b
+	}
+	shared := func(name string) map[string]any {
+		b := customBody(name, "https://llm.example.com")
+		b["visibility"] = "everyone"
+		return b
+	}
+	roles := []struct {
+		role, user string
+		manager    bool
+	}{{"owner", eve, true}, {"admin", bob, true}, {"member", ada, false}, {"viewer", vic, false}}
+	for _, p := range roles {
+		// 2.a, 2.g, 2.l: every role adds a private metered Custom account.
+		code, raw := r.add(p.user, customBody("Proxy", "https://llm.example.com"))
+		if code != http.StatusCreated {
+			t.Errorf("%s private add = %d %s, want 201", p.role, code, raw)
+		} else if got := decode[account](t, raw); got.Provider != "custom" || got.BaseURL != "https://llm.example.com" || got.Visibility != "private" {
+			t.Errorf("%s private add = %+v", p.role, got)
+		}
+
+		// 2.f, 2.g: local Custom with no key is for the owner or an admin.
+		code, raw = r.add(p.user, local("Local "+p.role))
+		switch {
+		case p.manager && code != http.StatusCreated:
+			t.Errorf("%s local add = %d %s, want 201", p.role, code, raw)
+		case p.manager:
+			if got := decode[account](t, raw); got.PlanKind != "local" || got.BaseURL != "http://127.0.0.1:8080" || got.KeyHint != "" {
+				t.Errorf("%s local add = %+v", p.role, got)
+			}
+		case code != http.StatusForbidden || message(t, raw) != "Only the workspace owner or an admin can use a provider on the local plan.":
+			t.Errorf("%s local add = %d %s, want 403 local-plan sentence", p.role, code, raw)
+		}
+
+		// 2.i: sharing needs settings:manage.
+		code, raw = r.add(p.user, shared("Shared "+p.role))
+		switch {
+		case p.manager && code != http.StatusCreated:
+			t.Errorf("%s share = %d %s, want 201", p.role, code, raw)
+		case p.manager:
+			if got := decode[account](t, raw); got.Visibility != "everyone" {
+				t.Errorf("%s share = %+v", p.role, got)
+			}
+		case code != http.StatusForbidden || message(t, raw) != "Only workspace admins can share a provider.":
+			t.Errorf("%s share = %d %s, want 403 share sentence", p.role, code, raw)
+		}
+	}
+
+	// Each refusal stored nothing: the member and viewer own only their private Proxy.
+	if n := r.count(`SELECT count(*) FROM gateway.provider_accounts WHERE provider = 'custom' AND name = 'Proxy' AND visibility = 'private'`); n != 4 {
+		t.Errorf("%d private Custom accounts, want 4", n)
+	}
+	if n := r.count(`SELECT count(*) FROM gateway.provider_accounts WHERE owner_user_id IN ($1::uuid, $2::uuid) AND name <> 'Proxy'`, ada, vic); n != 0 {
+		t.Errorf("%d refused member or viewer accounts were stored, want 0", n)
+	}
+}
+
+func TestFeature_UPM509_MemberProvidersOffRefusesACustomAdd(t *testing.T) {
+	r := newRoleRig(t)
+	r.svc.MemberProvidersAllowed = func(context.Context, string) (bool, error) { return false, nil }
+	r.mount(slog.New(slog.NewJSONHandler(r.logs, nil)))
+	if _, err := r.owner.Exec(context.Background(), `UPDATE identity.workspace SET allow_member_providers = false WHERE id`); err != nil {
+		t.Fatal(err)
+	}
+	code, raw := r.add(ada, customBody("Proxy", "https://llm.example.com"))
+	if code != http.StatusForbidden || message(t, raw) != "Your workspace has turned off member providers." {
+		t.Fatalf("member add with member providers off = %d %s, want 403", code, raw)
+	}
+	if n := r.count(`SELECT count(*) FROM gateway.provider_accounts`); n != 0 {
+		t.Fatalf("%d accounts after the refused add, want 0", n)
+	}
+}
+
 func TestKeyIsSealedAndNeverReturnedOrLogged(t *testing.T) {
 	r := newRig(t, masterKeys(t, 'a'))
 	made := r.mustAdd(ada, map[string]any{

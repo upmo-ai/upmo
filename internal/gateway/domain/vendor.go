@@ -57,7 +57,7 @@ type Vendor struct {
 	Adapter string
 	// BaseURL is the vendor's root without a trailing slash. A path below the
 	// host that every call needs (such as /v1beta/openai) is part of it. Empty
-	// requires a user-entered base URL on a HostPatterns vendor.
+	// requires a user-entered base URL, on a HostPatterns vendor or on custom.
 	BaseURL       string
 	HostPatterns  []HostPattern
 	AuthStyle     AuthStyle
@@ -92,6 +92,9 @@ var vendors = []Vendor{
 	{Key: "azure", Name: "Azure OpenAI", Adapter: AdapterOpenAI, BaseURL: "", HostPatterns: []HostPattern{"*.openai.azure.com", "*.services.ai.azure.com"}, AuthStyle: AuthAPIKey, SuggestedPlan: PlanMetered, ChatPath: "/chat/completions", ModelsPath: "/models", EmbedPath: "/embeddings"},
 	{Key: "bedrock-mantle", Name: "Bedrock Mantle", Adapter: AdapterOpenAI, BaseURL: "", HostPatterns: []HostPattern{"bedrock-mantle.*.api.aws"}, AuthStyle: AuthBearer, SuggestedPlan: PlanMetered, ChatPath: "/chat/completions", ModelsPath: "/models", EmbedPath: ""},
 	{Key: "vertex", Name: "Google Vertex AI", Adapter: AdapterVertex, BaseURL: "", HostPatterns: []HostPattern{"aiplatform.googleapis.com", "*-aiplatform.googleapis.com"}, AuthStyle: AuthBearer, SuggestedPlan: PlanMetered, ChatPath: "/chat/completions", ModelsPath: "", EmbedPath: ""},
+	// custom has no host, so it never wins CompatPaths or PricingVendorFor;
+	// every account enters its own base URL.
+	{Key: "custom", Name: "Custom (OpenAI-compatible)", Adapter: AdapterOpenAI, BaseURL: "", SuggestedPlan: PlanMetered, ChatPath: "/v1/chat/completions", ModelsPath: "/v1/models", EmbedPath: "/v1/embeddings"},
 }
 
 // modelsDevVendors maps models.dev top-level provider ids to picker vendor

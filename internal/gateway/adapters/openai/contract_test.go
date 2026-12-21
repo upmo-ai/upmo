@@ -55,6 +55,7 @@ var contractUsage = map[string]domain.Usage{
 	"zai":            {Arrived: true, Input: 10, Output: 5, CacheRead: 2},
 	"azure":          {Arrived: true, Input: 6, Output: 3},
 	"bedrock-mantle": {Arrived: true, Input: 7, Output: 4},
+	"custom":         {Arrived: true, Input: 21, Output: 7},
 }
 
 func usageEqual(a, b domain.Usage) bool {
@@ -172,6 +173,8 @@ func contractBase(v domain.Vendor) string {
 		return "https://sample.openai.azure.com/openai/v1"
 	case "bedrock-mantle":
 		return "https://bedrock-mantle.us-east-1.api.aws/v1"
+	case "custom":
+		return "https://llm.example.com"
 	default:
 		return ""
 	}

@@ -4437,3 +4437,62 @@ func TestFeature_UPM395_ServiceTierGuardEndToEnd(t *testing.T) {
 		t.Fatalf("usage_daily for non-standard batch row = unpriced:%d cost:%v estimated:%v, want 1 / nil / false", unpricedCalls, dailyCost, dailyEstimated)
 	}
 }
+
+func TestFeature_UPM509_CustomPriceStaysUnknownAndMapsToCustom(t *testing.T) {
+	ctx := context.Background()
+	r := newRoleRig(t)
+	loadFixtureCatalog(t, ctx, postgres.Store{Pool: r.owner}, "cat-v1")
+	mine := r.mustAdd(ada, customBody("Proxy", "https://llm.example.com"))
+	managed := r.mustAdd(bob, customBody("Admin proxy", "https://llm.example.com"))
+
+	// An unknown price is left out of the JSON, never sent as 0.
+	unknown := func(who, id string) {
+		t.Helper()
+		code, raw := r.call(who, http.MethodGet, "/api/providers/"+id+"/pricing?model=m1", nil)
+		if code != http.StatusOK {
+			t.Fatalf("GET pricing = %d %s", code, raw)
+		}
+		var view struct {
+			Merged map[string]json.RawMessage `json:"merged"`
+		}
+		if err := json.Unmarshal(raw, &view); err != nil {
+			t.Fatal(err)
+		}
+		if price, ok := view.Merged["input_usd_per_mtok"]; ok {
+			t.Fatalf("merged.input_usd_per_mtok = %s, want it omitted: %s", price, raw)
+		}
+		var sources map[string]string
+		if err := json.Unmarshal(view.Merged["sources"], &sources); err != nil {
+			t.Fatal(err)
+		}
+		if sources["input_usd_per_mtok"] != "none" {
+			t.Fatalf("merged.sources.input_usd_per_mtok = %q, want none: %s", sources["input_usd_per_mtok"], raw)
+		}
+	}
+	unknown(ada, mine.ID)
+
+	storedMap := func(id string) string {
+		t.Helper()
+		var vendor string
+		if err := r.owner.QueryRow(ctx, `SELECT pricing_provider FROM gateway.provider_accounts WHERE id = $1::uuid`, id).Scan(&vendor); err != nil {
+			t.Fatal(err)
+		}
+		return vendor
+	}
+	mapCustom := map[string]any{"pricing_provider": "custom"}
+	if code, raw := r.call(bob, http.MethodPut, "/api/providers/"+managed.ID+"/pricing-map", mapCustom); code != http.StatusNoContent {
+		t.Fatalf("admin pricing-map custom = %d %s, want 204", code, raw)
+	}
+	if got := storedMap(managed.ID); got != "custom" {
+		t.Fatalf("admin account pricing_provider = %q, want custom", got)
+	}
+	// Custom has no catalog rows, so the mapped price stays unknown.
+	unknown(bob, managed.ID)
+
+	if code, raw := r.call(ada, http.MethodPut, "/api/providers/"+mine.ID+"/pricing-map", mapCustom); code != http.StatusForbidden {
+		t.Fatalf("member pricing-map custom = %d %s, want 403", code, raw)
+	}
+	if got := storedMap(mine.ID); got != "" {
+		t.Fatalf("member account pricing_provider = %q after a refused map, want empty", got)
+	}
+}

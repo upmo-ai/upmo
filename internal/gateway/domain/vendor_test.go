@@ -13,7 +13,25 @@ import (
 var pickerVendors = []string{
 	"anthropic", "openai", "gemini", "nebius", "ollama", "deepseek", "groq", "xai",
 	"openrouter", "mistral", "together", "cerebras", "fireworks", "perplexity", "cohere", "lmstudio",
-	"zai", "azure", "bedrock-mantle", "vertex",
+	"zai", "azure", "bedrock-mantle", "vertex", "custom",
+}
+
+// manualAddress is a vendor with no host of its own: every account enters its
+// base URL, and the host says nothing about which vendor it is.
+func manualAddress(v Vendor) bool { return v.BaseURL == "" && len(v.HostPatterns) == 0 }
+
+func TestCustomIsTheLastVendorAndHasNoAddressOfItsOwn(t *testing.T) {
+	list := Vendors()
+	got := list[len(list)-1]
+	want := Vendor{
+		Key: "custom", Name: "Custom (OpenAI-compatible)", Adapter: AdapterOpenAI, SuggestedPlan: PlanMetered,
+		ChatPath: "/v1/chat/completions", ModelsPath: "/v1/models", EmbedPath: "/v1/embeddings",
+	}
+	if got.Key != want.Key || got.Name != want.Name || got.Adapter != want.Adapter || got.BaseURL != "" ||
+		len(got.HostPatterns) != 0 || got.AuthStyle != AuthBearer || got.SuggestedPlan != want.SuggestedPlan ||
+		got.ChatPath != want.ChatPath || got.ModelsPath != want.ModelsPath || got.EmbedPath != want.EmbedPath || got.Local {
+		t.Fatalf("last vendor = %+v, want %+v", got, want)
+	}
 }
 
 func TestEveryPickerVendorResolvesToAnAdapterAndAURLPair(t *testing.T) {
@@ -36,7 +54,7 @@ func TestEveryPickerVendorResolvesToAnAdapterAndAURLPair(t *testing.T) {
 		}
 		base := v.BaseURL
 		if base == "" {
-			if len(v.HostPatterns) == 0 {
+			if len(v.HostPatterns) == 0 && key != "custom" {
 				t.Errorf("%s: empty base URL without host patterns", key)
 				continue
 			}
@@ -72,6 +90,9 @@ func TestEveryPickerVendorResolvesToAnAdapterAndAURLPair(t *testing.T) {
 func savedBases(v Vendor) []string {
 	if v.BaseURL != "" {
 		return []string{v.BaseURL}
+	}
+	if v.Key == "custom" {
+		return []string{"https://llm.example.com"}
 	}
 	var bases []string
 	for _, pattern := range v.HostPatterns {
@@ -126,7 +147,10 @@ func TestVendorForIgnoresCaseAndSpace(t *testing.T) {
 	if v, ok := VendorFor("  Anthropic "); !ok || v.Key != "anthropic" {
 		t.Fatalf("got %+v, %v", v, ok)
 	}
-	for _, key := range []string{"", "custom", "fake", "openai_compat"} {
+	if v, ok := VendorFor(" Custom "); !ok || v.Key != "custom" {
+		t.Fatalf("VendorFor(custom) = %+v, %v", v, ok)
+	}
+	for _, key := range []string{"", "fake", "openai_compat"} {
 		if _, ok := VendorFor(key); ok {
 			t.Errorf("%q is not a picker vendor", key)
 		}
@@ -269,7 +293,7 @@ func TestCompatPathsKnowEveryHostedCompatibleVendor(t *testing.T) {
 	for _, v := range Vendors() {
 		for _, base := range savedBases(v) {
 			got := CompatPaths(base)
-			if v.Adapter == AdapterOpenAI && !v.Local {
+			if v.Adapter == AdapterOpenAI && !v.Local && !manualAddress(v) {
 				if got.Key != v.Key {
 					t.Errorf("%s: base URL %q resolves to %q", v.Key, base, got.Key)
 				}
@@ -352,7 +376,7 @@ func TestPricingVendor(t *testing.T) {
 		for _, base := range savedBases(v) {
 			acct := Account{Provider: "openai", Adapter: v.Adapter, BaseURL: base}
 			want := v.Key
-			if v.Local {
+			if v.Local || manualAddress(v) {
 				want = ""
 			}
 			if got := PricingVendor(acct); got != want {
