@@ -390,13 +390,13 @@ describe("providers", () => {
     expect(screen.queryByRole("button", { name: "Anthropic" })).toBeNull();
   });
 
-  it("has a brand mark for every vendor except Nebius, Bedrock Mantle, and Vertex", () => {
+  it("has a brand mark for every vendor", () => {
     const aliasOf: Record<string, string> = aliases;
     const missing = vendors
       .map(({ key }) => key)
       .filter((key) => !Object.hasOwn(marks, aliasOf[key] ?? key));
 
-    expect(missing).toEqual(["nebius", "bedrock-mantle", "vertex"]);
+    expect(missing).toEqual([]);
   });
 
   it("suggests the vendor's plan with one line under each choice", async () => {
@@ -969,7 +969,15 @@ describe("providers", () => {
     });
     // The ids never equal a brand, so a card that fell back to its id would show the glyph.
     stubProviderApi({
-      accounts: [account("a1", "anthropic"), account("a2", "openai"), account("a3", "gemini"), account("a4", "acme-unknown")],
+      accounts: [
+        account("a1", "anthropic"),
+        account("a2", "openai"),
+        account("a3", "gemini"),
+        account("a4", "acme-unknown"),
+        account("a5", "nebius"),
+        account("a6", "bedrock-mantle"),
+        account("a7", "vertex"),
+      ],
     });
     renderAt("/settings/providers");
 
@@ -977,14 +985,20 @@ describe("providers", () => {
     const openai = cardMark(screen.getByTestId("provider-card-a2"));
     const gemini = cardMark(screen.getByTestId("provider-card-a3"));
     const unknown = cardMark(screen.getByTestId("provider-card-a4"));
+    const nebius = cardMark(screen.getByTestId("provider-card-a5"));
+    const bedrockMantle = cardMark(screen.getByTestId("provider-card-a6"));
+    const vertex = cardMark(screen.getByTestId("provider-card-a7"));
 
-    // Gemini reaches its mark through the alias table.
+    // Gemini, Bedrock Mantle and Vertex reach their marks through the alias table.
     const aliasOf: Record<string, string> = aliases;
     const markOf: Record<string, string> = marks;
     expect(anthropic.innerHTML).toBe(markMarkup(markOf.anthropic));
     expect(openai.innerHTML).toBe(markMarkup(markOf.openai));
     expect(gemini.innerHTML).toBe(markMarkup(markOf[aliasOf.gemini]));
-    for (const mark of [anthropic, openai, gemini]) {
+    expect(nebius.innerHTML).toBe(markMarkup(markOf.nebius));
+    expect(bedrockMantle.innerHTML).toBe(markMarkup(markOf.bedrock));
+    expect(vertex.innerHTML).toBe(markMarkup(markOf.vertexai));
+    for (const mark of [anthropic, openai, gemini, nebius, bedrockMantle, vertex]) {
       expect(mark.classList.contains("tabler-icon")).toBe(false);
     }
     // A provider without a mark gets the generic server glyph.
