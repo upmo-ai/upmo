@@ -72,6 +72,9 @@ function baseUrlHelp(meta: PickerVendor): string {
   if (meta.id === "azure") return "Required. Paste the Azure OpenAI base URL including /openai/v1, without the chat path.";
   if (meta.id === "bedrock-mantle") return "Required. Paste the Bedrock Mantle base URL including /v1, without the chat path.";
   if (meta.id === "vertex") return "Required. Paste the Vertex AI OpenAI endpoint URL ending in /endpoints/openapi, without /chat/completions.";
+  if (meta.id === "zai") {
+    return "Optional. Empty uses https://api.z.ai/api/paas/v4. For a Coding Plan key, use https://api.z.ai/api/coding/paas/v4. Give the address without the chat path.";
+  }
   const fallback = hostedBaseUrl(meta.defaultBaseUrl);
   if (fallback) {
     return `Optional. Empty uses ${fallback}. Change it only for a proxy or a private deployment, and give the address without the chat path.`;

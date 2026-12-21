@@ -29,6 +29,7 @@ const vendors: ProviderVendor[] = [
   { key: "anthropic", name: "Anthropic", adapter: "anthropic", default_base_url: "https://api.anthropic.com", suggested_plan: "metered" },
   { key: "openai", name: "OpenAI", adapter: "openai_compat", default_base_url: "https://api.openai.com", suggested_plan: "metered" },
   { key: "nebius", name: "Nebius", adapter: "openai_compat", default_base_url: "https://api.tokenfactory.nebius.com", suggested_plan: "metered" },
+  { key: "zai", name: "Z.AI", adapter: "openai_compat", default_base_url: "https://api.z.ai/api/paas/v4", suggested_plan: "metered" },
   { key: "azure", name: "Azure OpenAI", adapter: "openai_compat", default_base_url: "", suggested_plan: "metered" },
   { key: "bedrock-mantle", name: "Bedrock Mantle", adapter: "openai_compat", default_base_url: "", suggested_plan: "metered" },
   { key: "vertex", name: "Google Vertex AI", adapter: "vertex", default_base_url: "", suggested_plan: "metered" },
@@ -525,6 +526,21 @@ describe("providers", () => {
       expect(isDisabled(continueButton())).toBe(false);
     });
 
+    it("names the general API and the Coding Plan base URL for Z.AI", async () => {
+      stubProviderApi();
+      renderAt("/settings/providers/new");
+      click(await screen.findByRole("button", { name: "Z.AI" }));
+      await continueTo(/Z\.AI Credentials & Plan/);
+
+      const baseUrl = screen.getByLabelText(/Base URL/) as HTMLInputElement;
+      expect(baseUrl.placeholder).toBe("https://api.z.ai/api/paas/v4");
+      expect(
+        screen.getByText(
+          "Optional. Empty uses https://api.z.ai/api/paas/v4. For a Coding Plan key, use https://api.z.ai/api/coding/paas/v4. Give the address without the chat path.",
+        ),
+      ).toBeTruthy();
+    });
+
     it("uses multiline service account JSON, nil-model probe, and Vertex catalog pricing for Google Vertex AI", async () => {
       const vertexCatalog = [
         {
@@ -977,6 +993,7 @@ describe("providers", () => {
         account("a5", "nebius"),
         account("a6", "bedrock-mantle"),
         account("a7", "vertex"),
+        account("a8", "zai"),
       ],
     });
     renderAt("/settings/providers");
@@ -988,6 +1005,7 @@ describe("providers", () => {
     const nebius = cardMark(screen.getByTestId("provider-card-a5"));
     const bedrockMantle = cardMark(screen.getByTestId("provider-card-a6"));
     const vertex = cardMark(screen.getByTestId("provider-card-a7"));
+    const zai = cardMark(screen.getByTestId("provider-card-a8"));
 
     // Gemini, Bedrock Mantle and Vertex reach their marks through the alias table.
     const aliasOf: Record<string, string> = aliases;
@@ -998,7 +1016,8 @@ describe("providers", () => {
     expect(nebius.innerHTML).toBe(markMarkup(markOf.nebius));
     expect(bedrockMantle.innerHTML).toBe(markMarkup(markOf.bedrock));
     expect(vertex.innerHTML).toBe(markMarkup(markOf.vertexai));
-    for (const mark of [anthropic, openai, gemini, nebius, bedrockMantle, vertex]) {
+    expect(zai.innerHTML).toBe(markMarkup(markOf.zai));
+    for (const mark of [anthropic, openai, gemini, nebius, bedrockMantle, vertex, zai]) {
       expect(mark.classList.contains("tabler-icon")).toBe(false);
     }
     // A provider without a mark gets the generic server glyph.

@@ -52,6 +52,7 @@ var contractUsage = map[string]domain.Usage{
 	"perplexity":     {Arrived: true, Input: 20, Output: 5},
 	"cohere":         {Arrived: true, Input: 22, Output: 6},
 	"lmstudio":       {Arrived: true, Input: 8, Output: 5},
+	"zai":            {Arrived: true, Input: 10, Output: 5, CacheRead: 2},
 	"azure":          {Arrived: true, Input: 6, Output: 3},
 	"bedrock-mantle": {Arrived: true, Input: 7, Output: 4},
 }
@@ -193,6 +194,14 @@ func contractURL(base string, v domain.Vendor, operation string) string {
 			return "https://bedrock-mantle.us-east-1.api.aws/v1/chat/completions"
 		case "models":
 			return "https://bedrock-mantle.us-east-1.api.aws/v1/models"
+		}
+	}
+	if v.Key == "zai" {
+		switch operation {
+		case "chat":
+			return "https://api.z.ai/api/paas/v4/chat/completions"
+		case "models":
+			return "https://api.z.ai/api/paas/v4/models"
 		}
 	}
 	switch operation {
