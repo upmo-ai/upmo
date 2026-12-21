@@ -13,7 +13,7 @@ import (
 var pickerVendors = []string{
 	"anthropic", "openai", "gemini", "nebius", "ollama", "deepseek", "groq", "xai",
 	"openrouter", "mistral", "together", "cerebras", "fireworks", "perplexity", "cohere", "lmstudio",
-	"azure", "bedrock-mantle", "vertex",
+	"zai", "azure", "bedrock-mantle", "vertex",
 }
 
 func TestEveryPickerVendorResolvesToAnAdapterAndAURLPair(t *testing.T) {
@@ -203,7 +203,24 @@ func TestAnthropicIsTheNativeVendor(t *testing.T) {
 	}
 }
 
+func TestZAIIsACompatibleVendorWithoutEmbeddings(t *testing.T) {
+	v, ok := VendorFor("zai")
+	if !ok || v.Name != "Z.AI" || v.Adapter != AdapterOpenAI || v.SuggestedPlan != PlanMetered ||
+		v.BaseURL != "https://api.z.ai/api/paas/v4" || v.ChatPath != "/chat/completions" ||
+		v.ModelsPath != "/models" || v.EmbedPath != "" || v.AuthStyle != AuthBearer {
+		t.Fatalf("zai = %+v, %v", v, ok)
+	}
+}
+
 func TestCompatPathsFollowTheHost(t *testing.T) {
+	// The general API and the Coding Plan share host api.z.ai, so both are zai.
+	for _, base := range []string{"https://api.z.ai/api/paas/v4", "https://api.z.ai/api/coding/paas/v4"} {
+		got := CompatPaths(base)
+		if got.Key != "zai" || got.ChatPath != "/chat/completions" || got.ModelsPath != "/models" || got.EmbedPath != "" {
+			t.Errorf("CompatPaths(%q) = %q %q %q %q, want zai /chat/completions /models \"\"", base, got.Key, got.ChatPath, got.ModelsPath, got.EmbedPath)
+		}
+	}
+
 	generic := genericPaths
 	cases := []struct {
 		name, base string
@@ -305,13 +322,15 @@ func TestVendorMetadataAndModelsDevMapping(t *testing.T) {
 		}
 	}
 	cases := map[string]string{
-		"anthropic":      "anthropic",
-		"openai":         "openai",
-		"google":         "gemini",
-		"togetherai":     "together",
-		"fireworks-ai":   "fireworks",
-		"openrouter":     "openrouter",
-		"amazon-bedrock": "bedrock-mantle",
+		"anthropic":       "anthropic",
+		"openai":          "openai",
+		"google":          "gemini",
+		"togetherai":      "together",
+		"fireworks-ai":    "fireworks",
+		"openrouter":      "openrouter",
+		"amazon-bedrock":  "bedrock-mantle",
+		"zai":             "zai",
+		"zai-coding-plan": "zai",
 	}
 	for md, want := range cases {
 		got, ok := VendorForModelsDev(md)
@@ -319,7 +338,7 @@ func TestVendorMetadataAndModelsDevMapping(t *testing.T) {
 			t.Errorf("VendorForModelsDev(%q) = (%q, %v), want (%q, true)", md, got, ok, want)
 		}
 	}
-	for _, unmapped := range []string{"azure", "gemini", "together", "fireworks"} {
+	for _, unmapped := range []string{"azure", "gemini", "together", "fireworks", "zhipuai", "zhipuai-coding-plan"} {
 		if got, ok := VendorForModelsDev(unmapped); ok || got != "" {
 			t.Fatalf("unmapped models.dev provider %q mapped to (%q, %v)", unmapped, got, ok)
 		}
@@ -386,6 +405,16 @@ func TestPricingVendor(t *testing.T) {
 			name:    "mantle multiple region labels",
 			account: Account{Provider: "bedrock-mantle", Adapter: AdapterOpenAI, BaseURL: "https://bedrock-mantle.us.east-1.api.aws/v1"},
 			want:    "",
+		},
+		{
+			name:    "z.ai general API",
+			account: Account{Provider: "openai", Adapter: AdapterOpenAI, BaseURL: "https://api.z.ai/api/paas/v4"},
+			want:    "zai",
+		},
+		{
+			name:    "z.ai coding plan",
+			account: Account{Provider: "openai", Adapter: AdapterOpenAI, BaseURL: "https://api.z.ai/api/coding/paas/v4"},
+			want:    "zai",
 		},
 		{
 			name:    "local loopback",
