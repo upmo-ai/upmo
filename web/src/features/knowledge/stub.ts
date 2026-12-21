@@ -190,6 +190,24 @@ function withoutExtension(name: string): string {
   return dot > 0 ? name.slice(0, dot) : name;
 }
 
+/**
+ * The clip address as the server's normalizeClipRef stores it: http(s) with a host, lowercase scheme and
+ * host, no fragment, no default port, "/" for an empty path. Null when the server would refuse it.
+ * shortcut: WHATWG URL also resolves dot segments and punycodes hosts where Go keeps them, upgrade if a
+ * stub test needs those cases.
+ */
+function clipRef(raw: string): string | null {
+  let url: URL;
+  try {
+    url = new URL(raw.trim());
+  } catch {
+    return null;
+  }
+  if ((url.protocol !== "http:" && url.protocol !== "https:") || url.host === "") return null;
+  url.hash = "";
+  return url.href;
+}
+
 function words(text: string): string[] {
   return text
     .toLowerCase()
@@ -376,7 +394,8 @@ export function createKnowledgeStub(options: { ingestMs?: number } = {}): Knowle
       // and an address clipped into another folder is refused.
       async addClip(folderId, input) {
         const list = sourcesOf(folderId);
-        const url = input.url.trim();
+        const url = clipRef(input.url);
+        if (!url) throw new Error("the knowledge input was refused");
         const isClip = (item: StoredSource) => item.kind === "clip" && item.source_ref === url;
         if (Object.entries(sources).some(([id, items]) => id !== folderId && items.some(isClip))) {
           throw new Error("the knowledge input was refused");

@@ -186,6 +186,17 @@ describe("Clip page", () => {
     expect(history.location.pathname).toBe(`/knowledge/${NOTES}`);
   });
 
+  it("UPM-52.1 shows clip markdown and URL as text, never as an image or a link", async () => {
+    signedInBrain();
+    spyPosts();
+    renderAt("/clip", createBrainApi());
+    await openClip();
+    sendClip({ ...pageClip, markdown: "<img src=x onerror=alert(1)>" });
+    expect((await screen.findByText("<img src=x onerror=alert(1)>")).textContent).toBe("<img src=x onerror=alert(1)>");
+    expect(document.querySelector("img")).toBeNull();
+    expect(screen.getByText("https://example.com/page").closest("a")).toBeNull();
+  });
+
   const pounce = { source: "pounce", type: "clip", version: 1, clip: pageClip };
   it("UPM-52.1 ignores every message that is not a valid same-window Pounce clip and keeps asking for one", async () => {
     const rejected: [string, MessageEvent][] = [
@@ -556,5 +567,30 @@ describe("Clip stub", () => {
     const row = (await api.sources.list("folder-product")).find((item) => item.id === first.id);
     expect(row).toMatchObject({ title: "Page", kind: "clip", source_ref: "https://example.com/page", provenance: "web", status: "ready", revision: 2 });
     await expect(api.sources.addClip("folder-policies", pageClip)).rejects.toThrow("the knowledge input was refused");
+  });
+
+  it("UPM-52.1 identifies a clip by its normalized URL, as the server does", async () => {
+    const api = createStubApi().knowledge;
+    const first = await api.sources.addClip("folder-product", { ...pageClip, url: " https://EXAMPLE.com/page#one " });
+    expect(await api.sources.addClip("folder-product", pageClip)).toEqual({ id: first.id, revision: 1, chunks: 1, skipped: true });
+    expect(await api.sources.addClip("folder-product", { ...pageClip, url: "HTTPS://example.com:443/page", markdown: "New text." })).toEqual({
+      id: first.id,
+      revision: 2,
+      chunks: 1,
+      skipped: false,
+    });
+    const rows = (await api.sources.list("folder-product")).filter((item) => item.kind === "clip");
+    expect(rows.map((item) => item.source_ref)).toEqual(["https://example.com/page"]);
+    await expect(api.sources.addClip("folder-policies", { ...pageClip, url: "https://Example.com/page#two" })).rejects.toThrow(
+      "the knowledge input was refused",
+    );
+
+    const bare = await api.sources.addClip("folder-policies", { ...pageClip, url: "http://Docs.example.com:80" });
+    expect((await api.sources.list("folder-policies")).find((item) => item.id === bare.id)?.source_ref).toBe("http://docs.example.com/");
+
+    for (const url of ["", "   ", "ftp://example.com/x", "javascript:alert(1)", "not a url"]) {
+      await expect(api.sources.addClip("folder-legal", { ...pageClip, url })).rejects.toThrow("the knowledge input was refused");
+    }
+    expect((await api.sources.list("folder-legal")).filter((item) => item.kind === "clip")).toEqual([]);
   });
 });
