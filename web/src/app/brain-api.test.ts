@@ -1591,6 +1591,31 @@ describe("createBrainApi knowledge", () => {
     delete partial.can_edit;
     expect(() => toKnowledgeFolder(partial)).toThrow("The brain sent no can_edit.");
   });
+
+  it("UPM-52.1 saves a clip with the session cookie and reads the 201 body", async () => {
+    const fetcher = vi.fn<typeof fetch>(async () =>
+      Response.json({ id: "src-1", revision: 1, chunks: 1, skipped: false }, { status: 201 }),
+    );
+    vi.stubGlobal("fetch", fetcher);
+    const api = createBrainApi();
+    const saved = await api.knowledge.sources.addClip(F, {
+      url: "https://example.com/page",
+      title: "Page",
+      markdown: "Hello clip.",
+    });
+    expect(saved).toEqual({ id: "src-1", revision: 1, chunks: 1, skipped: false });
+    expect(fetcher.mock.calls).toEqual([
+      [
+        `${base}/sources/clip`,
+        {
+          credentials: "include",
+          method: "POST",
+          headers: { "content-type": "application/json" },
+          body: '{"url":"https://example.com/page","title":"Page","markdown":"Hello clip."}',
+        },
+      ],
+    ]);
+  });
 });
 
 describe("createBrainApi with no brain", () => {

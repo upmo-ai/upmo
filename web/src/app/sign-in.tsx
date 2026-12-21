@@ -5,6 +5,7 @@ import { useNavigate } from "@tanstack/react-router";
 import { useCallback, useEffect, useRef, useState } from "react";
 import { Button, Input, StatusAlert } from "@upmo-ai/components";
 
+import { takeSignInReturn } from "../features/knowledge/clip";
 import { LoginAgreement } from "./agreement";
 import { useApi } from "./api";
 import { BrandLink } from "./brand";
@@ -41,7 +42,7 @@ export function SignInPage() {
       .then(async (signedIn) => {
         if (!liveRef.current || !signedIn) return;
         queryClient.clear();
-        await navigate({ to: "/" });
+        await navigate({ to: takeSignInReturn() });
       })
       .catch(() => {
         // A missing passkey or a canceled prompt leaves the person on this page.
@@ -88,7 +89,7 @@ export function SignInPage() {
       await api.me.signIn("password");
       if (!body.offer_passkey) await api.me.dismissPasskeyOffer();
       queryClient.clear();
-      await navigate({ to: "/" });
+      await navigate({ to: takeSignInReturn() });
     } catch (err) {
       if (err instanceof TypeError) {
         setMessage("Try again.");
@@ -108,7 +109,7 @@ export function SignInPage() {
     try {
       await signInWithPasskey();
       queryClient.clear();
-      await navigate({ to: "/" });
+      await navigate({ to: takeSignInReturn() });
     } catch (err) {
       setMessage(
         isCanceled(err)

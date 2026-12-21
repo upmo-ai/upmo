@@ -49,6 +49,21 @@ export interface FileInput {
   title?: string;
 }
 
+/** A page clip from Pounce: the page address, its title and the page as Markdown. */
+export interface ClipInput {
+  url: string;
+  title: string;
+  markdown: string;
+}
+
+/** The clip route's answer. skipped is true when the same text was already saved. */
+export interface ClipSaved {
+  id: string;
+  revision: number;
+  chunks: number;
+  skipped: boolean;
+}
+
 export interface KnowledgeApi {
   folders: {
     list(): Promise<KnowledgeFolder[]>;
@@ -61,6 +76,7 @@ export interface KnowledgeApi {
     addMarkdown(folderId: string, input: MarkdownInput): Promise<void>;
     addUrl(folderId: string, input: UrlInput): Promise<void>;
     addFile(folderId: string, input: FileInput): Promise<void>;
+    addClip(folderId: string, input: ClipInput): Promise<ClipSaved>;
     reingest(folderId: string, sourceId: string): Promise<void>;
     remove(folderId: string, sourceId: string): Promise<void>;
   };

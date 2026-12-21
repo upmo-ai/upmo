@@ -372,6 +372,38 @@ export function createKnowledgeStub(options: { ingestMs?: number } = {}): Knowle
           input.file.name.includes("corrupt") ? "conversion failed" : null,
         );
       },
+      // As on the server: the same address in the same folder revises, unchanged text is skipped,
+      // and an address clipped into another folder is refused.
+      async addClip(folderId, input) {
+        const list = sourcesOf(folderId);
+        const url = input.url.trim();
+        const isClip = (item: StoredSource) => item.kind === "clip" && item.source_ref === url;
+        if (Object.entries(sources).some(([id, items]) => id !== folderId && items.some(isClip))) {
+          throw new Error("the knowledge input was refused");
+        }
+        const title = input.title.trim() || hostOf(url);
+        const found = list.find(isClip);
+        if (found && found.body === input.markdown) {
+          return { id: found.id, revision: found.revision, chunks: 1, skipped: true };
+        }
+        if (found) {
+          Object.assign(found, { title, body: input.markdown, revision: found.revision + 1, updated_at: new Date().toISOString() });
+          return { id: found.id, revision: found.revision, chunks: 1, skipped: false };
+        }
+        const stored: StoredSource = {
+          id: nextId("source"),
+          title,
+          kind: "clip",
+          source_ref: url,
+          provenance: "web",
+          status: "ready",
+          revision: 1,
+          updated_at: new Date().toISOString(),
+          body: input.markdown,
+        };
+        list.unshift(stored);
+        return { id: stored.id, revision: 1, chunks: 1, skipped: false };
+      },
       async reingest(folderId, sourceId) {
         const found = sourceOf(folderId, sourceId);
         if (found.status === "pending") throw new Error("That source is still being added.");

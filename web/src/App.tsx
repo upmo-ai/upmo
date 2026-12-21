@@ -7,6 +7,7 @@ import { createBrainApi } from "./app/brain-api";
 import { DEFAULT_STALE_MS } from "./app/live";
 import { createAppRouter, type RouterHistory } from "./app/router";
 import { stubMode } from "./app/stub-mode";
+import { rememberClipReturn } from "./features/knowledge/clip";
 
 function isUnauthorized(error: unknown): boolean {
   if (error instanceof BrainError) {
@@ -38,6 +39,7 @@ export function App({
             if (path === "/login" || path === "/login/link" || path === "/terms" || path === "/privacy") {
               return;
             }
+            if (path === "/clip") rememberClipReturn();
             void router.navigate({ to: "/login" });
           },
         }),

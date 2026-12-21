@@ -158,6 +158,7 @@ async function clickButton(name: string) {
 describe("sign in", () => {
   beforeEach(() => {
     localStorage.clear();
+    sessionStorage.clear();
   });
 
   afterEach(() => {
@@ -235,6 +236,90 @@ describe("sign in", () => {
     expect(screen.queryByText("Upmo can't reach the server.")).toBeNull();
     expect(screen.queryByRole("region", { name: offerName })).toBeNull();
     expect(fetchMock.mock.calls.filter(([input]) => String(input) === "/api/sign-in/password")).toHaveLength(1);
+  });
+
+  it("UPM-52.1 an unsigned visit to /clip asks for sign-in, then password sign-in returns to Clip", async () => {
+    let signedIn = false;
+    vi.stubGlobal(
+      "fetch",
+      vi.fn<typeof fetch>(async (input, init) => {
+        const url = String(input);
+        if (url === "/api/sign-in/password" && init?.method === "POST") {
+          signedIn = true;
+          return Response.json({ offer_passkey: false });
+        }
+        if (url === "/api/session") {
+          if (!signedIn) return Response.json({ error: "unauthorized" }, { status: 401 });
+          return Response.json({ user_id: "ada", sign_in_method: "password", has_password: true, passkey_count: 1 });
+        }
+        if (url === "/api/knowledge/folders") return Response.json([]);
+        return new Response("missing", { status: 404 });
+      }),
+    );
+    const history = renderAt("/clip", createBrainApi());
+    expect(await screen.findByLabelText("Email")).toBeTruthy();
+    expect(sessionStorage.getItem("upmo.clip.return")).toBe("/clip");
+
+    await submitPassword();
+    expect(await screen.findByRole("heading", { level: 1, name: "Clip" })).toBeTruthy();
+    expect(history.location.pathname).toBe("/clip");
+    expect(sessionStorage.getItem("upmo.clip.return")).toBeNull();
+  });
+
+  it.each(["/knowledge", "https://evil.example"])(
+    "UPM-52.1 a stored return of %s lands on Home after password sign-in",
+    async (stored) => {
+      sessionStorage.setItem("upmo.clip.return", stored);
+      stubPassword(false);
+      const history = renderAt("/login");
+      await submitPassword();
+      expect(await screen.findByRole("heading", { level: 1, name: "Home" })).toBeTruthy();
+      expect(history.location.pathname).toBe("/");
+      expect(sessionStorage.getItem("upmo.clip.return")).toBeNull();
+    },
+  );
+
+  it("UPM-52.1 the passkey button returns to Clip when the flag is /clip", async () => {
+    sessionStorage.setItem("upmo.clip.return", "/clip");
+    stubModalPasskey(credential, passkeyServer(() => new Response(null, { status: 204 })));
+    const history = renderAt("/login");
+    await clickButton("Log in with a passkey");
+    expect(await screen.findByRole("heading", { level: 1, name: "Clip" })).toBeTruthy();
+    expect(history.location.pathname).toBe("/clip");
+    expect(sessionStorage.getItem("upmo.clip.return")).toBeNull();
+  });
+
+  it("UPM-52.1 the autofill passkey returns to Clip when the flag is /clip", async () => {
+    sessionStorage.setItem("upmo.clip.return", "/clip");
+    vi.stubGlobal("PublicKeyCredential", {
+      isConditionalMediationAvailable: async () => true,
+      parseRequestOptionsFromJSON: (value: unknown) => value,
+    });
+    const { platform, userAgent } = navigator;
+    vi.stubGlobal("navigator", { platform, userAgent, credentials: { get: credential } });
+    vi.stubGlobal(
+      "fetch",
+      vi.fn<(input: RequestInfo | URL) => Promise<Response>>(async (input) => {
+        const url = String(input);
+        if (url.endsWith("/api/passkeys/sign-in/options")) return Response.json({ publicKey: {} });
+        if (url.endsWith("/api/passkeys/sign-in/finish")) return new Response(null, { status: 204 });
+        return new Response("", { status: 404 });
+      }),
+    );
+    const history = renderAt("/login");
+    expect(await screen.findByRole("heading", { level: 1, name: "Clip" })).toBeTruthy();
+    expect(history.location.pathname).toBe("/clip");
+    expect(sessionStorage.getItem("upmo.clip.return")).toBeNull();
+  });
+
+  it("UPM-52.1 the link page returns to Clip when the flag is /clip", async () => {
+    sessionStorage.setItem("upmo.clip.return", "/clip");
+    stubModalPasskey(credential, passkeyServer(() => new Response(null, { status: 204 })));
+    const history = renderAt("/login/link#tok");
+    await clickButton("Create your passkey");
+    expect(await screen.findByRole("heading", { level: 1, name: "Clip" })).toBeTruthy();
+    expect(history.location.pathname).toBe("/clip");
+    expect(sessionStorage.getItem("upmo.clip.return")).toBeNull();
   });
 
   it("stays on the page when the password is wrong", async () => {
