@@ -547,6 +547,9 @@ async function autoRunUiFlow(page, agent) {
   const ended = page.getByText("Ended by the owner. Resume to continue.", { exact: true });
   const resume = page.getByRole("button", { name: "Resume", exact: true });
   await page.getByRole("button", { name: "End", exact: true }).click();
+  const stop = page.getByRole("dialog", { name: "Stop this run?" });
+  await stop.getByRole("button", { name: "Stop run", exact: true }).click();
+  await stop.waitFor({ state: "hidden" });
   await ended.waitFor();
   await resume.waitFor();
   const afterEnd = await readTask();
