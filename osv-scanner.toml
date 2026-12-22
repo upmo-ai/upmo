@@ -1,3 +1,1 @@
-[[IgnoredVulns]]
-id = "GO-2026-5932"
-reason = "openpgp is not imported; identity uses argon2 only. govulncheck reports no call-graph hit."
+# Root config applies only to lock files in this directory.
