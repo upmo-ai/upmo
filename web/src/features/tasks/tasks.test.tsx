@@ -100,51 +100,22 @@ describe("tasks", () => {
     expect(screen.getByTestId("task-count").textContent).toBe("5 tasks");
   });
 
-  it("UPM-199 walks a task through its phases and stops at Verifying", async () => {
-    renderAt("/tasks/aster-mail");
+  it.each([
+    ...(["Planning", "Working", "Verifying"] as const).map((phase) => ({ phase, runner_owned: false })),
+    ...(["Planning", "Working", "Verifying"] as const).map((phase) => ({ phase, runner_owned: true })),
+  ])("UPM-534 shows no Next phase on a $phase task (runner owned: $runner_owned)", async (change) => {
+    const stub = createStubApi();
+    renderAt("/tasks/aster-mail", {
+      ...stub,
+      getTask: async (id) => ({
+        ...await stub.getTask(id), ...change, can_control: true, pause_reason: null,
+        budgetMicroUsd: 2_000_000, spentMicroUsd: 0,
+      }),
+    });
     expect(await screen.findByRole("heading", { level: 1, name: "Mail triage" })).toBeTruthy();
-    expect(screen.getAllByRole("heading", { level: 1 })).toHaveLength(1);
-    expect(headerStatus()).toBe("Preparing");
-    expect(screen.getByText("Sort the morning mail.")).toBeTruthy();
-    expect(screen.getByRole("listitem", { current: "step" }).textContent).toBe("Preparing");
-
-    act(() => {
-      screen.getByRole("tab", { name: "Result" }).click();
-    });
-    expect(screen.getByTestId("task-result").textContent).toBe(placeholder);
-
-    act(() => {
-      screen.getByRole("tab", { name: "Activity" }).click();
-    });
-
-    for (const phase of ["Planning", "Working", "Verifying"]) {
-      act(() => {
-        screen.getByRole("button", { name: "Next phase" }).click();
-      });
-      await waitFor(() => {
-        expect(screen.getByRole("listitem", { current: "step" }).textContent).toBe(phase);
-      });
-    }
-
-    const nextPhase = screen.getByRole("button", { name: "Next phase" }) as HTMLButtonElement;
-    expect(nextPhase.disabled).toBe(true);
-    expect(headerStatus()).toBe("Verifying");
-    expect(screen.getByTestId("next-phase-note").textContent).toContain("Verifying is the last step");
-    expect(screen.getByTestId("next-phase-note").textContent).toContain("marks the task Done");
-
-    act(() => {
-      screen.getByRole("tab", { name: "Result" }).click();
-    });
-    expect(screen.getByTestId("task-result").textContent).toBe(placeholder);
-  });
-
-  it("UPM-199 gives no next-phase explanation before Verifying", async () => {
-    renderAt("/tasks/aster-mail");
-    expect(await screen.findByRole("heading", { level: 1, name: "Mail triage" })).toBeTruthy();
-    expect((screen.getByRole("button", { name: "Next phase" }) as HTMLButtonElement).disabled).toBe(
-      false,
-    );
-    expect(screen.queryByTestId("next-phase-note")).toBeNull();
+    expect(screen.getByRole("listitem", { current: "step" }).textContent).toBe(change.phase);
+    expect(screen.queryByRole("button", { name: "Next phase" })).toBeNull();
+    expect(screen.queryByText(/Next phase/)).toBeNull();
   });
 
   it("UPM-199 the stub refuses to advance a task out of Verifying", async () => {
@@ -199,15 +170,12 @@ describe("tasks", () => {
     expect(screen.getByRole("link", { name: "See usage for this task" })).toBeTruthy();
   });
 
-  it("approves a waiting task and then advances it", async () => {
+  it("approves a waiting task and keeps it in its phase", async () => {
     renderAt("/tasks/aster-digest");
     const heading = await screen.findByRole("heading", { level: 1, name: "Daily finance digest" });
     const alert = await approvalCard();
     expect(alert.compareDocumentPosition(heading) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy();
     expect(headerStatus()).toBe("Needs approval");
-    expect((screen.getByRole("button", { name: "Next phase" }) as HTMLButtonElement).disabled).toBe(
-      true,
-    );
     expect(screen.getByRole("listitem", { current: "step" }).textContent).toBe("Planning");
     expect(screen.getByRole("button", { name: "Notifications, 5 unread" })).toBeTruthy();
 
@@ -221,13 +189,7 @@ describe("tasks", () => {
       expect(screen.getByRole("button", { name: "Notifications, 4 unread" })).toBeTruthy();
     });
     expect(screen.getByRole("listitem", { current: "step" }).textContent).toBe("Planning");
-
-    act(() => {
-      screen.getByRole("button", { name: "Next phase" }).click();
-    });
-    await waitFor(() => {
-      expect(screen.getByRole("listitem", { current: "step" }).textContent).toBe("Working");
-    });
+    expect(screen.queryByRole("button", { name: "Next phase" })).toBeNull();
 
     const current = within(sidebar())
       .getAllByRole("link")
@@ -246,13 +208,7 @@ describe("tasks", () => {
       expect(headerStatus()).toBe("Planning");
       expect(screen.getByRole("button", { name: "Notifications, 4 unread" })).toBeTruthy();
     });
-
-    act(() => {
-      screen.getByRole("button", { name: "Next phase" }).click();
-    });
-    await waitFor(() => {
-      expect(screen.getByRole("listitem", { current: "step" }).textContent).toBe("Working");
-    });
+    expect(screen.getByRole("listitem", { current: "step" }).textContent).toBe("Planning");
   });
 
   it("returns copies and refuses the next phase while an approval is waiting", async () => {
@@ -293,9 +249,7 @@ describe("tasks", () => {
     expect(headerStatus()).toBe("Failed");
     const rail = screen.getByRole("list", { name: "Phases" });
     expect(within(rail).getByRole("listitem", { current: "step" }).textContent).toBe("Verifying");
-    expect((screen.getByRole("button", { name: "Next phase" }) as HTMLButtonElement).disabled).toBe(
-      true,
-    );
+    expect(screen.queryByRole("button", { name: "Next phase" })).toBeNull();
     expect(screen.getByRole("img", { name: "Run 4: Done" })).toBeTruthy();
   });
 
@@ -327,32 +281,6 @@ describe("tasks", () => {
     fireEvent.click(screen.getByRole("button", { name: "Retry" }));
     await waitFor(() => expect(screen.queryByText("Approvals could not be loaded.")).toBeNull());
     expect(screen.queryByRole("button", { name: "Retry" })).toBeNull();
-    expect((screen.getByRole("button", { name: "Next phase" }) as HTMLButtonElement).disabled).toBe(false);
-  });
-
-  it("keeps Next phase off on a manual Working task while its approvals cannot be read", async () => {
-    const stub = createStubApi();
-    let failing = true;
-    const pending = {
-      id: "mail-approval", taskId: "aster-mail", title: "Approve the reply", action: "Send the reply",
-      reason: "plan", state: "pending", preview: "", untrustedOrigin: false,
-    } as const;
-    renderAt("/tasks/aster-mail", {
-      ...stub,
-      approvals: {
-        ...stub.approvals,
-        list: async () => {
-          if (failing) throw new BrainError(500, "approvals", "approvals");
-          return [pending];
-        },
-      },
-    });
-    expect(await screen.findByText("Approvals could not be loaded.")).toBeTruthy();
-    expect((screen.getByRole("button", { name: "Next phase" }) as HTMLButtonElement).disabled).toBe(true);
-    failing = false;
-    fireEvent.click(screen.getByRole("button", { name: "Retry" }));
-    await waitFor(() => expect(screen.queryByText("Approvals could not be loaded.")).toBeNull());
-    expect((screen.getByRole("button", { name: "Next phase" }) as HTMLButtonElement).disabled).toBe(true);
   });
 
   it("offers no Pause on a Done task", async () => {
@@ -453,9 +381,7 @@ describe("tasks", () => {
     });
     const dialog = await screen.findByRole("dialog", { name: "New task" });
     const goal = within(dialog).getByLabelText(/Goal/);
-    const auto = within(dialog).getByRole<HTMLInputElement>("switch", { name: /^Auto run\b/ });
-    await waitFor(() => expect(auto.checked).toBe(true));
-    fireEvent.click(auto);
+    expect(await within(dialog).findByLabelText("Agent")).toBeTruthy();
     expect(within(dialog).getByText("0 of 200 characters")).toBeTruthy();
     expect((within(dialog).getByRole("button", { name: "Create task" }) as HTMLButtonElement).disabled).toBe(true);
 
@@ -467,8 +393,8 @@ describe("tasks", () => {
 
     expect(await screen.findByRole("heading", { level: 1, name: "Tidy the shared drive" })).toBeTruthy();
     expect(screen.queryByRole("dialog", { name: "New task" })).toBeNull();
-    expect(headerStatus()).toBe("Preparing");
-    expect(screen.getByRole("listitem", { current: "step" }).textContent).toBe("Preparing");
+    expect(headerStatus()).toBe("Planning");
+    expect(screen.getByRole("button", { name: "End" })).toBeTruthy();
   });
 
   it("UPM-199 refuses a goal over 200 characters and an empty one", async () => {
@@ -498,149 +424,22 @@ describe("tasks", () => {
     expect(createTask).not.toHaveBeenCalled();
   });
 
-  it("UPM-199 keeps the repository behind Advanced and checks its format", async () => {
+  it("UPM-534 offers no Repository or Auto run and opens a runner task with the picked agent", async () => {
     const stub = createStubApi();
     const createTask = vi.fn<ApiClient["createTask"]>(stub.createTask);
     renderAt("/tasks", { ...stub, createTask });
-    expect(await screen.findByText("Daily finance digest")).toBeTruthy();
-    act(() => {
-      screen.getByRole("button", { name: "New task" }).click();
-    });
-    const dialog = await screen.findByRole("dialog", { name: "New task" });
-    expect(within(dialog).queryByLabelText("Repository")).toBeNull();
-    const advanced = within(dialog).getByRole("button", { name: "Advanced" });
-    expect(advanced.getAttribute("aria-expanded")).toBe("false");
-    act(() => {
-      advanced.click();
-    });
-    expect(advanced.getAttribute("aria-expanded")).toBe("true");
-    const repo = within(dialog).getByLabelText("Repository");
-
-    fireEvent.change(within(dialog).getByLabelText(/Goal/), { target: { value: "Fix the build" } });
-    fireEvent.change(repo, { target: { value: "not a repo" } });
-    expect(within(dialog).getByText("Use owner/name or an https URL.")).toBeTruthy();
-    act(() => {
-      within(dialog).getByRole("button", { name: "Create task" }).click();
-    });
-    expect(createTask).not.toHaveBeenCalled();
-
-    fireEvent.change(repo, { target: { value: "http://example.com/org/name" } });
-    expect(within(dialog).getByText("Use owner/name or an https URL.")).toBeTruthy();
-
-    fireEvent.change(repo, { target: { value: "upmo-ai/upmo" } });
-    expect(within(dialog).queryByText("Use owner/name or an https URL.")).toBeNull();
-    act(() => {
-      within(dialog).getByRole("button", { name: "Create task" }).click();
-    });
-    await waitFor(() => {
-      expect(createTask).toHaveBeenCalledWith("Fix the build", "upmo-ai/upmo");
-    });
-    expect(await screen.findByRole("heading", { level: 1, name: "Fix the build" })).toBeTruthy();
-    expect(screen.getByText("upmo-ai/upmo")).toBeTruthy();
-  });
-
-  it("UPM-199 accepts an https repository URL and sends it to createTask", async () => {
-    const stub = createStubApi();
-    const createTask = vi.fn<ApiClient["createTask"]>(stub.createTask);
-    renderAt("/tasks", { ...stub, createTask });
-    expect(await screen.findByText("Daily finance digest")).toBeTruthy();
-    act(() => {
-      screen.getByRole("button", { name: "New task" }).click();
-    });
-    const dialog = await screen.findByRole("dialog", { name: "New task" });
-    fireEvent.change(within(dialog).getByLabelText(/Goal/), { target: { value: "Review the repo" } });
-    act(() => {
-      within(dialog).getByRole("button", { name: "Advanced" }).click();
-    });
-    fireEvent.change(within(dialog).getByLabelText("Repository"), {
-      target: { value: "  https://github.com/upmo-ai/upmo  " },
-    });
-    expect(within(dialog).queryByText("Use owner/name or an https URL.")).toBeNull();
-    act(() => {
-      within(dialog).getByRole("button", { name: "Create task" }).click();
-    });
-    await waitFor(() => {
-      expect(createTask).toHaveBeenCalledWith("Review the repo", "https://github.com/upmo-ai/upmo");
-    });
-    expect(createTask).toHaveBeenCalledTimes(1);
-    expect(await screen.findByRole("heading", { level: 1, name: "Review the repo" })).toBeTruthy();
-  });
-
-  it("UPM-199 moves focus to the repository field when an invalid repository opens Advanced", async () => {
-    const stub = createStubApi();
-    const createTask = vi.fn<ApiClient["createTask"]>(stub.createTask);
-    renderAt("/tasks", { ...stub, createTask });
-    expect(await screen.findByText("Daily finance digest")).toBeTruthy();
-    act(() => {
-      screen.getByRole("button", { name: "New task" }).click();
-    });
-    const dialog = await screen.findByRole("dialog", { name: "New task" });
-    const advanced = within(dialog).getByRole("button", { name: "Advanced" });
-    act(() => {
-      advanced.click();
-    });
-    fireEvent.change(within(dialog).getByLabelText("Repository"), { target: { value: "not a repo" } });
-    act(() => {
-      advanced.click();
-    });
-    expect(within(dialog).queryByLabelText("Repository")).toBeNull();
-    fireEvent.change(within(dialog).getByLabelText(/Goal/), { target: { value: "Fix the build" } });
-
-    act(() => {
-      within(dialog).getByRole("button", { name: "Create task" }).click();
-    });
-    const repo = within(dialog).getByLabelText("Repository");
-    expect(advanced.getAttribute("aria-expanded")).toBe("true");
-    expect(document.activeElement).toBe(repo);
-    expect(createTask).not.toHaveBeenCalled();
-  });
-
-  it("UPM-199 sends no repository when none is given", async () => {
-    const stub = createStubApi();
-    const createTask = vi.fn<ApiClient["createTask"]>(stub.createTask);
-    renderAt("/tasks", { ...stub, createTask });
-    expect(await screen.findByText("Daily finance digest")).toBeTruthy();
-    act(() => {
-      screen.getByRole("button", { name: "New task" }).click();
-    });
-    const dialog = await screen.findByRole("dialog", { name: "New task" });
-    const auto = within(dialog).getByRole<HTMLInputElement>("switch", { name: /^Auto run\b/ });
-    await waitFor(() => expect(auto.checked).toBe(true));
-    fireEvent.click(auto);
-    fireEvent.change(within(dialog).getByLabelText(/Goal/), { target: { value: "  Plain goal  " } });
-    act(() => {
-      within(dialog).getByRole("button", { name: "Create task" }).click();
-    });
-    await waitFor(() => {
-      expect(createTask).toHaveBeenCalledWith("Plain goal", undefined);
-    });
+    const dialog = await openNewTask();
+    expect((await dialog.findByLabelText<HTMLInputElement>("Agent")).value).toBe("Research");
+    expect(dialog.queryByLabelText("Repository")).toBeNull();
+    expect(dialog.queryByRole("button", { name: "Advanced" })).toBeNull();
+    expect(dialog.queryByRole("switch")).toBeNull();
+    fireEvent.change(dialog.getByLabelText(/Goal/), { target: { value: "  Plain goal  " } });
+    fireEvent.click(dialog.getByRole("button", { name: "Create task" }));
     expect(await screen.findByRole("heading", { level: 1, name: "Plain goal" })).toBeTruthy();
-    expect(createTask.mock.calls[0]).toHaveLength(2);
-  });
-
-  it("UPM-199 explains a 503 when the sandbox is not configured and stays in the dialog", async () => {
-    const stub = createStubApi();
-    const createTask = vi.fn<ApiClient["createTask"]>(async () => {
-      throw new BrainError(503, "sandbox_unavailable");
+    expect(createTask).toHaveBeenCalledTimes(1);
+    expect(createTask).toHaveBeenCalledWith("Plain goal", undefined, {
+      agentId: "agent-research", budgetMicroUsd: 2_000_000, idempotencyKey: expect.any(String),
     });
-    renderAt("/tasks", { ...stub, createTask });
-    expect(await screen.findByText("Daily finance digest")).toBeTruthy();
-    act(() => {
-      screen.getByRole("button", { name: "New task" }).click();
-    });
-    const dialog = await screen.findByRole("dialog", { name: "New task" });
-    const auto = within(dialog).getByRole<HTMLInputElement>("switch", { name: /^Auto run\b/ });
-    await waitFor(() => expect(auto.checked).toBe(true));
-    fireEvent.click(auto);
-    fireEvent.change(within(dialog).getByLabelText(/Goal/), { target: { value: "Fix the build" } });
-    act(() => {
-      within(dialog).getByRole("button", { name: "Create task" }).click();
-    });
-    const alert = await within(dialog).findByRole("alert");
-    expect(alert.textContent).toContain("needs a sandbox");
-    expect(alert.textContent).not.toContain("503");
-    expect(screen.getByRole("dialog", { name: "New task" })).toBeTruthy();
-    expect(screen.getByRole("heading", { level: 1, name: "Tasks" })).toBeTruthy();
   });
 
   it("UPM-502 says a large budget needs the passkey when the step-up is canceled", async () => {
@@ -650,7 +449,7 @@ describe("tasks", () => {
     });
     renderAt("/tasks", { ...stub, createTask });
     const dialog = await openNewTask();
-    await waitFor(() => expect(dialog.getByRole<HTMLInputElement>("switch", { name: /^Auto run\b/ }).checked).toBe(true));
+    expect(await dialog.findByLabelText("Agent")).toBeTruthy();
     fireEvent.change(dialog.getByLabelText(/Goal/), { target: { value: "Fix the build" } });
     fireEvent.change(dialog.getByLabelText(/Budget/), { target: { value: "5.00" } });
     fireEvent.click(dialog.getByRole("button", { name: "Create task" }));
@@ -658,25 +457,6 @@ describe("tasks", () => {
     expect(alert.textContent).toBe("A budget above 2.00 USD needs your passkey. The task was not created.");
     expect(createTask).toHaveBeenCalledTimes(1);
     expect(screen.getByRole("dialog", { name: "New task" })).toBeTruthy();
-  });
-
-  it("disables Auto run with a repository and leaves it off when cleared", async () => {
-    renderAt("/tasks");
-    const dialog = await openNewTask();
-    const auto = dialog.getByRole<HTMLInputElement>("switch", { name: /^Auto run\b/ });
-    await waitFor(() => expect(auto.checked).toBe(true));
-    fireEvent.click(dialog.getByRole("button", { name: "Advanced" }));
-    const repo = dialog.getByLabelText("Repository");
-    fireEvent.change(repo, { target: { value: "upmo-ai/upmo" } });
-    expect(auto.disabled).toBe(true);
-    expect(auto.checked).toBe(false);
-    expect(dialog.queryByLabelText("Agent")).toBeNull();
-    expect(dialog.getByText("Auto run cannot use a repository yet.")).toBeTruthy();
-    fireEvent.change(repo, { target: { value: "" } });
-    expect(auto.disabled).toBe(false);
-    expect(auto.checked).toBe(false);
-    fireEvent.click(auto);
-    expect(dialog.getByLabelText("Agent")).toBeTruthy();
   });
 
   it("hides manual and owner controls on a runner task shared with an editor", async () => {
@@ -980,27 +760,49 @@ describe("tasks", () => {
     expect((await dialog.findByLabelText<HTMLInputElement>("Agent")).value).toBe(name);
   });
 
-  it.each(["no usable agents", "workspace lookup failed"])("disables Auto run when %s", async (scenario) => {
+  it.each([
+    ["no agents", []],
+    ["only unusable agents", [{ usable: false }, { enabled: false }, { can_use: false }]],
+  ] as const)("UPM-534 blocks New task with %s and links Add an agent", async (_name, changes) => {
     const stub = createStubApi();
     const [first] = await stub.agents.list();
+    const createTask = vi.fn<ApiClient["createTask"]>(stub.createTask);
     renderAt("/tasks", {
       ...stub,
-      agents: {
-        ...stub.agents,
-        list: async () => [{ ...first!, can_use: scenario !== "no usable agents" }],
-      },
-      defaultAgentId: async () => {
-        if (scenario === "workspace lookup failed") throw new BrainError(503, "workspace unavailable");
-        return first!.id;
-      },
+      createTask,
+      agents: { ...stub.agents, list: async () => changes.map((change) => ({ ...first!, ...change })) },
     });
     const dialog = await openNewTask();
     const addAgent = await dialog.findByRole("link", { name: "Add an agent" });
-    expect(addAgent.parentElement?.textContent).toBe("Add an agent to use Auto run.");
-    const auto = dialog.getByRole<HTMLInputElement>("switch", { name: /^Auto run\b/ });
-    expect(auto.disabled).toBe(true);
-    expect(auto.checked).toBe(false);
+    expect(addAgent.getAttribute("href")).toBe("/agents");
+    expect(addAgent.parentElement?.textContent).toBe("Add an agent to run tasks.");
     expect(dialog.queryByLabelText("Agent")).toBeNull();
+    fireEvent.change(dialog.getByLabelText(/Goal/), { target: { value: "File the receipts" } });
+    const submit = dialog.getByRole<HTMLButtonElement>("button", { name: "Create task" });
+    expect(submit.disabled).toBe(true);
+    fireEvent.submit(submit.form!);
+    expect(createTask).not.toHaveBeenCalled();
+  });
+
+  it("UPM-534 says the agents could not be loaded and blocks New task", async () => {
+    const stub = createStubApi();
+    const createTask = vi.fn<ApiClient["createTask"]>(stub.createTask);
+    renderAt("/tasks", {
+      ...stub,
+      createTask,
+      defaultAgentId: async () => {
+        throw new BrainError(503, "workspace unavailable");
+      },
+    });
+    const dialog = await openNewTask();
+    expect((await dialog.findByRole("alert")).textContent).toBe("Agents could not be loaded. Close and try again.");
+    expect(dialog.queryByRole("link", { name: "Add an agent" })).toBeNull();
+    expect(dialog.queryByLabelText("Agent")).toBeNull();
+    fireEvent.change(dialog.getByLabelText(/Goal/), { target: { value: "File the receipts" } });
+    const submit = dialog.getByRole<HTMLButtonElement>("button", { name: "Create task" });
+    expect(submit.disabled).toBe(true);
+    fireEvent.submit(submit.form!);
+    expect(createTask).not.toHaveBeenCalled();
   });
 
   it("links Add an agent to the agents page and closes the dialog", async () => {
@@ -1009,7 +811,6 @@ describe("tasks", () => {
     const dialog = await openNewTask();
     const addAgent = await dialog.findByRole("link", { name: "Add an agent" });
     expect(addAgent.getAttribute("href")).toBe("/agents");
-    expect(addAgent.parentElement?.textContent).toBe("Add an agent to use Auto run.");
     act(() => {
       addAgent.click();
     });

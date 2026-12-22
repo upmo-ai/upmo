@@ -134,29 +134,6 @@ function headerStatus(page) {
   return page.locator(".task-header .upmo-status-badge");
 }
 
-// The phase rail drops its aria-current marker once the task is Done, so the
-// badge and the marker are read together in one page evaluation. Reading them
-// with separate locator calls can see the marker, lose it to the Done render,
-// and then wait on a marker that never comes back.
-//
-// Resolves with the badge text and the current phase once the task is Done or
-// its phase differs from `from` (null accepts any phase).
-async function awaitPhase(page, from) {
-  const seen = await page.waitForFunction(
-    (before) => {
-      const badge = document.querySelector(".task-header .upmo-status-badge");
-      const marker = document.querySelector("[aria-current='step']");
-      const status = (badge?.innerText ?? "").trim();
-      const phase = (marker?.innerText ?? "").trim();
-      if (status === "Done" || (phase !== "" && phase !== before)) return { status, phase };
-      return null;
-    },
-    from,
-    { timeout: 5000 },
-  );
-  return seen.jsonValue();
-}
-
 async function openTasks(page) {
   await page.getByRole("link", { name: "Tasks", exact: true }).click();
   await page.getByRole("heading", { level: 1, name: "Tasks" }).waitFor();
@@ -241,16 +218,16 @@ async function taskFlow(page, { checkBadges, theme }) {
   await openTask(page, titles.approval);
   await settleText(headerStatus(page), "Needs approval");
   await page.getByRole("group", { name: actions.email }).waitFor();
-  if (await page.getByRole("button", { name: "Next phase" }).isEnabled()) {
-    throw new Error("next phase was enabled while waiting");
+  if (await page.getByRole("button", { name: "Next phase" }).count()) {
+    throw new Error("Next phase showed while waiting");
   }
   await expectNoPlaceholderText(page, "the Needs approval task");
 
   // Failed, with its cause.
   await openTask(page, titles.failed);
   await settleText(headerStatus(page), "Failed");
-  if (await page.getByRole("button", { name: "Next phase" }).isEnabled()) {
-    throw new Error("next phase was enabled on a failed task");
+  if (await page.getByRole("button", { name: "Next phase" }).count()) {
+    throw new Error("Next phase showed on a failed task");
   }
   await expectNoPlaceholderText(page, "the Failed task");
 
@@ -305,22 +282,12 @@ async function changeFlow(page) {
   await messages.getByText("Read the support mailbox first.").waitFor();
   await messages.getByText("Skip the drafts folder").waitFor();
 
-  // Next phase on a Planning task moves it to Working, and the brain keeps it.
+  // A manual Planning task offers no Next phase.
   await openTask(page, titles.plan);
   await settleText(headerStatus(page), "Planning");
-  await page.getByRole("button", { name: "Next phase" }).click();
-  const seen = await awaitPhase(page, "Planning");
-  if (seen.phase !== "Working" || seen.status !== "Working") {
-    throw new Error(`advance showed ${JSON.stringify(seen)}, expected Working`);
+  if (await page.getByRole("button", { name: "Next phase" }).count()) {
+    throw new Error("Next phase showed on a Planning task");
   }
-  await page.reload();
-  await page.getByRole("heading", { level: 1, name: titles.plan }).waitFor();
-  await settleText(headerStatus(page), "Working");
-  await page.getByText("All events", { exact: true }).click();
-  const advanced = page.getByRole("region", { name: "Activity" }).locator(".upmo-eventstream__msg");
-  await advanced.last().waitFor();
-  const last = (await advanced.last().innerText()).trim();
-  if (last !== "Moved on to Working") throw new Error(`last event is ${JSON.stringify(last)}`);
 
   // The list and its filters follow what the brain now holds.
   await openTasks(page);
@@ -392,9 +359,8 @@ async function approvalFlow(page) {
   await page.getByRole("group", { name: actions.question }).waitFor({ state: "detached" });
 }
 
-// A task that names a repository needs the brain's sandbox service, and the
-// e2e brain cannot reach one: it answers 503, so the dialog must show the
-// refusal and stay open. Everything before that is the dialog's own checking.
+// The dialog's own checking, and no Repository field or Auto run switch: every
+// task it opens is runner owned (autoRunUiFlow opens one).
 async function newTaskFlow(page) {
   await signIn(page);
   await openTasks(page);
@@ -414,21 +380,13 @@ async function newTaskFlow(page) {
   await dialog.getByLabel("Goal").fill("Tidy the shared drive");
   await dialog.getByText("21 of 200 characters").waitFor();
 
-  const repository = dialog.getByLabel("Repository", { exact: true });
-  if ((await repository.count()) !== 0) {
-    throw new Error("the repository field showed before Advanced was opened");
+  if (
+    (await dialog.getByLabel("Repository", { exact: true }).count()) !== 0 ||
+    (await dialog.getByRole("button", { name: "Advanced" }).count()) !== 0 ||
+    (await dialog.getByRole("switch").count()) !== 0
+  ) {
+    throw new Error("the dialog offered a repository or an Auto run switch");
   }
-  await dialog.getByRole("button", { name: "Advanced" }).click();
-  await repository.fill("not a repo");
-  await dialog.getByText("Use owner/name or an https URL.", { exact: true }).waitFor();
-  await repository.fill("upmo-ai/upmo");
-  await dialog.getByRole("button", { name: "Create task" }).click();
-
-  await dialog
-    .getByRole("alert")
-    .getByText("This task needs a sandbox and none is set up yet.", { exact: false })
-    .waitFor();
-  if (!(await dialog.isVisible())) throw new Error("the dialog closed on a refused task");
   await dialog.getByRole("button", { name: "Cancel" }).click();
   await dialog.waitFor({ state: "hidden" });
   await page.getByRole("heading", { level: 1, name: "Tasks" }).waitFor();
@@ -513,8 +471,8 @@ async function autoRunUiFlow(page, agent) {
   const dialog = page.getByRole("dialog", { name: "New task" });
   const pickedAgent = dialog.getByLabel("Agent", { exact: true });
   await pickedAgent.waitFor();
-  if (!(await dialog.getByRole("switch", { name: /^Auto run\b/ }).isChecked()) || (await pickedAgent.inputValue()) !== agent.name) {
-    throw new Error("Auto run did not start with the usable agent selected");
+  if ((await pickedAgent.inputValue()) !== agent.name) {
+    throw new Error("the dialog did not start with the usable agent selected");
   }
   const goal = "Open an auto-run task from the web";
   await dialog.getByLabel("Goal").fill(goal);

@@ -1,5 +1,5 @@
 import { createMemoryHistory } from "@tanstack/react-router";
-import { act, cleanup, render, screen, waitFor, within } from "@testing-library/react";
+import { cleanup, render, screen, waitFor, within } from "@testing-library/react";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
 
 import { App } from "../../App";
@@ -162,14 +162,14 @@ describe("preparing block", () => {
   });
 
   it("UPM-64 collapses the steps when the task moves on from Preparing", async () => {
-    await open("aster-mail", "Mail triage");
+    const stub = createStubApi();
+    renderAt("/tasks/aster-mail", stub);
+    await screen.findByRole("heading", { level: 1, name: "Mail triage" });
     expect(screen.getByRole("list", { name: "Preparation steps" })).toBeTruthy();
-    act(() => {
-      screen.getByRole("button", { name: "Next phase" }).click();
-    });
+    await stub.nextPhase("aster-mail");
     await waitFor(() => {
       expect(screen.queryByRole("list", { name: "Preparation steps" })).toBeNull();
-    });
+    }, SETTLE);
     expect(screen.getByRole("heading", { level: 2, name: "Prepared" })).toBeTruthy();
     // Clone took 3.4 s and the two steps that had not finished take a second each.
     expect(screen.getByTestId("preparing-summary").textContent).toBe("The workspace was ready in 5.4 s.");

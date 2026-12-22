@@ -111,10 +111,10 @@ function brain(options: { list?: () => Response; refuseCreate?: boolean } = {}) 
     }
     if (path === "/api/tasks" && method === "GET") return options.list?.() ?? Response.json(tasks.map(head));
     if (path === "/api/tasks" && method === "POST" && options.refuseCreate) {
-      // Like the real brain with no sandbox: the task is made and marked Failed, then the answer is 503.
+      // Like the real brain with no runner: the task is made and marked Failed, then the answer is 503.
       const goal = (body as { goal: string }).goal;
       tasks.push(stored(failedId, goal, "Failed", "Preparing", { detail: "parent_canceled" }));
-      return Response.json({ error: "no sandbox is configured" }, { status: 503 });
+      return Response.json({ error: "the task runner is not available" }, { status: 503 });
     }
     const match = /^\/api\/tasks\/([^/]+)$/.exec(path);
     const task = match ? find(match[1] ?? "") : undefined;
@@ -135,12 +135,6 @@ function brain(options: { list?: () => Response; refuseCreate?: boolean } = {}) 
         const posted = event(`ev-${serial}`, task.phase, "message", step.body ?? "");
         task.events.push(posted);
         return Response.json(posted, { status: 201 });
-      }
-      if (step.kind === "advance" && task.phase === "Planning") {
-        serial += 1;
-        task.phase = "Working";
-        task.events.push(event(`ev-${serial}`, "Working", "advance", "Moved on to Working"));
-        return Response.json({ ...task, ...head(task) });
       }
       if (step.kind === "fail" && task.can_edit) {
         task.status = "Failed";
@@ -271,21 +265,14 @@ describe("tasks from the brain", () => {
     });
   });
 
-  it("posts kind advance for Next phase and shows the task in its new phase", async () => {
+  it("UPM-534 offers no Next phase on a manual Planning task and posts no advance", async () => {
     const { fetcher, calls } = brain();
     vi.stubGlobal("fetch", fetcher);
     renderAt(`/tasks/${planId}`);
     expect(await screen.findByRole("heading", { level: 1, name: "Plan the launch email" })).toBeTruthy();
     expect(screen.getByRole("listitem", { current: "step" }).textContent).toBe("Planning");
-
-    act(() => {
-      screen.getByRole("button", { name: "Next phase" }).click();
-    });
-
-    await waitFor(() => {
-      expect(screen.getByRole("listitem", { current: "step" }).textContent).toBe("Working");
-    });
-    expect(calls).toContainEqual({ method: "POST", path: `/api/tasks/${planId}`, body: { kind: "advance" } });
+    expect(screen.queryByRole("button", { name: "Next phase" })).toBeNull();
+    expect(calls.filter((call) => call.method === "POST")).toEqual([]);
   });
 
   it("sends the amount to add and shows the budget the brain answers", async () => {
@@ -357,7 +344,16 @@ describe("tasks from the brain", () => {
 
   it("shows the task a refused create left Failed, without a reload", async () => {
     const { fetcher, calls } = brain({ refuseCreate: true });
-    vi.stubGlobal("fetch", fetcher);
+    const agent = {
+      id: "01990000-0000-7000-8000-000000000010", name: "Research", description: "", prompt_overlay: "",
+      route: "", model_provider: "", model_id: "", enabled: true, usable: true, visibility: "everyone",
+      team_ids: [], team_names: [], can_use: true, can_manage: false,
+    };
+    vi.stubGlobal("fetch", vi.fn<typeof fetch>(async (path, init) => {
+      if (path === "/api/agents") return Response.json([agent]);
+      if (path === "/api/workspace") return Response.json({ default_agent_id: agent.id });
+      return fetcher(path, init);
+    }));
     renderAt("/tasks");
     expect(await screen.findByText("Sort the morning mail")).toBeTruthy();
     expect(screen.queryByText("Tidy the shared drive")).toBeNull();
@@ -366,15 +362,13 @@ describe("tasks from the brain", () => {
       screen.getByRole("button", { name: "New task" }).click();
     });
     const dialog = await screen.findByRole("dialog", { name: "New task" });
-    expect((await within(dialog).findByRole("link", { name: "Add an agent" })).parentElement?.textContent).toBe(
-      "Add an agent to use Auto run.",
-    );
+    expect(await within(dialog).findByLabelText("Agent")).toBeTruthy();
     fireEvent.change(within(dialog).getByLabelText(/Goal/), { target: { value: "Tidy the shared drive" } });
     act(() => {
       within(dialog).getByRole("button", { name: "Create task" }).click();
     });
 
-    expect((await within(dialog).findByRole("alert")).textContent).toContain("needs a sandbox");
+    expect((await within(dialog).findByRole("alert")).textContent).toBe("The task runner is not available. Try again in a minute.");
     const created = calls.findIndex((call) => call.method === "POST" && call.path === "/api/tasks");
     expect(created).toBeGreaterThan(-1);
     // The list is read again after the refusal, and it now holds the Failed task.
