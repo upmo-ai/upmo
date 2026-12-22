@@ -40,7 +40,7 @@ async function openTask(page, title) {
 
 // The badge and the phase rail's marker, read together in one evaluation: the
 // marker can be lost and regained across rerenders, so two locator calls can
-// each miss it (flows.mjs's awaitPhase does the same).
+// each miss it.
 async function awaitPhase(page, from) {
   const seen = await page.waitForFunction(
     (before) => {

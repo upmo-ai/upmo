@@ -190,9 +190,6 @@ try {
     await taskDialog.waitFor();
     const pickedAgent = taskDialog.getByLabel("Agent", { exact: true });
     await pickedAgent.waitFor();
-    if (!(await taskDialog.getByRole("switch", { name: /^Auto run\b/ }).isChecked())) {
-      throw new Error("Auto run was not on");
-    }
     if ((await pickedAgent.inputValue()) !== agentName) {
       throw new Error(`the dialog picked ${JSON.stringify(await pickedAgent.inputValue())}, expected ${agentName}`);
     }

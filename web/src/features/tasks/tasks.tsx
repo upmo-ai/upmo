@@ -346,8 +346,6 @@ export function TaskPage() {
     refetchInterval: LIVE_POLL_MS,
     refetchOnWindowFocus: "always",
   });
-  // TASKS_KEY is the front of the task's own key, so a write refreshes the list and this task.
-  const next = useWrite(() => api.nextPhase(taskId), [TASKS_KEY]);
   const fail = useWrite((id: string) => api.failTask(id), [TASKS_KEY, APPROVALS_KEY], {
     shown: true,
     onSuccess: () => setFailTaskId(null),
@@ -385,9 +383,6 @@ export function TaskPage() {
   // Fail closed: approvals that could not be read may hold one, so steer as if one is pending.
   const hasPendingApproval = approvals.data === undefined || pending.length > 0;
   const controls = taskControls(task, hasPendingApproval);
-  // Verifying is the last step. Upmo finishes the task when its checks pass.
-  const checking = task.runner_owned !== true && task.status === "Working" && !hasPendingApproval
-    && task.phase === "Verifying";
   const live = task.status === "Working" && !isPaused;
   const steering = steer.isPending || end.isPending;
   const failing = openSubtasks(task.subtasks);
@@ -439,8 +434,6 @@ export function TaskPage() {
         }}
         detail={task.detail}
         paused={isPaused}
-        canAdvance={controls.advance && !next.isPending}
-        onNextPhase={task.runner_owned ? undefined : () => next.mutate()}
         onShare={() => setShareOpen(true)}
       />
 
@@ -469,13 +462,6 @@ export function TaskPage() {
             {fail.isError ? <Text role="alert" c="red" size="sm">{fail.error.message}</Text> : null}
           </ConfirmDialog>
         </Group>
-      ) : null}
-
-      {checking ? (
-        <Text size="sm" c="dimmed" data-testid="next-phase-note">
-          Next phase is off because Verifying is the last step. Upmo marks the task Done when its checks
-          pass, so there is nothing for you to advance.
-        </Text>
       ) : null}
 
       <ShareDialog opened={shareOpen} task={task} onClose={() => setShareOpen(false)} />
