@@ -356,6 +356,26 @@ describe("app shell", () => {
     expect(screen.queryByText("Your first task")).toBeNull();
   });
 
+  it.each([
+    ["no agents", []],
+    ["only unusable agents", [{ usable: false }, { enabled: false }, { can_use: false }]],
+  ] as const)("UPM-534 asks for an agent on home with a provider and %s", async (_name, changes) => {
+    const stub = createStubApi();
+    const [first] = await stub.agents.list();
+    renderAt("/", {
+      ...stub,
+      agents: { ...stub.agents, list: async () => changes.map((change) => ({ ...first!, ...change })) },
+      async listTasks() {
+        return [];
+      },
+    });
+    expect(await screen.findByRole("heading", { level: 3, name: "Add an agent" })).toBeTruthy();
+    expect(screen.getByText("Upmo needs an agent before it can run tasks. Add one first.")).toBeTruthy();
+    expect(screen.getByRole("link", { name: "Add an agent" }).getAttribute("href")).toBe("/agents");
+    expect(screen.queryByText("Your first task")).toBeNull();
+    expect(screen.queryByText("Connect a provider")).toBeNull();
+  });
+
   it("sends a person with tasks to them instead of the first-task prompt", async () => {
     renderAt("/");
     expect(await screen.findByRole("heading", { level: 3, name: "Open your tasks" })).toBeTruthy();
@@ -363,10 +383,17 @@ describe("app shell", () => {
     expect(screen.queryByText("Your first task")).toBeNull();
   });
 
-  it.each(["providers", "tasks"])("shows an alert on home when the %s fail to load", async (failing) => {
+  it.each(["providers", "tasks", "agents"])("shows an alert on home when the %s fail to load", async (failing) => {
     const stub = createStubApi();
     renderAt("/", {
       ...stub,
+      agents: {
+        ...stub.agents,
+        async list() {
+          if (failing === "agents") throw new BrainError(503, "unavailable");
+          return stub.agents.list();
+        },
+      },
       providers: {
         ...stub.providers,
         async list() {

@@ -9,7 +9,6 @@ export function taskControls(task: Task, hasPendingApproval: boolean) {
   const canSteer = owner && working && (task.phase === "Planning" || task.phase === "Working" || task.phase === "Verifying");
 
   return {
-    advance: manual && working && task.phase !== "Verifying" && !hasPendingApproval,
     composer: manual,
     fund: owner && open,
     resume: canSteer && task.pause_reason != null && !hasPendingApproval

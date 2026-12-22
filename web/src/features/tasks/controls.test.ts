@@ -21,7 +21,7 @@ const runner: Task = {
 describe("taskControls", () => {
   it("lets the runner owner steer or fail and hides manual controls", () => {
     expect(taskControls(runner, false)).toEqual({
-      advance: false, composer: false, fund: true, resume: true, end: true, fail: true,
+      composer: false, fund: true, resume: true, end: true, fail: true,
     });
   });
 
@@ -37,15 +37,19 @@ describe("taskControls", () => {
     });
   });
 
-  it("keeps the manual controls and Fail on an open manual task, with no Pause", () => {
+  it("keeps the composer and Fail on an open manual task, with no Pause", () => {
     expect(taskControls({ ...runner, runner_owned: false }, false)).toEqual({
-      advance: true, composer: true, fund: false, resume: false, end: false, fail: true,
+      composer: true, fund: false, resume: false, end: false, fail: true,
     });
-    expect(taskControls({ ...runner, runner_owned: false, phase: "Verifying" }, false).advance).toBe(false);
-    expect(taskControls({ ...runner, runner_owned: false }, true).advance).toBe(false);
     expect(taskControls({ ...runner, runner_owned: false, status: "Needs approval" }, true)).toMatchObject({
-      advance: false, composer: true, fail: true,
+      composer: true, fail: true,
     });
+  });
+
+  it.each(["Planning", "Working", "Verifying"] as const)("offers no Next phase control on a %s task", (phase) => {
+    for (const runner_owned of [false, true]) {
+      expect(taskControls({ ...runner, runner_owned, phase, pause_reason: null }, false)).not.toHaveProperty("advance");
+    }
   });
 
   it.each(["Done", "Failed"] as const)("does not steer or fail a %s task", (status) => {
