@@ -524,6 +524,10 @@ export type OwnUsageLimits = {
   spent_micro_usd: number;
   /** Held for calls still in progress. */
   held_micro_usd: number;
+  /** The whole workspace's spend so far in the period. Sent only to a person who holds usage:view. */
+  workspace_spent_micro_usd?: number | null;
+  /** Held across the workspace for calls in progress. Sent with workspace_spent_micro_usd or not at all. */
+  workspace_held_micro_usd?: number | null;
 };
 
 /** One limit with its spend so far. Only people who hold usage:view are sent these. */
@@ -2530,10 +2534,10 @@ export function createStubApi(options: StubOptions = {}): ApiClient {
     },
     async usageLimits() {
       const limits = copy(options.usageLimits ?? stubLimits);
-      // Like the brain, send the rows only to a person who holds usage:view.
-      return view === "admin"
-        ? { ...limits, rows: limits.rows ?? [] }
-        : { period_start: limits.period_start, own: limits.own };
+      // Like the brain, send the rows and the workspace's spend only to a person who holds usage:view.
+      if (view === "admin") return { ...limits, rows: limits.rows ?? [] };
+      const { workspace_spent_micro_usd: _spent, workspace_held_micro_usd: _held, ...own } = limits.own;
+      return { period_start: limits.period_start, own };
     },
     async workspaceUsage(range, group) {
       // Only an owner or an admin holds usage:view; the brain refuses anyone else.
