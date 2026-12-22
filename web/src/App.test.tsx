@@ -188,6 +188,7 @@ describe("UPM-531 query retries", () => {
     ["a network error", new TypeError("Failed to fetch")],
     ["a 500", new BrainError(500, "internal")],
     ["a 503", new BrainError(503, "unavailable")],
+    ["a network error the client wrapped", new BrainError(0, "unavailable")],
   ])("retries %s twice, then stops", (_name, error) => {
     expect([0, 1, 2].map((count) => shouldRetryQuery(count, error))).toEqual([true, true, false]);
   });

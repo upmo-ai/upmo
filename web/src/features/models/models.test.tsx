@@ -419,6 +419,42 @@ describe("UPM-531 failed reads", () => {
     fireEvent.click(within(alert).getByRole("button", { name: "Retry" }));
     await waitFor(() => expect(screen.queryByRole("alert")).toBeNull());
   });
+
+  it("keeps Save blocked on Edit route while the providers Retry is still loading", async () => {
+    const stub = createStubApi();
+    const route: GatewayRoute = {
+      ...sampleRoutes[0]!,
+      id: "r-mine",
+      name: "mine",
+      scope: "own",
+      installed: false,
+      can_manage: true,
+      is_owner: true,
+    };
+    let release: () => void = () => {};
+    let failing = true;
+    const list = async () => {
+      if (failing) throw new BrainError(403, "forbidden");
+      await new Promise<void>((resolve) => (release = resolve));
+      return stub.providers.list();
+    };
+    renderAt("/settings/models/routes/r-mine/edit", {
+      ...stub,
+      gateway: { ...stub.gateway, routes: async () => [{ ...route }] },
+      providers: { ...stub.providers, list },
+    });
+    const alert = await screen.findByRole("alert");
+    const save = () => screen.getByRole<HTMLButtonElement>("button", { name: "Save" });
+    expect(save().disabled).toBe(true);
+
+    failing = false;
+    fireEvent.click(within(alert).getByRole("button", { name: "Retry" }));
+    await waitFor(() => expect(screen.queryByRole("alert")).toBeNull());
+    expect(save().disabled).toBe(true);
+
+    act(() => release());
+    await waitFor(() => expect(save().disabled).toBe(false));
+  });
 });
 
 describe("UPM-483 Models settings", () => {

@@ -210,11 +210,14 @@ type SaveResult =
 export function RouteForm({
   route,
   choices,
+  choicesReady,
   onRetryChoices,
 }: {
   route: (GatewayRoute & { id: string }) | null;
   choices: readonly ModelChoice[];
-  /** Set while the providers behind the choices failed to load: the form shows Retry and saves nothing. */
+  /** False until the providers behind the choices have loaded: the form saves nothing before then. */
+  choicesReady: boolean;
+  /** Set while the providers behind the choices failed to load: the form shows Retry. */
   onRetryChoices?: () => void;
 }) {
   const api = useApi();
@@ -273,7 +276,7 @@ export function RouteForm({
   });
 
   const incomplete = rows.some((row) => row.link_id === null && (row.account_id === "" || row.model === ""));
-  const blocked = name.trim() === "" || rows.length === 0 || incomplete || save.isPending || onRetryChoices !== undefined;
+  const blocked = name.trim() === "" || rows.length === 0 || incomplete || save.isPending || !choicesReady;
 
   if (gone) {
     return (
@@ -409,6 +412,7 @@ export function NewRoutePage() {
     <RouteForm
       route={null}
       choices={modelChoices(providers.data ?? [])}
+      choicesReady={providers.isSuccess}
       onRetryChoices={providers.isError ? () => void providers.refetch() : undefined}
     />
   );
@@ -456,6 +460,7 @@ export function EditRoutePage() {
         key={`form-${route.id}`}
         route={{ ...route, id: route.id }}
         choices={modelChoices(providers.data ?? [])}
+        choicesReady={providers.isSuccess}
         onRetryChoices={providers.isError ? () => void providers.refetch() : undefined}
       />
       <ShareBlock key={`share-${route.id}`} route={{ ...route, id: route.id }} />
