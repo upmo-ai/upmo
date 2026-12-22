@@ -806,6 +806,88 @@ describe("UPM-201 chats from the API", () => {
     await waitFor(() => expect(remove).toHaveBeenCalledWith("roadmap-priorities"));
     await waitFor(() => expect(within(list).queryByRole("button", { name: /Roadmap priorities/ })).toBeNull());
   });
+
+  it("UPM-528 closes Delete when another chat is opened, and Delete there names and removes that chat only", async () => {
+    const base = quick();
+    const remove = vi.fn<ApiClient["chats"]["remove"]>(base.chats.remove);
+    renderChat("/chat", { ...base, chats: { ...base.chats, remove } });
+    const list = await findChatList();
+    await within(messageLog()).findByText(/Summarize the launch notes/);
+
+    fireEvent.click(screen.getByRole("button", { name: "Delete chat" }));
+    fireEvent.click(within(list).getByRole("button", { name: /Research summary/ }));
+    await within(messageLog()).findByText(/What did the interviews tell us/);
+    expect(screen.queryByRole("button", { name: "Confirm delete chat" })).toBeNull();
+
+    fireEvent.click(within(list).getByRole("button", { name: /Roadmap priorities/ }));
+    await within(messageLog()).findByText(/Summarize the launch notes/);
+    expect(screen.queryByRole("button", { name: "Confirm delete chat" })).toBeNull();
+
+    fireEvent.click(within(list).getByRole("button", { name: /Research summary/ }));
+    await within(messageLog()).findByText(/What did the interviews tell us/);
+    fireEvent.click(screen.getByRole("button", { name: "Delete chat" }));
+    expect(screen.getByText('Delete "Research summary"?')).toBeTruthy();
+    fireEvent.click(screen.getByRole("button", { name: "Confirm delete chat" }));
+
+    await waitFor(() => expect(remove).toHaveBeenCalledWith("research-summary"));
+    expect(remove).toHaveBeenCalledTimes(1);
+  });
+
+  it("UPM-528 closes Delete when a search drops the chat it was opened on", async () => {
+    const base = quick();
+    const remove = vi.fn<ApiClient["chats"]["remove"]>(base.chats.remove);
+    renderChat("/chat", { ...base, chats: { ...base.chats, remove } });
+    const list = await findChatList();
+    await within(messageLog()).findByText(/Summarize the launch notes/);
+
+    fireEvent.click(screen.getByRole("button", { name: "Delete chat" }));
+    fireEvent.change(within(list).getByRole("textbox", { name: "Search chats" }), { target: { value: "interviews" } });
+    await within(messageLog()).findByText(/What did the interviews tell us/);
+    expect(within(list).queryByRole("button", { name: /Roadmap priorities/ })).toBeNull();
+    expect(screen.queryByRole("button", { name: "Confirm delete chat" })).toBeNull();
+    expect(remove).not.toHaveBeenCalled();
+    expect(within(list).getByRole("button", { name: /Research summary/ })).toBeTruthy();
+  });
+
+  it("UPM-528 names the chat in the Delete prompt and removes that chat", async () => {
+    const base = quick();
+    const remove = vi.fn<ApiClient["chats"]["remove"]>(base.chats.remove);
+    renderChat("/chat", { ...base, chats: { ...base.chats, remove } });
+    await findChatList();
+    await within(messageLog()).findByText(/Summarize the launch notes/);
+
+    fireEvent.click(screen.getByRole("button", { name: "Delete chat" }));
+    const prompt = document.querySelector(".chat-delete") as HTMLElement;
+    expect(within(prompt).getByText('Delete "Roadmap priorities"?')).toBeTruthy();
+    fireEvent.click(within(prompt).getByRole("button", { name: "Confirm delete chat" }));
+
+    await waitFor(() => expect(remove).toHaveBeenCalledWith("roadmap-priorities"));
+    expect(remove).toHaveBeenCalledTimes(1);
+  });
+
+  it("UPM-528 closes Rename when another chat is opened or a search drops the chat, and renames nothing", async () => {
+    const base = quick();
+    const rename = vi.fn<ApiClient["chats"]["rename"]>(base.chats.rename);
+    renderChat("/chat", { ...base, chats: { ...base.chats, rename } });
+    const list = await findChatList();
+    await within(messageLog()).findByText(/Summarize the launch notes/);
+
+    fireEvent.click(screen.getByRole("button", { name: "Rename chat" }));
+    fireEvent.click(within(list).getByRole("button", { name: /Research summary/ }));
+    await within(messageLog()).findByText(/What did the interviews tell us/);
+    expect(screen.queryByRole("textbox", { name: "New chat title" })).toBeNull();
+    expect(screen.getByRole("heading", { level: 2, name: "Research summary" })).toBeTruthy();
+
+    fireEvent.click(within(list).getByRole("button", { name: /Roadmap priorities/ }));
+    await within(messageLog()).findByText(/Summarize the launch notes/);
+    expect(screen.queryByRole("textbox", { name: "New chat title" })).toBeNull();
+
+    fireEvent.click(screen.getByRole("button", { name: "Rename chat" }));
+    fireEvent.change(within(list).getByRole("textbox", { name: "Search chats" }), { target: { value: "interviews" } });
+    await within(messageLog()).findByText(/What did the interviews tell us/);
+    expect(screen.queryByRole("textbox", { name: "New chat title" })).toBeNull();
+    expect(rename).not.toHaveBeenCalled();
+  });
 });
 
 describe("UPM-201 chat list at phone width", () => {

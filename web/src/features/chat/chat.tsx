@@ -144,13 +144,10 @@ export function ChatPage() {
   const [selectedId, setSelectedId] = useState<string>();
   const [sharingId, setSharingId] = useState<string | null>(null);
   const [query, setQuery] = useState("");
-  // The rename form is open with its text as the new title; the delete form
-  // asks its question while `deleting` is on.
-  const [renaming, setRenaming] = useState(false);
-  const [renameText, setRenameText] = useState("");
-  const [renameError, setRenameError] = useState<string>();
-  const [deleting, setDeleting] = useState(false);
-  const [deleteError, setDeleteError] = useState<string>();
+  // The rename and delete forms each hold the chat they were opened on, so a
+  // write never lands on whichever chat is open by the time it is sent.
+  const [renaming, setRenaming] = useState<{ id: string; text: string; error?: string }>();
+  const [deleting, setDeleting] = useState<{ id: string; title: string; error?: string }>();
   const [draft, setDraft] = useState("");
   const [attachments, setAttachments] = useState<File[]>([]);
   // What the composer holds right now, for a send that waits on the chat being made.
@@ -242,6 +239,9 @@ export function ChatPage() {
   const activeChat = pinned ?? list[0];
   const activeId = activeChat?.id;
   if (!pinned && activeChat) setSelectedId(activeChat.id);
+  // Another chat is open, by a click or a search: shut the forms opened on the last one.
+  if (renaming && renaming.id !== activeId) setRenaming(undefined);
+  if (deleting && deleting.id !== activeId) setDeleting(undefined);
   const sharing = sharingId !== null && sharingId === activeId;
 
   // The stub brain has no stream and jsdom has no EventSource: the page polls as before.
@@ -443,12 +443,9 @@ export function ChatPage() {
     (input: { id: string; title: string }) => api.chats.rename(input.id, input.title),
     [chatsQueryKey(), chatQueryKey(activeId ?? "")],
     {
-      onSuccess: () => {
-        setRenameError(undefined);
-        setRenaming(false);
-        setRenameText("");
-      },
-      onError: (error) => setRenameError(sendRefusal(error)),
+      onSuccess: (_, { id }) => setRenaming((form) => (form?.id === id ? undefined : form)),
+      onError: (error, { id }) =>
+        setRenaming((form) => (form?.id === id ? { ...form, error: sendRefusal(error) } : form)),
     },
   );
 
@@ -457,11 +454,11 @@ export function ChatPage() {
     [chatsQueryKey()],
     {
       onSuccess: (_, id) => {
-        setDeleting(false);
-        setDeleteError(undefined);
+        setDeleting((form) => (form?.id === id ? undefined : form));
         if (selectedId === id) setSelectedId(undefined);
       },
-      onError: (error) => setDeleteError(sendRefusal(error)),
+      onError: (error, id) =>
+        setDeleting((form) => (form?.id === id ? { ...form, error: sendRefusal(error) } : form)),
     },
   );
 
@@ -587,24 +584,21 @@ export function ChatPage() {
   };
 
   const openRename = () => {
-    setRenameText(activeChat?.title ?? "");
-    setRenameError(undefined);
-    setRenaming(true);
+    if (activeChat) setRenaming({ id: activeChat.id, text: activeChat.title });
   };
 
   const submitRename = () => {
-    if (!activeId || !renameText.trim() || rename.isPending) return;
-    rename.mutate({ id: activeId, title: renameText.trim() });
+    if (!renaming || !renaming.text.trim() || rename.isPending) return;
+    rename.mutate({ id: renaming.id, title: renaming.text.trim() });
   };
 
   const openDelete = () => {
-    setDeleteError(undefined);
-    setDeleting(true);
+    if (activeChat) setDeleting({ id: activeChat.id, title: activeChat.title });
   };
 
   const confirmDelete = () => {
-    if (!activeId || remove.isPending) return;
-    remove.mutate(activeId);
+    if (!deleting || remove.isPending) return;
+    remove.mutate(deleting.id);
   };
 
   return (
@@ -720,8 +714,8 @@ export function ChatPage() {
                   <Input
                     size="xs"
                     aria-label="New chat title"
-                    value={renameText}
-                    onChange={(event) => setRenameText(event.currentTarget.value)}
+                    value={renaming.text}
+                    onChange={(event) => setRenaming({ ...renaming, text: event.currentTarget.value })}
                     rightSection={
                       <IconButton
                         type="submit"
@@ -729,13 +723,13 @@ export function ChatPage() {
                         variant="subtle"
                         size={28}
                         className="chat-head-btn"
-                        disabled={!renameText.trim() || rename.isPending}
+                        disabled={!renaming.text.trim() || rename.isPending}
                       >
                         <IconCheck size={16} stroke={1.75} aria-hidden="true" />
                       </IconButton>
                     }
                   />
-                  {renameError ? <Text c="red" size="xs">{renameError}</Text> : null}
+                  {renaming.error ? <Text c="red" size="xs">{renaming.error}</Text> : null}
                 </form>
               ) : (
                 <>
@@ -757,14 +751,14 @@ export function ChatPage() {
             ) : null}
             {thread.data?.can_delete ? deleting ? (
               <div className="chat-delete">
-                {deleteError ? <Text c="red" size="xs">{deleteError}</Text> : null}
+                {deleting.error ? <Text c="red" size="xs">{deleting.error}</Text> : null}
                 <Text c="red" size="xs">
-                  Delete this chat?
+                  Delete "{deleting.title}"?
                 </Text>
                 <Button size="xs" variant="default" aria-label="Confirm delete chat" onClick={confirmDelete}>
                   Delete
                 </Button>
-                <Button size="xs" variant="subtle" aria-label="Cancel delete chat" onClick={() => setDeleting(false)}>
+                <Button size="xs" variant="subtle" aria-label="Cancel delete chat" onClick={() => setDeleting(undefined)}>
                   Cancel
                 </Button>
               </div>
