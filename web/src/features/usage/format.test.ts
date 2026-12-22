@@ -150,6 +150,17 @@ describe("usage figures", () => {
     expect(limitUse(110_000_000, 200_000_000)).toEqual({ percent: 55, state: "ok" });
   });
 
+  it("UPM-533 a large safe-integer limit keeps an exact percent and exact thresholds", () => {
+    const limit = 4_000_000_000_000_800;
+    expect(limitUse(3_960_000_000_000_792, limit)).toEqual({ percent: 99, state: "near" });
+    expect(limitUse(110_000_000, 200_000_000)).toEqual({ percent: 55, state: "ok" });
+    expect(limitUse(3_200_000_000_000_640, limit)).toEqual({ percent: 80, state: "near" });
+    expect(limitUse(3_200_000_000_000_639, limit).state).toBe("ok");
+    const justUnder = limitUse(limit - 1, limit);
+    expect(justUnder.state).toBe("near");
+    expect(justUnder.percent).toBeLessThan(100);
+  });
+
   it("UPM-359 a limit of zero allows nothing, so spending is over it and not spending is fine", () => {
     expect(limitUse(0, 0)).toEqual({ percent: 0, state: "ok" });
     expect(limitUse(1, 0)).toEqual({ percent: 100, state: "over" });

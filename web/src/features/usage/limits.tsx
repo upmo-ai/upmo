@@ -23,7 +23,7 @@ function LimitBar({ label, limit, spent, held }: { label: string; limit: number;
         </Text>
       ) : state === "near" ? (
         <Text size="sm" c="orange" role="status">
-          {`${Math.floor((spent * 100) / limit)}% of the limit is used`}
+          {`${Math.floor(percent)}% of the limit is used`}
         </Text>
       ) : null}
       {held > 0 ? (
