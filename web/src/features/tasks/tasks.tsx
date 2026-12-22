@@ -319,6 +319,7 @@ export function TaskPage() {
   const api = useApi();
   const [shareOpen, setShareOpen] = useState(false);
   const [failTaskId, setFailTaskId] = useState<string | null>(null);
+  const [endTaskId, setEndTaskId] = useState<string | null>(null);
   const [fundTaskId, setFundTaskId] = useState<string | null>(null);
   const [activityView, setActivityView] = useState<"summary" | "events">("summary");
   const [following, setFollowing] = useState(true);
@@ -351,10 +352,11 @@ export function TaskPage() {
     shown: true,
     onSuccess: () => setFailTaskId(null),
   });
-  const steer = useWrite(
-    (action: "end" | "resume") => action === "end" ? api.endTask(taskId) : api.resumeTask(taskId),
-    [TASKS_KEY],
-  );
+  const end = useWrite(() => api.endTask(taskId), [TASKS_KEY], {
+    shown: true,
+    onSuccess: () => setEndTaskId(null),
+  });
+  const steer = useWrite(() => api.resumeTask(taskId), [TASKS_KEY]);
   // The draft is cleared when the message is sent, so anything typed while the post is in
   // flight is a new draft. A failed post puts the unsent text back in front of it.
   const post = useWrite((body: string) => api.postTaskMessage(taskId, body), [TASKS_KEY], {
@@ -387,6 +389,8 @@ export function TaskPage() {
   const checking = task.runner_owned !== true && task.status === "Working" && !hasPendingApproval
     && task.phase === "Verifying";
   const live = task.status === "Working" && !isPaused;
+  const steering = steer.isPending || end.isPending;
+  const failing = openSubtasks(task.subtasks);
   const events = task.events ?? [];
   const messages = events.filter(isMessage);
   const messageTooLong = taskMessage.length > messageMax;
@@ -638,15 +642,33 @@ export function TaskPage() {
           {controls.fund || controls.end || controls.resume ? (
             <Group gap="xs">
               {controls.fund ? (
-                <Button variant="default" disabled={steer.isPending} onClick={() => setFundTaskId(taskId)}>Fund</Button>
+                <Button variant="default" disabled={steering} onClick={() => setFundTaskId(taskId)}>Fund</Button>
               ) : null}
               {controls.end ? (
-                <Button variant="default" disabled={steer.isPending} onClick={() => steer.mutate("end")}>End</Button>
+                <Button variant="default" disabled={steering} onClick={() => {
+                  end.reset();
+                  setEndTaskId(taskId);
+                }}>End</Button>
               ) : null}
               {controls.resume ? (
-                <Button variant="default" disabled={steer.isPending} onClick={() => steer.mutate("resume")}>Resume</Button>
+                <Button variant="default" disabled={steering} onClick={() => steer.mutate()}>Resume</Button>
               ) : null}
             </Group>
+          ) : null}
+          {controls.end ? (
+            <ConfirmDialog
+              opened={endTaskId === taskId}
+              title="Stop this run?"
+              body={failing === 0
+                ? "You can resume this run later."
+                : `It permanently fails ${failing === 1 ? "1 open subtask" : `${failing} open subtasks`}. You can resume this run later.`}
+              action="Stop run"
+              busy={end.isPending}
+              onClose={() => setEndTaskId(null)}
+              onConfirm={() => end.mutate()}
+            >
+              {end.isError ? <Text role="alert" c="red" size="sm">{end.error.message}</Text> : null}
+            </ConfirmDialog>
           ) : null}
           {controls.fund && fundTaskId === taskId ? (
             <FundTaskDialog
@@ -695,6 +717,14 @@ export function TaskPage() {
         </aside>
       </div>
     </Stack>
+  );
+}
+
+/** Subtasks at any depth that are not Done or Failed: ending the parent fails them for good. */
+function openSubtasks(nodes: Subtask[] = []): number {
+  return nodes.reduce(
+    (count, node) => count + (node.status !== "Done" && node.status !== "Failed" ? 1 : 0) + openSubtasks(node.children),
+    0,
   );
 }
 
