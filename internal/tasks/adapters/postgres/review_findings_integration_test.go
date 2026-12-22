@@ -4,6 +4,7 @@ package postgres_test
 
 import (
 	"context"
+	"io/fs"
 	"net/http"
 	"strings"
 	"sync/atomic"
@@ -13,6 +14,7 @@ import (
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgxpool"
 
+	"github.com/upmo-ai/upmo/internal/tasks"
 	"github.com/upmo-ai/upmo/internal/tasks/adapters/postgres"
 	taskapp "github.com/upmo-ai/upmo/internal/tasks/app"
 	"github.com/upmo-ai/upmo/internal/tasks/domain"
@@ -446,5 +448,39 @@ func TestReviewerRecordsModelAndSameModel(t *testing.T) {
 	step("submit_verdict", `{"verdicts":[{"unit":1,"criterion":2,"verdict":"pass","reason":"reviewed"}]}`, 100)
 	if got := taskText(t, owner, `SELECT string_agg(name || ':' || kind || ':' || model || '|' || same_model, ',' ORDER BY seq) FROM tasks.checks WHERE task_id = $1::uuid AND batch = 1`, task.ID); got != "u1c1:exists:|false,u1c2:rule:fake|true" {
 		t.Fatalf("check models = %q", got)
+	}
+}
+
+func TestDownDropsReviewFindingsGuard(t *testing.T) {
+	ctx := context.Background()
+	raw, err := fs.ReadFile(tasks.Migrations(), "00001_tasks.sql")
+	if err != nil {
+		t.Fatal(err)
+	}
+	const marker = "-- +goose Down"
+	idx := strings.Index(string(raw), marker)
+	if idx < 0 {
+		t.Fatalf("missing %q in 00001_tasks.sql", marker)
+	}
+	owner := up(t)
+	if _, err := owner.Exec(ctx, string(raw)[idx+len(marker):]); err != nil {
+		t.Fatalf("exec goose Down SQL: %v", err)
+	}
+	var procs, triggers int
+	if err := owner.QueryRow(ctx, `
+		SELECT count(*)
+		FROM pg_proc p
+		JOIN pg_namespace n ON n.oid = p.pronamespace
+		WHERE n.nspname = 'tasks' AND p.proname = 'guard_review_findings'`).Scan(&procs); err != nil {
+		t.Fatal(err)
+	}
+	if procs != 0 {
+		t.Fatalf("remaining guard_review_findings functions after Down = %d, want 0", procs)
+	}
+	if err := owner.QueryRow(ctx, `SELECT count(*) FROM pg_trigger WHERE tgname = 'review_findings_guard'`).Scan(&triggers); err != nil {
+		t.Fatal(err)
+	}
+	if triggers != 0 {
+		t.Fatalf("remaining review_findings_guard triggers after Down = %d, want 0", triggers)
 	}
 }

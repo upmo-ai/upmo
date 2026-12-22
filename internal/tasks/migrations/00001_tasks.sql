@@ -2927,6 +2927,7 @@ DROP FUNCTION IF EXISTS tasks.limit_child();
 DROP FUNCTION IF EXISTS tasks.open_child_count();
 
 DROP TRIGGER IF EXISTS run_events_append_only ON tasks.run_events;
+DROP TRIGGER IF EXISTS review_findings_guard ON tasks.review_findings;
 DROP TRIGGER IF EXISTS runs_slot ON tasks.runs;
 DROP TRIGGER IF EXISTS runs_follow ON tasks.runs;
 DROP TRIGGER IF EXISTS runs_born ON tasks.runs;
@@ -2952,6 +2953,7 @@ DROP FUNCTION IF EXISTS tasks.keep_event();
 DROP FUNCTION IF EXISTS tasks.follow();
 DROP FUNCTION IF EXISTS tasks.runner_born();
 DROP FUNCTION IF EXISTS tasks.born();
+DROP FUNCTION IF EXISTS tasks.guard_review_findings();
 DROP TABLE IF EXISTS tasks.run_events;
 DROP INDEX IF EXISTS tasks.runs_task_idx;
 DROP TABLE IF EXISTS tasks.runs;
