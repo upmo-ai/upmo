@@ -946,6 +946,7 @@ func buildHandler(
 		List:         taskBook,
 		View:         taskBook,
 		Approvals:    taskBook,
+		Findings:     taskBook,
 		Shares:       taskBook,
 		Grants:       taskGrants{members: members},
 		Sandboxes:    boxes,

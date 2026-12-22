@@ -511,7 +511,7 @@ func TestSharedEditorCannotForgeAPassWaiverOrSpend(t *testing.T) {
 	var checkInsert, findingUpdate bool
 	if err := owner.QueryRow(ctx, `
 		SELECT has_table_privilege('upmo_app', 'tasks.checks', 'INSERT'),
-		       has_column_privilege('upmo_app', 'tasks.review_findings', 'state', 'UPDATE')`).Scan(&checkInsert, &findingUpdate); err != nil || checkInsert || findingUpdate {
+		       has_column_privilege('upmo_app', 'tasks.review_findings', 'title', 'UPDATE')`).Scan(&checkInsert, &findingUpdate); err != nil || checkInsert || findingUpdate {
 		t.Fatalf("privileges insert=%t update=%t %v", checkInsert, findingUpdate, err)
 	}
 
@@ -599,11 +599,11 @@ func TestSharedEditorCannotForgeAPassWaiverOrSpend(t *testing.T) {
 	if taskBool(t, owner, `SELECT passes FROM tasks.tasks WHERE id = $1`, task.ID) {
 		t.Fatal("passes changed")
 	}
-	if _, err := appPool.Exec(ctx, `
+	if tag, err := appPool.Exec(ctx, `
 		UPDATE tasks.review_findings
 		SET state = 'accepted', settled_by = $2::uuid
-		WHERE task_id = $1::uuid AND seq = 1`, task.ID, otherUser); sqlState(err) != "42501" {
-		t.Fatalf("app waiver = %v", err)
+		WHERE task_id = $1::uuid AND seq = 1`, task.ID, otherUser); err != nil || tag.RowsAffected() != 0 {
+		t.Fatalf("app waiver = %d %v, want 0 rows", tag.RowsAffected(), err)
 	}
 	if got := taskText(t, owner, `SELECT state FROM tasks.review_findings WHERE task_id = $1 AND seq = 1`, task.ID); got != "open" {
 		t.Fatalf("finding after app = %s", got)

@@ -269,7 +269,7 @@ func prepareVerifierTurn(ctx context.Context, tx pgx.Tx, taskID string, planRaw,
 	if err != nil {
 		return out, err
 	}
-	findings, err := loadFindings(ctx, tx, taskID)
+	findings, err := loadFindings(ctx, tx, taskID, false)
 	if err != nil {
 		return out, err
 	}

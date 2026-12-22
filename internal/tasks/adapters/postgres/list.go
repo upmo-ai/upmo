@@ -2,6 +2,7 @@ package postgres
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"sort"
@@ -64,7 +65,7 @@ func (s Store) View(ctx context.Context, access app.Access, taskID string) (app.
 func viewTaskTx(ctx context.Context, tx pgx.Tx, viewerUserID, taskID string) (app.TaskView, error) {
 	var view app.TaskView
 	var status, runState, pauseReason string
-	var raw []byte
+	var raw, planRaw []byte
 	err := tx.QueryRow(ctx, `
 		SELECT task.id::text, task.goal, task.status, task.budget, task.spent, task.updated_at, task.cause, task.result,
 		       task.runner_owned, COALESCE(task.agent_id::text, ''),
@@ -77,11 +78,11 @@ func viewTaskTx(ctx context.Context, tx pgx.Tx, viewerUserID, taskID string) (ap
 		       ), '') END,
 		       task.owner_user_id = $2::uuid,
 		       COALESCE(identity.may('edit', task.object_type, task.owner_user_id, task.visibility, task.visibility_team_id, task.id) IS TRUE, false),
-		       COALESCE(task.pause_reason, '')
+		       COALESCE(task.pause_reason, ''), task.plan, task.plan_digest
 		FROM tasks.tasks AS task
 		WHERE task.id = $1::uuid`, taskID, viewerUserID).Scan(
 		&view.ID, &view.Title, &status, &view.BudgetMicroUSD, &view.SpentMicroUSD, &view.UpdatedAt, &view.Detail, &raw,
-		&view.RunnerOwned, &view.AgentID, &runState, &view.CanControl, &view.CanEdit, &pauseReason)
+		&view.RunnerOwned, &view.AgentID, &runState, &view.CanControl, &view.CanEdit, &pauseReason, &planRaw, &view.PlanDigest)
 	if errors.Is(err, pgx.ErrNoRows) {
 		return app.TaskView{}, app.ErrGone
 	}
@@ -91,6 +92,18 @@ func viewTaskTx(ctx context.Context, tx pgx.Tx, viewerUserID, taskID string) (ap
 	view.RunState = domain.RunState(runState)
 	view.PauseReason = domain.PauseReason(pauseReason)
 	view.Result = domain.ResultText(raw)
+	if planRaw != nil {
+		view.Plan = &domain.TaskPlan{}
+		if err := json.Unmarshal(planRaw, view.Plan); err != nil {
+			return app.TaskView{}, fmt.Errorf("tasks: view plan: %w", err)
+		}
+	}
+	if view.Checks, err = loadLatestChecks(ctx, tx, taskID); err != nil {
+		return app.TaskView{}, err
+	}
+	if view.Findings, err = loadFindings(ctx, tx, taskID, true); err != nil {
+		return app.TaskView{}, err
+	}
 
 	events, last, err := readEvents(ctx, tx, taskID)
 	if err != nil {

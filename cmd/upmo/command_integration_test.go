@@ -627,7 +627,8 @@ func TestMigrateCommandAppliesAllSchemasAndAgents(t *testing.T) {
 		},
 		"tasks.review_findings": {
 			Table:  []string{"SELECT"},
-			Select: []string{"at", "blocking", "criterion", "detail", "evidence", "round", "seq", "settled_by", "state", "task_id", "title", "unit"},
+			Select: []string{"at", "blocking", "criterion", "detail", "evidence", "plan_digest", "round", "seq", "settled_by", "state", "task_id", "title", "unit"},
+			Update: []string{"settled_by", "state"},
 		},
 		"tasks.findings": {
 			Table:  []string{"SELECT"},
@@ -941,7 +942,7 @@ func TestRunnerGrantMap(t *testing.T) {
 	}
 	checkCols := []string{"at", "batch", "code", "criterion", "digest", "excerpt", "kind", "model", "name", "regressed", "same_model", "seq", "task_id", "unit", "verdict"}
 	want["tasks.checks"] = rolePrivs{Table: []string{"INSERT", "SELECT"}, Select: checkCols, Insert: checkCols}
-	findingCols := []string{"at", "blocking", "criterion", "detail", "evidence", "round", "seq", "settled_by", "state", "task_id", "title", "unit"}
+	findingCols := []string{"at", "blocking", "criterion", "detail", "evidence", "plan_digest", "round", "seq", "settled_by", "state", "task_id", "title", "unit"}
 	want["tasks.review_findings"] = rolePrivs{
 		Table:  []string{"SELECT"},
 		Select: findingCols,

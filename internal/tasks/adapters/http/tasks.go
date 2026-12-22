@@ -31,6 +31,9 @@ type Handler struct {
 	// Approvals lists and decides the person's approvals. Nil answers an error
 	// for the approval routes.
 	Approvals app.ApprovalBook
+	// Findings accepts review findings (tasks.review_findings). Nil answers an
+	// error for the accept route.
+	Findings app.FindingBook
 	// Shares reads and stores one task's share: the task row under row
 	// security and the visibility transaction. Nil answers an error for the
 	// share routes.
@@ -111,6 +114,7 @@ func (h Handler) Mount(mux *http.ServeMux, guard func(http.Handler) http.Handler
 	mux.Handle("POST /api/tasks/{id}/end", wrap(http.HandlerFunc(h.end)))
 	mux.Handle("POST /api/tasks/{id}/resume", wrap(http.HandlerFunc(h.resume)))
 	mux.Handle("POST /api/tasks/{id}/editor", wrap(http.HandlerFunc(h.editor)))
+	mux.Handle("POST /api/tasks/{id}/findings/{seq}/accept", wrap(http.HandlerFunc(h.acceptFinding)))
 	mux.Handle("GET /api/approvals", wrap(http.HandlerFunc(h.approvals)))
 	mux.Handle("POST /api/approvals/{id}/approve", wrap(http.HandlerFunc(h.approve)))
 	mux.Handle("POST /api/approvals/{id}/deny", wrap(http.HandlerFunc(h.deny)))
@@ -193,6 +197,24 @@ func (h Handler) get(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	writeJSON(w, http.StatusOK, taskBody(task))
+}
+
+// acceptFinding accepts one open review finding as the task owner. The body
+// is never read.
+func (h Handler) acceptFinding(w http.ResponseWriter, r *http.Request) {
+	access, ok := h.person(w, r)
+	if !ok || !h.stepUp(w, r) {
+		return
+	}
+	if h.Findings == nil {
+		writeError(w, http.StatusInternalServerError, "task")
+		return
+	}
+	finding, err := app.AcceptFinding(r.Context(), h.Findings, access, r.PathValue("id"), r.PathValue("seq"))
+	if refuse(w, err) {
+		return
+	}
+	writeJSON(w, http.StatusOK, findingBody(finding))
 }
 
 type openRequest struct {
@@ -608,6 +630,10 @@ func refuse(w http.ResponseWriter, err error) bool {
 		writeError(w, http.StatusNotFound, "no progress")
 	case errors.Is(err, app.ErrNoApproval):
 		writeError(w, http.StatusNotFound, "no such approval")
+	case errors.Is(err, app.ErrNoFinding):
+		writeError(w, http.StatusNotFound, "no such finding")
+	case errors.Is(err, app.ErrFindingSettled):
+		writeError(w, http.StatusConflict, "the finding is already settled")
 	case errors.Is(err, domain.ErrDecided):
 		writeError(w, http.StatusConflict, "the approval was already decided")
 	case errors.Is(err, domain.ErrClosed):

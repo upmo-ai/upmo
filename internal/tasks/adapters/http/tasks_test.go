@@ -151,6 +151,7 @@ func TestGetReturnsATask(t *testing.T) {
 		"events": []any{map[string]any{
 			"id": "ev-1", "time": "2026-11-07T09:30:00Z", "phase": "Working", "type": "pause", "message": "Waiting for approval",
 		}},
+		"plan": nil, "plan_digest": "", "checks": []any{}, "findings": []any{},
 	}
 	if !reflect.DeepEqual(got, want) {
 		t.Fatalf("task = %#v", got)

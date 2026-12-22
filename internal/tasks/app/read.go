@@ -34,6 +34,12 @@ type TaskView struct {
 	Subtasks    []SubtaskView
 	// Events are the task events and chat lines in time order.
 	Events []Event
+	// Plan is the stored plan, nil without one. Checks holds the latest check
+	// of each planned criterion. Findings holds every review finding.
+	Plan       *domain.TaskPlan
+	PlanDigest string
+	Checks     []domain.Check
+	Findings   []domain.ReviewFinding
 }
 
 // SubtaskView is a direct child of a task.

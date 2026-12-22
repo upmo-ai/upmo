@@ -291,6 +291,28 @@ func TestQuestionDecisionReturnsToFromStatus(t *testing.T) {
 	}
 }
 
+func TestStepAcceptLeavesOnlyAReviewLimitHold(t *testing.T) {
+	want := Effect{Kind: Accept, From: NeedsApproval, To: Verifying, Reason: ReasonReviewLimit}
+	status, effect, err := Step(NeedsApproval, Input{Kind: Accept, Reason: ReasonReviewLimit})
+	if err != nil || status != Verifying || effect != want {
+		t.Fatalf("accept = %s %+v %v", status, effect, err)
+	}
+	if status, effect, err := Step(NeedsApproval, Input{Kind: Accept, Reason: " review_limit "}); err != nil || status != Verifying || effect != want {
+		t.Fatalf("accept of a padded reason = %s %+v %v", status, effect, err)
+	}
+	for _, reason := range []string{ReasonUnknown, ReasonPlan, ReasonAsk, ""} {
+		if _, _, err := Step(NeedsApproval, Input{Kind: Accept, Reason: reason}); !errors.Is(err, ErrInput) {
+			t.Fatalf("accept %q from Needs approval = %v, want ErrInput", reason, err)
+		}
+	}
+	if _, _, err := Step(Working, Input{Kind: Accept, Reason: ReasonReviewLimit}); !errors.Is(err, ErrInput) {
+		t.Fatalf("accept from Working = %v, want ErrInput", err)
+	}
+	if _, _, err := Step(Done, Input{Kind: Accept, Reason: ReasonReviewLimit}); !errors.Is(err, ErrTerminal) {
+		t.Fatalf("accept from Done = %v, want ErrTerminal", err)
+	}
+}
+
 func utfLen(s string) int {
 	n := 0
 	for range s {
