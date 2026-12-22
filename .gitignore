@@ -17,6 +17,7 @@ coverage/
 .pnpm-store/
 *.tsbuildinfo
 .vite/
+.stryker-tmp/
 
 # Editors and OS
 .DS_Store

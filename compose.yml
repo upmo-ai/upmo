@@ -376,7 +376,7 @@ services:
     working_dir: /src
     volumes:
       - .:/src:ro
-    command: ["scan", "source", "--no-call-analysis=go", "-L", "go.mod", "-L", "web/pnpm-lock.yaml", "-L", "e2e/package-lock.json", "-L", "deploy/markitdown/requirements.txt"]
+    command: ["scan", "source", "--no-call-analysis=go", "-L", "go.mod", "-L", "go.mod:tools/mutation/gremlins.mod", "-L", "web/pnpm-lock.yaml", "-L", "e2e/package-lock.json", "-L", "deploy/markitdown/requirements.txt"]
 
   gitleaks:
     image: ghcr.io/gitleaks/gitleaks:v8.30.1@sha256:c00b6bd0aeb3071cbcb79009cb16a60dd9e0a7c60e2be9ab65d25e6bc8abbb7f

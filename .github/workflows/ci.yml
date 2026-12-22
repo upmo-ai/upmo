@@ -80,7 +80,7 @@ jobs:
             all=true
           fi
           has() { grep -Eq "$1" <<< "$files"; }
-          known='^([^/]+\.md|LICENSE|Makefile|compose\.yml|go\.(mod|sum)|lychee\.toml|codecov\.yml|osv-scanner\.toml|\.editorconfig|\.env\.example|\.gitignore|\.gitleaks\.toml|\.golangci\.yml|\.hadolint\.yaml|\.markdownlint-cli2\.jsonc)$'
+          known='^([^/]+\.md|LICENSE|Makefile|compose\.yml|go\.(mod|sum)|lychee\.toml|codecov\.yml|osv-scanner\.toml|\.dockerignore|\.editorconfig|\.env\.example|\.gitignore|\.gitleaks\.toml|\.golangci\.yml|\.hadolint\.yaml|\.markdownlint-cli2\.jsonc)$'
           if has '^(\.github/workflows/ci\.yml|Makefile)$|^\.github/actions/'; then all=true; fi
           if grep -E '^[^/]+$' <<< "$files" | grep -Evq "$known"; then all=true; fi
           if [ "$all" = false ] && has '^compose\.yml$'; then
@@ -115,7 +115,7 @@ jobs:
             on gocode "$gocode"
             on integration "$gocode"
             on golint "$gocode|^\.golangci\.yml$"
-            on vuln "$gocode|^(web/pnpm-lock\.yaml|e2e/package-lock\.json|deploy/markitdown/requirements\.txt|osv-scanner\.toml)$"
+            on vuln "$gocode|^(tools/mutation/gremlins\.mod|web/pnpm-lock\.yaml|e2e/package-lock\.json|deploy/markitdown/requirements\.txt|osv-scanner\.toml)$"
             on web '^web/'
             on shell '^(scripts|\.githooks)/'
             on e2e '^(cmd|internal|pkg|web|e2e|deploy)/|^go\.(mod|sum)$'

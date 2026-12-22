@@ -49,6 +49,8 @@ The `main` ruleset requires a pull request merged by squash, resolved review thr
 
 Commit Messages checks every commit message on the branch (subject and body), refuses new migration files, and on a pull request checks the title, which becomes the squash commit subject on `main`.
 
+The nightly `Mutation` workflow mutates the Go packages and `web/src/` files changed on `main` in the last day. Run it by hand with `make mutate-go MUTATE_GO_FILES="internal/kernel/escrow.go"` or `make mutate-web MUTATE_WEB_FILES="src/App.tsx"`. When a mutant survives in access, security or money code, it opens one GitHub issue labeled `mutation-triage`, or comments on the open one. It runs only on its schedule and by hand, so it never gates a merge.
+
 ## Before you open a pull request
 
 Run `make hooks` once, then `make ci`. CI runs the same checks. See [CONTRIBUTING.md](../CONTRIBUTING.md) for commit rules and writing style.
