@@ -535,7 +535,10 @@ export function workspaceUsageFor(range: UsageRange, group: UsageGroup, options:
   };
 }
 
-/** The limits the stub starts with: a person limit most of the way used, so the page shows its 80% state. */
+/**
+ * The limits the stub starts with: a person limit most of the way used, so the page shows its 80% state,
+ * and a workspace that spent more than the person, so the two bars read differently.
+ */
 export const stubLimits: UsageLimits = {
   period_start: "2026-11-01",
   own: {
@@ -543,5 +546,7 @@ export const stubLimits: UsageLimits = {
     workspace_limit_micro_usd: 200_000_000,
     spent_micro_usd: 42_000_000,
     held_micro_usd: 0,
+    workspace_spent_micro_usd: 110_000_000,
+    workspace_held_micro_usd: 500_000,
   },
 };

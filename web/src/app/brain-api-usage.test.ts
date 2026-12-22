@@ -165,6 +165,50 @@ describe("toUsageLimits", () => {
       }
     }
   });
+
+  it("UPM-533 keeps the workspace spend and holds for a usage:view caller, a real 0 included", () => {
+    const withSpend = { ...own, workspace_spent_micro_usd: 95_000_000, workspace_held_micro_usd: 2_000_000 };
+    expect(toUsageLimits({ period_start: "2026-11-01", own: withSpend }).own).toEqual(withSpend);
+    const zero = toUsageLimits({ period_start: "2026-11-01", own: { ...own, workspace_spent_micro_usd: 0, workspace_held_micro_usd: 0 } }).own;
+    expect(zero.workspace_spent_micro_usd).toBe(0);
+    expect(zero.workspace_held_micro_usd).toBe(0);
+  });
+
+  it("UPM-533 leaves the workspace spend out when the gateway left it out or sent null", () => {
+    const omitted = toUsageLimits({ period_start: "2026-11-01", own }).own;
+    expect("workspace_spent_micro_usd" in omitted).toBe(false);
+    expect("workspace_held_micro_usd" in omitted).toBe(false);
+    const nulls = toUsageLimits({
+      period_start: "2026-11-01",
+      own: { ...own, workspace_spent_micro_usd: null, workspace_held_micro_usd: null },
+    }).own;
+    expect("workspace_spent_micro_usd" in nulls).toBe(false);
+    expect("workspace_held_micro_usd" in nulls).toBe(false);
+  });
+
+  it("UPM-533 refuses a workspace spend without its holds, or holds without the spend", () => {
+    expect(() => toUsageLimits({ period_start: "2026-11-01", own: { ...own, workspace_spent_micro_usd: 5 } })).toThrow(
+      "The brain sent workspace_spent_micro_usd without workspace_held_micro_usd.",
+    );
+    expect(() => toUsageLimits({ period_start: "2026-11-01", own: { ...own, workspace_held_micro_usd: 5 } })).toThrow(
+      "The brain sent workspace_held_micro_usd without workspace_spent_micro_usd.",
+    );
+    expect(() =>
+      toUsageLimits({ period_start: "2026-11-01", own: { ...own, workspace_spent_micro_usd: 5, workspace_held_micro_usd: null } }),
+    ).toThrow("The brain sent workspace_spent_micro_usd without workspace_held_micro_usd.");
+  });
+
+  it("UPM-533 refuses a negative, fractional, text or boolean workspace spend or holds", () => {
+    const pair = { workspace_spent_micro_usd: 1, workspace_held_micro_usd: 1 };
+    for (const key of ["workspace_spent_micro_usd", "workspace_held_micro_usd"]) {
+      for (const value of [-1, 1.5, "10", true]) {
+        expect(
+          () => toUsageLimits({ period_start: "2026-11-01", own: { ...own, ...pair, [key]: value } }),
+          `${key} ${String(value)}`,
+        ).toThrow(`The brain sent no ${key}.`);
+      }
+    }
+  });
 });
 
 describe("toWorkspaceUsage", () => {
