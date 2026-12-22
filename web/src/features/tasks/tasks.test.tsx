@@ -827,6 +827,17 @@ describe("tasks", () => {
     }
   });
 
+  it("ends and resumes a runner-owned task in Verifying in the stub", async () => {
+    const stub = createStubApi();
+    const { id } = await stub.createTask("File the receipts", undefined, {
+      agentId: "agent-research", budgetMicroUsd: 2_000_000, idempotencyKey: "01990000-0000-7000-8000-000000000026",
+    });
+    expect((await stub.nextPhase(id)).phase).toBe("Working");
+    expect((await stub.nextPhase(id)).phase).toBe("Verifying");
+    expect(await stub.endTask(id)).toMatchObject({ phase: "Verifying", run_state: "ended", pause_reason: "ended" });
+    expect(await stub.resumeTask(id)).toMatchObject({ phase: "Verifying", run_state: "admitted", pause_reason: null });
+  });
+
   it("keeps a task waiting for its subtasks when the stub ends and resumes it", async () => {
     const stub = createStubApi({ awaitingSubtasks: true });
     const { id } = await stub.createTask("File the receipts", undefined, {
