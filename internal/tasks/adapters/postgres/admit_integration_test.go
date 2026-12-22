@@ -1246,6 +1246,17 @@ func TestAdmitAndEndInterleave(t *testing.T) {
 						t.Fatalf("run_events count = %d, want %d", events, wantEvents)
 					}
 					var fromState, toState, input string
+					if wantEvents == 3 {
+						if err := owner.QueryRow(ctx, `
+							SELECT from_state, to_state, input
+							FROM tasks.run_events
+							WHERE run_id = $1::uuid AND seq = 2`, queued.ID).Scan(&fromState, &toState, &input); err != nil {
+							t.Fatal(err)
+						}
+						if fromState != string(domain.RunQueued) || toState != string(domain.RunAdmitted) || input != string(domain.RunAdmit) {
+							t.Fatalf("admit event = %s->%s (%s), want queued->admitted (admit)", fromState, toState, input)
+						}
+					}
 					if err := owner.QueryRow(ctx, `
 						SELECT from_state, to_state, input
 						FROM tasks.run_events
