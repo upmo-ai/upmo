@@ -104,7 +104,7 @@ func runMutants(args []string, getenv func(string) string, now func() time.Time,
 		printf(stderr, "run: %v\n", err)
 		return 2
 	}
-	if err := os.MkdirAll(goReportDir, 0o750); err != nil {
+	if err := os.MkdirAll(goReportDir, 0o755); err != nil { //nolint:gosec // non-secret mutation report directory
 		printf(stderr, "run: %v\n", err)
 		return 2
 	}
@@ -160,7 +160,7 @@ func gremlins(dir string, selected []string, output string, limit time.Duration,
 }
 
 func appendLine(p, line string) error {
-	f, err := os.OpenFile(p, os.O_APPEND|os.O_CREATE|os.O_WRONLY, 0o600) //nolint:gosec // fixed report path
+	f, err := os.OpenFile(p, os.O_APPEND|os.O_CREATE|os.O_WRONLY, 0o644) //nolint:gosec // non-secret mutation run index
 	if err != nil {
 		return err
 	}

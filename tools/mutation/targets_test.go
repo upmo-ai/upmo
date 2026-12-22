@@ -80,9 +80,22 @@ func writeFile(t *testing.T, path, body string) {
 
 // targetsResult is what one targets run printed and wrote.
 type targetsResult struct {
-	code                    int
-	stdout, stderr, summary string
-	summaryWritten          bool
+	code                               int
+	stdout, stderr, summary, summaryAt string
+	summaryWritten                     bool
+}
+
+// wantWorldReadable checks that the non-root runner host can read a file the
+// root container created on the bind mount.
+func wantWorldReadable(t *testing.T, path string) {
+	t.Helper()
+	info, err := os.Stat(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if perm := info.Mode().Perm(); perm&0o444 != 0o444 {
+		t.Errorf("%s mode = %#o, want world-readable", filepath.Base(path), perm)
+	}
 }
 
 // runTargetsWith runs `mutation targets` at testNow with only env set.
@@ -92,7 +105,7 @@ func runTargetsWith(t *testing.T, env map[string]string) targetsResult {
 	var stdout, stderr bytes.Buffer
 	getenv := func(k string) string { return env[k] }
 	code := run([]string{"targets", "-summary", path}, getenv, func() time.Time { return testNow }, &stdout, &stderr)
-	res := targetsResult{code: code, stdout: stdout.String(), stderr: stderr.String()}
+	res := targetsResult{code: code, stdout: stdout.String(), stderr: stderr.String(), summaryAt: path}
 	if b, err := os.ReadFile(path); err == nil { //nolint:gosec // the test's own temp file
 		res.summary, res.summaryWritten = string(b), true
 	}
@@ -107,6 +120,7 @@ func (res targetsResult) want(t *testing.T, stdout string, summaryLines ...strin
 	if res.stdout != stdout {
 		t.Errorf("stdout = %q, want %q", res.stdout, stdout)
 	}
+	wantWorldReadable(t, res.summaryAt)
 	for _, line := range summaryLines {
 		if !strings.Contains(res.summary, line) {
 			t.Errorf("summary does not contain %q:\n%s", line, res.summary)

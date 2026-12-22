@@ -46,6 +46,8 @@ func TestReportCreate(t *testing.T) {
 	if r.code != 0 {
 		t.Fatalf("exit code = %d, want 0\nstderr: %s", r.code, r.stderr)
 	}
+	wantWorldReadable(t, r.bodyAt)
+	wantWorldReadable(t, filepath.Join(filepath.Dir(r.bodyAt), "summary.md"))
 	for _, want := range []string{
 		"## Mutation\n",
 		"| Target | Status | Killed | Survived | Not covered | Timed out | Not viable |\n",

@@ -341,7 +341,7 @@ func classCell(class string) string {
 }
 
 func appendSummary(p, text string) error {
-	f, err := os.OpenFile(p, os.O_APPEND|os.O_CREATE|os.O_WRONLY, 0o600) //nolint:gosec // the workflow's step summary file
+	f, err := os.OpenFile(p, os.O_APPEND|os.O_CREATE|os.O_WRONLY, 0o644) //nolint:gosec // non-secret workflow summary read by the non-root runner host
 	if err != nil {
 		return err
 	}

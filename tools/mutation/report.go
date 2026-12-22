@@ -200,7 +200,7 @@ func reportCmd(args []string, getenv func(string) string, stdout, stderr io.Writ
 	}
 	action, number, line := issueAction(critical, open)
 	body := issueMarker + "\n" + issueTitle + ".\n\nRun: " + runURL + "\nCommit: " + commit + "\n\n" + criticalTable(parts)
-	if err := os.WriteFile(*bodyPath, []byte(body), 0o600); err != nil {
+	if err := os.WriteFile(*bodyPath, []byte(body), 0o644); err != nil { //nolint:gosec // non-secret issue body read by the non-root runner host
 		printf(stderr, "report: %v\n", err)
 		return 2
 	}
