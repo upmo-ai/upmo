@@ -234,6 +234,32 @@ describe("toApproval", () => {
     }
   });
 
+  it("UPM-542 deny posts the note only when there is one", async () => {
+    const requests: Array<{ path: string; method?: string; body: BodyInit | null | undefined }> = [];
+    const decided = { ...sent, reason: "plan", state: "denied" };
+    vi.stubGlobal(
+      "fetch",
+      vi.fn<typeof fetch>(async (input: RequestInfo | URL, init?: RequestInit) => {
+        const path = String(input);
+        requests.push({ path, method: init?.method, body: init?.body });
+        if (path === "/api/tasks") return Response.json([]);
+        return Response.json(decided);
+      }),
+    );
+    try {
+      const api = createBrainApi();
+      await api.approvals.deny("a1");
+      await api.approvals.deny("a1", "revise");
+      const posts = requests.filter((r) => r.path.startsWith("/api/approvals/"));
+      expect(posts).toEqual([
+        { path: "/api/approvals/a1/deny", method: "POST", body: undefined },
+        { path: "/api/approvals/a1/deny", method: "POST", body: '{"note":"revise"}' },
+      ]);
+    } finally {
+      vi.unstubAllGlobals();
+    }
+  });
+
   it("uses an empty reason when absent and preserves other reason strings", () => {
     expect(toApproval(sent).reason).toBe("");
     expect(toApproval({ ...sent, reason: "ask" }).reason).toBe("ask");

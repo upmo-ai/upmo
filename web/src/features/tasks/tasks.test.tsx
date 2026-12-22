@@ -211,6 +211,68 @@ describe("tasks", () => {
     expect(screen.getByRole("listitem", { current: "step" }).textContent).toBe("Planning");
   });
 
+  describe("UPM-542 plan approval card", () => {
+    function recording() {
+      const stub = createStubApi();
+      const calls: Array<[string, string, string | undefined]> = [];
+      const client: ApiClient = {
+        ...stub,
+        approvals: {
+          ...stub.approvals,
+          approve(id, answer) {
+            calls.push(["approve", id, answer]);
+            return stub.approvals.approve(id, answer);
+          },
+          deny(id, note) {
+            calls.push(["deny", id, note]);
+            return stub.approvals.deny(id, note);
+          },
+        },
+      };
+      return { client, calls };
+    }
+
+    it.each([
+      ["  narrow scope  ", "narrow scope"],
+      ["", undefined],
+      ["   ", undefined],
+    ])("denies with %j and sends %j", async (typed, sent) => {
+      const { client, calls } = recording();
+      renderAt("/tasks/aster-digest", client);
+      const card = await approvalCard();
+      const note = within(card).getByLabelText("What should change?") as HTMLTextAreaElement;
+      expect(note.maxLength).toBe(4000);
+      fireEvent.change(note, { target: { value: typed } });
+      fireEvent.click(within(card).getByRole("button", { name: "Deny" }));
+      await waitFor(() => expect(screen.queryByRole("group", { name: approvalName })).toBeNull());
+      expect(calls).toEqual([["deny", "aster-approval", sent]]);
+    });
+
+    it("approves the plan with no answer, whatever the note says", async () => {
+      const { client, calls } = recording();
+      renderAt("/tasks/aster-digest", client);
+      const card = await approvalCard();
+      fireEvent.change(within(card).getByLabelText("What should change?"), { target: { value: "ignored" } });
+      fireEvent.click(within(card).getByRole("button", { name: "Approve" }));
+      await waitFor(() => expect(screen.queryByRole("group", { name: approvalName })).toBeNull());
+      expect(calls).toEqual([["approve", "aster-approval", undefined]]);
+    });
+
+    it("turns both buttons off while a decision is on its way", async () => {
+      const stub = createStubApi();
+      renderAt("/tasks/aster-digest", {
+        ...stub,
+        approvals: { ...stub.approvals, deny: () => new Promise(() => {}) },
+      });
+      const card = await approvalCard();
+      fireEvent.click(within(card).getByRole("button", { name: "Deny" }));
+      await waitFor(() => {
+        expect((within(card).getByRole("button", { name: "Deny" }) as HTMLButtonElement).disabled).toBe(true);
+        expect((within(card).getByRole("button", { name: "Approve" }) as HTMLButtonElement).disabled).toBe(true);
+      });
+    });
+  });
+
   it("returns copies and refuses the next phase while an approval is waiting", async () => {
     const api = createStubApi();
     const listed = await api.listTasks();

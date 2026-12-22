@@ -38,6 +38,10 @@ const upToDate = {
   description: "Approvals, proposals and finished tasks show up here.",
 } as const;
 
+// A plan or a review hold needs a look at the task before a decision, so its
+// row sends the owner there instead of approving blind.
+const REVIEW_REASONS = new Set(["plan", "stalled", "failing", "review_limit", "unknown"]);
+
 function ordered(items: AppNotification[]) {
   return [...items].sort((left, right) => kindOrder[left.kind] - kindOrder[right.kind]);
 }
@@ -107,6 +111,10 @@ export function NotificationsBell() {
     () => new Set(pendingApprovals.filter((item) => item.reason === "question").map((item) => item.id)),
     [pendingApprovals],
   );
+  const reviews = useMemo(
+    () => new Set(pendingApprovals.filter((item) => REVIEW_REASONS.has(item.reason)).map((item) => item.id)),
+    [pendingApprovals],
+  );
   const items = useMemo(() => {
     if (notifications.data === undefined || approvals.data === undefined) return [];
     const approvalItems: AppNotification[] = pendingApprovals.map((item) => ({
@@ -173,6 +181,7 @@ export function NotificationsBell() {
           const copy = kindCopy[item.kind];
           const isApproval = item.kind === "approval";
           const isQuestion = isApproval && questions.has(item.id);
+          const isReview = isApproval && reviews.has(item.id);
           return (
             <NotificationItem
               key={item.id}
@@ -197,13 +206,14 @@ export function NotificationsBell() {
                 <Button
                   size="xs"
                   variant={isApproval ? "light" : "subtle"}
-                  disabled={pending}
+                  disabled={pending || (isReview && !item.taskId)}
                   ref={(node: HTMLButtonElement | null) => {
                     if (node) actions.current.set(item.id, node);
                     else actions.current.delete(item.id);
                   }}
                   onClick={() => {
-                    if (isQuestion && item.taskId) {
+                    if (isReview && !item.taskId) return;
+                    if ((isQuestion || isReview) && item.taskId) {
                       setOpened(false);
                       void navigate({ to: "/tasks/$taskId", params: { taskId: item.taskId } });
                       return;
@@ -220,7 +230,7 @@ export function NotificationsBell() {
                     else dismissNote.mutate(item.id, settle);
                   }}
                 >
-                  {isQuestion ? "Answer" : isApproval ? "Approve" : "Dismiss"}
+                  {isQuestion ? "Answer" : isReview ? "Review" : isApproval ? "Approve" : "Dismiss"}
                 </Button>
               }
             />

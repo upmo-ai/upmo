@@ -85,6 +85,21 @@ function announced() {
   return document.querySelector(".shell-bell [role='status']")?.textContent ?? "";
 }
 
+// The sample data with its plan approval turned into an ask, which the bell
+// approves in place. A plan or a review hold only sends the owner to its task.
+function askApi(): ApiClient {
+  const stub = createStubApi();
+  return {
+    ...stub,
+    approvals: {
+      ...stub.approvals,
+      async list() {
+        return (await stub.approvals.list()).map((item) => ({ ...item, reason: "ask" }));
+      },
+    },
+  };
+}
+
 function sidebar() {
   return screen.getByRole("navigation", { name: "Main" });
 }
@@ -763,7 +778,7 @@ describe("app shell", () => {
   });
 
   it("UPM-203 lists approvals, questions, proposals and finished tasks in that order, each with its action", async () => {
-    renderAt("/");
+    renderAt("/", askApi());
     const bell = await screen.findByRole("button", { name: "Notifications, 5 unread" });
     act(() => {
       bell.click();
@@ -969,7 +984,7 @@ describe("app shell", () => {
   });
 
   it("removes an approval and drops the unread count", async () => {
-    renderAt("/");
+    renderAt("/", askApi());
     const bell = await screen.findByRole("button", { name: "Notifications, 5 unread" });
     act(() => {
       bell.click();
@@ -1256,6 +1271,84 @@ describe("app shell", () => {
     expect(decided).toEqual([]);
   });
 
+  describe("UPM-542 sends a plan or a review hold to its task page instead of approving it", () => {
+    function reviewClient(reason: string, taskId: string) {
+      const stub = createStubApi();
+      const decided: string[] = [];
+      const client: ApiClient = {
+        ...stub,
+        async listNotifications() {
+          return [];
+        },
+        approvals: {
+          async list() {
+            return [
+              { id: "approval-review", taskId, title: "Check the digest", action: "Send the digest", reason, state: "pending", preview: "", untrustedOrigin: false },
+            ];
+          },
+          async approve(id) {
+            decided.push(`approve ${id}`);
+            throw new Error("the bell must not approve a review");
+          },
+          async deny(id) {
+            decided.push(`deny ${id}`);
+            throw new Error("the bell must not deny a review");
+          },
+        },
+      };
+      return { client, decided };
+    }
+
+    async function reviewRow() {
+      const bell = await screen.findByRole("button", { name: "Notifications, 1 unread" });
+      act(() => {
+        bell.click();
+      });
+      const dialog = await screen.findByRole("dialog", { name: /^Notifications/ });
+      const [row] = within(dialog).getAllByRole("listitem", { hidden: true });
+      if (!row) throw new Error("no row for the review");
+      expect(within(row).queryByRole("button", { name: "Approve", hidden: true })).toBeNull();
+      return within(row).getByRole("button", { name: "Review", hidden: true }) as HTMLButtonElement;
+    }
+
+    it.each(["plan", "stalled", "failing", "review_limit", "unknown"])("%s shows Review and opens the task", async (reason) => {
+      const { client, decided } = reviewClient(reason, "aster-digest");
+      const history = createMemoryHistory({ initialEntries: ["/"] });
+      render(
+        <AppProviders>
+          <App history={history} client={client} />
+        </AppProviders>,
+      );
+      const review = await reviewRow();
+      act(() => {
+        review.click();
+      });
+      await waitFor(() => expect(history.location.pathname).toBe("/tasks/aster-digest"));
+      await waitFor(() => {
+        expect(screen.getByRole("button", { name: "Notifications, 1 unread" }).getAttribute("aria-expanded")).toBe("false");
+      });
+      expect(decided).toEqual([]);
+    });
+
+    it("turns Review off when the approval has no task", async () => {
+      const { client, decided } = reviewClient("plan", "");
+      const history = createMemoryHistory({ initialEntries: ["/"] });
+      render(
+        <AppProviders>
+          <App history={history} client={client} />
+        </AppProviders>,
+      );
+      const review = await reviewRow();
+      expect(review.disabled).toBe(true);
+      fireEvent.click(review);
+      await act(async () => {
+        await new Promise((resolve) => setTimeout(resolve, 50));
+      });
+      expect(history.location.pathname).toBe("/");
+      expect(decided).toEqual([]);
+    });
+  });
+
   it("returns focus to the bell and announces the empty state after the last dismissal", async () => {
     const stub = createStubApi();
     let notes: AppNotification[] = [{ id: "note-question", kind: "question", title: "Which budget?" }];
@@ -1302,7 +1395,7 @@ describe("app shell", () => {
   }, 10_000);
 
   it("UPM-203 keeps focus in the list after each press and returns it to the bell after the last row", async () => {
-    renderAt("/");
+    renderAt("/", askApi());
     const bell = await screen.findByRole("button", { name: "Notifications, 5 unread" });
     act(() => {
       bell.click();
@@ -1355,7 +1448,7 @@ describe("app shell", () => {
     stray.setAttribute("data-notification-action", "");
     document.body.prepend(stray);
     try {
-      renderAt("/");
+      renderAt("/", askApi());
       const bell = await screen.findByRole("button", { name: "Notifications, 5 unread" });
       act(() => {
         bell.click();
@@ -1375,7 +1468,7 @@ describe("app shell", () => {
   });
 
   it("UPM-203 keeps the popover open while a row is left", async () => {
-    renderAt("/");
+    renderAt("/", askApi());
     const bell = await screen.findByRole("button", { name: "Notifications, 5 unread" });
     act(() => {
       bell.click();

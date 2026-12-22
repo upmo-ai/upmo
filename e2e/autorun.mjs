@@ -225,7 +225,7 @@ try {
     const rowTexts = (
       await bellDialog.getByRole("list", { name: "Notifications" }).getByRole("listitem").allInnerTexts()
     ).map((text) => text.replace(/\s+/g, " ").trim());
-    const wantRow = `Unread: ${goal} Needs your approval Approve`;
+    const wantRow = `Unread: ${goal} Needs your approval Review`;
     if (JSON.stringify(rowTexts) !== JSON.stringify([wantRow])) {
       throw new Error(`bell rows ${JSON.stringify(rowTexts)}, expected ${JSON.stringify([wantRow])}`);
     }

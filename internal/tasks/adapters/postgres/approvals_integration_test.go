@@ -1013,6 +1013,104 @@ func TestApproveQuestionOverHTTP(t *testing.T) {
 	}
 }
 
+func TestDenyAPlanWithANoteOverHTTP(t *testing.T) {
+	owner := up(t)
+	store := postgres.Store{Pool: pgtest.App(t, owner)}
+	ctx := context.Background()
+	h := approvalServer(store, map[string]app.Access{"owner": ownerAccess})
+	chatBodies := func(taskID string) []string {
+		t.Helper()
+		rows, err := owner.Query(ctx, `SELECT body FROM tasks.chat_events WHERE task_id = $1 ORDER BY seq`, taskID)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer rows.Close()
+		out := []string{}
+		for rows.Next() {
+			var body string
+			if err := rows.Scan(&body); err != nil {
+				t.Fatal(err)
+			}
+			out = append(out, body)
+		}
+		if err := rows.Err(); err != nil {
+			t.Fatal(err)
+		}
+		return out
+	}
+	planFor := func(goal string) (string, string) {
+		t.Helper()
+		task := reach(t, store, goal, domain.Planning)
+		approval, err := app.RequestApproval(ctx, store, ownerAccess, task.ID, "plan", domain.ReasonPlan, "Accept the plan")
+		if err != nil {
+			t.Fatal(err)
+		}
+		return task.ID, "/api/approvals/" + approval.ID + "/deny"
+	}
+
+	taskID, denyPath := planFor("Plan the books")
+	refusedInput := `{"error":"the approval input was refused"}`
+	for _, tc := range []struct {
+		raw  string
+		code int
+		body string
+	}{
+		{`{"notee":"split step 2"}`, http.StatusBadRequest, refusedInput},
+		{`{"answer":"split step 2"}`, http.StatusBadRequest, refusedInput},
+		{`{"note":"x"}{"note":"y"}`, http.StatusBadRequest, refusedInput},
+		{`{"note":"x"} trailing`, http.StatusBadRequest, refusedInput},
+		{`not json`, http.StatusBadRequest, refusedInput},
+		{`{"note":"` + strings.Repeat("a", 17000) + `"}`, http.StatusRequestEntityTooLarge, `{"error":"That request is too large."}`},
+		{`{"note":"` + strings.Repeat("a", 4001) + `"}`, http.StatusBadRequest, `{"error":"the task input was refused"}`},
+	} {
+		if code, body := sendBody(h, "owner", denyPath, tc.raw); code != tc.code || body != tc.body {
+			t.Fatalf("deny plan with %.24q = %d %s, want %d %s", tc.raw, code, body, tc.code, tc.body)
+		}
+	}
+	if _, pending := approvalRows(t, owner, taskID); pending != 1 {
+		t.Fatalf("plan pending = %d after refusals, want 1", pending)
+	}
+	if got := taskStatus(t, owner, taskID); got != string(domain.NeedsApproval) {
+		t.Fatalf("task is %s after refusals", got)
+	}
+
+	code, body := sendBody(h, "owner", denyPath, `{"note":"  split step 2  "}`)
+	if code != http.StatusOK {
+		t.Fatalf("deny plan with a note = %d %s", code, body)
+	}
+	if got := decode[approvalJSON](t, []byte(body)); got.State != "denied" || got.Reason != domain.ReasonPlan || got.TaskID != taskID {
+		t.Fatalf("deny plan = %+v", got)
+	}
+	if got := taskStatus(t, owner, taskID); got != string(domain.Planning) {
+		t.Fatalf("task is %s after the deny, want Planning", got)
+	}
+	if got := chatBodies(taskID); !equalLines(got, []string{"split step 2"}) {
+		t.Fatalf("chat bodies = %q, want [\"split step 2\"]", got)
+	}
+
+	// No body at all still denies the plan, and leaves no note.
+	bare, barePath := planFor("Plan the receipts")
+	if code, body := sendBody(h, "owner", barePath, ``); code != http.StatusOK {
+		t.Fatalf("deny plan with no body = %d %s", code, body)
+	}
+	if got := taskStatus(t, owner, bare); got != string(domain.Planning) {
+		t.Fatalf("bare task is %s, want Planning", got)
+	}
+	if got := chatBodies(bare); len(got) != 0 {
+		t.Fatalf("bare chat bodies = %q, want none", got)
+	}
+
+	// A note on a denied ask is accepted and ignored: the agent gets the denial line.
+	asking := reach(t, store, "File the receipts", domain.Working)
+	ask := request(t, store, asking.ID)
+	if code, body := sendBody(h, "owner", "/api/approvals/"+ask.ID+"/deny", `{"note":"not this one"}`); code != http.StatusOK {
+		t.Fatalf("deny ask with a note = %d %s", code, body)
+	}
+	if got := chatBodies(asking.ID); !equalLines(got, []string{domain.DeniedLine}) {
+		t.Fatalf("ask chat bodies = %q, want the denial line", got)
+	}
+}
+
 func TestReviewHoldOnlyOwnerDecides(t *testing.T) {
 	ctx := context.Background()
 	f := reviewToLimit(t)
