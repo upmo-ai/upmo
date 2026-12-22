@@ -3225,3 +3225,94 @@ func TestFeature_UPM523_StoreSeenModelsDeleteDenied(t *testing.T) {
 		t.Fatalf("Store.PutSeenModels without DELETE on account_models_seen = %v, want ErrProviderDenied", err)
 	}
 }
+
+// upm524Probe is a provider that lists one model, gpt-4o.
+func upm524Probe(t *testing.T) *httptest.Server {
+	t.Helper()
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		_, _ = io.WriteString(w, `{"object":"list","data":[{"id":"gpt-4o"}]}`)
+	}))
+	t.Cleanup(srv.Close)
+	return srv
+}
+
+// status reads an account's stored status and whether it has a checked_at.
+func (r *rig) status(id string) (string, bool) {
+	r.t.Helper()
+	var s string
+	var checked bool
+	if err := r.owner.QueryRow(context.Background(), `SELECT status, checked_at IS NOT NULL FROM gateway.provider_accounts WHERE id = $1::uuid`, id).Scan(&s, &checked); err != nil {
+		r.t.Fatal(err)
+	}
+	return s, checked
+}
+
+// assertWarned fails unless one log line is a WARN with msg for ada's account id.
+func (r *rig) assertWarned(msg, id string) {
+	r.t.Helper()
+	want := []string{`"level":"WARN"`, `"msg":"` + msg + `"`, `"account":"` + id + `"`, `"owner":"` + ada + `"`}
+	for line := range strings.SplitSeq(r.logs.String(), "\n") {
+		found := true
+		for _, w := range want {
+			found = found && strings.Contains(line, w)
+		}
+		if found {
+			return
+		}
+	}
+	r.t.Fatalf("no log line holds all of %q:\n%s", want, r.logs.String())
+}
+
+const upm524NoteCols = `(status, checked_at, status_started_at, updated_at)`
+
+func TestFeature_UPM524_SavedKeyTestWhenNoteRefusedStays200(t *testing.T) {
+	r := newRig(t, masterKeys(t, 'a'))
+	srv := upm524Probe(t)
+	made := r.mustAdd(ada, body("Saved", srv.URL, adaKey))
+	r.withoutGrant(`REVOKE UPDATE `+upm524NoteCols+` ON gateway.provider_accounts FROM upmo_app`, `GRANT UPDATE `+upm524NoteCols+` ON gateway.provider_accounts TO upmo_app`)
+	code, raw := r.call(ada, http.MethodPost, "/api/providers/test", map[string]any{"id": made.ID})
+	if want := "{\"ok\":true,\"models\":[{\"id\":\"gpt-4o\"}]}\n"; code != http.StatusOK || string(raw) != want {
+		t.Fatalf("saved-key test with Note refused = %d %q, want 200 %q", code, raw, want)
+	}
+	if s, checked := r.status(made.ID); s != "Not connected" || checked {
+		t.Fatalf("status %q checked %v, want %q and no checked_at", s, checked, "Not connected")
+	}
+	if n := r.count(`SELECT count(*) FROM gateway.account_models_seen WHERE account_id = $1::uuid`, made.ID); n != 1 {
+		t.Fatalf("%d seen models, want 1", n)
+	}
+	r.assertWarned("provider status not stored", made.ID)
+}
+
+func TestFeature_UPM524_SavedKeyTestWhenSeenModelsRefusedStays200(t *testing.T) {
+	r := newRig(t, masterKeys(t, 'a'))
+	srv := upm524Probe(t)
+	made := r.mustAdd(ada, body("Saved", srv.URL, adaKey))
+	r.withoutGrant(`REVOKE INSERT ON gateway.account_models_seen FROM upmo_app`, `GRANT INSERT ON gateway.account_models_seen TO upmo_app`)
+	code, raw := r.call(ada, http.MethodPost, "/api/providers/test", map[string]any{"id": made.ID})
+	if want := "{\"ok\":true,\"models\":[{\"id\":\"gpt-4o\"}]}\n"; code != http.StatusOK || string(raw) != want {
+		t.Fatalf("saved-key test with seen models refused = %d %q, want 200 %q", code, raw, want)
+	}
+	if s, _ := r.status(made.ID); s != "Connected" {
+		t.Fatalf("status %q, want %q", s, "Connected")
+	}
+	if n := r.count(`SELECT count(*) FROM gateway.account_models_seen WHERE account_id = $1::uuid`, made.ID); n != 0 {
+		t.Fatalf("%d seen models, want 0", n)
+	}
+	r.assertWarned("provider models not stored", made.ID)
+}
+
+func TestFeature_UPM524_FailedSavedKeyTestWhenNoteRefusedStays200(t *testing.T) {
+	r := newRig(t, masterKeys(t, 'a'))
+	prov := newFakeProvider(t)
+	prov.status.Store(http.StatusUnauthorized)
+	made := r.mustAdd(ada, body("Saved", prov.url(), adaKey))
+	r.withoutGrant(`REVOKE UPDATE `+upm524NoteCols+` ON gateway.provider_accounts FROM upmo_app`, `GRANT UPDATE `+upm524NoteCols+` ON gateway.provider_accounts TO upmo_app`)
+	code, raw := r.call(ada, http.MethodPost, "/api/providers/test", map[string]any{"id": made.ID})
+	if want := "{\"ok\":false,\"error\":\"The key was rejected.\"}\n"; code != http.StatusOK || string(raw) != want {
+		t.Fatalf("failed saved-key test with Note refused = %d %q, want 200 %q", code, raw, want)
+	}
+	if s, _ := r.status(made.ID); s != "Not connected" {
+		t.Fatalf("status %q, want %q", s, "Not connected")
+	}
+	r.assertWarned("provider status not stored", made.ID)
+}
