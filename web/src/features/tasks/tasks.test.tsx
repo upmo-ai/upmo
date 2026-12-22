@@ -882,7 +882,7 @@ describe("tasks", () => {
     const { end, dialog } = await endWith([
       {
         id: "s1", title: "Sort the receipts", status: "Working", children: [
-          { id: "s1a", title: "Read the inbox", status: "Needs approval" },
+          { id: "s1a", title: "Read the mail", status: "Needs approval" },
           { id: "s1b", title: "Read the drafts", status: "Done" },
         ],
       },
