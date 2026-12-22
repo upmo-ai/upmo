@@ -489,3 +489,65 @@ func TestPostgresTLSHandshakeEnforcesTLS13PQC(t *testing.T) {
 		})
 	}
 }
+
+// The RFC 7677 section 3 exchange: password "pencil" with its salt gives this
+// verifier, and its ServerKey reproduces the RFC's server signature
+// 6rriTRBi23WpRR/wtup+mMhUZUn/dB5nLTJRsjl95G4= for that exchange.
+func TestSCRAMVerifierRFC7677(t *testing.T) {
+	salt := []byte{0x5b, 0x6d, 0x99, 0x68, 0x9d, 0x12, 0x35, 0x8e, 0xec, 0xa0, 0x4b, 0x14, 0x12, 0x36, 0xfa, 0x81}
+	got, err := scramVerifier("pencil", salt)
+	if err != nil {
+		t.Fatal(err)
+	}
+	const want = "SCRAM-SHA-256$4096:W22ZaJ0SNY7soEsUEjb6gQ==$WG5d8oPm3OtcPnkdi4Uo7BkeZkBFzpcXkuLmtbsT4qY=:wfPLwcE6nTWhTAmQ7tl2KeoiWGPlZqQxSrmfPwDl2dU="
+	if got != want {
+		t.Fatalf("verifier = %q, want %q", got, want)
+	}
+}
+
+// Every verifier gets a fresh 16-byte salt, so the same password never gives
+// the same stored secret twice.
+func TestSCRAMVerifierFreshSalt(t *testing.T) {
+	a, err := newSCRAMVerifier("same-password")
+	if err != nil {
+		t.Fatal(err)
+	}
+	b, err := newSCRAMVerifier("same-password")
+	if err != nil {
+		t.Fatal(err)
+	}
+	saltOf := func(v string) string {
+		parts := strings.Split(v, "$")
+		if len(parts) != 3 || !strings.HasPrefix(parts[1], "4096:") || len(parts[1]) != len("4096:")+24 {
+			t.Fatalf("verifier %q is not SCRAM-SHA-256$4096:<16-byte salt>$...", v)
+		}
+		return parts[1]
+	}
+	if saltOf(a) == saltOf(b) || a == b {
+		t.Fatalf("two verifiers share a salt: %q and %q", a, b)
+	}
+}
+
+// SASLprep the way PostgreSQL's src/common/saslprep.c does it: C.1.2 spaces
+// become a space before B.1 is dropped, then NFKC; a prohibited, unassigned,
+// bidi-breaking or invalid UTF-8 password is used as raw bytes.
+func TestSASLprep(t *testing.T) {
+	for _, c := range []struct{ name, in, want string }{
+		{"NFKC decomposed", "cafe\u0301", "caf\u00e9"},
+		{"NFKC composed", "caf\u00e9", "caf\u00e9"},
+		{"C.1.2 no-break space", "pass\u00a0word", "pass word"},
+		{"U+200B is C.1.2 before B.1", "a\u200Bb", "a b"},
+		{"B.1 soft hyphen", "pass\u00adword", "password"},
+		{"C.3 private use", "\uE000", "\uE000"},
+		{"C.2.1 control", "\x7f", "\x7f"},
+		{"A.1 unassigned in Unicode 3.2", "\u0378", "\u0378"},
+		{"invalid UTF-8", "\xff", "\xff"},
+		{"bidi RTL mixed with LTR", "\u05D0a\u05D1", "\u05D0a\u05D1"},
+		{"bidi RTL not last", "\u05D01", "\u05D01"},
+		{"only B.1", "\u00ad", "\u00ad"},
+	} {
+		if got := prepareSCRAMPassword(c.in); got != c.want {
+			t.Errorf("%s: prepareSCRAMPassword(%q) = %q, want %q", c.name, c.in, got, c.want)
+		}
+	}
+}
