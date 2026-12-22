@@ -624,6 +624,24 @@ func TestOpenRouterFinishKeepsAddRules(t *testing.T) {
 	r.assertNoSecrets(adaKey)
 }
 
+// UPM-523 1.e: with the Go gate open and the workspace flag off, row security
+// refuses the private insert behind finish, and finish answers the 403 add
+// gives.
+func TestFeature_UPM523_MemberOpenRouterFinishWhenGoGateOpenAndFlagOffIs403(t *testing.T) {
+	r := newRoleRig(t)
+	r.mountOpenRouter(openRouterSignIn(newFakeOpenRouter(t)), orStepUp)
+	state, _ := r.openRouterStart(t, ada)
+	r.flagOff()
+	code, raw := r.openRouterFinish(ada, state, map[string]any{"name": "Connected"})
+	if want := "{\"error\":\"You cannot change this provider.\"}\n"; code != http.StatusForbidden || string(raw) != want {
+		t.Fatalf("finish with the flag off = %d %q, want 403 %q", code, raw, want)
+	}
+	if r.count(`SELECT count(*) FROM gateway.provider_accounts`) != 0 {
+		t.Fatal("a refused finish made an account")
+	}
+	r.assertNoSecrets(orKey)
+}
+
 // A code or state longer than its bound is refused before the sign-in is
 // looked up, so the real state still finishes.
 func TestOpenRouterRejectsOversizedInput(t *testing.T) {

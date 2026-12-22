@@ -699,6 +699,8 @@ func (h ProvidersHandler) refuse(w http.ResponseWriter, err error) {
 		writeRouteError(w, http.StatusForbidden, "Only workspace admins can share a provider.")
 	case errors.Is(err, app.ErrOverridePermission):
 		writeRouteError(w, http.StatusForbidden, "Only workspace admins can manage price overrides.")
+	case errors.Is(err, app.ErrProviderDenied):
+		writeRouteError(w, http.StatusForbidden, "You cannot change this provider.")
 	case errors.Is(err, app.ErrPricingMapLimit):
 		writeRouteError(w, http.StatusBadRequest, "The pricing map may contain at most 2,000 models and 65,536 bytes.")
 	case errors.Is(err, app.ErrDuplicate):
