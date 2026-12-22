@@ -673,6 +673,85 @@ func TestAcceptFindingStatusRules(t *testing.T) {
 			t.Fatalf("finding 1 = %q, want open", got)
 		}
 	})
+
+	t.Run("Planning", func(t *testing.T) {
+		owner, store, task, _, _ := setupRunnerTask(t, domain.DefaultBudget, domain.Planning)
+		if _, err := owner.Exec(ctx, `
+			INSERT INTO tasks.review_findings (task_id, seq, unit, criterion, title, detail, evidence, blocking)
+			VALUES ($1::uuid, 1, 1, 1, 'Source data missing', 'no ledger', 'worker detail', true)`, task.ID); err != nil {
+			t.Fatal(err)
+		}
+		// The accept body is never read, so a body that is not JSON still accepts.
+		req := httptest.NewRequest(http.MethodPost, acceptPath(task.ID, 1), strings.NewReader("{not-json"))
+		req.Header.Set("X-As", "owner")
+		rec := httptest.NewRecorder()
+		approvalServer(store, people).ServeHTTP(rec, req)
+		if rec.Code != http.StatusOK || !strings.Contains(rec.Body.String(), `"state":"accepted"`) {
+			t.Fatalf("accept in Planning with a non-JSON body = %d %s, want 200 accepted", rec.Code, rec.Body.String())
+		}
+		if got := taskStatus(t, owner, task.ID); got != string(domain.Planning) {
+			t.Fatalf("status = %s, want Planning", got)
+		}
+		if got := taskInt(t, owner, `SELECT count(*) FROM tasks.approvals WHERE task_id = $1::uuid`, task.ID); got != 0 {
+			t.Fatalf("approvals = %d, want 0", got)
+		}
+	})
+
+	t.Run("Preparing", func(t *testing.T) {
+		owner := up(t)
+		store := postgres.Store{Pool: pgtest.App(t, owner), Runner: pgtest.Runner(t, owner)}
+		task := runnerTask(t, owner, store, "Prepare the books", domain.Preparing, true)
+		h := approvalServer(store, people)
+		if got := postText(h, "owner", acceptPath(task, 1)); got != `404 {"error":"no such finding"}` {
+			t.Fatalf("accept in Preparing with no finding = %s", got)
+		}
+		if _, err := owner.Exec(ctx, `
+			INSERT INTO tasks.review_findings (task_id, seq, unit, criterion, title, detail, evidence, blocking)
+			VALUES ($1::uuid, 1, 1, 1, 'Source data missing', 'no ledger', 'worker detail', true)`, task); err != nil {
+			t.Fatal(err)
+		}
+		if got := postText(h, "owner", acceptPath(task, 1)); got != `409 {"error":"the task is busy, try again"}` {
+			t.Fatalf("accept in Preparing = %s", got)
+		}
+		if got := taskText(t, owner, findingState, task); got != "open" {
+			t.Fatalf("finding 1 = %q, want open", got)
+		}
+		asRole(t, owner, "upmo_app", ownerAccess, false, func(tx pgx.Tx) {
+			tag, err := tx.Exec(ctx, `UPDATE tasks.review_findings SET state = 'accepted', settled_by = $2::uuid WHERE task_id = $1::uuid AND seq = 1`, task, ownerUser)
+			if err != nil || tag.RowsAffected() != 0 {
+				t.Fatalf("app accept in Preparing = %d rows %v, want no error and 0 rows", tag.RowsAffected(), err)
+			}
+		})
+	})
+
+	t.Run("Done", func(t *testing.T) {
+		f := reviewToLimit(t)
+		h := approvalServer(f.store, people)
+		if got := postText(h, "owner", acceptPath(f.task.ID, 1)); !strings.HasPrefix(got, "200 ") {
+			t.Fatalf("waking accept = %s", got)
+		}
+		client, closeServer := openTaskGateway(t, http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+			http.Error(w, "unexpected model call", http.StatusBadRequest)
+		}))
+		defer closeServer()
+		if err := verifierWorker(f.store, client).RunTaskTurn(ctx, taskJob(f.task, admittedRun(t, f), 1, time.Now())); err != nil {
+			t.Fatal(err)
+		}
+		if got := taskStatus(t, f.owner, f.task.ID); got != string(domain.Done) {
+			t.Fatalf("status = %s, want Done", got)
+		}
+		if _, err := f.owner.Exec(ctx, `
+			INSERT INTO tasks.review_findings (task_id, seq, unit, criterion, title, detail, evidence, blocking)
+			VALUES ($1::uuid, 3, 1, 3, 'Sources thin', '', 'complete', true)`, f.task.ID); err != nil {
+			t.Fatal(err)
+		}
+		if got := postText(h, "owner", acceptPath(f.task.ID, 3)); got != `409 {"error":"the task cannot take that step"}` {
+			t.Fatalf("accept on a Done task = %s", got)
+		}
+		if got := taskText(t, f.owner, `SELECT state FROM tasks.review_findings WHERE task_id = $1::uuid AND seq = 3`, f.task.ID); got != "open" {
+			t.Fatalf("finding 3 = %q, want open", got)
+		}
+	})
 }
 
 func TestAcceptFindingRaces(t *testing.T) {
