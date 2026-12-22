@@ -171,7 +171,8 @@ func (s Store) DecideWithInput(ctx context.Context, access app.Access, approvalI
 	decision := kind == domain.Approve || kind == domain.Deny
 	planDecision := decision && approval.Reason == domain.ReasonPlan
 	questionDecision := decision && approval.Reason == domain.ReasonQuestion
-	if lockedRunnerOwned && isManualRunnerRefused(kind) && !planDecision && !questionDecision {
+	reviewDecision := decision && (approval.Reason == domain.ReasonReviewLimit || approval.Reason == domain.ReasonUnknown)
+	if lockedRunnerOwned && isManualRunnerRefused(kind) && !planDecision && !questionDecision && !reviewDecision {
 		return app.Approval{}, app.ErrRunnerOwned
 	}
 	// Only a question takes an answer.

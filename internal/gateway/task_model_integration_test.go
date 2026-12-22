@@ -5,6 +5,7 @@ package gateway
 import (
 	"context"
 	"errors"
+	"fmt"
 	"testing"
 
 	"github.com/jackc/pgx/v5/pgxpool"
@@ -328,5 +329,121 @@ func TestResolveTaskModelSeesTheOwnersOwnRoutes(t *testing.T) {
 		if _, err := ResolveTaskModel(ctx, app, tc.user, nil, "", TaskModelChoice{Route: tc.route}); !errors.Is(err, ErrTaskModelUnavailable) || !errors.Is(err, domain.ErrNoRoute) {
 			t.Fatalf("%s: err = %v, want ErrTaskModelUnavailable + ErrNoRoute", tc.name, err)
 		}
+	}
+}
+
+// TestResolveReviewerModelPicksADifferentModel: the reviewer takes a route
+// named review, then another model on the worker's route (a different
+// provider first), and falls back to the worker's own model.
+func TestResolveReviewerModelPicksADifferentModel(t *testing.T) {
+	ctx := context.Background()
+	pool := pgtest.New(t)
+	migrateWithIdentity(t, pool)
+	app := pgtest.App(t, pool)
+
+	addUser := func(name, role string) string {
+		var id string
+		if err := pool.QueryRow(ctx, `
+			INSERT INTO identity.users (email, email_hash, email_hash_key_id, name, role_id, joined_at)
+			VALUES ($1, sha256(convert_to($1, 'UTF8')), 'k1', $2, (SELECT id FROM identity.roles WHERE key = $3), now())
+			RETURNING id::text`, name+"@example.com", name, role).Scan(&id); err != nil {
+			t.Fatal(err)
+		}
+		return id
+	}
+	_ = addUser("reviewer-founder", "owner")
+	member := addUser("reviewer-member", "member")
+
+	accounts := map[string]string{}
+	for provider, models := range map[string][]string{
+		"openai":    {"m_worker", "m_two", "m_review", "m_saved_two"},
+		"anthropic": {"m_three", "m_review_two"},
+	} {
+		var id string
+		if err := pool.QueryRow(ctx, `
+			INSERT INTO gateway.provider_accounts (owner_user_id,visibility,team_ids,name,provider,adapter,credential_ref,plan_kind,house,status)
+			VALUES ($1::uuid,'everyone','{}'::uuid[],$2,$2,'fake',$3,'subscription',false,'Connected') RETURNING id::text`,
+			member, provider, "reviewer_"+provider).Scan(&id); err != nil {
+			t.Fatal(err)
+		}
+		for i, model := range models {
+			if _, err := pool.Exec(ctx, `INSERT INTO gateway.provider_models (account_id,model,position) VALUES ($1::uuid,$2,$3)`, id, model, i+1); err != nil {
+				t.Fatal(err)
+			}
+		}
+		accounts[provider] = id
+	}
+	// addRoute saves the member's private chat route; each link is provider/model.
+	addRoute := func(name string, links ...[2]string) string {
+		var id string
+		if err := pool.QueryRow(ctx, `
+			INSERT INTO gateway.routes (name, capability, owner_user_id, visibility, team_ids, installed)
+			VALUES ($1, 'chat', $2::uuid, 'private', '{}'::uuid[], false)
+			RETURNING id::text`, name, member).Scan(&id); err != nil {
+			t.Fatal(err)
+		}
+		for i, link := range links {
+			if _, err := pool.Exec(ctx, `INSERT INTO gateway.route_links (route_id,position,provider_account_id,model) VALUES ($1::uuid,$2,$3::uuid,$4)`, id, i+1, accounts[link[0]], link[1]); err != nil {
+				t.Fatal(err)
+			}
+		}
+		return id
+	}
+	// Each case has its own review route, or none.
+	dropReview := func() {
+		if _, err := pool.Exec(ctx, `DELETE FROM gateway.routes WHERE name = 'review'`); err != nil {
+			t.Fatal(err)
+		}
+	}
+	worker, two, three := [2]string{"openai", "m_worker"}, [2]string{"openai", "m_two"}, [2]string{"anthropic", "m_three"}
+	resolve := func(choice TaskModelChoice) string {
+		t.Helper()
+		got, err := ResolveReviewerModel(ctx, app, member, nil, "", choice, "m_worker")
+		if err != nil {
+			t.Fatalf("%+v: err = %v", choice, err)
+		}
+		return fmt.Sprintf("%s|%s|%s|%v", got.Meta.Route, got.Meta.PinProvider, got.Meta.PinModel, got.SameModel)
+	}
+
+	addRoute("a_work", worker)
+	addRoute("review", [2]string{"openai", "m_review"})
+	if got := resolve(TaskModelChoice{Route: "a_work"}); got != "review|||false" {
+		t.Fatalf("3.a review route = %q, want review|||false", got)
+	}
+	dropReview()
+
+	addRoute("b_work", worker, two, three)
+	if got := resolve(TaskModelChoice{Route: "b_work"}); got != "b_work|anthropic|m_three|false" {
+		t.Fatalf("3.b another provider = %q, want b_work|anthropic|m_three|false", got)
+	}
+
+	addRoute("c_work", worker, two)
+	if got := resolve(TaskModelChoice{Route: "c_work"}); got != "c_work|openai|m_two|false" {
+		t.Fatalf("3.c another model = %q, want c_work|openai|m_two|false", got)
+	}
+
+	addRoute("d_work", worker)
+	single := TaskModelChoice{Route: "d_work"}
+	got, err := ResolveReviewerModel(ctx, app, member, nil, "", single, "m_worker")
+	want, werr := ResolveTaskModel(ctx, app, member, nil, "", single)
+	if err != nil || werr != nil || got.Meta != want || !got.SameModel {
+		t.Fatalf("3.d one model = %+v err %v, want %+v err %v and SameModel", got, err, want, werr)
+	}
+
+	addRoute("review", worker, [2]string{"anthropic", "m_review_two"})
+	if got := resolve(TaskModelChoice{Route: "a_work"}); got != "review|anthropic|m_review_two|false" {
+		t.Fatalf("3.e(i) later review link = %q, want review|anthropic|m_review_two|false", got)
+	}
+	dropReview()
+	addRoute("review", worker)
+	if got := resolve(TaskModelChoice{Route: "c_work"}); got != "c_work|openai|m_two|false" {
+		t.Fatalf("3.e(ii) review on the worker's model = %q, want c_work|openai|m_two|false", got)
+	}
+	dropReview()
+
+	addRoute("chat", worker)
+	saved := addRoute("h_saved", worker, [2]string{"openai", "m_saved_two"})
+	if got := resolve(TaskModelChoice{Route: "chat", Default: true, Stored: true, RouteID: saved}); got != "chat|openai|m_saved_two|false" {
+		t.Fatalf("3.h saved route = %q, want chat|openai|m_saved_two|false", got)
 	}
 }

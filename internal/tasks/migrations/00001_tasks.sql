@@ -179,6 +179,8 @@ CREATE TABLE tasks.checks (
   digest text NOT NULL DEFAULT '',
   excerpt text NOT NULL DEFAULT '',
   regressed boolean NOT NULL DEFAULT false,
+  model text NOT NULL DEFAULT '' CHECK (char_length(model) <= 200),
+  same_model boolean NOT NULL DEFAULT false,
   at timestamptz NOT NULL DEFAULT now(),
   PRIMARY KEY (task_id, batch, seq),
   CONSTRAINT checks_batch_check CHECK (batch > 0),
@@ -263,6 +265,69 @@ CREATE POLICY review_findings_owner_update ON tasks.review_findings
 
 GRANT SELECT ON tasks.review_findings TO upmo_app;
 REVOKE INSERT, UPDATE, DELETE ON tasks.review_findings FROM upmo_app;
+
+-- The table owner and a superuser pass through (fixtures). upmo_runner only
+-- inserts open findings on its Verifying task, and only moves an open finding
+-- to dismissed (Planning), fixed (Verifying) or a later open round
+-- (Verifying). Every other writer is refused.
+-- +goose StatementBegin
+CREATE FUNCTION tasks.guard_review_findings()
+RETURNS trigger
+LANGUAGE plpgsql
+SECURITY INVOKER
+SET search_path = pg_catalog
+AS $$
+DECLARE
+  task_status text;
+BEGIN
+  IF current_user = pg_catalog.pg_get_userbyid(
+       (SELECT relowner FROM pg_catalog.pg_class WHERE oid = 'tasks.review_findings'::regclass))
+     OR (SELECT rolsuper FROM pg_catalog.pg_roles WHERE rolname = current_user) THEN
+    RETURN NEW;
+  END IF;
+  IF current_user <> 'upmo_runner' THEN
+    RAISE EXCEPTION 'tasks: finding' USING ERRCODE = '42501';
+  END IF;
+  SELECT task.status INTO task_status
+  FROM tasks.tasks AS task
+  WHERE task.id = NEW.task_id
+    AND task.runner_owned
+    AND task.owner_user_id = NULLIF(pg_catalog.current_setting('upmo.user_id', true), '')::uuid;
+  IF TG_OP = 'INSERT' THEN
+    IF NEW.state <> 'open' OR NEW.settled_by IS NOT NULL OR task_status IS DISTINCT FROM 'Verifying' THEN
+      RAISE EXCEPTION 'tasks: finding' USING ERRCODE = '42501';
+    END IF;
+    RETURN NEW;
+  END IF;
+  IF OLD.state <> 'open'
+     OR NEW.task_id IS DISTINCT FROM OLD.task_id
+     OR NEW.seq IS DISTINCT FROM OLD.seq
+     OR NEW.unit IS DISTINCT FROM OLD.unit
+     OR NEW.criterion IS DISTINCT FROM OLD.criterion
+     OR NEW.title IS DISTINCT FROM OLD.title
+     OR NEW.detail IS DISTINCT FROM OLD.detail
+     OR NEW.evidence IS DISTINCT FROM OLD.evidence
+     OR NEW.blocking IS DISTINCT FROM OLD.blocking
+     OR NEW.settled_by IS DISTINCT FROM OLD.settled_by
+     OR NEW.at IS DISTINCT FROM OLD.at THEN
+    RAISE EXCEPTION 'tasks: finding' USING ERRCODE = '42501';
+  END IF;
+  IF NOT (
+    (NEW.state = 'dismissed' AND task_status = 'Planning' AND NEW.round = OLD.round)
+    OR (NEW.state = 'fixed' AND task_status = 'Verifying' AND NEW.round = OLD.round)
+    OR (NEW.state = 'open' AND task_status = 'Verifying' AND NEW.round > OLD.round)
+  ) THEN
+    RAISE EXCEPTION 'tasks: finding' USING ERRCODE = '42501';
+  END IF;
+  RETURN NEW;
+END;
+$$;
+-- +goose StatementEnd
+
+CREATE TRIGGER review_findings_guard
+  BEFORE INSERT OR UPDATE ON tasks.review_findings
+  FOR EACH ROW
+  EXECUTE FUNCTION tasks.guard_review_findings();
 
 CREATE TABLE tasks.runs (
   id uuid PRIMARY KEY DEFAULT uuidv7(),
@@ -2532,6 +2597,8 @@ GRANT UPDATE (
 ) ON tasks.tasks TO upmo_runner;
 GRANT SELECT, INSERT ON tasks.checks TO upmo_runner;
 GRANT SELECT ON tasks.review_findings TO upmo_runner;
+GRANT INSERT (task_id, seq, unit, criterion, title, detail, evidence, blocking, round) ON tasks.review_findings TO upmo_runner;
+GRANT UPDATE (state, round) ON tasks.review_findings TO upmo_runner;
 GRANT SELECT, INSERT ON tasks.findings TO upmo_runner;
 GRANT SELECT, INSERT ON tasks.turns TO upmo_runner;
 GRANT SELECT, INSERT ON tasks.approvals TO upmo_runner;
@@ -2577,7 +2644,43 @@ CREATE POLICY review_findings_runner_select ON tasks.review_findings
   USING (EXISTS (
     SELECT 1 FROM tasks.tasks AS task
     WHERE task.id = task_id
+      AND task.runner_owned
       AND task.owner_user_id = NULLIF(current_setting('upmo.user_id', true), '')::uuid
+  ));
+
+CREATE POLICY review_findings_runner_insert ON tasks.review_findings
+  FOR INSERT TO upmo_runner
+  WITH CHECK (
+    state = 'open'
+    AND settled_by IS NULL
+    AND EXISTS (
+      SELECT 1 FROM tasks.tasks AS task
+      WHERE task.id = task_id
+        AND task.runner_owned
+        AND task.owner_user_id = NULLIF(current_setting('upmo.user_id', true), '')::uuid
+        AND task.status = 'Verifying'
+    )
+  );
+
+CREATE POLICY review_findings_runner_update ON tasks.review_findings
+  FOR UPDATE TO upmo_runner
+  USING (
+    state = 'open'
+    AND EXISTS (
+      SELECT 1 FROM tasks.tasks AS task
+      WHERE task.id = task_id
+        AND task.runner_owned
+        AND task.owner_user_id = NULLIF(current_setting('upmo.user_id', true), '')::uuid
+        AND task.status IN ('Planning', 'Verifying')
+    )
+  )
+  WITH CHECK (EXISTS (
+    SELECT 1 FROM tasks.tasks AS task
+    WHERE task.id = task_id
+      AND task.runner_owned
+      AND task.owner_user_id = NULLIF(current_setting('upmo.user_id', true), '')::uuid
+      AND ((state = 'dismissed' AND task.status = 'Planning')
+        OR (state IN ('open', 'fixed') AND task.status = 'Verifying'))
   ));
 
 CREATE POLICY findings_runner ON tasks.findings

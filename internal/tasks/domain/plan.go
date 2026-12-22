@@ -80,6 +80,10 @@ const (
 	StallRounds        = 2
 	FailureLimit       = 3
 	ReviewRounds       = 3
+	// MinQuoteRunes is the shortest evidence quote that keeps a finding blocking.
+	MinQuoteRunes = 8
+	// FindingsPerCriterion caps the findings one verdict may list.
+	FindingsPerCriterion = 5
 )
 
 var ErrPlan = errors.New("tasks: plan")

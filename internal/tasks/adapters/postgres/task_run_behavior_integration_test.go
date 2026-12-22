@@ -591,6 +591,7 @@ const verifierTestPlan = `{"units":[{"unit":1,"title":"Plan","criteria":[{"crite
 const verifierTestPass = `{"verdicts":[{"unit":1,"criterion":1,"verdict":"pass","reason":"reviewed"}]}`
 
 type verifierRequest struct {
+	System   string              `json:"system"`
 	Messages []agentloop.Message `json:"messages"`
 }
 
@@ -772,8 +773,11 @@ func TestVerifierInvalidVerdictRecordsAllUnknown(t *testing.T) {
 	step("submit_plan", verifierTestPlan, 100)
 	step("task_done", verifierTestResult, 100)
 	step("submit_verdict", verifierTestPass, 100)
-	if got := taskStatus(t, owner, task.ID); got != string(domain.Working) {
-		t.Fatalf("status=%s, want Working after incomplete verdict", got)
+	if got := taskStatus(t, owner, task.ID); got != string(domain.NeedsApproval) {
+		t.Fatalf("status=%s, want Needs approval after incomplete verdict", got)
+	}
+	if got := taskText(t, owner, `SELECT reason || '|' || state FROM tasks.approvals WHERE task_id=$1::uuid`, task.ID); got != "unknown|pending" {
+		t.Fatalf("approval=%q, want unknown|pending", got)
 	}
 	const want = "1:1:u1c1:unknown:1:no valid verdict,1:2:u1c2:unknown:1:no valid verdict,1:3:u1c3:unknown:1:no valid verdict"
 	if got := taskText(t, owner, `SELECT string_agg(batch || ':' || seq || ':' || name || ':' || verdict || ':' || code || ':' || excerpt, ',' ORDER BY batch, seq) FROM tasks.checks WHERE task_id=$1::uuid`, task.ID); got != want {
@@ -848,8 +852,11 @@ func TestVerifierNoToolRecordsUnknownWithoutNudge(t *testing.T) {
 	if err := verifierWorker(store, client).RunTaskTurn(context.Background(), taskJob(task, run, 1, time.Now())); err != nil {
 		t.Fatal(err)
 	}
-	if got := taskStatus(t, owner, task.ID); got != string(domain.Working) {
-		t.Fatalf("status=%s, want Working", got)
+	if got := taskStatus(t, owner, task.ID); got != string(domain.NeedsApproval) {
+		t.Fatalf("status=%s, want Needs approval", got)
+	}
+	if got := taskText(t, owner, `SELECT reason || '|' || state FROM tasks.approvals WHERE task_id=$1::uuid`, task.ID); got != "unknown|pending" {
+		t.Fatalf("approval=%q, want unknown|pending", got)
 	}
 	if got := taskInt(t, owner, `SELECT count(*) FROM tasks.checks WHERE task_id=$1::uuid AND verdict='unknown' AND excerpt='no valid verdict'`, task.ID); got != 1 {
 		t.Fatalf("unknown checks=%d, want 1", got)

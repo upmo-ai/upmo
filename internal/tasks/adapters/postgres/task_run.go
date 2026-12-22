@@ -160,27 +160,6 @@ func (w TaskRunWorker) runTaskTurn(ctx context.Context, args app.RunJobArgs) err
 	if !agent.Share.CanUse || !agent.Enabled {
 		return w.failAndRelease(ctx, access, args.TaskID, claim.Token, domain.CauseAccess)
 	}
-	var meta gatewayapi.TaskModelMeta
-	if w.ResolveModel != nil {
-		meta, err = w.ResolveModel(ctx, args.UserID, agent, teams)
-	} else {
-		agentModel := domain.AgentModel{Route: agent.DefaultRoute, Provider: agent.DefaultModelProvider, Model: agent.DefaultModelID}
-		var saved *domain.SavedChoice
-		if domain.SavedEligible(agentModel) && w.SavedDefault != nil {
-			// Only the owner's own saved default applies, read fresh each step.
-			if saved, err = w.SavedDefault(ctx, args.UserID); err != nil {
-				return w.snoozeOrFail(ctx, access, args, claim.Token, true)
-			}
-		}
-		choice := domain.ChooseModel(agentModel, saved, w.installRoute())
-		meta, err = gatewayapi.ResolveTaskModel(ctx, w.Store.Pool, args.UserID, teams, snapshot.TeamID, gatewayapi.TaskModelChoice(choice))
-	}
-	if errors.Is(err, gatewayapi.ErrTaskModelUnavailable) {
-		return w.failAndRelease(ctx, access, args.TaskID, claim.Token, domain.CauseAccess)
-	}
-	if err != nil || strings.TrimSpace(meta.Route) == "" {
-		return w.snoozeOrFail(ctx, access, args, claim.Token, true)
-	}
 	var plan *domain.TaskPlan
 	var locked []domain.Criterion
 	if len(snapshot.Plan) > 0 {
@@ -206,39 +185,70 @@ func (w TaskRunWorker) runTaskTurn(ctx context.Context, args app.RunJobArgs) err
 	if w.Sandboxes.Ready() {
 		classes = agent.ToolClasses
 	}
-	tools, handlers := app.StageTools(claim.Status, domain.Flow(snapshot.Flow), locked, plan, classes)
-	var history []agentloop.Message
-	var parentSeen int
-	system := "You are executing a task. Use submit_plan while planning or task_done when the work is complete."
+	var review *app.Review
+	var result domain.Result
+	var workerModel string
 	if claim.Status == domain.Verifying {
-		var result domain.Result
 		if err := json.Unmarshal(snapshot.Result, &result); err != nil {
 			return w.failAndRelease(ctx, access, args.TaskID, claim.Token, domain.CauseUnknown)
 		}
 		if _, err := domain.AcceptResult(result.Summary, result.Detail); err != nil {
 			return w.failAndRelease(ctx, access, args.TaskID, claim.Token, domain.CauseUnknown)
 		}
+		inputs, err := resultInputs(*plan, result)
+		if err != nil {
+			return w.failAndRelease(ctx, access, args.TaskID, claim.Token, domain.CauseUnknown)
+		}
+		var scope app.Review
+		if scope, workerModel, err = w.reviewRead(ctx, access, args.TaskID, *plan, inputs); err != nil {
+			return w.snoozeOrFail(ctx, access, args, claim.Token, true)
+		}
+		review = &scope
+	}
+	// The model is chosen after the review read: a verify turn needs the
+	// worker's model to pick a different one.
+	var meta gatewayapi.TaskModelMeta
+	reviewSame := false
+	if w.ResolveModel != nil {
+		meta, err = w.ResolveModel(ctx, args.UserID, agent, teams)
+	} else {
+		agentModel := domain.AgentModel{Route: agent.DefaultRoute, Provider: agent.DefaultModelProvider, Model: agent.DefaultModelID}
+		var saved *domain.SavedChoice
+		if domain.SavedEligible(agentModel) && w.SavedDefault != nil {
+			// Only the owner's own saved default applies, read fresh each step.
+			if saved, err = w.SavedDefault(ctx, args.UserID); err != nil {
+				return w.snoozeOrFail(ctx, access, args, claim.Token, true)
+			}
+		}
+		choice := gatewayapi.TaskModelChoice(domain.ChooseModel(agentModel, saved, w.installRoute()))
+		if claim.Status == domain.Verifying {
+			var reviewer gatewayapi.ReviewerModel
+			reviewer, err = gatewayapi.ResolveReviewerModel(ctx, w.Store.Pool, args.UserID, teams, snapshot.TeamID, choice, workerModel)
+			meta, reviewSame = reviewer.Meta, reviewer.SameModel
+		} else {
+			meta, err = gatewayapi.ResolveTaskModel(ctx, w.Store.Pool, args.UserID, teams, snapshot.TeamID, choice)
+		}
+	}
+	if errors.Is(err, gatewayapi.ErrTaskModelUnavailable) {
+		return w.failAndRelease(ctx, access, args.TaskID, claim.Token, domain.CauseAccess)
+	}
+	if err != nil || strings.TrimSpace(meta.Route) == "" {
+		return w.snoozeOrFail(ctx, access, args, claim.Token, true)
+	}
+	tools, handlers := app.StageTools(claim.Status, domain.Flow(snapshot.Flow), locked, plan, classes, review)
+	var history []agentloop.Message
+	var parentSeen int
+	system := "You are executing a task. Use submit_plan while planning or task_done when the work is complete."
+	if claim.Status == domain.Verifying {
 		resultRaw, err := json.Marshal(result)
 		if err != nil {
 			return w.failAndRelease(ctx, access, args.TaskID, claim.Token, domain.CauseUnknown)
 		}
-		var prompt strings.Builder
-		prompt.WriteString(snapshot.Goal)
-		for _, unit := range plan.Units {
-			for _, criterion := range unit.Criteria {
-				if !app.ModelJudged(criterion.Kind) {
-					continue
-				}
-				_, _ = fmt.Fprintf(&prompt, "\nu%dc%d [%s] %s", unit.Unit, criterion.Criterion, criterion.Kind, criterion.Text)
-				if criterion.Target != "" {
-					_, _ = fmt.Fprintf(&prompt, " (target: %s)", criterion.Target)
-				}
-			}
-		}
-		prompt.WriteString("\nResult:\n")
-		prompt.WriteString(trustfence.Wrap(trustfence.TagUntrust, "task-result", string(resultRaw)))
-		history = []agentloop.Message{{Role: agentloop.RoleUser, Text: prompt.String()}}
+		history = []agentloop.Message{{Role: agentloop.RoleUser, Text: verifierPrompt(snapshot.Goal, *review, string(resultRaw))}}
 		system = "You are verifying a task result. Judge each criterion only from the result below. Call submit_verdict once with one verdict per criterion: pass, fail or unknown, and a short reason."
+		if review.Round > 1 {
+			system = "You are verifying a task result. Judge each listed criterion and each open finding only from the result below. Call submit_verdict once with one verdict per listed criterion and one resolution per open finding: fixed true or false."
+		}
 	} else {
 		var err error
 		history, err = w.Store.LoadHistory(ctx, access, args.TaskID, args.RunID)
@@ -288,7 +298,7 @@ func (w TaskRunWorker) runTaskTurn(ctx context.Context, args app.RunJobArgs) err
 	// classes holds the agent's classes only when sandboxd is Ready.
 	canRun := slices.Contains(classes, "shell")
 	live := func(ctx context.Context) error { return w.Store.CheckClaim(ctx, access, args.TaskID, claim.Token) }
-	turnStore := TaskTurnStore{Store: w.Store, Scope: modelAccess, ClaimToken: claim.Token, CanRun: canRun, ParentSeen: parentSeen}
+	turnStore := TaskTurnStore{Store: w.Store, Scope: modelAccess, ClaimToken: claim.Token, CanRun: canRun, ParentSeen: parentSeen, WorkerModel: workerModel, ReviewSameModel: reviewSame}
 	if claim.Status == domain.Verifying && coreCriteria(*plan) {
 		var checker *TaskSandboxManager
 		if canRun {
@@ -327,8 +337,9 @@ func (w TaskRunWorker) runTaskTurn(ctx context.Context, args app.RunJobArgs) err
 		ContextWindow: meta.ContextWindow, MaxToolCallsPerRound: 1,
 		FallbackCostMicroUSD: taskFallbackCost(meta, system, history, tools),
 	}
-	if claim.Status == domain.Verifying && !modelCriteria(*plan) {
-		// Core checks alone settle the turn: no model call, no reserve, cost 0.
+	if claim.Status == domain.Verifying && len(review.Judge) == 0 && len(review.Resolve) == 0 {
+		// No model work is due: core checks and carried passes settle the
+		// turn with no model call, no reserve, cost 0.
 		_, err = turnStore.CommitSettledRunnerTurn(ctx, agentloop.TurnCommit{
 			RunID: args.RunID, ObjectID: args.TaskID, UserID: args.UserID, SeqStart: claim.MsgSeq + 1, Status: agentloop.TurnDone,
 			Exposure: agentloop.ExposureState{Tainted: claim.Tainted, PrivateRead: claim.PrivateRead},
@@ -535,6 +546,56 @@ func (w TaskRunWorker) loadTask(ctx context.Context, access app.Access, args app
 		return nil
 	})
 	return out, err
+}
+
+// reviewRead reads, on the runner pool, the checks and findings that scope
+// this review and the newest model that served the worker.
+func (w TaskRunWorker) reviewRead(ctx context.Context, access app.Access, taskID string, plan domain.TaskPlan, inputs map[int]string) (app.Review, string, error) {
+	tx, err := w.Store.beginRunner(ctx, access)
+	if err != nil {
+		return app.Review{}, "", err
+	}
+	defer func() { _ = tx.Rollback(ctx) }()
+	checks, err := loadChecks(ctx, tx, taskID)
+	if err != nil {
+		return app.Review{}, "", err
+	}
+	findings, err := loadFindings(ctx, tx, taskID)
+	if err != nil {
+		return app.Review{}, "", err
+	}
+	var model string
+	err = tx.QueryRow(ctx, `
+		SELECT model FROM tasks.turns
+		WHERE task_id = $1::uuid AND actor = 'worker' AND role = 'assistant' AND model <> ''
+		ORDER BY created_at DESC, id DESC
+		LIMIT 1`, taskID).Scan(&model)
+	if err != nil && !errors.Is(err, pgx.ErrNoRows) {
+		return app.Review{}, "", fmt.Errorf("tasks: worker model: %w", err)
+	}
+	return app.ReviewScope(plan, checks, findings, inputs), model, nil
+}
+
+// verifierPrompt lists the goal, the Judge criteria, the open findings and
+// the fenced result. It never carries the worker transcript.
+func verifierPrompt(goal string, review app.Review, resultRaw string) string {
+	var prompt strings.Builder
+	prompt.WriteString(goal)
+	for _, due := range review.Judge {
+		_, _ = fmt.Fprintf(&prompt, "\nu%dc%d [%s] %s", due.Unit, due.Criterion, due.Kind, due.Text)
+		if due.Target != "" {
+			_, _ = fmt.Fprintf(&prompt, " (target: %s)", due.Target)
+		}
+	}
+	if len(review.Resolve) > 0 {
+		prompt.WriteString("\nOpen findings:")
+		for _, finding := range review.Resolve {
+			_, _ = fmt.Fprintf(&prompt, "\n#%d u%dc%d %s", finding.Seq, finding.Unit, finding.Criterion, findingFence(finding))
+		}
+	}
+	prompt.WriteString("\nResult:\n")
+	prompt.WriteString(trustfence.Wrap(trustfence.TagUntrust, "task-result", resultRaw))
+	return prompt.String()
 }
 
 func planHasCriteria(plan domain.TaskPlan) bool {

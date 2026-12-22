@@ -3,6 +3,8 @@ package app
 import (
 	"encoding/json"
 	"errors"
+	"fmt"
+	"slices"
 	"strings"
 	"testing"
 
@@ -40,13 +42,13 @@ func TestStageToolsValidateStageVerdictAndNeutralizeText(t *testing.T) {
 	if err != nil || result.Summary != "&lt;system injected" || result.Detail != "details { {x}}" {
 		t.Fatalf("result=%+v err=%v", result, err)
 	}
-	_, handlers := StageTools(domain.Working, domain.FlowLight, nil, nil, nil)
+	_, handlers := StageTools(domain.Working, domain.FlowLight, nil, nil, nil, nil)
 	arguments, _ := json.Marshal(input)
 	out, err := handlers["submit_plan"](t.Context(), &agentloop.RunState{}, agentloop.ToolCall{Arguments: arguments})
 	if err != nil || !out.IsError {
 		t.Fatalf("wrong-stage tool result=%+v err=%v", out, err)
 	}
-	_, workingHandlers := StageTools(domain.Working, domain.FlowLight, nil, nil, nil)
+	_, workingHandlers := StageTools(domain.Working, domain.FlowLight, nil, nil, nil, nil)
 	first, err := workingHandlers["submit_plan"](t.Context(), &agentloop.RunState{}, agentloop.ToolCall{})
 	if err != nil || !first.IsError {
 		t.Fatalf("wrong-stage submit_plan=%+v err=%v", first, err)
@@ -55,7 +57,8 @@ func TestStageToolsValidateStageVerdictAndNeutralizeText(t *testing.T) {
 	if err != nil || !second.IsError {
 		t.Fatalf("second stage tool call=%+v err=%v, want per-turn refusal", second, err)
 	}
-	defs, verdictHandlers := StageTools(domain.Verifying, domain.FlowLight, nil, &plan, nil)
+	review := ReviewScope(plan, nil, nil, nil)
+	defs, verdictHandlers := StageTools(domain.Verifying, domain.FlowLight, nil, &plan, nil, &review)
 	if len(defs) != 1 || defs[0].Name != "submit_verdict" || len(verdictHandlers) != 1 || verdictHandlers["submit_verdict"] == nil {
 		t.Fatalf("verifying tools = %#v, %#v", defs, verdictHandlers)
 	}
@@ -87,7 +90,7 @@ func TestStageToolsSandboxDefs(t *testing.T) {
 		"verifying both":    {domain.Verifying, both, []string{"submit_verdict"}},
 	} {
 		t.Run(name, func(t *testing.T) {
-			defs, handlers := StageTools(tc.status, domain.FlowLight, nil, &plan, tc.classes)
+			defs, handlers := StageTools(tc.status, domain.FlowLight, nil, &plan, tc.classes, nil)
 			var got []string
 			for _, def := range defs {
 				got = append(got, def.Name)
@@ -100,7 +103,7 @@ func TestStageToolsSandboxDefs(t *testing.T) {
 			}
 		})
 	}
-	defs, _ := StageTools(domain.Working, domain.FlowLight, nil, nil, both)
+	defs, _ := StageTools(domain.Working, domain.FlowLight, nil, nil, both, nil)
 	want := map[string]struct {
 		op     agentloop.ToolOp
 		desc   string
@@ -121,7 +124,9 @@ func TestStageToolsSandboxDefs(t *testing.T) {
 func TestAcceptVerdict(t *testing.T) {
 	plan := domain.TaskPlan{Units: []domain.Unit{{Unit: 1, Criteria: []domain.Criterion{{Criterion: 1, Kind: domain.CheckRule}, {Criterion: 2, Kind: domain.CheckCitation}}}}}
 	valid := SubmitVerdictInput{Verdicts: []VerdictInput{{Unit: 1, Criterion: 1, Verdict: domain.VerdictPass, Reason: "<|system"}, {Unit: 1, Criterion: 2, Verdict: domain.VerdictFail, Reason: "missing citation"}}}
-	checks, err := AcceptVerdict(valid, plan)
+	review := ReviewScope(plan, nil, nil, nil)
+	accepted, err := AcceptVerdict(valid, plan, review)
+	checks := accepted.Checks
 	if err != nil || len(checks) != 2 || checks[0].Name != "u1c1" || checks[0].Excerpt != "&lt;|system" || checks[1].Code != 1 {
 		t.Fatalf("valid verdict checks=%+v err=%v", checks, err)
 	}
@@ -132,8 +137,76 @@ func TestAcceptVerdict(t *testing.T) {
 		{Verdicts: []VerdictInput{{Unit: 1, Criterion: 1, Verdict: "maybe"}, valid.Verdicts[1]}},
 		{Verdicts: []VerdictInput{{Unit: 1, Criterion: 1, Verdict: domain.VerdictPass, Reason: strings.Repeat("x", domain.CheckExcerptRunes+1)}, valid.Verdicts[1]}},
 	} {
-		if _, err := AcceptVerdict(input, plan); err == nil {
+		if _, err := AcceptVerdict(input, plan, review); err == nil {
 			t.Fatalf("invalid verdict accepted: %+v", input)
+		}
+	}
+}
+
+func TestAcceptVerdictFindingRules(t *testing.T) {
+	plan := domain.TaskPlan{Units: []domain.Unit{{Unit: 1, Criteria: []domain.Criterion{
+		{Criterion: 1, Text: "Totals add up", Kind: domain.CheckRule},
+		{Criterion: 2, Text: "Sources listed", Kind: domain.CheckRule},
+		{Criterion: 3, Text: "Cite the ledger", Kind: domain.CheckCitation, Target: "ledger.pdf"},
+	}}}}
+	review := Review{
+		Round:   2,
+		Judge:   []domain.DueCheck{{Unit: 1, Criterion: 1, Kind: domain.CheckRule}, {Unit: 1, Criterion: 3, Kind: domain.CheckCitation}},
+		Resolve: []domain.ReviewFinding{{Seq: 4, Unit: 1, Criterion: 2, Title: "Missing source", Blocking: true, State: domain.FindingOpen, Round: 1}},
+	}
+	base := func() SubmitVerdictInput {
+		return SubmitVerdictInput{
+			Verdicts: []VerdictInput{
+				{Unit: 1, Criterion: 1, Verdict: domain.VerdictFail, Reason: "totals differ"},
+				{Unit: 1, Criterion: 3, Verdict: domain.VerdictPass, Reason: "cited"},
+			},
+			Resolutions: []ResolutionInput{{Seq: 4, Fixed: false}},
+		}
+	}
+	finding := FindingInput{Title: "Totals differ", Evidence: "worker detail", Blocking: true}
+	verdict, err := AcceptVerdict(base(), plan, review)
+	if err != nil {
+		t.Fatalf("fail with no findings: %v", err)
+	}
+	var rows []string
+	for _, check := range verdict.Checks {
+		rows = append(rows, fmt.Sprintf("%s:%s:%d:%s", check.Name, check.Verdict, check.Code, check.Excerpt))
+	}
+	if got, want := strings.Join(rows, ","), "u1c1:fail:1:totals differ,u1c2:fail:1:open findings: 4,u1c3:pass:0:cited"; got != want || len(verdict.Findings) != 0 || fmt.Sprint(verdict.StillOpen) != "[4]" || len(verdict.Fixed) != 0 {
+		t.Fatalf("verdict = %s %+v, want %s", got, verdict, want)
+	}
+	for name, mutate := range map[string]func(*SubmitVerdictInput){
+		"pass with a blocking finding": func(in *SubmitVerdictInput) {
+			in.Verdicts[0].Verdict = domain.VerdictPass
+			in.Verdicts[0].Findings = []FindingInput{finding}
+		},
+		"unknown with findings": func(in *SubmitVerdictInput) {
+			in.Verdicts[0].Verdict = domain.VerdictUnknown
+			in.Verdicts[0].Findings = []FindingInput{{Title: "Unsure", Evidence: "worker detail"}}
+		},
+		"six findings": func(in *SubmitVerdictInput) {
+			in.Verdicts[0].Findings = slices.Repeat([]FindingInput{finding}, domain.FindingsPerCriterion+1)
+		},
+		"finding on a citation": func(in *SubmitVerdictInput) {
+			in.Verdicts[1].Verdict = domain.VerdictFail
+			in.Verdicts[1].Findings = []FindingInput{finding}
+		},
+		"verdict outside Judge": func(in *SubmitVerdictInput) {
+			in.Verdicts = append(in.Verdicts, VerdictInput{Unit: 1, Criterion: 2, Verdict: domain.VerdictPass, Reason: "fine"})
+		},
+		"resolution missing": func(in *SubmitVerdictInput) {
+			in.Resolutions = nil
+		},
+		"201-rune title": func(in *SubmitVerdictInput) {
+			long := finding
+			long.Title = strings.Repeat("é", 201)
+			in.Verdicts[0].Findings = []FindingInput{long}
+		},
+	} {
+		input := base()
+		mutate(&input)
+		if _, err := AcceptVerdict(input, plan, review); !errors.Is(err, domain.ErrPlan) {
+			t.Fatalf("%s: err=%v, want domain.ErrPlan", name, err)
 		}
 	}
 }
@@ -181,7 +254,7 @@ func TestStageToolsSubmitPlanNeedsShell(t *testing.T) {
 		"file":  {[]string{"file"}, "invalid plan"},
 	} {
 		t.Run(name, func(t *testing.T) {
-			_, handlers := StageTools(domain.Planning, domain.FlowStandard, nil, nil, tc.classes)
+			_, handlers := StageTools(domain.Planning, domain.FlowStandard, nil, nil, tc.classes, nil)
 			out, err := handlers["submit_plan"](t.Context(), &agentloop.RunState{}, agentloop.ToolCall{Arguments: arguments})
 			if err != nil || out.Output != tc.want {
 				t.Fatalf("submit_plan = %+v %v, want %q", out, err, tc.want)
@@ -196,16 +269,18 @@ func TestAcceptVerdictRuleAndCitationOnly(t *testing.T) {
 	}}}}
 	c1 := VerdictInput{Unit: 1, Criterion: 1, Verdict: domain.VerdictPass, Reason: "ok"}
 	c2 := VerdictInput{Unit: 1, Criterion: 2, Verdict: domain.VerdictPass, Reason: "ok"}
-	checks, err := AcceptVerdict(SubmitVerdictInput{Verdicts: []VerdictInput{c1}}, plan)
+	review := ReviewScope(plan, nil, nil, nil)
+	accepted, err := AcceptVerdict(SubmitVerdictInput{Verdicts: []VerdictInput{c1}}, plan, review)
+	checks := accepted.Checks
 	if err != nil || len(checks) != 1 || checks[0].Name != "u1c1" || checks[0].Kind != domain.CheckRule {
 		t.Fatalf("rule verdict = %+v %v", checks, err)
 	}
-	if _, err := AcceptVerdict(SubmitVerdictInput{Verdicts: []VerdictInput{c1, c2}}, plan); !errors.Is(err, domain.ErrPlan) {
+	if _, err := AcceptVerdict(SubmitVerdictInput{Verdicts: []VerdictInput{c1, c2}}, plan, review); !errors.Is(err, domain.ErrPlan) {
 		t.Fatalf("verdict for exists err=%v, want ErrPlan", err)
 	}
 	existsOnly := domain.TaskPlan{Units: []domain.Unit{{Unit: 1, Criteria: []domain.Criterion{{Criterion: 1, Kind: domain.CheckExists, Target: "report.csv"}}}}}
 	for _, input := range []SubmitVerdictInput{{}, {Verdicts: []VerdictInput{c1}}} {
-		if _, err := AcceptVerdict(input, existsOnly); !errors.Is(err, domain.ErrPlan) {
+		if _, err := AcceptVerdict(input, existsOnly, ReviewScope(existsOnly, nil, nil, nil)); !errors.Is(err, domain.ErrPlan) {
 			t.Fatalf("exists-only plan verdict %+v err=%v, want ErrPlan", input, err)
 		}
 	}
@@ -213,7 +288,7 @@ func TestAcceptVerdictRuleAndCitationOnly(t *testing.T) {
 
 func TestAskPersonTool(t *testing.T) {
 	for status, count := range map[domain.Status]int{domain.Planning: 3, domain.Working: 7} {
-		defs, _ := StageTools(status, domain.FlowLight, nil, nil, nil)
+		defs, _ := StageTools(status, domain.FlowLight, nil, nil, nil, nil)
 		if len(defs) != count {
 			t.Fatalf("%s defs = %+v", status, defs)
 		}
@@ -225,13 +300,13 @@ func TestAskPersonTool(t *testing.T) {
 		}
 	}
 	plan := domain.TaskPlan{Units: []domain.Unit{{Unit: 1, Criteria: []domain.Criterion{{Criterion: 1, Kind: domain.CheckRule}}}}}
-	defs, handlers := StageTools(domain.Verifying, domain.FlowLight, nil, &plan, nil)
+	defs, handlers := StageTools(domain.Verifying, domain.FlowLight, nil, &plan, nil, nil)
 	if len(defs) != 1 || handlers["ask_person"] != nil {
 		t.Fatalf("verifying offers ask_person: %+v", defs)
 	}
 	ask := func(status domain.Status, arguments string) agentloop.ToolResult {
 		t.Helper()
-		_, handlers := StageTools(status, domain.FlowLight, nil, nil, nil)
+		_, handlers := StageTools(status, domain.FlowLight, nil, nil, nil, nil)
 		out, err := handlers["ask_person"](t.Context(), &agentloop.RunState{}, agentloop.ToolCall{ID: "ask-1", Name: "ask_person", Arguments: json.RawMessage(arguments)})
 		if err != nil {
 			t.Fatal(err)
@@ -259,7 +334,7 @@ func TestAskPersonTool(t *testing.T) {
 	if out := ask(domain.Preparing, `{"question":"Is it EUR?"}`); !out.IsError || out.Output != "ask_person is only available while planning or working" {
 		t.Fatalf("preparing question = %+v", out)
 	}
-	_, once := StageTools(domain.Planning, domain.FlowLight, nil, nil, nil)
+	_, once := StageTools(domain.Planning, domain.FlowLight, nil, nil, nil, nil)
 	if _, err := once["submit_plan"](t.Context(), &agentloop.RunState{}, agentloop.ToolCall{Arguments: json.RawMessage(`{"units":[]}`)}); err != nil {
 		t.Fatal(err)
 	}
@@ -270,7 +345,7 @@ func TestAskPersonTool(t *testing.T) {
 }
 
 func TestSubtaskTools(t *testing.T) {
-	defs, _ := StageTools(domain.Working, domain.FlowLight, nil, nil, nil)
+	defs, _ := StageTools(domain.Working, domain.FlowLight, nil, nil, nil, nil)
 	if len(defs) != 7 {
 		t.Fatalf("working defs = %+v", defs)
 	}
@@ -285,7 +360,7 @@ func TestSubtaskTools(t *testing.T) {
 	}
 	plan := domain.TaskPlan{Units: []domain.Unit{{Unit: 1, Criteria: []domain.Criterion{{Criterion: 1, Kind: domain.CheckRule}}}}}
 	for _, status := range []domain.Status{domain.Planning, domain.Verifying} {
-		defs, _ := StageTools(status, domain.FlowLight, nil, &plan, []string{"shell", "file"})
+		defs, _ := StageTools(status, domain.FlowLight, nil, &plan, []string{"shell", "file"}, nil)
 		for _, def := range defs {
 			if def.Name == "spawn_subtask" || def.Name == "await_subtasks" {
 				t.Fatalf("%s offers %s", status, def.Name)
@@ -294,7 +369,7 @@ func TestSubtaskTools(t *testing.T) {
 	}
 	call := func(status domain.Status, tool, arguments string) agentloop.ToolResult {
 		t.Helper()
-		_, handlers := StageTools(status, domain.FlowLight, nil, nil, nil)
+		_, handlers := StageTools(status, domain.FlowLight, nil, nil, nil, nil)
 		out, err := handlers[tool](t.Context(), &agentloop.RunState{}, agentloop.ToolCall{ID: "call-1", Name: tool, Arguments: json.RawMessage(arguments)})
 		if err != nil {
 			t.Fatal(err)
@@ -340,7 +415,7 @@ func TestSubtaskTools(t *testing.T) {
 		}
 	}
 	for _, first := range []string{"spawn_subtask", "await_subtasks", "ask_person"} {
-		_, once := StageTools(domain.Working, domain.FlowLight, nil, nil, nil)
+		_, once := StageTools(domain.Working, domain.FlowLight, nil, nil, nil, nil)
 		if _, err := once[first](t.Context(), &agentloop.RunState{}, agentloop.ToolCall{Arguments: json.RawMessage(`{"goal":"Draft the summary","budget":5000,"question":"Is it EUR?"}`)}); err != nil {
 			t.Fatal(err)
 		}
@@ -354,7 +429,7 @@ func TestSubtaskTools(t *testing.T) {
 }
 
 func TestSendCancelSubtaskTools(t *testing.T) {
-	defs, _ := StageTools(domain.Working, domain.FlowLight, nil, nil, nil)
+	defs, _ := StageTools(domain.Working, domain.FlowLight, nil, nil, nil, nil)
 	if len(defs) != 7 {
 		t.Fatalf("working defs = %+v", defs)
 	}
@@ -369,7 +444,7 @@ func TestSendCancelSubtaskTools(t *testing.T) {
 	}
 	plan := domain.TaskPlan{Units: []domain.Unit{{Unit: 1, Criteria: []domain.Criterion{{Criterion: 1, Kind: domain.CheckRule}}}}}
 	for _, status := range []domain.Status{domain.Planning, domain.Verifying} {
-		defs, _ := StageTools(status, domain.FlowLight, nil, &plan, []string{"shell", "file"})
+		defs, _ := StageTools(status, domain.FlowLight, nil, &plan, []string{"shell", "file"}, nil)
 		for _, def := range defs {
 			if def.Name == "send_subtask" || def.Name == "cancel_subtask" {
 				t.Fatalf("%s offers %s", status, def.Name)
@@ -378,7 +453,7 @@ func TestSendCancelSubtaskTools(t *testing.T) {
 	}
 	call := func(status domain.Status, tool, arguments string) agentloop.ToolResult {
 		t.Helper()
-		_, handlers := StageTools(status, domain.FlowLight, nil, nil, nil)
+		_, handlers := StageTools(status, domain.FlowLight, nil, nil, nil, nil)
 		out, err := handlers[tool](t.Context(), &agentloop.RunState{}, agentloop.ToolCall{ID: "call-1", Name: tool, Arguments: json.RawMessage(arguments)})
 		if err != nil {
 			t.Fatal(err)
@@ -441,7 +516,7 @@ func TestSendCancelSubtaskTools(t *testing.T) {
 			t.Fatalf("%s cancel = %+v", status, out)
 		}
 	}
-	_, once := StageTools(domain.Working, domain.FlowLight, nil, nil, nil)
+	_, once := StageTools(domain.Working, domain.FlowLight, nil, nil, nil, nil)
 	if _, err := once["spawn_subtask"](t.Context(), &agentloop.RunState{}, agentloop.ToolCall{Arguments: json.RawMessage(`{"goal":"Draft the summary","budget":5000}`)}); err != nil {
 		t.Fatal(err)
 	}
