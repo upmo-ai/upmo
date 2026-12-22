@@ -146,6 +146,8 @@ describe("usage figures", () => {
     expect(limitUse(49_999_999, 50_000_000).state).toBe("near");
     expect(limitUse(50_000_000, 50_000_000)).toEqual({ percent: 100, state: "over" });
     expect(limitUse(75_000_000, 50_000_000)).toEqual({ percent: 100, state: "over" });
+    // Multiplied before divided, so a whole percent stays whole for the bar.
+    expect(limitUse(110_000_000, 200_000_000)).toEqual({ percent: 55, state: "ok" });
   });
 
   it("UPM-359 a limit of zero allows nothing, so spending is over it and not spending is fine", () => {

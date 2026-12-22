@@ -3,8 +3,10 @@ package postgres
 import (
 	"context"
 	"errors"
+	"fmt"
 	"time"
 
+	"github.com/google/uuid"
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgconn"
 	"github.com/jackc/pgx/v5/pgxpool"
@@ -26,11 +28,34 @@ func (u UsageLimits) begin(ctx context.Context, who app.Caller) (pgx.Tx, error) 
 	return (Providers(u)).begin(ctx, who)
 }
 
+// beginRead is begin as one read-only snapshot, so the limits, the person's
+// spend, the workspace's spend and every row agree under concurrent settlement.
+func (u UsageLimits) beginRead(ctx context.Context, who app.Caller) (pgx.Tx, error) {
+	if u.Pool == nil {
+		return nil, fmt.Errorf("gateway: no database")
+	}
+	if _, err := uuid.Parse(who.User); err != nil {
+		return nil, fmt.Errorf("gateway: provider owner")
+	}
+	tx, err := u.Pool.BeginTx(ctx, pgx.TxOptions{IsoLevel: pgx.RepeatableRead, AccessMode: pgx.ReadOnly})
+	if err != nil {
+		return nil, err
+	}
+	if _, err := tx.Exec(ctx, `
+		SELECT set_config('upmo.user_id', $1, true),
+			set_config('upmo.allow', $2, true),
+			set_config('upmo.teams', $3, true)`, who.User, who.Allow, uuidList(who.Teams)); err != nil {
+		_ = tx.Rollback(ctx)
+		return nil, err
+	}
+	return tx, nil
+}
+
 // GetUsageLimits returns the caller's effective personal and workspace limits
-// and their own current-period spend, plus every limit and spend row when
-// includeAll is true.
+// and their own current-period spend, plus the workspace's spend and every
+// limit and spend row when includeAll is true.
 func (u UsageLimits) GetUsageLimits(ctx context.Context, who app.Caller, periodStart time.Time, includeAll bool) (app.UsageLimitsView, error) {
-	tx, err := u.begin(ctx, who)
+	tx, err := u.beginRead(ctx, who)
 	if err != nil {
 		return app.UsageLimitsView{}, err
 	}
@@ -95,6 +120,22 @@ func (u UsageLimits) GetUsageLimits(ctx context.Context, who app.Caller, periodS
 	}
 
 	if includeAll {
+		// Row security shows the workspace row only to usage:view; no row yet this period is a real zero.
+		var wsSpent, wsHeld int64
+		err = tx.QueryRow(ctx, `
+			SELECT spent_micro_usd, held_micro_usd
+			FROM gateway.usage_spend
+			WHERE kind = 'workspace'
+			  AND subject_id IS NULL
+			  AND period_start = $1::date`,
+			period,
+		).Scan(&wsSpent, &wsHeld)
+		if err != nil && !errors.Is(err, pgx.ErrNoRows) {
+			return app.UsageLimitsView{}, err
+		}
+		out.Own.WorkspaceSpentMicroUSD = &wsSpent
+		out.Own.WorkspaceHeldMicroUSD = &wsHeld
+
 		all, err := listAllUsageLimits(ctx, tx, period)
 		if err != nil {
 			return app.UsageLimitsView{}, err

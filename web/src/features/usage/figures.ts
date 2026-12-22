@@ -107,7 +107,7 @@ export function limitUse(spent: number, limit: number): { percent: number; state
       : spent * 100 >= limit * limitWarnPercent && limit > 0
         ? "near"
         : "ok";
-  const percent = limit <= 0 ? (spent > 0 ? 100 : 0) : Math.min(100, (spent / limit) * 100);
+  const percent = limit <= 0 ? (spent > 0 ? 100 : 0) : Math.min(100, (spent * 100) / limit);
   return { percent, state };
 }
 

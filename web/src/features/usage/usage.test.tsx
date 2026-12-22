@@ -721,6 +721,11 @@ function meter(name: string): HTMLElement {
   return screen.getByRole("progressbar", { name });
 }
 
+/** One limit's bar with the words under it. */
+function limitBlock(name: string): HTMLElement {
+  return meter(name).closest<HTMLElement>(".usage-limit")!;
+}
+
 describe("Usage page limits", () => {
   beforeEach(() => {
     localStorage.clear();
@@ -739,13 +744,82 @@ describe("Usage page limits", () => {
     expect(within(panel).getByText("Workspace limit")).toBeTruthy();
     // The stub's person limit is $50.00 with $42.00 spent: 84%, past the 80% mark.
     expect(meter("Your limit").getAttribute("aria-valuenow")).toBe("84");
-    // Both bars show the same $42.00 spent.
-    expect(within(panel).getAllByText("US$42.00", { selector: ".upmo-usage-meter__figures" })).toHaveLength(2);
+    expect(within(limitBlock("Your limit")).getByText("US$42.00", { selector: ".upmo-usage-meter__figures" })).toBeTruthy();
     expect(within(panel).getAllByText(/\/ US\$50\.00/).length).toBe(1);
     expect(within(panel).getByText("84% of the limit is used")).toBeTruthy();
-    // The workspace limit is $200.00: 21% used, so no words.
-    expect(meter("Workspace limit").getAttribute("aria-valuenow")).toBe("21");
+    // The workspace spent $110.00 of $200.00: 55% used, so no words, and $0.50 is held.
+    const workspace = limitBlock("Workspace limit");
+    expect(meter("Workspace limit").getAttribute("aria-valuenow")).toBe("55");
+    expect(within(workspace).getByText("US$110.00", { selector: ".upmo-usage-meter__figures" })).toBeTruthy();
+    expect(within(workspace).getByText(/\/ US\$200\.00/)).toBeTruthy();
+    expect(within(workspace).getByText("US$0.50 is held for calls in progress")).toBeTruthy();
     expect(within(panel).getAllByText(/of the limit is used/)).toHaveLength(1);
+  });
+
+  it("UPM-533 limit bars: the workspace bar shows the workspace's spend and holds, not the person's", async () => {
+    renderAt("/usage", {
+      ...createStubApi(),
+      usageLimits: async () =>
+        limits({
+          limit_micro_usd: 50_000_000,
+          spent_micro_usd: 5_000_000,
+          workspace_limit_micro_usd: 100_000_000,
+          workspace_spent_micro_usd: 95_000_000,
+          workspace_held_micro_usd: 2_000_000,
+        }),
+    });
+    const own = await screen.findByRole("progressbar", { name: "Your limit" });
+    expect(own.getAttribute("aria-valuenow")).toBe("10");
+    const ownBlock = limitBlock("Your limit");
+    expect(within(ownBlock).getByText("US$5.00", { selector: ".upmo-usage-meter__figures" })).toBeTruthy();
+    expect(within(ownBlock).getByText(/\/ US\$50\.00/)).toBeTruthy();
+    expect(within(ownBlock).queryByText(/of the limit is used/)).toBeNull();
+    expect(within(ownBlock).queryByText(/is held for calls in progress/)).toBeNull();
+
+    expect(meter("Workspace limit").getAttribute("aria-valuenow")).toBe("95");
+    const workspace = limitBlock("Workspace limit");
+    expect(within(workspace).getByText("US$95.00", { selector: ".upmo-usage-meter__figures" })).toBeTruthy();
+    expect(within(workspace).getByText(/\/ US\$100\.00/)).toBeTruthy();
+    expect(within(workspace).getByText("95% of the limit is used")).toBeTruthy();
+    expect(within(workspace).getByText("US$2.00 is held for calls in progress")).toBeTruthy();
+  });
+
+  it("UPM-533 limit bars: a workspace that spent nothing is a workspace bar at a real US$0.00", async () => {
+    renderAt("/usage", {
+      ...createStubApi(),
+      usageLimits: async () =>
+        limits({
+          spent_micro_usd: 42_000_000,
+          workspace_limit_micro_usd: 100_000_000,
+          workspace_spent_micro_usd: 0,
+          workspace_held_micro_usd: 0,
+        }),
+    });
+    const bar = await screen.findByRole("progressbar", { name: "Workspace limit" });
+    expect(bar.getAttribute("aria-valuenow")).toBe("0");
+    const workspace = limitBlock("Workspace limit");
+    expect(within(workspace).getByText("US$0.00", { selector: ".upmo-usage-meter__figures" })).toBeTruthy();
+    expect(within(workspace).getByText(/\/ US\$100\.00/)).toBeTruthy();
+    expect(screen.queryByText("US$42.00")).toBeNull();
+  });
+
+  it("UPM-533 limit bars: without the workspace's spend, the workspace limit is its cap alone, with no personal spend against it", async () => {
+    renderAt("/usage", {
+      ...createStubApi(),
+      usageLimits: async () =>
+        limits({ workspace_limit_micro_usd: 100_000_000, spent_micro_usd: 42_000_000, held_micro_usd: 5_000_000 }),
+    });
+    const panel = (await screen.findByRole("heading", { level: 2, name: "Monthly limits" })).parentElement!;
+    const workspace = await within(panel).findByText("Workspace limit");
+    expect(within(workspace.closest(".usage-limit")!).getByText("US$100.00")).toBeTruthy();
+    expect(screen.queryByRole("progressbar", { name: "Workspace limit" })).toBeNull();
+    expect(screen.queryByRole("progressbar")).toBeNull();
+    expect(within(panel).queryByText(/42%/)).toBeNull();
+    expect(within(panel).queryByText(/of the limit is used/)).toBeNull();
+    expect(within(panel).queryByText("Limit reached")).toBeNull();
+    expect(within(panel).queryByText(/US\$42\.00/)).toBeNull();
+    expect(within(panel).queryByText(/US\$5\.00/)).toBeNull();
+    expect(within(panel).queryByText("No monthly spend limit is set.")).toBeNull();
   });
 
   it("UPM-359 limit bars: 79% is not warned about and 80% is, from the whole-micro-USD figures", async () => {
