@@ -1089,7 +1089,7 @@ func TestDuplicateNamesPerOwner(t *testing.T) {
 	prov := newFakeProvider(t)
 	first := r.mustAdd(ada, body("Work", prov.url(), ""))
 	other := r.mustAdd(ada, body("Other", prov.url(), ""))
-	if code, raw := r.add(ada, body("Work", prov.url(), "")); code != http.StatusConflict || message(t, raw) == "" {
+	if code, raw := r.add(ada, body("Work", prov.url(), "")); code != http.StatusConflict || message(t, raw) != "You already have a provider with that name." {
 		t.Fatalf("duplicate add = %d %s", code, raw)
 	}
 	if code, raw := r.add(ada, body(" Work ", prov.url(), "")); code != http.StatusConflict {
@@ -2526,8 +2526,8 @@ func TestFeature_UPM365_MemberPolicyOffRefusesRoutesAndDirectInsert(t *testing.T
 	if err != nil || tag.RowsAffected() != 0 {
 		t.Fatalf("member direct update = %d rows, %v", tag.RowsAffected(), err)
 	}
-	if _, err := tx.Exec(context.Background(), `INSERT INTO gateway.provider_accounts (owner_user_id, name, adapter, credential_ref, plan_kind, house, visibility) VALUES ($1::uuid, 'forged-off', 'fake', 'own_forged_off', 'local', false, 'private')`, ada); err == nil {
-		t.Fatal("member direct insert succeeded while member providers are off")
+	if _, err := tx.Exec(context.Background(), `INSERT INTO gateway.provider_accounts (owner_user_id, name, adapter, credential_ref, plan_kind, house, visibility) VALUES ($1::uuid, 'forged-off', 'fake', 'own_forged_off', 'local', false, 'private')`, ada); pgCode(err) != "42501" {
+		t.Fatalf("member direct insert while member providers are off = %v, want SQLSTATE 42501", err)
 	}
 
 	admin := r.mustAdd(bob, map[string]any{
@@ -2874,5 +2874,354 @@ func TestFeature_UPM365_UsesListsRoutesAgentsAndAutomations(t *testing.T) {
 		Routes: []string{"uses-route"}, Agents: []string{"Own model agent", "Shared model agent", "Team model agent"}, Automations: []string{},
 	}) {
 		t.Fatalf("uses = %+v", uses)
+	}
+}
+
+// providerDenied is the exact UPM-523 answer to a provider write the database
+// refused with SQLSTATE 42501.
+const providerDenied = "{\"error\":\"You cannot change this provider.\"}\n"
+
+// upm523Body is the UPM-523 example 1.a account: a private metered account.
+func upm523Body(name string) map[string]any {
+	return map[string]any{
+		"provider": "openai", "name": name, "adapter": domain.AdapterOpenAI,
+		"plan_kind": domain.PlanMetered, "base_url": "https://api.example.com", "api_key": adaKey,
+	}
+}
+
+// flagOff turns the workspace member-providers flag off. newRoleRig leaves
+// MemberProvidersAllowed nil, so the Go gate stays open and row security
+// alone refuses a member's private write.
+func (r *rig) flagOff() {
+	r.t.Helper()
+	if _, err := r.owner.Exec(context.Background(), `UPDATE identity.workspace SET allow_member_providers = false WHERE id`); err != nil {
+		r.t.Fatal(err)
+	}
+}
+
+// withoutGrant runs revoke as the owner and returns a restore that runs
+// grant once; cleanup runs it too.
+func (r *rig) withoutGrant(revoke, grant string) func() {
+	r.t.Helper()
+	if _, err := r.owner.Exec(context.Background(), revoke); err != nil {
+		r.t.Fatal(err)
+	}
+	var once sync.Once
+	restore := func() {
+		once.Do(func() {
+			if _, err := r.owner.Exec(context.Background(), grant); err != nil {
+				r.t.Error(err)
+			}
+		})
+	}
+	r.t.Cleanup(restore)
+	return restore
+}
+
+// adaAccount is ada's private metered account with model m1, added while the
+// workspace flag is on, and the store and caller a direct store test uses.
+func (r *rig) adaAccount() (account, postgres.Providers, app.Caller) {
+	r.t.Helper()
+	b := upm523Body("Mine")
+	b["models"] = []string{"m1"}
+	made := r.mustAdd(ada, b)
+	return made, postgres.Providers{Pool: r.app}, app.Caller{User: ada, MemberProvidersAllowed: true}
+}
+
+// adaProvider is ada's account as a store Update takes it.
+func adaProvider(id, baseURL string) domain.Provider {
+	return domain.Provider{
+		ID: id, Provider: "openai", Name: "Mine", Adapter: domain.AdapterOpenAI, PlanKind: domain.PlanMetered,
+		BaseURL: baseURL, Enabled: true, Own: true, Models: []string{"m1"},
+		Share: domain.Share{Visibility: domain.VisibilityPrivate},
+	}
+}
+
+// newAdaProvider is a new private account as a store Create takes it.
+func newAdaProvider(name, ref string, models []string) domain.Provider {
+	return domain.Provider{
+		Provider: "openai", Name: name, Adapter: domain.AdapterOpenAI, PlanKind: domain.PlanMetered,
+		BaseURL: "https://api.example.com", Status: domain.StatusNotConnected, Own: true,
+		CredentialRef: ref, Models: models, Share: domain.Share{Visibility: domain.VisibilityPrivate},
+	}
+}
+
+func TestFeature_UPM523_MemberAddWhenGoGateOpenAndFlagOffIs403(t *testing.T) {
+	r := newRoleRig(t)
+	r.flagOff()
+	code, raw := r.add(ada, upm523Body("Blocked"))
+	if code != http.StatusForbidden || string(raw) != providerDenied {
+		t.Fatalf("member add with the flag off = %d %q, want 403 %q", code, raw, providerDenied)
+	}
+	if n := r.count(`SELECT count(*) FROM gateway.provider_accounts WHERE owner_user_id = $1::uuid`, ada); n != 0 {
+		t.Fatalf("%d member accounts after the refused add, want 0", n)
+	}
+	r.assertNoSecrets(adaKey)
+}
+
+func TestFeature_UPM523_ViewerAddWhenGoGateOpenAndFlagOffIs403(t *testing.T) {
+	r := newRoleRig(t)
+	r.flagOff()
+	code, raw := r.add(vic, upm523Body("Blocked"))
+	if code != http.StatusForbidden || string(raw) != providerDenied {
+		t.Fatalf("viewer add with the flag off = %d %q, want 403 %q", code, raw, providerDenied)
+	}
+	if n := r.count(`SELECT count(*) FROM gateway.provider_accounts WHERE owner_user_id = $1::uuid`, vic); n != 0 {
+		t.Fatalf("%d viewer accounts after the refused add, want 0", n)
+	}
+}
+
+func TestFeature_UPM523_AdminAndOwnerAddWhenFlagOffStill201(t *testing.T) {
+	r := newRoleRig(t)
+	r.flagOff()
+	for _, p := range []struct{ role, user string }{{"admin", bob}, {"owner", eve}} {
+		code, raw := r.add(p.user, upm523Body("Blocked"))
+		if code != http.StatusCreated {
+			t.Fatalf("%s add with the flag off = %d %s, want 201", p.role, code, raw)
+		}
+		if n := r.count(`SELECT count(*) FROM gateway.provider_accounts WHERE owner_user_id = $1::uuid AND name = 'Blocked' AND visibility = 'private'`, p.user); n != 1 {
+			t.Fatalf("%s has %d stored accounts, want 1", p.role, n)
+		}
+	}
+}
+
+func TestFeature_UPM523_MemberPutNameOnlyWhenFlagOffStays422(t *testing.T) {
+	r := newRoleRig(t)
+	made := r.mustAdd(ada, upm523Body("Mine"))
+	r.flagOff()
+	code, raw := r.call(ada, http.MethodPut, "/api/providers/"+made.ID, map[string]any{"name": "Renamed"})
+	if code != http.StatusUnprocessableEntity || message(t, raw) != "An API key is required." {
+		t.Fatalf("name-only PUT with the flag off = %d %s, want 422 An API key is required.", code, raw)
+	}
+	if n := r.count(`SELECT count(*) FROM gateway.provider_accounts WHERE id = $1::uuid AND name = 'Mine'`, made.ID); n != 1 {
+		t.Fatal("the refused PUT changed the account")
+	}
+}
+
+func TestFeature_UPM523_MemberPutWithKeyWhenFlagOffStays503(t *testing.T) {
+	r := newRoleRig(t)
+	made := r.mustAdd(ada, upm523Body("Mine"))
+	r.flagOff()
+	code, raw := r.call(ada, http.MethodPut, "/api/providers/"+made.ID, map[string]any{"name": "Renamed", "api_key": adaKey})
+	if code != http.StatusServiceUnavailable || message(t, raw) != "Provider keys cannot be saved right now. Try again." {
+		t.Fatalf("keyed PUT with the flag off = %d %s, want 503", code, raw)
+	}
+	if n := r.count(`SELECT count(*) FROM gateway.provider_accounts WHERE id = $1::uuid AND name = 'Mine'`, made.ID); n != 1 {
+		t.Fatal("the refused PUT changed the account")
+	}
+}
+
+func TestFeature_UPM523_MemberDeleteWhenFlagOffStays404(t *testing.T) {
+	r := newRoleRig(t)
+	made := r.mustAdd(ada, upm523Body("Mine"))
+	r.flagOff()
+	code, raw := r.call(ada, http.MethodDelete, "/api/providers/"+made.ID, nil)
+	if code != http.StatusNotFound || message(t, raw) != "Not found." {
+		t.Fatalf("member DELETE with the flag off = %d %s, want 404 Not found.", code, raw)
+	}
+	if n := r.count(`SELECT count(*) FROM gateway.provider_accounts WHERE id = $1::uuid`, made.ID); n != 1 {
+		t.Fatalf("%d account rows after the refused DELETE, want 1", n)
+	}
+}
+
+func TestFeature_UPM523_HiddenStoreUpdateAndRemoveStayNotFound(t *testing.T) {
+	r := newRoleRig(t)
+	made, store, who := r.adaAccount()
+	r.flagOff()
+	ctx := context.Background()
+	next := adaProvider(made.ID, "https://api.example.com")
+	next.Name = "Renamed"
+	if _, err := store.Update(ctx, who, next, nil, false); !errors.Is(err, app.ErrNotFound) {
+		t.Fatalf("hidden Store.Update = %v, want ErrNotFound", err)
+	}
+	if err := store.Remove(ctx, who, made.ID); !errors.Is(err, app.ErrNotFound) {
+		t.Fatalf("hidden Store.Remove = %v, want ErrNotFound", err)
+	}
+}
+
+func TestFeature_UPM523_MemberTestWhenFlagOffStays200(t *testing.T) {
+	r := newRoleRig(t)
+	made := r.mustAdd(ada, upm523Body("Mine"))
+	r.flagOff()
+	code, raw := r.call(ada, http.MethodPost, "/api/providers/test", map[string]any{"id": made.ID})
+	if want := "{\"ok\":false,\"error\":\"An API key is required.\"}\n"; code != http.StatusOK || string(raw) != want {
+		t.Fatalf("member test with the flag off = %d %q, want 200 %q", code, raw, want)
+	}
+}
+
+func TestFeature_UPM523_DirectMemberWritesWhenFlagOffAre42501(t *testing.T) {
+	r := newRoleRig(t)
+	made, _, _ := r.adaAccount()
+	var ref string
+	if err := r.owner.QueryRow(context.Background(), `SELECT credential_ref FROM gateway.provider_accounts WHERE id = $1::uuid`, made.ID).Scan(&ref); err != nil {
+		t.Fatal(err)
+	}
+	r.flagOff()
+	nonce := bytes.Repeat([]byte{1}, 12)
+	for _, tc := range []struct {
+		name, sql string
+		args      []any
+	}{
+		{"provider_accounts", `INSERT INTO gateway.provider_accounts (owner_user_id, name, adapter, credential_ref, plan_kind, house, visibility) VALUES ($1::uuid, 'forged', 'openai_compat', 'own_forged_523', 'metered', false, 'private')`, []any{ada}},
+		{"provider_models", `INSERT INTO gateway.provider_models (account_id, model, position) VALUES ($1::uuid, 'forged', 9)`, []any{made.ID}},
+		{"credentials", `INSERT INTO gateway.credentials (ref, ciphertext, nonce, key_id, wrapped_key, wrap_nonce) VALUES ($1, '\x01', $2, 'k1', '\x02', $2)`, []any{ref, nonce}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ctx := context.Background()
+			tx, err := r.app.Begin(ctx)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer func() { _ = tx.Rollback(ctx) }()
+			if err := r.asPerson(ctx, tx, ada, ""); err != nil {
+				t.Fatal(err)
+			}
+			if _, err := tx.Exec(ctx, tc.sql, tc.args...); pgCode(err) != "42501" {
+				t.Fatalf("member direct INSERT into %s with the flag off = %v, want SQLSTATE 42501", tc.name, err)
+			}
+		})
+	}
+}
+
+func TestFeature_UPM523_MemberShareUpdateWithCheckIs42501(t *testing.T) {
+	r := newRoleRig(t)
+	made, _, _ := r.adaAccount()
+	ctx := context.Background()
+	tx, err := r.app.Begin(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = tx.Rollback(ctx) }()
+	if err := r.asPerson(ctx, tx, ada, ""); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := tx.Exec(ctx, `UPDATE gateway.provider_accounts SET visibility = 'everyone' WHERE id = $1::uuid`, made.ID); pgCode(err) != "42501" {
+		t.Fatalf("member direct share UPDATE with the flag on = %v, want SQLSTATE 42501", err)
+	}
+}
+
+func TestFeature_UPM523_StoreCreateWhenFlagOffIsDenied(t *testing.T) {
+	r := newRoleRig(t)
+	r.flagOff()
+	store, who := postgres.Providers{Pool: r.app}, app.Caller{User: ada, MemberProvidersAllowed: true}
+	if _, err := store.Create(context.Background(), who, newAdaProvider("Direct", "own_upm523_create", nil), nil); !errors.Is(err, app.ErrProviderDenied) {
+		t.Fatalf("Store.Create with the flag off = %v, want ErrProviderDenied", err)
+	}
+}
+
+func TestFeature_UPM523_StoreShareUpdateWithCheckIsDenied(t *testing.T) {
+	r := newRoleRig(t)
+	made, store, who := r.adaAccount()
+	next := adaProvider(made.ID, "https://api.example.com")
+	next.Share = domain.Share{Visibility: domain.VisibilityEveryone}
+	if _, err := store.Update(context.Background(), who, next, nil, false); !errors.Is(err, app.ErrProviderDenied) {
+		t.Fatalf("Store.Update to everyone as a member = %v, want ErrProviderDenied", err)
+	}
+}
+
+func TestFeature_UPM523_StoreCreateModelInsertDenied(t *testing.T) {
+	r := newRoleRig(t)
+	r.withoutGrant(`REVOKE INSERT ON gateway.provider_models FROM upmo_app`, `GRANT INSERT ON gateway.provider_models TO upmo_app`)
+	store, who := postgres.Providers{Pool: r.app}, app.Caller{User: ada, MemberProvidersAllowed: true}
+	if _, err := store.Create(context.Background(), who, newAdaProvider("Direct", "own_upm523_models", []string{"m1"}), nil); !errors.Is(err, app.ErrProviderDenied) {
+		t.Fatalf("Store.Create without INSERT on provider_models = %v, want ErrProviderDenied", err)
+	}
+}
+
+func TestFeature_UPM523_StoreCreateCredentialInsertDenied(t *testing.T) {
+	r := newRoleRig(t)
+	cols := `(ref, ciphertext, nonce, key_id, wrapped_key, wrap_nonce, created_at)`
+	r.withoutGrant(`REVOKE INSERT `+cols+` ON gateway.credentials FROM upmo_app`, `GRANT INSERT `+cols+` ON gateway.credentials TO upmo_app`)
+	store, who := postgres.Providers{Pool: r.app}, app.Caller{User: ada, MemberProvidersAllowed: true}
+	nonce := bytes.Repeat([]byte{1}, 12)
+	sealed := &domain.Sealed{Ciphertext: []byte{1}, Nonce: nonce, KeyID: "k1", WrappedKey: []byte{2}, WrapNonce: nonce}
+	if _, err := store.Create(context.Background(), who, newAdaProvider("Direct", "own_upm523_key", nil), sealed); !errors.Is(err, app.ErrProviderDenied) {
+		t.Fatalf("Store.Create without INSERT on credentials = %v, want ErrProviderDenied", err)
+	}
+}
+
+func TestFeature_UPM523_StoreRemoveDeleteDenied(t *testing.T) {
+	r := newRoleRig(t)
+	made, store, who := r.adaAccount()
+	r.withoutGrant(`REVOKE DELETE ON gateway.provider_accounts FROM upmo_app`, `GRANT DELETE ON gateway.provider_accounts TO upmo_app`)
+	if err := store.Remove(context.Background(), who, made.ID); !errors.Is(err, app.ErrProviderDenied) {
+		t.Fatalf("Store.Remove without DELETE on provider_accounts = %v, want ErrProviderDenied", err)
+	}
+}
+
+func TestFeature_UPM523_StoreNoteAndSeenModelsDenied(t *testing.T) {
+	r := newRoleRig(t)
+	made, store, who := r.adaAccount()
+	ctx := context.Background()
+	cols := `(status, checked_at, status_started_at, updated_at)`
+	restore := r.withoutGrant(`REVOKE UPDATE `+cols+` ON gateway.provider_accounts FROM upmo_app`, `GRANT UPDATE `+cols+` ON gateway.provider_accounts TO upmo_app`)
+	if err := store.Note(ctx, who, made.ID, domain.StatusConnected); !errors.Is(err, app.ErrProviderDenied) {
+		t.Fatalf("Store.Note without UPDATE on status = %v, want ErrProviderDenied", err)
+	}
+	restore()
+	r.withoutGrant(`REVOKE INSERT ON gateway.account_models_seen FROM upmo_app`, `GRANT INSERT ON gateway.account_models_seen TO upmo_app`)
+	if err := store.PutSeenModels(ctx, who, made.ID, []domain.SeenModel{{ID: "m1"}}); !errors.Is(err, app.ErrProviderDenied) {
+		t.Fatalf("Store.PutSeenModels without INSERT on account_models_seen = %v, want ErrProviderDenied", err)
+	}
+}
+
+func TestFeature_UPM523_StoreUpdateDependentDeleteDenied(t *testing.T) {
+	r := newRoleRig(t)
+	made, store, who := r.adaAccount()
+	ctx := context.Background()
+	next := adaProvider(made.ID, "https://api2.example.com")
+	restore := r.withoutGrant(`REVOKE DELETE ON gateway.account_models_seen FROM upmo_app`, `GRANT DELETE ON gateway.account_models_seen TO upmo_app`)
+	if _, err := store.Update(ctx, who, next, nil, false); !errors.Is(err, app.ErrProviderDenied) {
+		t.Fatalf("Store.Update without DELETE on account_models_seen = %v, want ErrProviderDenied", err)
+	}
+	restore()
+	r.withoutGrant(`REVOKE DELETE ON gateway.provider_models FROM upmo_app`, `GRANT DELETE ON gateway.provider_models TO upmo_app`)
+	if _, err := store.Update(ctx, who, next, nil, false); !errors.Is(err, app.ErrProviderDenied) {
+		t.Fatalf("Store.Update without DELETE on provider_models = %v, want ErrProviderDenied", err)
+	}
+}
+
+func TestFeature_UPM523_StoreRemoveCredentialDeleteDenied(t *testing.T) {
+	r := newRoleRig(t)
+	made, store, who := r.adaAccount()
+	r.withoutGrant(`REVOKE DELETE ON gateway.credentials FROM upmo_app`, `GRANT DELETE ON gateway.credentials TO upmo_app`)
+	if err := store.Remove(context.Background(), who, made.ID); !errors.Is(err, app.ErrProviderDenied) {
+		t.Fatalf("Store.Remove without DELETE on credentials = %v, want ErrProviderDenied", err)
+	}
+}
+
+func TestFeature_UPM523_StoreSeenModelsRewriteDenied(t *testing.T) {
+	r := newRoleRig(t)
+	made, store, who := r.adaAccount()
+	if n := r.count(`SELECT count(*) FROM gateway.provider_models WHERE account_id = $1::uuid AND model = 'm1' AND NOT listed`, made.ID); n != 1 {
+		t.Fatalf("m1 listed false rows = %d, want 1", n)
+	}
+	r.withoutGrant(`REVOKE DELETE ON gateway.provider_models FROM upmo_app`, `GRANT DELETE ON gateway.provider_models TO upmo_app`)
+	if err := store.PutSeenModels(context.Background(), who, made.ID, []domain.SeenModel{{ID: "m1"}}); !errors.Is(err, app.ErrProviderDenied) {
+		t.Fatalf("Store.PutSeenModels rewrite without DELETE on provider_models = %v, want ErrProviderDenied", err)
+	}
+}
+
+func TestFeature_UPM523_StoreRemoveDependentDeleteDenied(t *testing.T) {
+	r := newRoleRig(t)
+	made, store, who := r.adaAccount()
+	ctx := context.Background()
+	restore := r.withoutGrant(`REVOKE DELETE ON gateway.account_models_seen FROM upmo_app`, `GRANT DELETE ON gateway.account_models_seen TO upmo_app`)
+	if err := store.Remove(ctx, who, made.ID); !errors.Is(err, app.ErrProviderDenied) {
+		t.Fatalf("Store.Remove without DELETE on account_models_seen = %v, want ErrProviderDenied", err)
+	}
+	restore()
+	r.withoutGrant(`REVOKE DELETE ON gateway.provider_models FROM upmo_app`, `GRANT DELETE ON gateway.provider_models TO upmo_app`)
+	if err := store.Remove(ctx, who, made.ID); !errors.Is(err, app.ErrProviderDenied) {
+		t.Fatalf("Store.Remove without DELETE on provider_models = %v, want ErrProviderDenied", err)
+	}
+}
+
+func TestFeature_UPM523_StoreSeenModelsDeleteDenied(t *testing.T) {
+	r := newRoleRig(t)
+	made, store, who := r.adaAccount()
+	r.withoutGrant(`REVOKE DELETE ON gateway.account_models_seen FROM upmo_app`, `GRANT DELETE ON gateway.account_models_seen TO upmo_app`)
+	if err := store.PutSeenModels(context.Background(), who, made.ID, []domain.SeenModel{{ID: "m1"}}); !errors.Is(err, app.ErrProviderDenied) {
+		t.Fatalf("Store.PutSeenModels without DELETE on account_models_seen = %v, want ErrProviderDenied", err)
 	}
 }

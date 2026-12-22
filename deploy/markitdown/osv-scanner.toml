@@ -1,0 +1,4 @@
+[[IgnoredVulns]]
+id = "GHSA-rr9w-vmjp-9cg9"
+effectiveUntil = 2027-01-22
+reason = "Pillow 13.1.0 is the patched release and is not on PyPI yet. The markitdown sidecar converts files and does not call ImageMath."

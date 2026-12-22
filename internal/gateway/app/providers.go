@@ -32,6 +32,9 @@ var (
 	// without holding settings:manage.
 	ErrOverridePermission = errors.New("gateway: price overrides require settings:manage")
 	ErrPricingMapLimit    = errors.New("gateway: pricing map exceeds its size limit")
+	// ErrProviderDenied is a provider write the database refused (SQLSTATE
+	// 42501): row security or a grant said no.
+	ErrProviderDenied = errors.New("gateway: provider write refused")
 	// ErrDuplicate is a name the person already uses.
 	ErrDuplicate = errors.New("gateway: provider name in use")
 	// ErrLimit is a person at the cap of own accounts.

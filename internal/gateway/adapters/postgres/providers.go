@@ -342,11 +342,11 @@ func (p Providers) Create(ctx context.Context, who app.Caller, a domain.Provider
 		return domain.Provider{}, mapWrite(err)
 	}
 	if err := putModels(ctx, tx, id, a.Models); err != nil {
-		return domain.Provider{}, err
+		return domain.Provider{}, mapWrite(err)
 	}
 	if sealed != nil {
 		if err := putSealed(ctx, tx, a.CredentialRef, *sealed); err != nil {
-			return domain.Provider{}, err
+			return domain.Provider{}, mapWrite(err)
 		}
 	}
 	made, err := getAccount(ctx, tx, id)
@@ -455,18 +455,18 @@ func (p Providers) Update(ctx context.Context, who app.Caller, a domain.Provider
 	}
 	if cur.BaseURL != a.BaseURL {
 		if _, err := tx.Exec(ctx, `DELETE FROM gateway.account_models_seen WHERE account_id = $1::uuid`, a.ID); err != nil {
-			return domain.Provider{}, err
+			return domain.Provider{}, mapWrite(err)
 		}
 	}
 	if _, err := tx.Exec(ctx, `DELETE FROM gateway.provider_models WHERE account_id = $1::uuid`, a.ID); err != nil {
-		return domain.Provider{}, err
+		return domain.Provider{}, mapWrite(err)
 	}
 	if err := putModelsWithState(ctx, tx, a.ID, a.Models, prevStates); err != nil {
-		return domain.Provider{}, err
+		return domain.Provider{}, mapWrite(err)
 	}
 	if sealed != nil {
 		if err := putSealed(ctx, tx, a.CredentialRef, *sealed); err != nil {
-			return domain.Provider{}, err
+			return domain.Provider{}, mapWrite(err)
 		}
 	}
 	made, err := getAccount(ctx, tx, a.ID)
@@ -564,20 +564,20 @@ func (p Providers) Remove(ctx context.Context, who app.Caller, id string) error 
 	}
 	// Models and the key go first: their row security looks the account up.
 	if _, err := tx.Exec(ctx, `DELETE FROM gateway.account_models_seen WHERE account_id = $1::uuid`, id); err != nil {
-		return err
+		return mapWrite(err)
 	}
 	if _, err := tx.Exec(ctx, `DELETE FROM gateway.provider_models WHERE account_id = $1::uuid`, id); err != nil {
-		return err
+		return mapWrite(err)
 	}
 	if _, err := tx.Exec(ctx, `DELETE FROM gateway.credentials WHERE ref = $1`, ref); err != nil {
-		return err
+		return mapWrite(err)
 	}
 	if _, err := tx.Exec(ctx, `DELETE FROM gateway.provider_accounts WHERE id = $1::uuid AND `+changeable, id); err != nil {
 		var pgErr *pgconn.PgError
 		if errors.As(err, &pgErr) && pgErr.Code == "23503" {
 			return app.InUseError{}
 		}
-		return err
+		return mapWrite(err)
 	}
 	if err := audit.Record(ctx, tx, audit.Event{
 		Action:   audit.ProviderDelete,
@@ -653,7 +653,7 @@ func (p Providers) Note(ctx context.Context, who app.Caller, id, status string) 
 		UPDATE gateway.provider_accounts SET status = $2, checked_at = now(), updated_at = now()
 		WHERE id = $1::uuid AND `+changeable, id, status)
 	if err != nil {
-		return err
+		return mapWrite(err)
 	}
 	if tag.RowsAffected() == 0 {
 		return app.ErrNotFound
@@ -703,7 +703,7 @@ func (p Providers) putSeenModels(ctx context.Context, who app.Caller, id, adapte
 	}
 	seenSet, err := replaceSeenModels(ctx, tx, id, models)
 	if err != nil {
-		return err
+		return mapWrite(err)
 	}
 	// Keep existing enabled models' listed flags aligned with the newly seen list.
 	entries, err := modelEntriesOf(ctx, tx, []string{id})
@@ -725,10 +725,10 @@ func (p Providers) putSeenModels(ctx context.Context, who app.Caller, id, adapte
 				return err
 			}
 			if _, err := tx.Exec(ctx, `DELETE FROM gateway.provider_models WHERE account_id = $1::uuid`, id); err != nil {
-				return err
+				return mapWrite(err)
 			}
 			if err := putModelsWithState(ctx, tx, id, names, prevStates); err != nil {
-				return err
+				return mapWrite(err)
 			}
 		}
 	}
@@ -1032,12 +1032,19 @@ func sortedTeams(ids []string) []string {
 	return out
 }
 
-// mapWrite turns a name collision into app.ErrDuplicate. Other errors pass
-// through; a database error carries no key, since a key is only ever bound as
-// sealed bytes.
+// mapWrite turns a row security or grant refusal (SQLSTATE 42501) into
+// app.ErrProviderDenied and a name collision into app.ErrDuplicate. Other
+// errors pass through; a database error carries no key, since a key is only
+// ever bound as sealed bytes.
 func mapWrite(err error) error {
 	var pgErr *pgconn.PgError
-	if errors.As(err, &pgErr) && pgErr.Code == "23505" && strings.Contains(pgErr.ConstraintName, "owner_name") {
+	if !errors.As(err, &pgErr) {
+		return err
+	}
+	switch {
+	case pgErr.Code == "42501":
+		return app.ErrProviderDenied
+	case pgErr.Code == "23505" && strings.Contains(pgErr.ConstraintName, "owner_name"):
 		return app.ErrDuplicate
 	}
 	return err
