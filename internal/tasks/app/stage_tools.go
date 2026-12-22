@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"slices"
+	"strconv"
 	"strings"
 	"unicode/utf8"
 
@@ -26,7 +27,8 @@ type TaskDoneInput struct {
 }
 
 type SubmitVerdictInput struct {
-	Verdicts []VerdictInput `json:"verdicts"`
+	Verdicts    []VerdictInput    `json:"verdicts"`
+	Resolutions []ResolutionInput `json:"resolutions"`
 }
 
 type VerdictInput struct {
@@ -34,6 +36,30 @@ type VerdictInput struct {
 	Criterion int            `json:"criterion"`
 	Verdict   domain.Verdict `json:"verdict"`
 	Reason    string         `json:"reason"`
+	Findings  []FindingInput `json:"findings"`
+}
+
+// FindingInput is one reviewer finding on a rule verdict.
+type FindingInput struct {
+	Title    string `json:"title"`
+	Detail   string `json:"detail"`
+	Evidence string `json:"evidence"`
+	Blocking bool   `json:"blocking"`
+}
+
+// ResolutionInput says whether one open blocking finding is fixed.
+type ResolutionInput struct {
+	Seq   int  `json:"seq"`
+	Fixed bool `json:"fixed"`
+}
+
+// Verdict is an accepted submit_verdict: one check per judged or resolved
+// criterion, new findings in plan order, and the resolved finding seqs.
+type Verdict struct {
+	Checks    []domain.Check
+	Findings  []domain.ReviewFinding
+	Fixed     []int
+	StillOpen []int
 }
 
 // AcceptSubmitPlan validates a model plan. canRun reports that the task can
@@ -77,51 +103,137 @@ func ModelJudged(kind domain.CheckKind) bool {
 	return kind == domain.CheckRule || kind == domain.CheckCitation
 }
 
-// AcceptVerdict takes one verdict for each rule and citation criterion of
-// plan. A verdict for any other pair, exists and command included, refuses
-// the whole verdict.
-func AcceptVerdict(input SubmitVerdictInput, plan domain.TaskPlan) ([]domain.Check, error) {
+// AcceptVerdict takes exactly one verdict for each Judge criterion of review
+// and one resolution for each Resolve finding. Only a rule verdict may list
+// findings: at most domain.FindingsPerCriterion, none on unknown, none
+// blocking on pass. Reviewer text is slot-neutralized.
+func AcceptVerdict(input SubmitVerdictInput, plan domain.TaskPlan, review Review) (Verdict, error) {
 	type pair struct{ unit, criterion int }
 	verdicts := make(map[pair]VerdictInput, len(input.Verdicts))
 	for _, item := range input.Verdicts {
 		key := pair{item.Unit, item.Criterion}
 		if _, exists := verdicts[key]; exists {
-			return nil, domain.ErrPlan
+			return Verdict{}, domain.ErrPlan
 		}
 		if item.Verdict != domain.VerdictPass && item.Verdict != domain.VerdictFail && item.Verdict != domain.VerdictUnknown {
-			return nil, domain.ErrPlan
+			return Verdict{}, domain.ErrPlan
 		}
 		item.Reason = strings.TrimSpace(trustfence.NeutralizeSlot(item.Reason))
 		if utf8.RuneCountInString(item.Reason) > domain.CheckExcerptRunes {
-			return nil, domain.ErrPlan
+			return Verdict{}, domain.ErrPlan
 		}
 		verdicts[key] = item
 	}
-	checks := make([]domain.Check, 0, len(input.Verdicts))
+	judge := make(map[pair]domain.DueCheck, len(review.Judge))
+	for _, due := range review.Judge {
+		judge[pair{due.Unit, due.Criterion}] = due
+	}
+	if len(verdicts) != len(judge) {
+		return Verdict{}, domain.ErrPlan
+	}
+	resolve := make(map[int]domain.ReviewFinding, len(review.Resolve))
+	for _, finding := range review.Resolve {
+		resolve[finding.Seq] = finding
+	}
+	fixed := make(map[int]bool, len(input.Resolutions))
+	for _, item := range input.Resolutions {
+		if _, ok := resolve[item.Seq]; !ok {
+			return Verdict{}, domain.ErrPlan
+		}
+		if _, dup := fixed[item.Seq]; dup {
+			return Verdict{}, domain.ErrPlan
+		}
+		fixed[item.Seq] = item.Fixed
+	}
+	if len(fixed) != len(resolve) || (len(judge) == 0 && len(resolve) == 0) {
+		return Verdict{}, domain.ErrPlan
+	}
+	var out Verdict
 	for _, unit := range plan.Units {
 		for _, criterion := range unit.Criteria {
-			if !ModelJudged(criterion.Kind) {
+			key := pair{unit.Unit, criterion.Criterion}
+			name := fmt.Sprintf("u%dc%d", unit.Unit, criterion.Criterion)
+			if due, ok := judge[key]; ok {
+				item, ok := verdicts[key]
+				if !ok {
+					return Verdict{}, domain.ErrPlan
+				}
+				findings, err := acceptFindings(item, due.Kind, review.Round)
+				if err != nil {
+					return Verdict{}, err
+				}
+				code := 1
+				if item.Verdict == domain.VerdictPass {
+					code = 0
+				}
+				out.Checks = append(out.Checks, domain.Check{
+					Name: name, Unit: unit.Unit, Criterion: criterion.Criterion,
+					Kind: due.Kind, Verdict: item.Verdict, Code: code, Excerpt: item.Reason,
+				})
+				out.Findings = append(out.Findings, findings...)
+				delete(verdicts, key)
 				continue
 			}
-			item, ok := verdicts[pair{unit.Unit, criterion.Criterion}]
-			if !ok {
-				return nil, domain.ErrPlan
+			var open []string
+			resolved := false
+			for _, finding := range review.Resolve {
+				if finding.Unit != unit.Unit || finding.Criterion != criterion.Criterion {
+					continue
+				}
+				resolved = true
+				if fixed[finding.Seq] {
+					out.Fixed = append(out.Fixed, finding.Seq)
+				} else {
+					out.StillOpen = append(out.StillOpen, finding.Seq)
+					open = append(open, strconv.Itoa(finding.Seq))
+				}
 			}
-			code := 1
-			if item.Verdict == domain.VerdictPass {
-				code = 0
+			if !resolved {
+				continue
 			}
-			checks = append(checks, domain.Check{
-				Name: fmt.Sprintf("u%dc%d", unit.Unit, criterion.Criterion), Unit: unit.Unit, Criterion: criterion.Criterion,
-				Kind: criterion.Kind, Verdict: item.Verdict, Code: code, Excerpt: item.Reason,
-			})
-			delete(verdicts, pair{unit.Unit, criterion.Criterion})
+			check := domain.Check{Name: name, Unit: unit.Unit, Criterion: criterion.Criterion, Kind: criterion.Kind, Verdict: domain.VerdictPass, Excerpt: "findings fixed"}
+			if len(open) > 0 {
+				check.Verdict, check.Code, check.Excerpt = domain.VerdictFail, 1, "open findings: "+strings.Join(open, ", ")
+			}
+			out.Checks = append(out.Checks, check)
 		}
 	}
-	if len(checks) == 0 || len(verdicts) != 0 {
+	if len(verdicts) != 0 || len(out.Fixed)+len(out.StillOpen) != len(resolve) {
+		return Verdict{}, domain.ErrPlan
+	}
+	slices.Sort(out.Fixed)
+	slices.Sort(out.StillOpen)
+	return out, nil
+}
+
+// acceptFindings checks and neutralizes the findings of one judged verdict.
+func acceptFindings(item VerdictInput, kind domain.CheckKind, round int) ([]domain.ReviewFinding, error) {
+	if len(item.Findings) == 0 {
+		return nil, nil
+	}
+	if kind != domain.CheckRule || item.Verdict == domain.VerdictUnknown || len(item.Findings) > domain.FindingsPerCriterion {
 		return nil, domain.ErrPlan
 	}
-	return checks, nil
+	out := make([]domain.ReviewFinding, 0, len(item.Findings))
+	for _, finding := range item.Findings {
+		if finding.Blocking && item.Verdict == domain.VerdictPass {
+			return nil, domain.ErrPlan
+		}
+		title := strings.TrimSpace(trustfence.NeutralizeSlot(finding.Title))
+		detail := strings.TrimSpace(trustfence.NeutralizeSlot(finding.Detail))
+		evidence := normalizeEvidence(finding.Evidence)
+		if n := utf8.RuneCountInString(title); n < 1 || n > domain.UnitTitleRunes {
+			return nil, domain.ErrPlan
+		}
+		if utf8.RuneCountInString(detail) > domain.CheckExcerptRunes || utf8.RuneCountInString(evidence) > domain.CheckExcerptRunes {
+			return nil, domain.ErrPlan
+		}
+		out = append(out, domain.ReviewFinding{
+			Unit: item.Unit, Criterion: item.Criterion, Title: title, Detail: detail, Evidence: evidence,
+			Blocking: finding.Blocking, State: domain.FindingOpen, Round: max(round, 1),
+		})
+	}
+	return out, nil
 }
 
 // Sandbox tool definitions a Working turn gets from the agent's classes:
@@ -137,7 +249,7 @@ var (
 
 // StageTools returns the tools of a turn in status. Only a Working turn
 // gets sandbox tools, from classes; planning and verifying ignore them.
-func StageTools(status domain.Status, flow domain.Flow, locked []domain.Criterion, plan *domain.TaskPlan, classes []string) ([]agentloop.ToolDef, map[string]agentloop.ToolHandler) {
+func StageTools(status domain.Status, flow domain.Flow, locked []domain.Criterion, plan *domain.TaskPlan, classes []string, review *Review) ([]agentloop.ToolDef, map[string]agentloop.ToolHandler) {
 	called := false
 	guard := func() bool {
 		if called {
@@ -147,20 +259,20 @@ func StageTools(status domain.Status, flow domain.Flow, locked []domain.Criterio
 		return true
 	}
 	if status == domain.Verifying {
-		defs := []agentloop.ToolDef{{Name: "submit_verdict", Description: "submit the verification verdict", Schema: json.RawMessage(`{"type":"object","properties":{"verdicts":{"type":"array","items":{"type":"object","properties":{"unit":{"type":"integer"},"criterion":{"type":"integer"},"verdict":{"type":"string","enum":["pass","fail","unknown"]},"reason":{"type":"string"}},"required":["unit","criterion","verdict","reason"]}}},"required":["verdicts"]}`), Category: agentloop.CategoryDirect, Op: agentloop.OpChange}}
+		defs := []agentloop.ToolDef{{Name: "submit_verdict", Description: "submit the verification verdict. A rule verdict may list findings; a blocking finding needs evidence copied exactly from the result, or it is stored as not blocking.", Schema: json.RawMessage(`{"type":"object","properties":{"verdicts":{"type":"array","items":{"type":"object","properties":{"unit":{"type":"integer"},"criterion":{"type":"integer"},"verdict":{"type":"string","enum":["pass","fail","unknown"]},"reason":{"type":"string"},"findings":{"type":"array","maxItems":5,"items":{"type":"object","properties":{"title":{"type":"string","maxLength":200},"detail":{"type":"string","maxLength":4000},"evidence":{"type":"string","maxLength":4000},"blocking":{"type":"boolean"}},"required":["title","evidence","blocking"]}}},"required":["unit","criterion","verdict","reason"]}},"resolutions":{"type":"array","items":{"type":"object","properties":{"seq":{"type":"integer"},"fixed":{"type":"boolean"}},"required":["seq","fixed"]}}},"required":["verdicts"]}`), Category: agentloop.CategoryDirect, Op: agentloop.OpChange}}
 		handlers := map[string]agentloop.ToolHandler{
 			"submit_verdict": func(_ context.Context, _ *agentloop.RunState, call agentloop.ToolCall) (agentloop.ToolResult, error) {
 				if !guard() {
 					return agentloop.ToolResult{Output: "only one stage tool call is allowed per turn", IsError: true}, nil
 				}
-				if plan == nil {
+				if plan == nil || review == nil {
 					return agentloop.ToolResult{Output: "invalid verdict", IsError: true}, nil
 				}
 				var input SubmitVerdictInput
 				if err := json.Unmarshal(call.Arguments, &input); err != nil {
 					return agentloop.ToolResult{Output: "invalid verdict", IsError: true}, nil
 				}
-				if _, err := AcceptVerdict(input, *plan); err != nil {
+				if _, err := AcceptVerdict(input, *plan, *review); err != nil {
 					return agentloop.ToolResult{Output: "invalid verdict", IsError: true}, nil
 				}
 				return agentloop.ToolResult{Output: "verdict recorded"}, nil

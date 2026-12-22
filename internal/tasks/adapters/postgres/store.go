@@ -936,8 +936,9 @@ func stepLockedAs(ctx context.Context, tx pgx.Tx, callerID, actor, taskID string
 	}
 	decision := input.Kind == domain.Approve || input.Kind == domain.Deny
 	planDecision := decision && input.Reason == domain.ReasonPlan
-	// Only the locked approval decision passes a question.
-	exempt := planDecision || (decided && decision && input.Reason == domain.ReasonQuestion)
+	// Only the locked approval decision passes a question or a review hold.
+	reviewHold := input.Reason == domain.ReasonReviewLimit || input.Reason == domain.ReasonUnknown
+	exempt := planDecision || (decided && decision && (input.Reason == domain.ReasonQuestion || reviewHold))
 	if runnerOwned && isManualRunnerRefused(input.Kind) && !exempt {
 		return app.Task{}, domain.Effect{}, app.ErrRunnerOwned
 	}

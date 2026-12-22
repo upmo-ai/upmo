@@ -623,7 +623,7 @@ func TestMigrateCommandAppliesAllSchemasAndAgents(t *testing.T) {
 		},
 		"tasks.checks": {
 			Table:  []string{"SELECT"},
-			Select: []string{"at", "batch", "code", "criterion", "digest", "excerpt", "kind", "name", "regressed", "seq", "task_id", "unit", "verdict"},
+			Select: []string{"at", "batch", "code", "criterion", "digest", "excerpt", "kind", "model", "name", "regressed", "same_model", "seq", "task_id", "unit", "verdict"},
 		},
 		"tasks.review_findings": {
 			Table:  []string{"SELECT"},
@@ -939,10 +939,15 @@ func TestRunnerGrantMap(t *testing.T) {
 		Select: taskCols,
 		Update: []string{"awaiting", "cause", "claim_token", "failures", "last_gap", "lease_until", "parent_seen", "passes", "paused", "plan", "plan_digest", "private_read", "replanned", "reserved", "result", "spent", "stalls", "status", "tainted", "updated_at"},
 	}
-	checkCols := []string{"at", "batch", "code", "criterion", "digest", "excerpt", "kind", "name", "regressed", "seq", "task_id", "unit", "verdict"}
+	checkCols := []string{"at", "batch", "code", "criterion", "digest", "excerpt", "kind", "model", "name", "regressed", "same_model", "seq", "task_id", "unit", "verdict"}
 	want["tasks.checks"] = rolePrivs{Table: []string{"INSERT", "SELECT"}, Select: checkCols, Insert: checkCols}
 	findingCols := []string{"at", "blocking", "criterion", "detail", "evidence", "round", "seq", "settled_by", "state", "task_id", "title", "unit"}
-	want["tasks.review_findings"] = rolePrivs{Table: []string{"SELECT"}, Select: findingCols}
+	want["tasks.review_findings"] = rolePrivs{
+		Table:  []string{"SELECT"},
+		Select: findingCols,
+		Insert: []string{"blocking", "criterion", "detail", "evidence", "round", "seq", "task_id", "title", "unit"},
+		Update: []string{"round", "state"},
+	}
 	findingsTableCols := []string{"body", "created_at", "id", "kind", "private_read", "run_id", "source_ref", "task_id", "title", "untrusted"}
 	want["tasks.findings"] = rolePrivs{Table: []string{"INSERT", "SELECT"}, Select: findingsTableCols, Insert: findingsTableCols}
 	turnCols := []string{"actor", "body", "cost_micro_usd", "created_at", "id", "input_tokens", "is_error", "model", "offloaded", "output_tokens", "private_read", "role", "run_id", "seq", "tainted", "task_id", "tool_calls", "tool_id", "tool_name"}

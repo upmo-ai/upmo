@@ -1012,3 +1012,71 @@ func TestApproveQuestionOverHTTP(t *testing.T) {
 		t.Fatalf("second approve = %d %s", code, body)
 	}
 }
+
+func TestReviewHoldOnlyOwnerDecides(t *testing.T) {
+	ctx := context.Background()
+	f := reviewToLimit(t)
+	id := approvalID(t, f.owner, f.task.ID)
+	shared := "{" + f.task.ID + "}"
+	editor := app.Access{UserID: otherUser, Allow: "task:view,task:edit", SharedView: shared, SharedEdit: shared}
+	viewer := app.Access{UserID: otherUser, Allow: "task:view", SharedView: shared}
+	people := map[string]app.Access{"owner": ownerAccess, "editor": editor, "viewer": viewer, "stranger": otherAccess}
+	server := func(store postgres.Store, stepUp bool) http.Handler {
+		mux := http.NewServeMux()
+		tasks.Handler{
+			StepUp: func(*http.Request) bool { return stepUp },
+			Book:   store, List: store, View: store, Approvals: store,
+			Access: func(r *http.Request) (app.Access, bool) {
+				access, ok := people[r.Header.Get("X-As")]
+				return access, ok
+			},
+		}.Mount(mux, nil)
+		return mux
+	}
+	held := func(label string) {
+		t.Helper()
+		if got := taskText(t, f.owner, `SELECT state FROM tasks.approvals WHERE id = $1::uuid`, id); got != "pending" {
+			t.Fatalf("%s: approval = %s, want pending", label, got)
+		}
+		if got := taskStatus(t, f.owner, f.task.ID); got != string(domain.NeedsApproval) {
+			t.Fatalf("%s: status = %s, want Needs approval", label, got)
+		}
+	}
+	h := server(f.store, true)
+	for _, tc := range []struct {
+		who  string
+		err  error
+		code int
+		body string
+	}{
+		{"editor", app.ErrApprovalOwner, http.StatusForbidden, `{"error":"only the owner decides this task"}`},
+		{"viewer", app.ErrAccess, http.StatusForbidden, `{"error":"unauthorized"}`},
+		{"stranger", app.ErrNoApproval, http.StatusNotFound, `{"error":"no such approval"}`},
+	} {
+		for _, kind := range []domain.Kind{domain.Approve, domain.Deny} {
+			if _, err := app.DecideApproval(ctx, f.store, people[tc.who], id, kind, ""); !errors.Is(err, tc.err) {
+				t.Fatalf("%s %s err = %v, want %v", tc.who, kind, err, tc.err)
+			}
+			if code, body := send(h, tc.who, http.MethodPost, "/api/approvals/"+id+"/"+string(kind)); code != tc.code || strings.TrimSpace(string(body)) != tc.body {
+				t.Fatalf("%s %s = %d %s, want %d %s", tc.who, kind, code, body, tc.code, tc.body)
+			}
+			held(tc.who + " " + string(kind))
+		}
+	}
+	if code, body := send(server(f.store, false), "owner", http.MethodPost, "/api/approvals/"+id+"/approve"); code != http.StatusForbidden {
+		t.Fatalf("owner approve without step-up = %d %s, want 403", code, body)
+	}
+	held("owner without step-up")
+	down := f.store
+	down.RunnerReady = func() bool { return false }
+	if code, body := send(server(down, true), "owner", http.MethodPost, "/api/approvals/"+id+"/approve"); code != http.StatusServiceUnavailable || strings.TrimSpace(string(body)) != `{"error":"task runner unavailable"}` {
+		t.Fatalf("owner approve with the runner down = %d %s, want 503", code, body)
+	}
+	held("owner with the runner down")
+	if code, body := send(server(down, false), "owner", http.MethodPost, "/api/approvals/"+id+"/deny"); code != http.StatusOK {
+		t.Fatalf("owner deny without step-up and the runner down = %d %s, want 200", code, body)
+	}
+	if got := taskText(t, f.owner, `SELECT status || ':' || cause FROM tasks.tasks WHERE id = $1::uuid`, f.task.ID); got != "Failed:review_limit" {
+		t.Fatalf("status:cause = %q, want Failed:review_limit", got)
+	}
+}

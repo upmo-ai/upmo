@@ -219,10 +219,10 @@ func TestStepVerificationEdgesAndDeterministicApproveDenyRouting(t *testing.T) {
 	if err != nil || status != Working || effect.Body != DeclinedToolResult || effect.Cause != "" {
 		t.Fatalf("deny question = %s %+v %v", status, effect, err)
 	}
-	for _, reason := range []string{ReasonStalled, ReasonFailing, ReasonReviewLimit, ReasonUnknown} {
+	for reason, want := range map[string]Status{ReasonStalled: Verifying, ReasonFailing: Verifying, ReasonReviewLimit: Working, ReasonUnknown: Working} {
 		status, effect, err = Step(NeedsApproval, Input{Kind: Approve, Reason: reason, From: Verifying})
-		if err != nil || status != Verifying || !effect.ResetBrakes {
-			t.Fatalf("approve %s = %s %+v %v", reason, status, effect, err)
+		if err != nil || status != want || effect.To != want || !effect.ResetBrakes {
+			t.Fatalf("approve %s = %s %+v %v, want %s", reason, status, effect, err, want)
 		}
 		status, effect, err = Step(NeedsApproval, Input{Kind: Deny, Reason: reason})
 		if err != nil || status != Failed || effect.Cause != reason {

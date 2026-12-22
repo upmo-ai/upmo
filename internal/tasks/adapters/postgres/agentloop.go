@@ -258,6 +258,12 @@ type TaskTurnStore struct {
 	// ParentSeen is the highest parent line seq this turn's history got; the
 	// commit moves the cursor to it.
 	ParentSeen int
+	// WorkerModel is the newest model that served the worker; a verify turn
+	// on the same model records same_model.
+	WorkerModel string
+	// ReviewSameModel is true when the reviewer had to fall back to the
+	// worker's own model.
+	ReviewSameModel bool
 }
 
 type RunnerCommitResult struct {
