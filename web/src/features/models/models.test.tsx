@@ -381,6 +381,46 @@ describe("UPM-202 models and routes", () => {
   });
 });
 
+describe("UPM-531 failed reads", () => {
+  beforeEach(() => {
+    localStorage.clear();
+  });
+
+  afterEach(() => {
+    cleanup();
+  });
+
+  it("reads routes three times on a 500, then shows the failure", async () => {
+    const stub = createStubApi();
+    let calls = 0;
+    const routes = async (): Promise<GatewayRoute[]> => {
+      calls += 1;
+      throw new BrainError(500, "internal");
+    };
+    renderAt("/settings/models", { ...stub, gateway: { ...stub.gateway, routes } });
+    expect(await screen.findByText("Routes could not be loaded.", undefined, { timeout: 3000 })).toBeTruthy();
+    expect(calls).toBe(3);
+  });
+
+  it("offers Retry and blocks Save on New route when the providers fail, and Retry loads them", async () => {
+    const stub = createStubApi();
+    let failing = true;
+    const list = async () => {
+      if (failing) throw new BrainError(403, "forbidden");
+      return stub.providers.list();
+    };
+    renderAt("/settings/models/routes/new", { ...stub, providers: { ...stub.providers, list } });
+    const alert = await screen.findByRole("alert");
+    expect(alert.textContent).toBe("Providers could not be loaded.Retry");
+    fireEvent.change(screen.getByLabelText("Name"), { target: { value: "fast" } });
+    expect(screen.getByRole<HTMLButtonElement>("button", { name: "Save" }).disabled).toBe(true);
+
+    failing = false;
+    fireEvent.click(within(alert).getByRole("button", { name: "Retry" }));
+    await waitFor(() => expect(screen.queryByRole("alert")).toBeNull());
+  });
+});
+
 describe("UPM-483 Models settings", () => {
   beforeEach(() => {
     localStorage.clear();

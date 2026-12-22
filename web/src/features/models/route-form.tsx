@@ -210,9 +210,12 @@ type SaveResult =
 export function RouteForm({
   route,
   choices,
+  onRetryChoices,
 }: {
   route: (GatewayRoute & { id: string }) | null;
   choices: readonly ModelChoice[];
+  /** Set while the providers behind the choices failed to load: the form shows Retry and saves nothing. */
+  onRetryChoices?: () => void;
 }) {
   const api = useApi();
   const queryClient = useQueryClient();
@@ -270,7 +273,7 @@ export function RouteForm({
   });
 
   const incomplete = rows.some((row) => row.link_id === null && (row.account_id === "" || row.model === ""));
-  const blocked = name.trim() === "" || rows.length === 0 || incomplete || save.isPending;
+  const blocked = name.trim() === "" || rows.length === 0 || incomplete || save.isPending || onRetryChoices !== undefined;
 
   if (gone) {
     return (
@@ -290,6 +293,18 @@ export function RouteForm({
       />
       {problem !== "" ? <StatusAlert tone="critical">{problem}</StatusAlert> : null}
       {saved ? <StatusAlert tone="positive">Route saved.</StatusAlert> : null}
+      {onRetryChoices ? (
+        <StatusAlert
+          tone="critical"
+          actions={
+            <Button type="button" size="xs" variant="default" onClick={onRetryChoices}>
+              Retry
+            </Button>
+          }
+        >
+          Providers could not be loaded.
+        </StatusAlert>
+      ) : null}
       <Input label="Name" value={name} onChange={(event) => setName(event.currentTarget.value)} />
       <StepList rows={rows} choices={choices} onChange={setRows} />
       <Group gap="sm">
@@ -390,7 +405,13 @@ function ShareBlock({ route }: { route: GatewayRoute & { id: string } }) {
 export function NewRoutePage() {
   const api = useApi();
   const providers = useQuery({ queryKey: providersQueryKey(), queryFn: () => api.providers.list() });
-  return <RouteForm route={null} choices={modelChoices(providers.data ?? [])} />;
+  return (
+    <RouteForm
+      route={null}
+      choices={modelChoices(providers.data ?? [])}
+      onRetryChoices={providers.isError ? () => void providers.refetch() : undefined}
+    />
+  );
 }
 
 export function EditRoutePage() {
@@ -431,7 +452,12 @@ export function EditRoutePage() {
   }
   return (
     <Stack gap="xl" className="models-page">
-      <RouteForm key={`form-${route.id}`} route={{ ...route, id: route.id }} choices={modelChoices(providers.data ?? [])} />
+      <RouteForm
+        key={`form-${route.id}`}
+        route={{ ...route, id: route.id }}
+        choices={modelChoices(providers.data ?? [])}
+        onRetryChoices={providers.isError ? () => void providers.refetch() : undefined}
+      />
       <ShareBlock key={`share-${route.id}`} route={{ ...route, id: route.id }} />
     </Stack>
   );

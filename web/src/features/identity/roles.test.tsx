@@ -138,19 +138,20 @@ describe("roles page", () => {
     }) as typeof fetch;
     renderAt("/admin/roles");
 
-    expect(await screen.findByText("Failed to load roles.")).toBeTruthy();
+    expect(await screen.findByText("Failed to load roles.", undefined, { timeout: 3000 })).toBeTruthy();
     const table = screen.getByRole("table", { name: "Roles" });
     for (const name of ["Owner", "Admin", "Member", "Viewer"]) {
       expect(within(table).queryByText(name)).toBeNull();
     }
     expect(screen.queryByRole("button", { name: "New role" })).toBeNull();
-    expect(reads).toBe(1);
+    // The first read and two retries on a 500.
+    expect(reads).toBe(3);
 
     failing = false;
     fireEvent.click(screen.getByRole("button", { name: "Retry" }));
     await settled();
     expect(screen.queryByText("Failed to load roles.")).toBeNull();
-    expect(reads).toBe(2);
+    expect(reads).toBe(4);
   });
 });
 

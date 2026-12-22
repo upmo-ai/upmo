@@ -70,7 +70,7 @@ function brain() {
     if (method === "GET" && path === "/api/approvals") return Response.json(approvals);
     if (method === "GET" && path.startsWith("/api/notifications")) return Response.json([]);
     if (path === "/api/tasks" && method === "GET") {
-      return Response.json(tasks.map(({ id, title, status, phase }) => ({ id, title, status, phase })));
+      return Response.json(tasks.map(({ events: _events, ...light }) => light));
     }
     const match = /^\/api\/tasks\/([^/]+)$/.exec(path);
     const task = match ? tasks.find((item) => item.id === match[1]) : undefined;

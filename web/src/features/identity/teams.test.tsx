@@ -62,18 +62,19 @@ describe("teams page", () => {
     );
     renderAt("/admin/teams", createBrainApi());
 
-    expect(await screen.findByText("Failed to load teams.")).toBeTruthy();
+    expect(await screen.findByText("Failed to load teams.", undefined, { timeout: 3000 })).toBeTruthy();
     const table = screen.getByRole("table", { name: "Teams" });
     expect(within(table).queryByText("Finance")).toBeNull();
     expect(within(table).queryByText("Ops")).toBeNull();
-    expect(reads).toBe(1);
+    // The first read and two retries on a 500.
+    expect(reads).toBe(3);
 
     failing = false;
     fireEvent.click(screen.getByRole("button", { name: "Retry" }));
     expect(await within(table).findByText("Design")).toBeTruthy();
     expect(within(table).getByText("Ada")).toBeTruthy();
     expect(screen.queryByText("Failed to load teams.")).toBeNull();
-    expect(reads).toBe(2);
+    expect(reads).toBe(4);
   });
 
   it("shows the sample teams on the stub without asking the brain", async () => {

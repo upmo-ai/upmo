@@ -17,15 +17,12 @@ import {
   providersQueryKey,
   useApi,
   useWrite,
-  type AgentProfile,
   type Chat,
   type ChatLine,
   type ChatPicks,
   type ChatSummary,
-  type ProviderAccount,
 } from "../../app/api";
 import { ShareDialog } from "../identity/share-dialog";
-import type { GatewayRoute } from "../models/types";
 import { ShellIcon } from "../../ui/icons";
 import { awaitingReply, formatCost, groupByDay, holdRefusal, sendRefusal } from "./format";
 import { HoldAnnouncer, HoldCard } from "./hold-card";
@@ -76,6 +73,14 @@ function byProvider<T extends { provider: string }>(items: readonly T[]): T[] {
 // The guide a chat shows when nothing in the workspace can answer: a
 // provider first, then a route or an agent if one is still needed. The same
 // pieces as the providers page's empty state.
+function RetryButton({ onClick }: { onClick: () => void }) {
+  return (
+    <Button type="button" size="xs" variant="default" onClick={onClick}>
+      Retry
+    </Button>
+  );
+}
+
 function SetupGuide() {
   return (
     <div data-testid="chat-setup-guide">
@@ -276,32 +281,39 @@ export function ChatPage() {
   const notices = (thread.data?.notices ?? []).filter(
     (notice) => !lines.some((line) => line.id === notice.line_id && line.status !== "pending"),
   );
-  // A refusal, even a 401, must not read as a lost session here: a list that fails is null, which
-  // offers only Auto and sends nothing, but leaves the remembered pick alone.
-  const gatewayRoutes = useQuery({
-    queryKey: gatewayRoutesQueryKey(),
-    queryFn: () => api.gateway.routes().catch((): GatewayRoute[] | null => null),
-  });
-  const agentList = useQuery({
-    queryKey: agentsQueryKey(),
-    queryFn: () => api.agents.list().catch((): AgentProfile[] | null => null),
-  });
-  const accountList = useQuery({
-    queryKey: providersQueryKey(),
-    queryFn: () => api.providers.list().catch((): ProviderAccount[] | null => null),
-  });
+  const gatewayRoutes = useQuery({ queryKey: gatewayRoutesQueryKey(), queryFn: () => api.gateway.routes() });
+  const agentList = useQuery({ queryKey: agentsQueryKey(), queryFn: () => api.agents.list() });
+  const accountList = useQuery({ queryKey: providersQueryKey(), queryFn: () => api.providers.list() });
   const agents = pickableAgents(agentList.data ?? []);
   const routes = chatRoutes(gatewayRoutes.data ?? []);
   const models = modelChoices(accountList.data ?? []);
   const picks = validPicks(remembered, agents, routes, models);
   // Only a list that loaded can say a pick is gone; for one that did not, the remembered pick stays in storage.
-  const agentsKnown = agentList.data != null;
-  const routesKnown = gatewayRoutes.data != null;
-  const modelsKnown = accountList.data != null;
+  const agentsKnown = agentList.isSuccess;
+  const routesKnown = gatewayRoutes.isSuccess;
+  const modelsKnown = accountList.isSuccess;
   // Nothing usable anywhere: no model and no route can answer, so the thread
   // guides the person to a provider first. Only lists that loaded may say
   // so, or a slow brain would flash the guide.
   const nothingUsable = modelsKnown && routesKnown && models.length === 0 && routes.length === 0;
+  // Send waits for the open thread, or with no chat open, for the list that says there is none.
+  const threadLoaded = activeId !== undefined ? thread.isSuccess : chats.isSuccess;
+  const threadEmpty =
+    activeId !== undefined && thread.isError ? (
+      <StatusAlert tone="critical" actions={<RetryButton onClick={() => void thread.refetch()} />}>
+        This chat could not be loaded.
+      </StatusAlert>
+    ) : activeId === undefined && chats.isError ? (
+      <StatusAlert tone="critical" actions={<RetryButton onClick={() => void chats.refetch()} />}>
+        Chat is not available right now.
+      </StatusAlert>
+    ) : !threadLoaded ? (
+      <Text className="chat-thread-empty">Loading chat</Text>
+    ) : nothingUsable ? (
+      <SetupGuide />
+    ) : (
+      <Text className="chat-thread-empty">Write a message to start this chat.</Text>
+    );
   useEffect(() => {
     savePicks({
       agent: agentsKnown ? picks.agent : remembered.agent,
@@ -775,9 +787,9 @@ export function ChatPage() {
             scrollKey={`${activeId ?? ""}:${sentCounts[activeId ?? ""] ?? 0}`}
             announcement={announcement}
             busy={thinking}
-            empty={nothingUsable ? <SetupGuide /> : <Text className="chat-thread-empty">Write a message to start this chat.</Text>}
+            empty={threadEmpty}
           >
-            {lines.map((line) => {
+            {(thread.isError ? noLines : lines).map((line) => {
               if ((line.status === "failed" || line.status === "stopped") && retrying.has(line.id)) return null;
               if (line.status === "pending") {
                 return <ChatMessage key={line.id} role="assistant" content={line.body} streaming copyable={false} />;
@@ -914,7 +926,7 @@ export function ChatPage() {
               value={draft}
               onChange={handleDraftChange}
               onSend={() => void handleSendMessage()}
-              disabled={(activeId === undefined && !chats.isSuccess) || create.isPending}
+              disabled={!threadLoaded || create.isPending}
               streaming={thinking || send.isPending || hold !== undefined}
               hint={hold ? "Approve or deny first" : undefined}
               config={{

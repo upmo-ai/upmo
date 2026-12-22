@@ -481,7 +481,8 @@ describe("UPM-503 the agent route is picked from the person's routes", () => {
   it("UPM-503 reads a routes list the chat page could not load as a failed GET", async () => {
     const calls = brain([house], routesDown);
     const history = renderLive("/chat");
-    await waitFor(() => expect(calls.some((c) => c.path === "/api/gateway/routes")).toBe(true));
+    // Chat reads twice more on a 500, then keeps the failure in the cache.
+    await waitFor(() => expect(calls.filter((c) => c.path === "/api/gateway/routes")).toHaveLength(3), { timeout: 3000 });
     act(() => {
       history.push("/agents");
     });
@@ -490,8 +491,8 @@ describe("UPM-503 the agent route is picked from the person's routes", () => {
     const dialog = await screen.findByRole("dialog");
     expect(await within(dialog).findByRole("textbox", { name: "Route" })).toBeTruthy();
     expect(within(dialog).queryByRole("combobox", { name: "Route" })).toBeNull();
-    // The dialog read the null chat left in the cache; it asked for no routes itself.
-    expect(calls.filter((c) => c.path === "/api/gateway/routes")).toHaveLength(1);
+    // The dialog read the failure chat left in the cache; it asked for no routes itself.
+    expect(calls.filter((c) => c.path === "/api/gateway/routes")).toHaveLength(3);
   });
 });
 

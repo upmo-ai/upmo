@@ -20,6 +20,13 @@ function isUnauthorized(error: unknown): boolean {
   return false;
 }
 
+/** Retries a read twice on a network error or a 5xx; a 4xx or a stopped read is final. */
+export function shouldRetryQuery(failureCount: number, error: unknown): boolean {
+  if (failureCount >= 2) return false;
+  if (error instanceof BrainError) return error.status >= 500;
+  return (error as { name?: unknown } | null)?.name !== "AbortError";
+}
+
 export function App({
   history,
   client,
@@ -45,7 +52,8 @@ export function App({
         }),
         defaultOptions: {
           queries: {
-            retry: false,
+            retry: shouldRetryQuery,
+            retryDelay: (attemptIndex) => Math.min(1000, 250 * 2 ** attemptIndex),
             retryOnMount: false,
             refetchOnWindowFocus: true,
             staleTime: DEFAULT_STALE_MS,

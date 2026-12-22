@@ -871,7 +871,9 @@ describe("Usage page limits", () => {
         throw new Error("limits are down");
       },
     });
-    expect((await screen.findAllByRole("alert")).map((alert) => alert.textContent)).toContain("limits are down");
+    expect((await screen.findAllByRole("alert", undefined, { timeout: 3000 })).map((alert) => alert.textContent)).toContain(
+      "limits are down",
+    );
     expect(await screen.findByRole("table", { name: "Task breakdown" })).toBeTruthy();
     expect(screen.queryByRole("tab", { name: "Workspace" })).toBeNull();
   });

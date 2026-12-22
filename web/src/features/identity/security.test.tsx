@@ -277,16 +277,17 @@ describe("security on the brain, when a read fails", () => {
     );
     renderLive();
 
-    expect(await screen.findByText("Failed to load passkeys.")).toBeTruthy();
+    expect(await screen.findByText("Failed to load passkeys.", undefined, { timeout: 3000 })).toBeTruthy();
     expect(screen.queryByText("Laptop")).toBeNull();
     expect(screen.queryByRole("list", { name: "Passkeys" })).toBeNull();
-    expect(reads).toBe(1);
+    // The first read and two retries on a 500.
+    expect(reads).toBe(3);
 
     failing = false;
     fireEvent.click(screen.getByRole("button", { name: "Retry" }));
     expect(await screen.findByText("Desk key")).toBeTruthy();
     expect(screen.queryByText("Failed to load passkeys.")).toBeNull();
-    expect(reads).toBe(2);
+    expect(reads).toBe(4);
   });
 });
 

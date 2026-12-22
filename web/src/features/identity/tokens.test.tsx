@@ -200,18 +200,19 @@ describe("live tokens", () => {
     }) as typeof fetch;
 
     renderAt("/tokens", createBrainApi());
-    expect(await screen.findByText("Failed to load tokens.")).toBeTruthy();
+    expect(await screen.findByText("Failed to load tokens.", undefined, { timeout: 3000 })).toBeTruthy();
     expect(screen.queryByRole("list", { name: "API tokens" })).toBeNull();
     expect(screen.queryByText("No API tokens yet.")).toBeNull();
     expect(screen.queryByTestId("token-hint")).toBeNull();
     expect(document.body.textContent).not.toContain("upmo_pat_");
-    expect(reads).toBe(1);
+    // The first read and two retries on a 500.
+    expect(reads).toBe(3);
 
     failing = false;
     fireEvent.click(screen.getByRole("button", { name: "Retry" }));
     expect(await screen.findByText("Ship")).toBeTruthy();
     expect(screen.queryByText("Failed to load tokens.")).toBeNull();
-    expect(reads).toBe(2);
+    expect(reads).toBe(4);
   });
 });
 
