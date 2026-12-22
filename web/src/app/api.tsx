@@ -671,8 +671,11 @@ export interface ApiClient {
      * for every other reason.
      */
     approve(id: string, answer?: string): Promise<Approval>;
-    /** POST /api/approvals/{id}/deny, with the same refusals as approve. */
-    deny(id: string): Promise<Approval>;
+    /**
+     * POST /api/approvals/{id}/deny, with the same refusals as approve. note is
+     * what should change in a plan; the brain ignores it for other reasons.
+     */
+    deny(id: string, note?: string): Promise<Approval>;
   };
   session: {
     get(): Promise<CurrentUser>;

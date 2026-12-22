@@ -19,7 +19,38 @@ const ANSWER_LIMIT = 4000;
 
 export function ApprovalCard({ approval }: { approval: Approval }) {
   if (approval.reason === "question") return <QuestionCard approval={approval} />;
+  if (approval.reason === "plan") return <PlanApprovalCard approval={approval} />;
   return <DecisionCard approval={approval} />;
+}
+
+/** A plan to approve, or to deny with an optional word on what should change. */
+function PlanApprovalCard({ approval }: { approval: Approval }) {
+  const api = useApi();
+  const [note, setNote] = useState("");
+  const approve = useWrite(
+    () => api.approvals.approve(approval.id),
+    [APPROVALS_KEY, TASKS_KEY],
+  );
+  const deny = useWrite(
+    (text: string | undefined) => api.approvals.deny(approval.id, text),
+    [APPROVALS_KEY, TASKS_KEY],
+  );
+
+  return (
+    <UpmoApprovalCard
+      action={approvalAction(approval)}
+      busy={approve.isPending || deny.isPending}
+      onApprove={() => approve.mutate()}
+      onDeny={() => deny.mutate(note.trim() || undefined)}
+    >
+      <Textarea
+        label="What should change?"
+        maxLength={ANSWER_LIMIT}
+        value={note}
+        onChange={(event) => setNote(event.currentTarget.value)}
+      />
+    </UpmoApprovalCard>
+  );
 }
 
 function DecisionCard({ approval }: { approval: Approval }) {

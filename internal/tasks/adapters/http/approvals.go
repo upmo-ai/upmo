@@ -24,7 +24,7 @@ type approvalJSON struct {
 	UntrustedOrigin bool   `json:"untrusted_origin"`
 }
 
-// maxApprovalBody is the largest approve body: one answer of 4000 runes fits.
+// maxApprovalBody is the largest approve or deny body: one answer or note of 4000 runes fits.
 const maxApprovalBody = 16 << 10
 
 func approvalBody(approval app.Approval) approvalJSON {
@@ -77,34 +77,44 @@ func (h Handler) decide(w http.ResponseWriter, r *http.Request, kind domain.Kind
 		writeError(w, http.StatusInternalServerError, "task")
 		return
 	}
-	var answer string
-	if kind == domain.Approve {
-		var input struct {
-			Answer string `json:"answer"`
-		}
-		raw, err := io.ReadAll(http.MaxBytesReader(w, r.Body, maxApprovalBody))
-		var tooBig *http.MaxBytesError
-		if errors.As(err, &tooBig) {
-			writeError(w, http.StatusRequestEntityTooLarge, "That request is too large.")
-			return
-		}
-		if err == nil {
-			// The body is empty or exactly one JSON value: a second value or trailing data is refused.
-			dec := json.NewDecoder(bytes.NewReader(raw))
-			switch err = dec.Decode(&input); {
-			case errors.Is(err, io.EOF):
-				err = nil
-			case err == nil && !errors.Is(dec.Decode(&json.RawMessage{}), io.EOF):
-				err = errors.New("trailing data")
-			}
-		}
-		if err != nil {
-			writeError(w, http.StatusBadRequest, "the approval input was refused")
-			return
-		}
-		answer = input.Answer
+	// Approve takes a question's answer, deny a plan's note. Deny refuses an
+	// unknown field so a misspelled note is not dropped without a word.
+	var approveInput struct {
+		Answer string `json:"answer"`
 	}
-	approval, err := app.DecideApproval(r.Context(), h.Approvals, access, r.PathValue("id"), kind, answer)
+	var denyInput struct {
+		Note string `json:"note"`
+	}
+	raw, err := io.ReadAll(http.MaxBytesReader(w, r.Body, maxApprovalBody))
+	var tooBig *http.MaxBytesError
+	if errors.As(err, &tooBig) {
+		writeError(w, http.StatusRequestEntityTooLarge, "That request is too large.")
+		return
+	}
+	if err == nil {
+		// The body is empty or exactly one JSON value: a second value or trailing data is refused.
+		dec := json.NewDecoder(bytes.NewReader(raw))
+		var input any = &approveInput
+		if kind == domain.Deny {
+			dec.DisallowUnknownFields()
+			input = &denyInput
+		}
+		switch err = dec.Decode(input); {
+		case errors.Is(err, io.EOF):
+			err = nil
+		case err == nil && !errors.Is(dec.Decode(&json.RawMessage{}), io.EOF):
+			err = errors.New("trailing data")
+		}
+	}
+	if err != nil {
+		writeError(w, http.StatusBadRequest, "the approval input was refused")
+		return
+	}
+	body := approveInput.Answer
+	if kind == domain.Deny {
+		body = denyInput.Note
+	}
+	approval, err := app.DecideApproval(r.Context(), h.Approvals, access, r.PathValue("id"), kind, body)
 	if refuse(w, err) {
 		return
 	}

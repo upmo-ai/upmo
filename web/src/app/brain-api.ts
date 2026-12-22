@@ -1503,8 +1503,9 @@ export function createBrainApi(): ApiClient {
         const init: WriteRequest = answer === undefined ? { method: "POST" } : { method: "POST", body: { answer } };
         return toApproval(await call(decisionPath(id, "approve"), init));
       },
-      async deny(id) {
-        return toApproval(await call(decisionPath(id, "deny"), { method: "POST" }));
+      async deny(id, note) {
+        const init: WriteRequest = note === undefined ? { method: "POST" } : { method: "POST", body: { note } };
+        return toApproval(await call(decisionPath(id, "deny"), init));
       },
     },
     session: {
