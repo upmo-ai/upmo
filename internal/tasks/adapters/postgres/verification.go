@@ -28,9 +28,9 @@ WHERE id = $1::uuid
 
 const recordInsertSQL = `
 INSERT INTO tasks.checks (
-  task_id, batch, seq, name, code, unit, criterion, kind, verdict, digest, excerpt, regressed
+  task_id, batch, seq, name, code, unit, criterion, kind, verdict, digest, excerpt, regressed, model, same_model
 ) VALUES (
-  $1::uuid, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12
+  $1::uuid, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14
 )`
 
 // Record locks the task on the runner pool, appends one check batch, and records whether it passed.
@@ -103,7 +103,7 @@ func recordTx(ctx context.Context, tx pgx.Tx, taskID string, plan *domain.TaskPl
 		}
 		if _, err := tx.Exec(ctx, recordInsertSQL,
 			taskID, batch, index+1, check.Name, check.Code, check.Unit, check.Criterion,
-			string(check.Kind), string(check.Verdict), check.Digest, check.Excerpt, check.Regressed); err != nil {
+			string(check.Kind), string(check.Verdict), check.Digest, check.Excerpt, check.Regressed, check.Model, check.SameModel); err != nil {
 			return false, fmt.Errorf("tasks: check: %w", err)
 		}
 		check.Batch = batch
@@ -188,7 +188,7 @@ func recordedPasses(ctx context.Context, tx pgx.Tx, taskID string, plan *domain.
 
 func loadChecks(ctx context.Context, tx pgx.Tx, taskID string) ([]domain.Check, error) {
 	rows, err := tx.Query(ctx, `
-		SELECT batch, seq, unit, criterion, name, code, kind, verdict, digest, excerpt, regressed
+		SELECT batch, seq, unit, criterion, name, code, kind, verdict, digest, excerpt, regressed, model, same_model
 		FROM tasks.checks
 		WHERE task_id = $1::uuid
 		ORDER BY batch ASC, seq ASC`, taskID)
@@ -200,7 +200,7 @@ func loadChecks(ctx context.Context, tx pgx.Tx, taskID string) ([]domain.Check, 
 	for rows.Next() {
 		var check domain.Check
 		var kind, verdict string
-		if err := rows.Scan(&check.Batch, &check.Seq, &check.Unit, &check.Criterion, &check.Name, &check.Code, &kind, &verdict, &check.Digest, &check.Excerpt, &check.Regressed); err != nil {
+		if err := rows.Scan(&check.Batch, &check.Seq, &check.Unit, &check.Criterion, &check.Name, &check.Code, &kind, &verdict, &check.Digest, &check.Excerpt, &check.Regressed, &check.Model, &check.SameModel); err != nil {
 			return nil, fmt.Errorf("tasks: checks: %w", err)
 		}
 		check.Kind = domain.CheckKind(kind)

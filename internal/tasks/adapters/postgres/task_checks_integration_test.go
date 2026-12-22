@@ -299,7 +299,7 @@ func TestModelVerdictForCoreCriterionRefused(t *testing.T) {
 		t.Fatalf("verdict result = %q, want invalid verdict", got)
 	}
 	wantRows(t, r.checkRows(t), "1:1:u1c1:rule:unknown:1:no valid verdict", "1:2:u1c2:exists:pass:0:exit 0")
-	wantStatus(t, r, domain.Working)
+	wantStatus(t, r, domain.NeedsApproval)
 }
 
 func TestCoreChecksWithoutSandboxHold(t *testing.T) {

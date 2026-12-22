@@ -205,15 +205,3 @@ func coreCriteria(plan domain.TaskPlan) bool {
 	}
 	return false
 }
-
-// modelCriteria reports whether plan has a rule or citation criterion.
-func modelCriteria(plan domain.TaskPlan) bool {
-	for _, unit := range plan.Units {
-		for _, criterion := range unit.Criteria {
-			if app.ModelJudged(criterion.Kind) {
-				return true
-			}
-		}
-	}
-	return false
-}

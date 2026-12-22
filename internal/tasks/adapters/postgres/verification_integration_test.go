@@ -130,10 +130,23 @@ func TestVerifierBrakeLimits(t *testing.T) {
 			owner, store, task, run, _ := setupRunnerTask(t, domain.DefaultBudget, domain.Planning)
 			step := scriptVerifierTurns(t, store, task, run)
 			step("submit_plan", verifierTestPlan, 100)
+			distinct := test.cause == domain.CauseFailing
+			sizes := []string{"1:3", "2:1", "3:1", "4:1"}
+			if distinct {
+				sizes = []string{"1:3", "2:3", "3:3", "4:3"}
+			}
 			for i, gap := range test.gaps {
 				round := i + 1
-				step("task_done", verifierTestResult, 100)
-				step("submit_verdict", verifierVerdict(gap), 100)
+				result, verdict := verifierTestResult, verifierVerdict(gap)
+				if distinct {
+					// A new result each round makes every criterion due again.
+					result = fmt.Sprintf(`{"summary":"complete","detail":"worker detail %d"}`, round)
+				} else if round > 1 {
+					// The same result re-verifies only the criterion that failed.
+					verdict = fmt.Sprintf(`{"verdicts":[{"unit":1,"criterion":%d,"verdict":"fail","reason":"source data"}]}`, gap)
+				}
+				step("task_done", result, 100)
+				step("submit_verdict", verdict, 100)
 				wantStatus := domain.Working
 				if round == 2 && test.gaps[0] == test.gaps[1] {
 					wantStatus = domain.Planning
@@ -163,7 +176,7 @@ func TestVerifierBrakeLimits(t *testing.T) {
 						t.Fatalf("submitted replan status=%s, want %s", got, want)
 					}
 				}
-				if got := taskText(t, owner, `SELECT string_agg(batch || ':' || size, ',' ORDER BY batch) FROM (SELECT batch,count(*) AS size FROM tasks.checks WHERE task_id=$1::uuid GROUP BY batch) rounds`, task.ID); got != strings.Join([]string{"1:3", "2:3", "3:3", "4:3"}[:round], ",") {
+				if got := taskText(t, owner, `SELECT string_agg(batch || ':' || size, ',' ORDER BY batch) FROM (SELECT batch,count(*) AS size FROM tasks.checks WHERE task_id=$1::uuid GROUP BY batch) rounds`, task.ID); got != strings.Join(sizes[:round], ",") {
 					t.Fatalf("round %d had unexpected batches and sizes: %s", round, got)
 				}
 			}
@@ -205,11 +218,11 @@ func TestVerifierLatestBatchWins(t *testing.T) {
 		t.Fatalf("first batch status=%s, want Working", got)
 	}
 	step("task_done", verifierTestResult, 100)
-	step("submit_verdict", verifierVerdict(0), 100)
+	step("submit_verdict", `{"verdicts":[{"unit":1,"criterion":2,"verdict":"pass","reason":"totals"}]}`, 100)
 	if got := taskStatus(t, owner, task.ID); got != string(domain.Done) {
 		t.Fatalf("second batch status=%s, want Done", got)
 	}
-	if got := taskText(t, owner, `SELECT string_agg(batch || ':' || verdict, ',' ORDER BY batch, seq) FROM tasks.checks WHERE task_id=$1::uuid`, task.ID); got != "1:pass,1:fail,1:pass,2:pass,2:pass,2:pass" {
+	if got := taskText(t, owner, `SELECT string_agg(batch || ':' || verdict, ',' ORDER BY batch, seq) FROM tasks.checks WHERE task_id=$1::uuid`, task.ID); got != "1:pass,1:fail,1:pass,2:pass" {
 		t.Fatalf("check batches=%q", got)
 	}
 	if !taskBool(t, owner, `SELECT passes FROM tasks.tasks WHERE id=$1::uuid`, task.ID) {

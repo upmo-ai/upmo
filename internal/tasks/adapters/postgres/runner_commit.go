@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"slices"
 	"strings"
 
 	"github.com/google/uuid"
@@ -70,7 +71,7 @@ func (s TaskTurnStore) CommitSettledRunnerTurn(ctx context.Context, commit agent
 		var verifier verifierTurn
 		if verifying {
 			var err error
-			verifier, err = prepareVerifierTurn(ctx, tx, commit.ObjectID, planRaw, resultRaw, commit, s.CoreChecks, s.CoreReplaced, stalls, failures, replanned, lastGap)
+			verifier, err = prepareVerifierTurn(ctx, tx, commit.ObjectID, planRaw, resultRaw, commit, s, stalls, failures, replanned, lastGap)
 			if err != nil {
 				return err
 			}
@@ -211,9 +212,30 @@ type verifierTurn struct {
 	passes, invalid, replaced              bool
 	gap                                    string
 	brake                                  domain.BrakeDecision
+	// findings are the gated new findings with their seq; fixed and
+	// stillOpen are resolved seqs; round is this review's round.
+	findings         []domain.ReviewFinding
+	fixed, stillOpen []int
+	round            int
+	coreUnknown      bool
+	modelUnknown     bool
 }
 
-func prepareVerifierTurn(ctx context.Context, tx pgx.Tx, taskID string, planRaw, resultRaw []byte, commit agentloop.TurnCommit, core []domain.Check, coreReplaced bool, stalls, failures int, replanned bool, lastGap string) (verifierTurn, error) {
+// resultInputs maps every plan unit to the digest of the canonical result.
+func resultInputs(plan domain.TaskPlan, result domain.Result) (map[int]string, error) {
+	canonical, err := json.Marshal(result)
+	if err != nil {
+		return nil, err
+	}
+	input := fmt.Sprintf("%x", sha256.Sum256(canonical))
+	inputs := make(map[int]string, len(plan.Units))
+	for _, unit := range plan.Units {
+		inputs[unit.Unit] = input
+	}
+	return inputs, nil
+}
+
+func prepareVerifierTurn(ctx context.Context, tx pgx.Tx, taskID string, planRaw, resultRaw []byte, commit agentloop.TurnCommit, store TaskTurnStore, stalls, failures int, replanned bool, lastGap string) (verifierTurn, error) {
 	out := verifierTurn{}
 	if len(planRaw) == 0 || len(resultRaw) == 0 {
 		out.invalid = true
@@ -233,19 +255,12 @@ func prepareVerifierTurn(ctx context.Context, tx pgx.Tx, taskID string, planRaw,
 		out.invalid = true
 		return out, nil
 	}
-	canonical, err := json.Marshal(result)
+	inputs, err := resultInputs(plan, result)
 	if err != nil {
 		return out, err
 	}
-	sum := sha256.Sum256(canonical)
-	input := fmt.Sprintf("%x", sum)
 	out.plan = &plan
-	out.inputs = make(map[int]string, len(plan.Units))
-	for _, unit := range plan.Units {
-		out.inputs[unit.Unit] = input
-	}
-	checks, hasUnknown := mergeVerifierChecks(plan, commit, core)
-	out.checks = checks
+	out.inputs = inputs
 	var batch int
 	if err := tx.QueryRow(ctx, `SELECT COALESCE(MAX(batch), 0) + 1 FROM tasks.checks WHERE task_id=$1::uuid`, taskID).Scan(&batch); err != nil {
 		return out, fmt.Errorf("tasks: verifier batch: %w", err)
@@ -258,6 +273,40 @@ func prepareVerifierTurn(ctx context.Context, tx pgx.Tx, taskID string, planRaw,
 	if err != nil {
 		return out, err
 	}
+	review := app.ReviewScope(plan, existing, findings, out.inputs)
+	out.round = review.Round
+	same := store.ReviewSameModel || (commit.Model != "" && commit.Model == store.WorkerModel)
+	checks, verdict, coreUnknown, modelUnknown := mergeVerifierChecks(plan, review, commit, store.CoreChecks, same)
+	out.checks = checks
+	out.coreUnknown, out.modelUnknown = coreUnknown, modelUnknown
+	out.fixed, out.stillOpen = verdict.Fixed, verdict.StillOpen
+	// Findings land before recordTx, so tasks.follow() and PlanPasses see the same rows.
+	var seq int
+	if err := tx.QueryRow(ctx, `SELECT COALESCE(MAX(seq), 0) + 1 FROM tasks.review_findings WHERE task_id=$1::uuid`, taskID).Scan(&seq); err != nil {
+		return out, fmt.Errorf("tasks: finding seq: %w", err)
+	}
+	for _, finding := range app.GateFindings(verdict.Findings, result) {
+		finding.Seq, finding.Round, finding.State = seq, review.Round, domain.FindingOpen
+		out.findings = append(out.findings, finding)
+		seq++
+	}
+	after := make([]domain.ReviewFinding, 0, len(findings)+len(out.findings))
+	for _, finding := range findings {
+		switch {
+		case slices.Contains(out.fixed, finding.Seq):
+			finding.State = domain.FindingFixed
+		case slices.Contains(out.stillOpen, finding.Seq):
+			finding.Round = review.Round
+		}
+		after = append(after, finding)
+	}
+	after = append(after, out.findings...)
+	var open []domain.ReviewFinding
+	for _, finding := range after {
+		if finding.State == domain.FindingOpen && finding.Blocking {
+			open = append(open, finding)
+		}
+	}
 	candidate := append([]domain.Check(nil), checks...)
 	var failed []domain.Check
 	for i := range candidate {
@@ -266,19 +315,19 @@ func prepareVerifierTurn(ctx context.Context, tx pgx.Tx, taskID string, planRaw,
 			return out, domain.ErrPlan
 		}
 		candidate[i].Batch, candidate[i].Seq = batch, i+1
-		candidate[i].Digest = domain.CheckDigest(criterion, input)
+		candidate[i].Digest = domain.CheckDigest(criterion, out.inputs[candidate[i].Unit])
 		if candidate[i].Verdict != domain.VerdictPass {
 			failed = append(failed, candidate[i])
 		}
 	}
-	out.passes = domain.PlanPasses(&plan, append(existing, candidate...), findings, out.inputs)
+	out.passes = domain.PlanPasses(&plan, append(existing, candidate...), after, out.inputs)
 	if out.passes {
 		out.chat = fmt.Sprintf("Checks passed: %d of %d", len(checks), len(checks))
 		return out, nil
 	}
 	out.gap = verdictGap(failed)
 	out.chat = verifierChat(failed, len(checks))
-	if coreReplaced {
+	if store.CoreReplaced {
 		// A replaced sandbox lost earlier work: rework, never counted by the brake.
 		out.replaced = true
 		out.historyMessage = sandboxReplacedRework
@@ -288,17 +337,30 @@ func prepareVerifierTurn(ctx context.Context, tx pgx.Tx, taskID string, planRaw,
 		out.forceCause = domain.CauseUnknown
 		return out, nil
 	}
-	out.brake = domain.Brake(domain.BrakeState{Stalls: stalls, Failures: failures, Replanned: replanned, LastGap: lastGap, HasUnknown: hasUnknown}, out.gap)
-	switch out.brake.Action {
-	case domain.BrakeContinue:
-		out.historyMessage = verifierReworkMessage(failed, false)
-	case domain.BrakeReplan:
-		out.historyMessage = verifierReworkMessage(failed, true)
+	reviewRound := 0
+	if len(open) > 0 {
+		reviewRound = review.Round
+	}
+	out.brake = domain.Brake(domain.BrakeState{Stalls: stalls, Failures: failures, Replanned: replanned, LastGap: lastGap, ReviewRound: reviewRound, HasUnknown: coreUnknown || modelUnknown}, out.gap)
+	switch {
+	case out.brake.Action == domain.BrakeContinue, out.reviewHold():
+		out.historyMessage = verifierReworkMessage(failed, open, false)
+	case out.brake.Action == domain.BrakeReplan:
+		out.historyMessage = verifierReworkMessage(failed, open, true)
 	}
 	return out, nil
 }
 
-func acceptedVerdict(commit agentloop.TurnCommit, plan domain.TaskPlan) ([]domain.Check, bool) {
+// reviewHold reports a brake hold the owner decides: the review limit, or a
+// model verdict that stayed unknown while every core check was read.
+func (turn verifierTurn) reviewHold() bool {
+	if turn.brake.Action != domain.BrakeHold {
+		return false
+	}
+	return turn.brake.Reason == domain.ReasonReviewLimit || (turn.brake.Reason == domain.ReasonUnknown && !turn.coreUnknown && turn.modelUnknown)
+}
+
+func acceptedVerdict(commit agentloop.TurnCommit, plan domain.TaskPlan, review app.Review) (app.Verdict, bool) {
 	results := map[string]bool{}
 	for _, msg := range commit.Messages {
 		if msg.Role == agentloop.RoleTool && !msg.IsError {
@@ -315,25 +377,29 @@ func acceptedVerdict(commit agentloop.TurnCommit, plan domain.TaskPlan) ([]domai
 			}
 			var input app.SubmitVerdictInput
 			if err := json.Unmarshal(call.Arguments, &input); err != nil {
-				return nil, false
+				return app.Verdict{}, false
 			}
-			checks, err := app.AcceptVerdict(input, plan)
-			return checks, err == nil
+			verdict, err := app.AcceptVerdict(input, plan, review)
+			return verdict, err == nil
 		}
 	}
-	return nil, false
+	return app.Verdict{}, false
 }
 
 // sandboxReplacedRework is the history text of a verify turn whose sandbox was replaced.
 const sandboxReplacedRework = "The task sandbox was replaced during verification. Files and changes from earlier steps are gone. Redo the work, then call task_done again."
 
-// mergeVerifierChecks returns one check per criterion in plan order: the
-// model's verdict for rule and citation, core's check for exists and
-// command. hasUnknown reports a core check that is unknown.
-func mergeVerifierChecks(plan domain.TaskPlan, commit agentloop.TurnCommit, core []domain.Check) (checks []domain.Check, hasUnknown bool) {
-	model, ok := acceptedVerdict(commit, plan)
+// mergeVerifierChecks returns the batch rows in plan order: core's check for
+// every exists and command criterion, the accepted verdict (or unknown) for
+// each Judge and Resolve criterion, and a pass for each Carry criterion.
+// Model rows record the served model. coreUnknown is a core check that is
+// unknown; modelUnknown is a model row that is unknown or a missing verdict.
+func mergeVerifierChecks(plan domain.TaskPlan, review app.Review, commit agentloop.TurnCommit, core []domain.Check, same bool) (checks []domain.Check, verdict app.Verdict, coreUnknown, modelUnknown bool) {
+	verdict, ok := acceptedVerdict(commit, plan, review)
+	model := verdict.Checks
 	if !ok {
-		model = unknownVerdictChecks(plan)
+		verdict = app.Verdict{}
+		model = unknownVerdictChecks(plan, review)
 	}
 	find := func(from []domain.Check, unit, criterion int) (domain.Check, bool) {
 		for _, check := range from {
@@ -343,11 +409,18 @@ func mergeVerifierChecks(plan domain.TaskPlan, commit agentloop.TurnCommit, core
 		}
 		return domain.Check{}, false
 	}
+	carried := func(unit, criterion int) bool {
+		return slices.ContainsFunc(review.Carry, func(due domain.DueCheck) bool { return due.Unit == unit && due.Criterion == criterion })
+	}
 	for _, unit := range plan.Units {
 		for _, criterion := range unit.Criteria {
 			if app.ModelJudged(criterion.Kind) {
 				if check, ok := find(model, unit.Unit, criterion.Criterion); ok {
+					check.Model, check.SameModel = commit.Model, same
+					modelUnknown = modelUnknown || check.Verdict == domain.VerdictUnknown
 					checks = append(checks, check)
+				} else if carried(unit.Unit, criterion.Criterion) {
+					checks = append(checks, domain.Check{Name: fmt.Sprintf("u%dc%d", unit.Unit, criterion.Criterion), Unit: unit.Unit, Criterion: criterion.Criterion, Kind: criterion.Kind, Verdict: domain.VerdictPass, Code: 0, Excerpt: "carried from an earlier round"})
 				}
 				continue
 			}
@@ -355,19 +428,21 @@ func mergeVerifierChecks(plan domain.TaskPlan, commit agentloop.TurnCommit, core
 			if !ok {
 				check = domain.Check{Name: fmt.Sprintf("u%dc%d", unit.Unit, criterion.Criterion), Unit: unit.Unit, Criterion: criterion.Criterion, Kind: criterion.Kind, Verdict: domain.VerdictUnknown, Code: 1, Excerpt: "no core check"}
 			}
-			hasUnknown = hasUnknown || check.Verdict == domain.VerdictUnknown
+			coreUnknown = coreUnknown || check.Verdict == domain.VerdictUnknown
 			checks = append(checks, check)
 		}
 	}
-	return checks, hasUnknown
+	return checks, verdict, coreUnknown, modelUnknown
 }
 
-// unknownVerdictChecks is one unknown check per rule and citation criterion.
-func unknownVerdictChecks(plan domain.TaskPlan) []domain.Check {
+// unknownVerdictChecks is one unknown check per Judge and Resolve criterion, in plan order.
+func unknownVerdictChecks(plan domain.TaskPlan, review app.Review) []domain.Check {
 	checks := make([]domain.Check, 0)
 	for _, unit := range plan.Units {
 		for _, criterion := range unit.Criteria {
-			if !app.ModelJudged(criterion.Kind) {
+			judged := slices.ContainsFunc(review.Judge, func(due domain.DueCheck) bool { return due.Unit == unit.Unit && due.Criterion == criterion.Criterion })
+			resolved := slices.ContainsFunc(review.Resolve, func(f domain.ReviewFinding) bool { return f.Unit == unit.Unit && f.Criterion == criterion.Criterion })
+			if !app.ModelJudged(criterion.Kind) || (!judged && !resolved) {
 				continue
 			}
 			checks = append(checks, domain.Check{Name: fmt.Sprintf("u%dc%d", unit.Unit, criterion.Criterion), Unit: unit.Unit, Criterion: criterion.Criterion, Kind: criterion.Kind, Verdict: domain.VerdictUnknown, Code: 1, Excerpt: "no valid verdict"})
@@ -392,7 +467,7 @@ func verifierChat(failed []domain.Check, total int) string {
 	return truncateRunes(fmt.Sprintf("Checks failed: %d of %d: %s", len(failed), total, strings.Join(parts, "; ")), domain.ChatRunes)
 }
 
-func verifierReworkMessage(failed []domain.Check, replan bool) string {
+func verifierReworkMessage(failed []domain.Check, open []domain.ReviewFinding, replan bool) string {
 	prefix := "Verification failed. Fix these criteria, then call task_done again:\n"
 	if replan {
 		prefix = "Verification failed twice on the same criteria. Submit a new plan with submit_plan that fixes them:\n"
@@ -402,7 +477,15 @@ func verifierReworkMessage(failed []domain.Check, replan bool) string {
 	for _, check := range failed {
 		_, _ = fmt.Fprintf(&body, "- u%dc%d %s: %s\n", check.Unit, check.Criterion, check.Verdict, trustfence.Wrap(trustfence.TagUntrust, "verdict-reason", check.Excerpt))
 	}
+	for _, finding := range open {
+		_, _ = fmt.Fprintf(&body, "- finding %d u%dc%d: %s\n", finding.Seq, finding.Unit, finding.Criterion, findingFence(finding))
+	}
 	return strings.TrimSuffix(body.String(), "\n")
+}
+
+// findingFence wraps a reviewer finding as untrusted text.
+func findingFence(finding domain.ReviewFinding) string {
+	return trustfence.Wrap(trustfence.TagUntrust, "finding", finding.Title+"\n"+finding.Detail+"\nEvidence: "+finding.Evidence)
 }
 
 func truncateRunes(value string, limit int) string {
@@ -432,6 +515,24 @@ func loadRunHistoryTx(ctx context.Context, tx pgx.Tx, taskID, runID string) ([]a
 func applyVerifierTurn(ctx context.Context, tx pgx.Tx, taskID, userID string, turn verifierTurn) error {
 	if turn.invalid {
 		return applyRunnerFailure(ctx, tx, taskID, domain.Verifying, domain.CauseUnknown)
+	}
+	for _, finding := range turn.findings {
+		if _, err := tx.Exec(ctx, `
+			INSERT INTO tasks.review_findings (task_id, seq, unit, criterion, title, detail, evidence, blocking, round)
+			VALUES ($1::uuid, $2, $3, $4, $5, $6, $7, $8, $9)`,
+			taskID, finding.Seq, finding.Unit, finding.Criterion, finding.Title, finding.Detail, finding.Evidence, finding.Blocking, finding.Round); err != nil {
+			return fmt.Errorf("tasks: insert finding: %w", err)
+		}
+	}
+	if len(turn.fixed) > 0 {
+		if _, err := tx.Exec(ctx, `UPDATE tasks.review_findings SET state='fixed' WHERE task_id=$1::uuid AND seq = ANY($2) AND state='open'`, taskID, turn.fixed); err != nil {
+			return fmt.Errorf("tasks: fix findings: %w", err)
+		}
+	}
+	if len(turn.stillOpen) > 0 {
+		if _, err := tx.Exec(ctx, `UPDATE tasks.review_findings SET round=$3 WHERE task_id=$1::uuid AND seq = ANY($2) AND state='open'`, taskID, turn.stillOpen, turn.round); err != nil {
+			return fmt.Errorf("tasks: keep findings open: %w", err)
+		}
 	}
 	passes, err := recordTx(ctx, tx, taskID, turn.plan, turn.checks, turn.inputs)
 	if err != nil {
@@ -464,6 +565,19 @@ func applyVerifierTurn(ctx context.Context, tx pgx.Tx, taskID, userID string, tu
 		}
 		return applyRunnerTransition(ctx, tx, taskID, userID, "core", domain.Working, domain.Replan)
 	case domain.BrakeHold:
+		if turn.reviewHold() {
+			if err := applyRunnerStep(ctx, tx, taskID, "core", domain.Verifying, domain.Input{Kind: domain.Hold, Reason: turn.brake.Reason}); err != nil {
+				return err
+			}
+			action := "Verification could not decide every criterion"
+			if turn.brake.Reason == domain.ReasonReviewLimit {
+				action = "Review still finds blocking issues after 3 rounds"
+			}
+			if _, err := tx.Exec(ctx, `INSERT INTO tasks.approvals (task_id, user_id, tool, reason, action, from_status) VALUES ($1::uuid, $2::uuid, 'submit_verdict', $3, $4, 'Verifying')`, taskID, userID, turn.brake.Reason, action); err != nil {
+				return fmt.Errorf("tasks: request review approval: %w", err)
+			}
+			return nil
+		}
 		switch turn.brake.Reason {
 		case domain.ReasonFailing:
 			return applyRunnerFailure(ctx, tx, taskID, domain.Verifying, domain.CauseFailing)
@@ -587,6 +701,12 @@ func applyRunnerStageTools(ctx context.Context, tx pgx.Tx, commit agentloop.Turn
 				}
 				if _, err := tx.Exec(ctx, `UPDATE tasks.tasks SET plan = $2::jsonb, plan_digest = $3, passes = false, updated_at = now() WHERE id = $1::uuid`, commit.ObjectID, encoded, digest); err != nil {
 					return fmt.Errorf("tasks: save plan: %w", err)
+				}
+				if planDigest != "" && planDigest != digest {
+					// A new plan makes every open finding stale.
+					if _, err := tx.Exec(ctx, `UPDATE tasks.review_findings SET state='dismissed' WHERE task_id=$1::uuid AND state='open'`, commit.ObjectID); err != nil {
+						return fmt.Errorf("tasks: dismiss findings: %w", err)
+					}
 				}
 				needsPerson := domain.PlanNeedsPerson(domain.PlanApproval(planApproval), domain.Facts{HasImpact: input.HasImpact, Tainted: tainted, OverBudget: budget > 0 && spent >= budget-held, DigestChanged: planDigest != "" && planDigest != digest, FirstPlan: first})
 				kind := domain.Advance

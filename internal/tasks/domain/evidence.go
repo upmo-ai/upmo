@@ -19,6 +19,10 @@ type Check struct {
 	Regressed bool
 	Batch     int
 	Seq       int
+	// Model is the model that judged a rule or citation row; SameModel is
+	// true when it also did the work.
+	Model     string
+	SameModel bool
 }
 
 // Passes is true only when the batch recorded at least one check and every check exited 0.

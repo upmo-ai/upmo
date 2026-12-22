@@ -255,7 +255,10 @@ func approveTask(status Status, input Input) (Status, Effect, error) {
 			return status, Effect{}, ErrChat
 		}
 		return target, Effect{Kind: Approve, From: NeedsApproval, To: target, Reason: ReasonQuestion, Body: answer}, nil
-	case ReasonStalled, ReasonFailing, ReasonReviewLimit, ReasonUnknown:
+	case ReasonReviewLimit, ReasonUnknown:
+		// A review hold goes back to rework: Verifying would not readmit a run.
+		return Working, Effect{Kind: Approve, From: NeedsApproval, To: Working, Reason: reason, ResetBrakes: true}, nil
+	case ReasonStalled, ReasonFailing:
 		target := input.From
 		if target == "" {
 			target = Working
