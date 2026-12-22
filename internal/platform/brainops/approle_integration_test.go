@@ -4,10 +4,14 @@ package brainops
 
 import (
 	"context"
+	"encoding/base64"
+	"fmt"
 	"net/url"
 	"strings"
+	"sync"
 	"testing"
 
+	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgxpool"
 
 	"github.com/upmo-ai/upmo/internal/testutil/pgtest"
@@ -191,6 +195,13 @@ func TestEnableLogin(t *testing.T) {
 		if err != nil || session != r.role {
 			t.Fatalf("session_user = %s %v, want %s", session, err, r.role)
 		}
+		var stored string
+		if err := owner.QueryRow(ctx, "SELECT rolpassword FROM pg_authid WHERE rolname = $1", r.role).Scan(&stored); err != nil {
+			t.Fatal(err)
+		}
+		if !strings.HasPrefix(stored, "SCRAM-SHA-256$4096:") {
+			t.Fatalf("%s rolpassword = %q, want a SCRAM-SHA-256$4096: verifier", r.role, stored)
+		}
 		if err := EnableLogin(ctx, owner, r.env, r.role, dbURL(t, owner, url.User(r.role))); err == nil {
 			t.Fatalf("%s URL without a password was accepted", r.env)
 		}
@@ -199,6 +210,191 @@ func TestEnableLogin(t *testing.T) {
 		if err == nil || strings.Contains(err.Error(), ownerURL) || !strings.Contains(err.Error(), r.env) {
 			t.Fatalf("owner credential as %s: %v", r.env, err)
 		}
+	}
+}
+
+// scratchRole creates a NOLOGIN role named after this test's own database, so
+// password changes never touch the serving roles other packages log in as,
+// and drops it before the test ends.
+func scratchRole(t *testing.T, owner *pgxpool.Pool, prefix string) string {
+	t.Helper()
+	role := prefix + owner.Config().ConnConfig.Database
+	if _, err := owner.Exec(context.Background(), "CREATE ROLE "+pgx.Identifier{role}.Sanitize()+" NOLOGIN"); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() {
+		if _, err := owner.Exec(context.Background(), "DROP ROLE "+pgx.Identifier{role}.Sanitize()); err != nil {
+			t.Errorf("drop role %s: %v", role, err)
+		}
+	})
+	return role
+}
+
+// loginAs logs in as role with password and checks the session is that role.
+func loginAs(t *testing.T, owner *pgxpool.Pool, role, password string) error {
+	t.Helper()
+	ctx := context.Background()
+	conn, err := pgx.Connect(ctx, dbURL(t, owner, url.UserPassword(role, password)))
+	if err != nil {
+		return err
+	}
+	defer conn.Close(ctx)
+	var session string
+	if err := conn.QueryRow(ctx, "SELECT session_user").Scan(&session); err != nil {
+		return err
+	}
+	if session != role {
+		return fmt.Errorf("session_user = %s, want %s", session, role)
+	}
+	return nil
+}
+
+// The verifier EnableLogin computes logs in for SQL-special passwords, for
+// Unicode passwords SASLprep changes (with the prepared form), and for
+// passwords SASLprep refuses (with their raw bytes). A second call with a new
+// password rotates it: the new one logs in and the old one no longer does.
+func TestEnableLoginPasswords(t *testing.T) {
+	owner := pgtest.New(t)
+	ctx := context.Background()
+	role := scratchRole(t, owner, "upmo_scram_")
+	for _, c := range []struct{ name, set, login string }{
+		{"SQL-special", `it's a \ $1 pass`, `it's a \ $1 pass`},
+		{"B.1 soft hyphen", "pass\u00adword", "password"},
+		{"C.1.2 no-break space", "pass\u00a0word", "pass word"},
+		{"U+200B", "a\u200Bb", "a b"},
+		{"C.3 private use falls back", "raw\uE000pw", "raw\uE000pw"},
+	} {
+		if _, err := owner.Exec(ctx, "ALTER ROLE "+pgx.Identifier{role}.Sanitize()+" NOLOGIN"); err != nil {
+			t.Fatal(err)
+		}
+		if err := EnableLogin(ctx, owner, "UPMO_DATABASE_APP_URL", role, dbURL(t, owner, url.UserPassword(role, c.set))); err != nil {
+			t.Fatalf("%s: %v", c.name, err)
+		}
+		if err := loginAs(t, owner, role, c.login); err != nil {
+			t.Fatalf("%s: login with %q: %v", c.name, c.login, err)
+		}
+	}
+
+	// Invalid UTF-8 falls back to its raw bytes, which libpq logs in with. pgx
+	// cannot: its client runs PRECIS, which turns 0xff into U+FFFD. So check
+	// Postgres stored the raw-byte verifier as it is.
+	const rawPassword = "raw\xffpw"
+	if err := EnableLogin(ctx, owner, "UPMO_DATABASE_APP_URL", role, dbURL(t, owner, url.UserPassword(role, rawPassword))); err != nil {
+		t.Fatalf("invalid UTF-8: %v", err)
+	}
+	var stored string
+	if err := owner.QueryRow(ctx, "SELECT rolpassword FROM pg_authid WHERE rolname = $1", role).Scan(&stored); err != nil {
+		t.Fatal(err)
+	}
+	parts := strings.Split(stored, "$")
+	if len(parts) != 3 || !strings.HasPrefix(parts[1], "4096:") {
+		t.Fatalf("invalid UTF-8: rolpassword = %q, want a SCRAM-SHA-256$4096: verifier", stored)
+	}
+	salt, err := base64.StdEncoding.DecodeString(strings.TrimPrefix(parts[1], "4096:"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if want, err := scramVerifier(rawPassword, salt); err != nil || stored != want {
+		t.Fatalf("invalid UTF-8: rolpassword = %q, want the raw-byte verifier %q (%v)", stored, want, err)
+	}
+
+	if err := EnableLogin(ctx, owner, "UPMO_DATABASE_APP_URL", role, dbURL(t, owner, url.UserPassword(role, "old-pass"))); err != nil {
+		t.Fatal(err)
+	}
+	if err := EnableLogin(ctx, owner, "UPMO_DATABASE_APP_URL", role, dbURL(t, owner, url.UserPassword(role, "new-pass"))); err != nil {
+		t.Fatal(err)
+	}
+	if err := loginAs(t, owner, role, "new-pass"); err != nil {
+		t.Fatalf("rotated password: %v", err)
+	}
+	if err := loginAs(t, owner, role, "old-pass"); err == nil {
+		t.Fatal("old password still logs in after rotation")
+	}
+}
+
+// A URL that is not a password login for the role is refused before Postgres
+// sees it, and the error names the variable but never the URL, the supplied
+// user or the password, even when the user is the password.
+func TestEnableLoginRefusalsOmitSecrets(t *testing.T) {
+	owner := pgtest.New(t)
+	ctx := context.Background()
+	const env = "UPMO_DATABASE_APP_URL"
+	for _, c := range []struct{ name, rawURL, secret, want string }{
+		{"bad URL", "postgres://upmo_app:bad-url-secret@127.0.0.1:notaport/upmo", "bad-url-secret", "brain: UPMO_DATABASE_APP_URL is not a Postgres URL"},
+		{"wrong user", dbURL(t, owner, url.UserPassword("upmo_runner", "wrong-user-secret")), "wrong-user-secret", "brain: UPMO_DATABASE_APP_URL must log in as upmo_app"},
+		{"user is the password", dbURL(t, owner, url.UserPassword("same-secret", "same-secret")), "same-secret", "brain: UPMO_DATABASE_APP_URL must log in as upmo_app"},
+		{"empty password", dbURL(t, owner, url.User("upmo_app")), "", "brain: UPMO_DATABASE_APP_URL needs a password"},
+	} {
+		err := EnableLogin(ctx, owner, env, "upmo_app", c.rawURL)
+		if err == nil || err.Error() != c.want {
+			t.Fatalf("%s: %v, want %q", c.name, err, c.want)
+		}
+		if strings.Contains(err.Error(), c.rawURL) || (c.secret != "" && strings.Contains(err.Error(), c.secret)) {
+			t.Fatalf("%s: error names a secret: %v", c.name, err)
+		}
+	}
+}
+
+// sqlTrace records every SQL string and argument pgx sends.
+type sqlTrace struct {
+	mu   sync.Mutex
+	sent []string
+}
+
+func (s *sqlTrace) TraceQueryStart(ctx context.Context, _ *pgx.Conn, d pgx.TraceQueryStartData) context.Context {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.sent = append(s.sent, d.SQL)
+	for _, a := range d.Args {
+		s.sent = append(s.sent, fmt.Sprint(a))
+	}
+	return ctx
+}
+
+func (s *sqlTrace) TraceQueryEnd(context.Context, *pgx.Conn, pgx.TraceQueryEndData) {}
+
+// A failing ALTER ROLE, on a session that logs every statement and every
+// failing one, never carries the password: not in the error, not in any SQL
+// or argument on the wire. Only the SCRAM verifier goes out.
+func TestEnableLoginFailureSendsNoPassword(t *testing.T) {
+	owner := pgtest.New(t)
+	ctx := context.Background()
+	cfg, err := pgxpool.ParseConfig(dbURL(t, owner, nil))
+	if err != nil {
+		t.Fatal(err)
+	}
+	trace := &sqlTrace{}
+	cfg.ConnConfig.Tracer = trace
+	cfg.AfterConnect = func(ctx context.Context, conn *pgx.Conn) error {
+		_, err := conn.Exec(ctx, "SET log_min_error_statement = 'error'; SET log_statement = 'all'")
+		return err
+	}
+	traced, err := pgxpool.NewWithConfig(ctx, cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(traced.Close)
+
+	const sentinel = "upm458-sentinel-Zq7xW"
+	missing := "upmo_missing_" + owner.Config().ConnConfig.Database
+	err = EnableLogin(ctx, traced, "UPMO_DATABASE_APP_URL", missing, dbURL(t, owner, url.UserPassword(missing, sentinel)))
+	if err == nil {
+		t.Fatal("EnableLogin for a missing role succeeded")
+	}
+	if strings.Contains(err.Error(), sentinel) {
+		t.Fatalf("error names the password: %v", err)
+	}
+	trace.mu.Lock()
+	defer trace.mu.Unlock()
+	var alter bool
+	for _, s := range trace.sent {
+		if strings.Contains(s, sentinel) {
+			t.Fatalf("password sent to Postgres: %q", s)
+		}
+		alter = alter || strings.Contains(s, "ALTER ROLE") && strings.Contains(s, "SCRAM-SHA-256$4096:")
+	}
+	if !alter {
+		t.Fatalf("no ALTER ROLE with a SCRAM-SHA-256$4096: verifier was sent: %q", trace.sent)
 	}
 }
 
