@@ -849,6 +849,29 @@ describe("UPM-201 chats from the API", () => {
     expect(within(list).getByRole("button", { name: /Research summary/ })).toBeTruthy();
   });
 
+  it("UPM-528 keeps the chat opened while a delete of another chat was pending", async () => {
+    const base = quick();
+    let finish = () => {};
+    const remove = vi.fn<ApiClient["chats"]["remove"]>(
+      (id) => new Promise<void>((resolve) => (finish = () => resolve(base.chats.remove(id)))),
+    );
+    renderChat("/chat", { ...base, chats: { ...base.chats, remove } });
+    const list = await findChatList();
+    await within(messageLog()).findByText(/Summarize the launch notes/);
+
+    fireEvent.click(screen.getByRole("button", { name: "Delete chat" }));
+    fireEvent.click(screen.getByRole("button", { name: "Confirm delete chat" }));
+    await waitFor(() => expect(remove).toHaveBeenCalledWith("roadmap-priorities"));
+    fireEvent.click(within(list).getByRole("button", { name: /Team update draft/ }));
+    await within(messageLog()).findByText(/Draft Friday's team update/);
+
+    await act(async () => finish());
+    await waitFor(() => expect(within(list).queryByRole("button", { name: /Roadmap priorities/ })).toBeNull());
+    expect(within(list).getByRole("button", { name: /Team update draft/ }).getAttribute("aria-current")).toBe("page");
+    expect(within(messageLog()).getByText(/Draft Friday's team update/)).toBeTruthy();
+    expect(within(messageLog()).queryByText(/What did the interviews tell us/)).toBeNull();
+  });
+
   it("UPM-528 names the chat in the Delete prompt and removes that chat", async () => {
     const base = quick();
     const remove = vi.fn<ApiClient["chats"]["remove"]>(base.chats.remove);

@@ -455,7 +455,7 @@ export function ChatPage() {
     {
       onSuccess: (_, id) => {
         setDeleting((form) => (form?.id === id ? undefined : form));
-        if (selectedId === id) setSelectedId(undefined);
+        setSelectedId((current) => (current === id ? undefined : current));
       },
       onError: (error, id) =>
         setDeleting((form) => (form?.id === id ? { ...form, error: sendRefusal(error) } : form)),
