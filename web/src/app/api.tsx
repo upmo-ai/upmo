@@ -1868,7 +1868,7 @@ export function createStubApi(options: StubOptions = {}): ApiClient {
 
   function steerableRunnerTask(taskId: string) {
     const task = editableTask(taskId);
-    if (!task.runner_owned || task.status !== "Working" || (task.phase !== "Planning" && task.phase !== "Working")) {
+    if (!task.runner_owned || task.status !== "Working" || (task.phase !== "Planning" && task.phase !== "Working" && task.phase !== "Verifying")) {
       throw new BrainError(409, "the task cannot take that step");
     }
     return task;
