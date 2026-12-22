@@ -54,10 +54,24 @@ describe("taskControls", () => {
 
   it.each([
     { phase: "Preparing" },
-    { phase: "Verifying" },
     { status: "Needs approval" },
   ] satisfies Partial<Task>[])("allows funding but no end or resume with %j", (change) => {
     expect(taskControls({ ...runner, ...change }, false)).toMatchObject({ fund: true, resume: false, end: false, fail: true });
+  });
+
+  it.each([
+    { pause_reason: "limit", resume: true, end: true },
+    { pause_reason: "ended", resume: true, end: false },
+    { pause_reason: "budget", resume: true, end: true },
+  ] as const)("resumes a funded Verifying run paused by $pause_reason", ({ pause_reason, resume, end }) => {
+    expect(taskControls({ ...runner, phase: "Verifying", pause_reason }, false)).toMatchObject({ resume, end });
+  });
+
+  it("keeps Resume closed on a Verifying run with a pending approval, no funds, or no control", () => {
+    const verifying: Task = { ...runner, phase: "Verifying", pause_reason: "limit" };
+    expect(taskControls(verifying, true).resume).toBe(false);
+    expect(taskControls({ ...verifying, spentMicroUsd: 2_000_000 }, false).resume).toBe(false);
+    expect(taskControls({ ...verifying, can_control: false }, false).resume).toBe(false);
   });
 
   it("ends an eligible run and resumes a paused run only with funds and no pending approval", () => {
