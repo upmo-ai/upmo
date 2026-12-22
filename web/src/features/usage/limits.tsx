@@ -23,7 +23,7 @@ function LimitBar({ label, limit, spent, held }: { label: string; limit: number;
         </Text>
       ) : state === "near" ? (
         <Text size="sm" c="orange" role="status">
-          {`${Math.floor((spent * 100) / limit)}% of the limit is used`}
+          {`${Math.floor(percent)}% of the limit is used`}
         </Text>
       ) : null}
       {held > 0 ? (
@@ -38,14 +38,14 @@ function LimitBar({ label, limit, spent, held }: { label: string; limit: number;
 /**
  * Spend so far this month against the limits that apply to the person. A limit
  * that is not set has no bar. A limit that is set but unused shows a bar at
- * $0.00, which is a real zero.
+ * $0.00, which is a real zero. The workspace bar plots the workspace's spend,
+ * which only a person with usage:view is sent; anyone else sees its cap alone.
  */
 export function UsageLimitBars({ limits }: { limits: UsageLimits }) {
   const { own, period_start: start } = limits;
-  const bars = [
-    { label: "Your limit", limit: own.limit_micro_usd },
-    { label: "Workspace limit", limit: own.workspace_limit_micro_usd },
-  ].flatMap((bar) => (bar.limit === null ? [] : [{ label: bar.label, limit: bar.limit }]));
+  const workspaceSpent = own.workspace_spent_micro_usd;
+  const workspaceHeld = own.workspace_held_micro_usd;
+  const none = own.limit_micro_usd === null && own.workspace_limit_micro_usd === null;
 
   return (
     <Panel p="md" aria-label="Monthly limits">
@@ -55,13 +55,23 @@ export function UsageLimitBars({ limits }: { limits: UsageLimits }) {
       <Text size="sm" c="dimmed" mb="sm">
         {`Month starting ${formatDay(start)}.`}
       </Text>
-      {bars.length === 0 ? (
+      {none ? (
         <Text c="dimmed">No monthly spend limit is set.</Text>
       ) : (
         <div className="usage-limits">
-          {bars.map((bar) => (
-            <LimitBar key={bar.label} label={bar.label} limit={bar.limit} spent={own.spent_micro_usd} held={own.held_micro_usd} />
-          ))}
+          {own.limit_micro_usd !== null ? (
+            <LimitBar label="Your limit" limit={own.limit_micro_usd} spent={own.spent_micro_usd} held={own.held_micro_usd} />
+          ) : null}
+          {own.workspace_limit_micro_usd === null ? null : workspaceSpent != null && workspaceHeld != null ? (
+            <LimitBar label="Workspace limit" limit={own.workspace_limit_micro_usd} spent={workspaceSpent} held={workspaceHeld} />
+          ) : (
+            <div className="usage-limit">
+              <Text size="sm">Workspace limit</Text>
+              <Text size="sm" fw={600}>
+                {formatMicroUsd(own.workspace_limit_micro_usd)}
+              </Text>
+            </div>
+          )}
         </div>
       )}
     </Panel>

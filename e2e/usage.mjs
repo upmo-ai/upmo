@@ -546,6 +546,11 @@ try {
     if ("rows" in limitsAsMember) {
       throw new Error("the gateway sent a member the limit rows");
     }
+    for (const key of ["workspace_spent_micro_usd", "workspace_held_micro_usd"]) {
+      if (key in limitsAsMember.own) {
+        throw new Error(`the gateway sent a member ${key}`);
+      }
+    }
     for (const path of [
       "/api/usage/workspace?range=7&group=person",
       "/api/usage/workspace?range=7&group=person&format=csv",

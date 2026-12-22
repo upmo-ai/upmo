@@ -101,14 +101,27 @@ export const limitWarnPercent = 80;
  * and not a rounding away. A limit of 0 allows nothing: any spend is over it.
  */
 export function limitUse(spent: number, limit: number): { percent: number; state: LimitState } {
-  const state: LimitState =
-    spent >= limit && (limit > 0 || spent > 0)
-      ? "over"
-      : spent * 100 >= limit * limitWarnPercent && limit > 0
-        ? "near"
-        : "ok";
-  const percent = limit <= 0 ? (spent > 0 ? 100 : 0) : Math.min(100, (spent / limit) * 100);
-  return { percent, state };
+  if (limit <= 0) {
+    return spent > 0 ? { percent: 100, state: "over" } : { percent: 0, state: "ok" };
+  }
+  // spent * 100 can pass 2^53 for valid micro-USD, so whole amounts are compared and divided exactly.
+  if (Number.isSafeInteger(spent) && Number.isSafeInteger(limit)) {
+    if (spent >= limit) {
+      return { percent: 100, state: "over" };
+    }
+    const scaled = BigInt(spent) * 100n;
+    const l = BigInt(limit);
+    const state: LimitState = scaled >= l * BigInt(limitWarnPercent) ? "near" : "ok";
+    const whole = scaled / l;
+    const rem = scaled % l;
+    if (rem === 0n) {
+      return { percent: Number(whole), state };
+    }
+    const percent = Number(whole) + Number(rem) / Number(l);
+    return { percent: percent >= 100 ? 99.99999999999999 : percent, state };
+  }
+  const state: LimitState = spent >= limit ? "over" : spent * 100 >= limit * limitWarnPercent ? "near" : "ok";
+  return { percent: Math.min(100, (spent * 100) / limit), state };
 }
 
 const sourceLabels: Record<string, string> = {

@@ -1218,10 +1218,21 @@ function toLimitRow(value: unknown): UsageLimitRow {
  * GET /api/usage/limits as the gateway sends it. `rows` is left out unless the
  * gateway sent a list (even an empty one), because its presence says the person
  * holds usage:view. A null or any other value is not a list and does not count.
+ * The workspace's spend and holds come as a pair, sent only with usage:view;
+ * one without the other is refused.
  */
 export function toUsageLimits(value: unknown): UsageLimits {
   const source = record(value, "limits");
   const own = record(source.own, "own limits");
+  const hasSpent = own.workspace_spent_micro_usd != null;
+  const hasHeld = own.workspace_held_micro_usd != null;
+  if (hasSpent !== hasHeld) {
+    throw new Error(
+      hasSpent
+        ? "The brain sent workspace_spent_micro_usd without workspace_held_micro_usd."
+        : "The brain sent workspace_held_micro_usd without workspace_spent_micro_usd.",
+    );
+  }
   return {
     period_start: text(source, "period_start"),
     own: {
@@ -1229,9 +1240,22 @@ export function toUsageLimits(value: unknown): UsageLimits {
       workspace_limit_micro_usd: microOrNull(own, "workspace_limit_micro_usd"),
       spent_micro_usd: micro(own, "spent_micro_usd"),
       held_micro_usd: micro(own, "held_micro_usd"),
+      ...(hasSpent
+        ? {
+            workspace_spent_micro_usd: nonNegativeMicro(own, "workspace_spent_micro_usd"),
+            workspace_held_micro_usd: nonNegativeMicro(own, "workspace_held_micro_usd"),
+          }
+        : {}),
     },
     ...(Array.isArray(source.rows) ? { rows: source.rows.map(toLimitRow) } : {}),
   };
+}
+
+/** Whole micro-USD that can never be below zero, such as a spend counter. */
+function nonNegativeMicro(source: Json, key: string): number {
+  const value = micro(source, key);
+  if (value < 0) throw new Error(`The brain sent no ${key}.`);
+  return value;
 }
 
 function toUsageRow(value: unknown): UsageRow {
