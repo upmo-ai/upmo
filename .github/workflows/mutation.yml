@@ -1,0 +1,217 @@
+name: Mutation
+
+# Nightly mutation tests of the Go packages and web files changed on main.
+# It never runs on a pull request or push, so it never gates a merge.
+on:
+  schedule:
+    - cron: "43 2 * * *"
+  workflow_dispatch:
+    inputs:
+      go_packages:
+        description: Go package directories to mutate, for example internal/kernel. Empty reads the lookback.
+        type: string
+        required: false
+        default: ""
+      web_files:
+        description: Web files to mutate, for example web/src/App.tsx. Empty reads the lookback.
+        type: string
+        required: false
+        default: ""
+      lookback_days:
+        description: Days of main history to read when both lists are empty, 1 to 30.
+        type: string
+        required: false
+        default: "1"
+
+permissions:
+  contents: read
+
+defaults:
+  run:
+    shell: bash
+
+# The same Go cache paths and test settings as CI.
+env:
+  UPMO_GOMODCACHE: /home/runner/upmo-cache/gomod
+  UPMO_GOCACHE: /home/runner/upmo-cache/gobuild
+  UPMO_GOLANGCI_CACHE: /home/runner/upmo-cache/golangci
+  UPMO_GOFLAGS: -count=1
+  UPMO_PG_DURABLE: "off"
+
+# One run at a time, so two runs never both open the triage issue.
+concurrency:
+  group: mutation-main
+  cancel-in-progress: false
+
+jobs:
+  targets:
+    name: Changed Targets
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    outputs:
+      go_files: ${{ steps.pick.outputs.go_files }}
+      web_files: ${{ steps.pick.outputs.web_files }}
+    steps:
+      - name: Require Main
+        run: |
+          if [ "$GITHUB_REF" != "refs/heads/main" ]; then
+            echo "ref is not main" >&2
+            exit 1
+          fi
+      - name: Check Out
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Restore Go Cache
+        uses: ./.github/actions/go-cache
+      # Inputs reach the helper only by name, never inside the run line.
+      - name: Pick Targets
+        id: pick
+        env:
+          GO_PACKAGES: ${{ inputs.go_packages }}
+          WEB_FILES: ${{ inputs.web_files }}
+          LOOKBACK_DAYS: ${{ inputs.lookback_days }}
+        run: |
+          mkdir -p reports/mutation
+          docker compose run --rm -T -e GO_PACKAGES -e WEB_FILES -e LOOKBACK_DAYS go \
+            go run ./tools/mutation targets -summary reports/mutation/targets.md >> "$GITHUB_OUTPUT"
+          cat reports/mutation/targets.md >> "$GITHUB_STEP_SUMMARY"
+
+  go:
+    name: Go Mutation
+    needs: targets
+    if: needs.targets.outputs.go_files != ''
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    outputs:
+      result: ${{ steps.collect.outputs.result }}
+    steps:
+      - name: Check Out
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Restore Go Cache
+        uses: ./.github/actions/go-cache
+        with:
+          build: go-integration
+      # Gremlins drops to one worker when a file in the checkout changes
+      # while the tests run, so the log is written outside it and copied after.
+      - name: Run Go Mutation
+        env:
+          MUTATE_GO_FILES: ${{ needs.targets.outputs.go_files }}
+        run: |
+          mkdir -p reports
+          code=0
+          make mutate-go > "$RUNNER_TEMP/mutation-go.log" 2>&1 || code=$?
+          cp "$RUNNER_TEMP/mutation-go.log" reports/mutation-go.log
+          cat reports/mutation-go.log
+          exit "$code"
+      - name: Collect Results
+        id: collect
+        if: always()
+        run: docker compose run --rm -T go go run ./tools/mutation collect -kind go >> "$GITHUB_OUTPUT"
+      - name: Write Summary
+        if: always()
+        uses: ./.github/actions/summary
+        with:
+          title: Go Mutation
+          status: ${{ job.status }}
+          files: reports/mutation-go.log
+
+  web:
+    name: Web Mutation
+    needs: targets
+    if: needs.targets.outputs.web_files != ''
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    outputs:
+      result: ${{ steps.collect.outputs.result }}
+    steps:
+      - name: Check Out
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Run Web Mutation
+        env:
+          MUTATE_WEB_FILES: ${{ needs.targets.outputs.web_files }}
+        run: |
+          mkdir -p reports
+          make mutate-web 2>&1 | tee reports/mutation-web.log
+      - name: Collect Results
+        id: collect
+        if: always()
+        run: docker compose run --rm -T go go run ./tools/mutation collect -kind web >> "$GITHUB_OUTPUT"
+      - name: Write Summary
+        if: always()
+        uses: ./.github/actions/summary
+        with:
+          title: Web Mutation
+          status: ${{ job.status }}
+          files: reports/mutation-web.log
+
+  # Runs after a failed mutation job too. Malformed results stop it before
+  # any issue write.
+  report:
+    name: Report
+    needs: [targets, go, web]
+    if: always() && needs.targets.result == 'success' && (needs.targets.outputs.go_files != '' || needs.targets.outputs.web_files != '')
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      contents: read
+      issues: write  # Open or comment on the mutation-triage issue
+    steps:
+      - name: Check Out
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Restore Go Cache
+        uses: ./.github/actions/go-cache
+      # A failed lookup stops the job, so a blind create never duplicates the issue.
+      - name: Find Issue
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          mkdir -p reports/mutation
+          gh api --paginate --slurp "repos/$GITHUB_REPOSITORY/issues?state=open&labels=mutation-triage&per_page=100" \
+            | jq '[.[][] | select(.pull_request == null) | {number, title}]' > reports/mutation/open-issues.json
+      - name: Write Report
+        id: report
+        env:
+          GO_RESULT: ${{ needs.go.outputs.result }}
+          WEB_RESULT: ${{ needs.web.outputs.result }}
+          RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+          COMMIT: ${{ github.sha }}
+        run: |
+          docker compose run --rm -T -e GO_RESULT -e WEB_RESULT -e RUN_URL -e COMMIT go \
+            go run ./tools/mutation report -open reports/mutation/open-issues.json \
+            -body reports/mutation/issue.md -summary reports/mutation/report.md >> "$GITHUB_OUTPUT"
+          cat reports/mutation/report.md >> "$GITHUB_STEP_SUMMARY"
+      - name: Update Issue
+        if: steps.report.outputs.action != 'none'
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          ACTION: ${{ steps.report.outputs.action }}
+          NUMBER: ${{ steps.report.outputs.number }}
+          TITLE: ${{ steps.report.outputs.title }}
+        run: |
+          case "$ACTION" in
+            create)
+              gh label create mutation-triage --color B60205 --description "Mutation survivors to triage" --force --repo "$GITHUB_REPOSITORY"
+              url=$(gh issue create --title "$TITLE" --label mutation-triage --body-file reports/mutation/issue.md --repo "$GITHUB_REPOSITORY")
+              echo "Opened issue $url" >> "$GITHUB_STEP_SUMMARY"
+              ;;
+            comment)
+              if ! [[ "$NUMBER" =~ ^[1-9][0-9]*$ ]]; then
+                echo "bad issue number" >&2
+                exit 1
+              fi
+              gh issue comment "$NUMBER" --body-file reports/mutation/issue.md --repo "$GITHUB_REPOSITORY"
+              echo "Commented on issue #$NUMBER" >> "$GITHUB_STEP_SUMMARY"
+              ;;
+            *)
+              echo "unknown action" >&2
+              exit 1
+              ;;
+          esac

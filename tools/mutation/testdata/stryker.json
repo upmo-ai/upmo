@@ -1,0 +1,134 @@
+{
+  "schemaVersion": "1.0",
+  "thresholds": {"high": 80, "low": 60, "break": null},
+  "projectRoot": "/src/web",
+  "config": {"testRunner": "vitest", "concurrency": 2, "reporters": ["clear-text", "json"]},
+  "framework": {"name": "StrykerJS", "version": "10.1.1"},
+  "testFiles": {
+    "src/features/usage/format.test.ts": {
+      "source": "<redacted source>",
+      "tests": [{"id": "0", "name": "formats a price", "location": {"start": {"line": 4, "column": 3}}}]
+    }
+  },
+  "files": {
+    "src/features/usage/format.ts": {
+      "language": "typescript",
+      "source": "<redacted source>",
+      "mutants": [
+        {
+          "id": "0",
+          "mutatorName": "ConditionalExpression",
+          "replacement": "<redacted>",
+          "status": "Survived",
+          "static": false,
+          "testsCompleted": 3,
+          "duration": 812.4,
+          "coveredBy": ["0"],
+          "location": {"start": {"line": 12, "column": 7}, "end": {"line": 12, "column": 30}}
+        },
+        {
+          "id": "1",
+          "mutatorName": "ArithmeticOperator",
+          "replacement": "<redacted>",
+          "status": "Killed",
+          "static": false,
+          "testsCompleted": 1,
+          "duration": 640.2,
+          "coveredBy": ["0"],
+          "killedBy": ["0"],
+          "location": {"start": {"line": 14, "column": 10}, "end": {"line": 14, "column": 21}}
+        },
+        {
+          "id": "2",
+          "mutatorName": "StringLiteral",
+          "replacement": "<redacted>",
+          "status": "Killed",
+          "static": false,
+          "testsCompleted": 1,
+          "duration": 602.9,
+          "coveredBy": ["0"],
+          "killedBy": ["0"],
+          "location": {"start": {"line": 15, "column": 12}, "end": {"line": 15, "column": 15}}
+        },
+        {
+          "id": "3",
+          "mutatorName": "BlockStatement",
+          "replacement": "<redacted>",
+          "status": "NoCoverage",
+          "static": false,
+          "coveredBy": [],
+          "location": {"start": {"line": 20, "column": 40}, "end": {"line": 22, "column": 2}}
+        },
+        {
+          "id": "4",
+          "mutatorName": "EqualityOperator",
+          "replacement": "<redacted>",
+          "status": "Timeout",
+          "static": false,
+          "testsCompleted": 1,
+          "duration": 5000,
+          "coveredBy": ["0"],
+          "location": {"start": {"line": 25, "column": 9}, "end": {"line": 25, "column": 16}}
+        }
+      ]
+    },
+    "src/App.tsx": {
+      "language": "typescript",
+      "source": "<redacted source>",
+      "mutants": [
+        {
+          "id": "5",
+          "mutatorName": "StringLiteral",
+          "replacement": "<redacted>",
+          "status": "Survived",
+          "static": false,
+          "testsCompleted": 2,
+          "duration": 733.1,
+          "coveredBy": ["0"],
+          "location": {"start": {"line": 5, "column": 20}, "end": {"line": 5, "column": 31}}
+        },
+        {
+          "id": "6",
+          "mutatorName": "BooleanLiteral",
+          "replacement": "<redacted>",
+          "status": "Killed",
+          "static": false,
+          "testsCompleted": 1,
+          "duration": 590.6,
+          "coveredBy": ["0"],
+          "killedBy": ["0"],
+          "location": {"start": {"line": 8, "column": 14}, "end": {"line": 8, "column": 18}}
+        },
+        {
+          "id": "7",
+          "mutatorName": "LogicalOperator",
+          "replacement": "<redacted>",
+          "status": "Killed",
+          "static": false,
+          "testsCompleted": 1,
+          "duration": 611.8,
+          "coveredBy": ["0"],
+          "killedBy": ["0"],
+          "location": {"start": {"line": 9, "column": 6}, "end": {"line": 9, "column": 18}}
+        },
+        {
+          "id": "8",
+          "mutatorName": "OptionalChaining",
+          "replacement": "<redacted>",
+          "status": "CompileError",
+          "static": false,
+          "location": {"start": {"line": 11, "column": 3}, "end": {"line": 11, "column": 12}}
+        },
+        {
+          "id": "9",
+          "mutatorName": "ArrayDeclaration",
+          "replacement": "<redacted>",
+          "status": "Ignored",
+          "static": true,
+          "statusReason": "Static mutant (and \"ignoreStatic\" was enabled)",
+          "location": {"start": {"line": 3, "column": 22}, "end": {"line": 3, "column": 24}}
+        }
+      ]
+    }
+  }
+}

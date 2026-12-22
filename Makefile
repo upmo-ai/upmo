@@ -35,7 +35,7 @@ LDFLAGS := -X github.com/upmo-ai/upmo/internal/platform/buildinfo.Version=$(VERS
 	-X github.com/upmo-ai/upmo/internal/platform/buildinfo.Commit=$(COMMIT) \
 	-X github.com/upmo-ai/upmo/internal/platform/buildinfo.BuildTime=$(BUILD_TIME)
 
-.PHONY: help build build-go build-web test test-go test-web test-integration test-live test-regression lint lint-go lint-shell lint-web lint-terms fmt up down ci web e2e arch vuln secrets commits migrations title hooks docs fuzz canary workflows images
+.PHONY: help build build-go build-web test test-go test-web test-integration test-live test-regression lint lint-go lint-shell lint-web lint-terms fmt up down ci web e2e arch vuln secrets commits migrations title hooks docs fuzz canary workflows images mutate-go mutate-web
 
 help: ## List the targets
 	@grep -E '^[a-z-]+:.*## ' $(MAKEFILE_LIST) | awk 'BEGIN {FS = ":.*## "} {printf "  %-18s %s\n", $$1, $$2}'
@@ -163,6 +163,26 @@ ci: build lint test canary arch vuln secrets commits migrations docs workflows i
 
 web: ## Install, lint, test and build the web app
 	$(WEB) sh -c "pnpm install --frozen-lockfile && pnpm lint && pnpm test && pnpm build"
+
+# Mutation testing, run nightly by the Mutation workflow and not part of `ci`.
+# Go mutants run against unit tests and the compose postgres. No engine
+# socket or engine host is passed in, so the Docker engine tests skip.
+mutate-go: ## Mutation-test the Go files in MUTATE_GO_FILES (space-separated)
+	mkdir -p reports/mutation/go
+	$(COMPOSE) up -d --wait postgres
+	$(COMPOSE) run --rm -e UPMO_TEST_DATABASE_URL="$(TEST_DATABASE_URL)" -e MUTATE_GO_FILES go go run ./tools/mutation run
+
+# Exit 124 from timeout is the 14 minute limit: it leaves a marker that
+# collect reads as timeout and ends green.
+mutate-web: ## Mutation-test the web files in MUTATE_WEB_FILES (comma-separated, relative to web/)
+	$(COMPOSE) run --rm -e MUTATE_WEB_FILES web sh -c '\
+	if [ -z "$$MUTATE_WEB_FILES" ]; then echo "MUTATE_WEB_FILES is empty" >&2; exit 2; fi; \
+	rm -f ../reports/mutation/web.json ../reports/mutation/web.timeout && mkdir -p ../reports/mutation && \
+	(command -v ps >/dev/null 2>&1 || (apt-get update -qq && apt-get install -y -qq --no-install-recommends procps >/dev/null)) && \
+	pnpm install --frozen-lockfile || exit $$?; \
+	timeout 14m pnpm exec stryker run --mutate "$$MUTATE_WEB_FILES"; code=$$?; \
+	if [ $$code -eq 124 ]; then echo "stryker: stopped at the 14 minute limit"; : > ../reports/mutation/web.timeout; exit 0; fi; \
+	exit $$code'
 
 # Separate from `web` and `ci`. Runs in an isolated upmo-e2e-<checkout hash>
 # compose project, never the default dev stack; it reuses that project's dev

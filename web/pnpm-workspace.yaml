@@ -13,5 +13,8 @@ minimumReleaseAgeExclude:
 updateNotifier: false
 
 # monaco-editor pins an older dompurify; keep the override on a fixed release.
+# Stryker's dependencies pull qs and minimatch versions with known advisories.
 overrides:
   dompurify: 3.5.0
+  qs: 6.17.2
+  minimatch: 11.0.19
