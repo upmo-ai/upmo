@@ -200,29 +200,29 @@ func PoolURLError(envName, rawURL string) error {
 // names. The migrations create every serving role NOLOGIN, because tests run
 // them as the owner through a session role switch; the worker sets each
 // password from its URL instead, so that process can log in as the role
-// itself. A password cannot be a bind parameter in ALTER ROLE, so the
-// statement is built server-side with format and neither it nor the password
-// is ever logged. It runs on every worker start, so rotating the password in
-// config is enough.
+// itself. Postgres logs a failing statement, and every statement under
+// log_statement, so the password never reaches it: only the SCRAM-SHA-256
+// verifier computed here does, which Postgres stores as it is. It runs on
+// every worker start, so rotating the password in config is enough.
 func EnableLogin(ctx context.Context, owner *pgxpool.Pool, envName, role, rawURL string) error {
 	cfg, err := pgxpool.ParseConfig(rawURL)
 	if err != nil {
 		// The parse error names the URL, which holds the password.
 		return fmt.Errorf("brain: %s is not a Postgres URL", envName)
 	}
+	// The supplied user is not named: it may be the password.
 	if cfg.ConnConfig.User != role {
-		return fmt.Errorf("brain: %s must log in as %s, not %s", envName, role, cfg.ConnConfig.User)
+		return fmt.Errorf("brain: %s must log in as %s", envName, role)
 	}
 	if cfg.ConnConfig.Password == "" {
 		return fmt.Errorf("brain: %s needs a password", envName)
 	}
-	var stmt string
-	if err := owner.QueryRow(ctx,
-		"SELECT format('ALTER ROLE %I WITH LOGIN PASSWORD %L', $1::text, $2::text)", role, cfg.ConnConfig.Password,
-	).Scan(&stmt); err != nil {
-		return fmt.Errorf("brain: %s login: %w", role, err)
+	verifier, err := newSCRAMVerifier(cfg.ConnConfig.Password)
+	if err != nil {
+		return fmt.Errorf("brain: %s login: verifier failed", role)
 	}
-	if _, err := owner.Exec(ctx, stmt); err != nil {
+	// The verifier is base64, digits, '$', ':' and '-', so it needs no quoting.
+	if _, err := owner.Exec(ctx, "ALTER ROLE "+pgx.Identifier{role}.Sanitize()+" WITH LOGIN PASSWORD '"+verifier+"'"); err != nil {
 		return fmt.Errorf("brain: %s login: %w", role, err)
 	}
 	return nil
