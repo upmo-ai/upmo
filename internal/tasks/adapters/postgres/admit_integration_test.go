@@ -1088,7 +1088,7 @@ func TestAdmitAndEndInterleave(t *testing.T) {
 			poolName = "repeatable_read_session"
 		}
 		t.Run(poolName, func(t *testing.T) {
-			for _, order := range []string{"admit_then_end", "end_then_admit"} {
+			for _, order := range []string{"admit_then_end", "end_then_admit", "concurrent_race"} {
 				t.Run(order, func(t *testing.T) {
 					owner := up(t)
 					ctx := context.Background()
@@ -1129,9 +1129,22 @@ func TestAdmitAndEndInterleave(t *testing.T) {
 					if err := probe.QueryRow(ctx, `SELECT pg_backend_pid()`).Scan(&probePID); err != nil {
 						t.Fatal(err)
 					}
-					var lockedID string
-					if err := probe.QueryRow(ctx, `SELECT id::text FROM tasks.tasks WHERE id = $1::uuid FOR UPDATE`, task.ID).Scan(&lockedID); err != nil {
-						t.Fatal(err)
+					// Postgres does not wake row-lock waiters in FIFO order, so the ordered cases stage
+					// on a lock only one side takes: the run row (Admit holds the task row first) or the
+					// owner admission lock (End never takes it).
+					switch order {
+					case "admit_then_end":
+						if _, err := probe.Exec(ctx, `SELECT id FROM tasks.runs WHERE id = $1::uuid FOR UPDATE`, queued.ID); err != nil {
+							t.Fatal(err)
+						}
+					case "end_then_admit":
+						if _, err := probe.Exec(ctx, `SELECT pg_advisory_xact_lock(hashtextextended('tasks:admit:' || $1::text, 0::bigint))`, ownerUser); err != nil {
+							t.Fatal(err)
+						}
+					default:
+						if _, err := probe.Exec(ctx, `SELECT id FROM tasks.tasks WHERE id = $1::uuid FOR UPDATE`, task.ID); err != nil {
+							t.Fatal(err)
+						}
 					}
 
 					type runRes struct {
@@ -1158,27 +1171,50 @@ func TestAdmitAndEndInterleave(t *testing.T) {
 						}()
 					}
 
-					if order == "admit_then_end" {
+					var ar, er runRes
+					switch order {
+					case "admit_then_end":
+						// Admit holds the task row and waits on the run row; End then waits on Admit.
+						startAdmit()
+						admitPID := waitUntilBlocked(t, owner, probePID, "", admitDone)
+						startEnd()
+						waitUntilBlocked(t, owner, admitPID, "", endDone)
+						if err := probe.Rollback(ctx); err != nil {
+							t.Fatal(err)
+						}
+						ar = <-admitRes
+						er = <-endRes
+					case "end_then_admit":
+						// Admit waits on the admission lock before it reads or locks the task row.
+						startAdmit()
+						waitUntilBlocked(t, owner, probePID, "advisory", admitDone)
+						r, eerr := store.End(ctx, ownerAccess, queued.ID)
+						er = runRes{run: r, err: eerr}
+						select {
+						case <-admitDone:
+							t.Fatal("Admit finished before the admission lock was released")
+						default:
+						}
+						if err := probe.Rollback(ctx); err != nil {
+							t.Fatal(err)
+						}
+						ar = <-admitRes
+					default:
+						// Both wait on the task row and race when probe commits.
 						startAdmit()
 						waitUntilBlocked(t, owner, probePID, "", admitDone)
 						startEnd()
 						waitUntilBlockedCount(t, owner, probePID, 2, endDone)
-					} else {
-						startEnd()
-						waitUntilBlocked(t, owner, probePID, "", endDone)
-						startAdmit()
-						waitUntilBlockedCount(t, owner, probePID, 2, admitDone)
+						if _, err := probe.Exec(ctx, `UPDATE tasks.tasks SET goal = goal WHERE id = $1::uuid`, task.ID); err != nil {
+							t.Fatal(err)
+						}
+						if err := probe.Commit(ctx); err != nil {
+							t.Fatal(err)
+						}
+						ar = <-admitRes
+						er = <-endRes
 					}
 
-					if _, err := probe.Exec(ctx, `UPDATE tasks.tasks SET goal = goal WHERE id = $1::uuid`, task.ID); err != nil {
-						t.Fatal(err)
-					}
-					if err := probe.Commit(ctx); err != nil {
-						t.Fatal(err)
-					}
-
-					ar := <-admitRes
-					er := <-endRes
 					var pgErr *pgconn.PgError
 					if errors.As(ar.err, &pgErr) && pgErr.Code == "40P01" {
 						t.Fatalf("Admit hit deadlock 40P01: %v", ar.err)
@@ -1191,16 +1227,15 @@ func TestAdmitAndEndInterleave(t *testing.T) {
 					}
 					wantFrom := domain.RunQueued
 					wantEvents := 2
-					if order == "admit_then_end" {
+					// In the race either side may win; Admit's error decides which outcome to pin.
+					if order == "admit_then_end" || (order == "concurrent_race" && ar.err == nil) {
 						wantFrom = domain.RunAdmitted
 						wantEvents = 3
 						if ar.err != nil || ar.run.State != domain.RunAdmitted {
 							t.Fatalf("Admit = %+v %v, want admitted", ar.run, ar.err)
 						}
-					} else {
-						if !errors.Is(ar.err, domain.ErrTerminal) {
-							t.Fatalf("Admit after End = %+v %v, want ErrTerminal", ar.run, ar.err)
-						}
+					} else if !errors.Is(ar.err, domain.ErrTerminal) {
+						t.Fatalf("Admit after End = %+v %v, want ErrTerminal", ar.run, ar.err)
 					}
 
 					var events int
