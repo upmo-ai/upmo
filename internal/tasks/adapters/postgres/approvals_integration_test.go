@@ -52,7 +52,7 @@ func approvalServer(store postgres.Store, people map[string]app.Access) http.Han
 	mux := http.NewServeMux()
 	tasks.Handler{
 		StepUp: func(*http.Request) bool { return true },
-		Book:   store, List: store, View: store, Approvals: store,
+		Book:   store, List: store, View: store, Approvals: store, Findings: store,
 		Access: func(r *http.Request) (app.Access, bool) {
 			access, ok := people[r.Header.Get("X-As")]
 			return access, ok

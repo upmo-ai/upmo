@@ -40,6 +40,8 @@ const (
 	// The reason and the stored from-status choose the edge.
 	Approve Kind = "approve"
 	Deny    Kind = "deny"
+	// Accept leaves a review_limit hold for Verifying once the owner accepted every open blocking finding.
+	Accept Kind = "accept"
 	// AskPlan, Rework, Replan, and Hold are the verification edges.
 	AskPlan Kind = "ask_plan"
 	Rework  Kind = "rework"
@@ -134,6 +136,8 @@ func Step(status Status, input Input) (Status, Effect, error) {
 		return approveTask(status, input)
 	case Deny:
 		return denyTask(status, input)
+	case Accept:
+		return acceptTask(status, input)
 	default:
 		return status, Effect{}, ErrInput
 	}
@@ -305,6 +309,16 @@ func denyTask(status Status, input Input) (Status, Effect, error) {
 	default:
 		return status, Effect{}, ErrInput
 	}
+}
+
+func acceptTask(status Status, input Input) (Status, Effect, error) {
+	if err := underway(status); err != nil {
+		return status, Effect{}, err
+	}
+	if status != NeedsApproval || strings.TrimSpace(input.Reason) != ReasonReviewLimit {
+		return status, Effect{}, ErrInput
+	}
+	return Verifying, Effect{Kind: Accept, From: NeedsApproval, To: Verifying, Reason: ReasonReviewLimit}, nil
 }
 
 // questionTarget is the status a question decision returns to: its stored

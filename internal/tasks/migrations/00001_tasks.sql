@@ -149,6 +149,7 @@ CREATE TABLE tasks.task_events (
     OR (input = 'resume' AND from_status = 'Needs approval' AND to_status = 'Working')
     OR (input = 'approve' AND from_status = 'Needs approval' AND to_status IN ('Planning', 'Working', 'Verifying'))
     OR (input = 'deny' AND from_status = 'Needs approval' AND to_status IN ('Working', 'Planning', 'Failed'))
+    OR (input = 'accept' AND from_status = 'Needs approval' AND to_status = 'Verifying')
     OR (input = 'fail' AND to_status = 'Failed' AND from_status IN ('Preparing', 'Planning', 'Working', 'Verifying', 'Needs approval'))
     OR (input = 'pass' AND from_status = 'Verifying' AND to_status = 'Done')
   )
@@ -206,6 +207,7 @@ CREATE TABLE tasks.review_findings (
   state text NOT NULL DEFAULT 'open',
   round int NOT NULL DEFAULT 1,
   settled_by uuid,
+  plan_digest text NOT NULL DEFAULT '',
   at timestamptz NOT NULL DEFAULT now(),
   PRIMARY KEY (task_id, seq),
   CONSTRAINT review_findings_seq_check CHECK (seq > 0),
@@ -216,7 +218,8 @@ CREATE TABLE tasks.review_findings (
   CONSTRAINT review_findings_evidence_check CHECK (char_length(evidence) <= 4000),
   CONSTRAINT review_findings_state_check CHECK (state IN ('open', 'fixed', 'accepted', 'dismissed')),
   CONSTRAINT review_findings_round_check CHECK (round > 0),
-  CONSTRAINT review_findings_settled_check CHECK ((state = 'accepted') = (settled_by IS NOT NULL))
+  CONSTRAINT review_findings_settled_check CHECK ((state = 'accepted') = (settled_by IS NOT NULL)),
+  CONSTRAINT review_findings_plan_digest_check CHECK (plan_digest = '' OR plan_digest ~ '^[0-9a-f]{64}$')
 );
 
 ALTER TABLE tasks.review_findings ENABLE ROW LEVEL SECURITY;
@@ -265,11 +268,42 @@ CREATE POLICY review_findings_owner_update ON tasks.review_findings
 
 GRANT SELECT ON tasks.review_findings TO upmo_app;
 REVOKE INSERT, UPDATE, DELETE ON tasks.review_findings FROM upmo_app;
+GRANT UPDATE (state, settled_by) ON tasks.review_findings TO upmo_app;
 
--- The table owner and a superuser pass through (fixtures). upmo_runner only
--- inserts open findings on its Verifying task, and only moves an open finding
--- to dismissed (Planning), fixed (Verifying) or a later open round
--- (Verifying). Every other writer is refused.
+-- The owner of a runner task accepts an open finding as itself, while the
+-- task is not verifying or finished.
+CREATE POLICY review_findings_app_accept ON tasks.review_findings
+  FOR UPDATE TO upmo_app
+  USING (
+    state = 'open'
+    AND EXISTS (
+      SELECT 1 FROM tasks.tasks AS task
+      WHERE task.id = task_id
+        AND task.runner_owned
+        AND task.owner_user_id = NULLIF(current_setting('upmo.user_id', true), '')::uuid
+        AND task.status IN ('Planning', 'Working', 'Needs approval')
+        AND identity.may('edit', task.object_type, task.owner_user_id, task.visibility, task.visibility_team_id, task.id)
+    )
+  )
+  WITH CHECK (
+    state = 'accepted'
+    AND settled_by = NULLIF(current_setting('upmo.user_id', true), '')::uuid
+    AND EXISTS (
+      SELECT 1 FROM tasks.tasks AS task
+      WHERE task.id = task_id
+        AND task.runner_owned
+        AND task.owner_user_id = NULLIF(current_setting('upmo.user_id', true), '')::uuid
+        AND task.status IN ('Planning', 'Working', 'Needs approval')
+        AND identity.may('edit', task.object_type, task.owner_user_id, task.visibility, task.visibility_team_id, task.id)
+    )
+  );
+
+-- Every writer gives a new finding its task's plan digest, and no writer
+-- changes it. The table owner and a superuser then pass through
+-- (fixtures). upmo_app only accepts an open finding as the owner of its
+-- runner task. upmo_runner only inserts open findings on its Verifying
+-- task, and only moves an open finding to dismissed (Planning), fixed
+-- (Verifying) or a later open round (Verifying). Every other writer is refused.
 -- +goose StatementBegin
 CREATE FUNCTION tasks.guard_review_findings()
 RETURNS trigger
@@ -279,10 +313,46 @@ SET search_path = pg_catalog
 AS $$
 DECLARE
   task_status text;
+  caller uuid := NULLIF(pg_catalog.current_setting('upmo.user_id', true), '')::uuid;
 BEGIN
+  IF TG_OP = 'INSERT' THEN
+    NEW.plan_digest := COALESCE((
+      SELECT task.plan_digest FROM tasks.tasks AS task WHERE task.id = NEW.task_id), '');
+  ELSIF NEW.plan_digest IS DISTINCT FROM OLD.plan_digest THEN
+    RAISE EXCEPTION 'tasks: finding' USING ERRCODE = '42501';
+  END IF;
   IF current_user = pg_catalog.pg_get_userbyid(
        (SELECT relowner FROM pg_catalog.pg_class WHERE oid = 'tasks.review_findings'::regclass))
      OR (SELECT rolsuper FROM pg_catalog.pg_roles WHERE rolname = current_user) THEN
+    RETURN NEW;
+  END IF;
+  IF current_user = 'upmo_app' THEN
+    IF TG_OP <> 'UPDATE' THEN
+      RAISE EXCEPTION 'tasks: finding' USING ERRCODE = '42501';
+    END IF;
+    SELECT task.status INTO task_status
+    FROM tasks.tasks AS task
+    WHERE task.id = NEW.task_id
+      AND task.runner_owned
+      AND task.owner_user_id = caller;
+    IF caller IS NULL
+       OR OLD.state <> 'open'
+       OR NEW.state <> 'accepted'
+       OR NEW.settled_by IS DISTINCT FROM caller
+       OR NEW.task_id IS DISTINCT FROM OLD.task_id
+       OR NEW.seq IS DISTINCT FROM OLD.seq
+       OR NEW.unit IS DISTINCT FROM OLD.unit
+       OR NEW.criterion IS DISTINCT FROM OLD.criterion
+       OR NEW.title IS DISTINCT FROM OLD.title
+       OR NEW.detail IS DISTINCT FROM OLD.detail
+       OR NEW.evidence IS DISTINCT FROM OLD.evidence
+       OR NEW.blocking IS DISTINCT FROM OLD.blocking
+       OR NEW.round IS DISTINCT FROM OLD.round
+       OR NEW.at IS DISTINCT FROM OLD.at
+       OR task_status IS NULL
+       OR task_status NOT IN ('Planning', 'Working', 'Needs approval') THEN
+      RAISE EXCEPTION 'tasks: finding' USING ERRCODE = '42501';
+    END IF;
     RETURN NEW;
   END IF;
   IF current_user <> 'upmo_runner' THEN
@@ -1062,6 +1132,7 @@ BEGIN
               AND rf.unit = unit_num
               AND rf.criterion = crit_num
               AND rf.state = 'accepted'
+              AND rf.plan_digest = NEW.plan_digest
           ) THEN
             SELECT check_row.verdict, check_row.code, check_row.digest
               INTO latest_verdict, latest_code, latest_digest
@@ -1101,6 +1172,23 @@ BEGIN
     SELECT 1 FROM tasks.approvals AS approval
     WHERE approval.task_id = NEW.id
       AND approval.state = 'pending'
+  ) THEN
+    RAISE EXCEPTION 'tasks: approval';
+  END IF;
+  -- A finding accept leaves a review hold only once neither a pending
+  -- approval nor an open blocking finding remains.
+  IF evt_input = 'accept' AND (
+    EXISTS (
+      SELECT 1 FROM tasks.approvals AS approval
+      WHERE approval.task_id = NEW.id
+        AND approval.state = 'pending'
+    )
+    OR EXISTS (
+      SELECT 1 FROM tasks.review_findings AS rf
+      WHERE rf.task_id = NEW.id
+        AND rf.state = 'open'
+        AND rf.blocking
+    )
   ) THEN
     RAISE EXCEPTION 'tasks: approval';
   END IF;

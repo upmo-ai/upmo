@@ -25,6 +25,8 @@ const (
 	ApprovalDeny Action = "approval.deny"
 	// TaskSettle records runner settlement charges.
 	TaskSettle Action = "task.settle"
+	// TaskFindingAccept accepts one review finding as the task owner.
+	TaskFindingAccept Action = "task.finding_accept"
 )
 
 func init() {
@@ -38,4 +40,5 @@ func init() {
 	register(ApprovalApprove, "approval", classAPIActivity, activityUnknown, "state")
 	register(ApprovalDeny, "approval", classAPIActivity, activityUnknown, "state")
 	register(TaskSettle, "task", classAPIActivity, activityUnknown, "amount", "spent", "paused", "claim_token", "mode")
+	register(TaskFindingAccept, "task", classAPIActivity, activityUnknown, "seq", "state", "status")
 }

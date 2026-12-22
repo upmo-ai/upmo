@@ -912,8 +912,9 @@ func stepLocked(ctx context.Context, tx pgx.Tx, callerID, actor, taskID string, 
 	return stepLockedAs(ctx, tx, callerID, actor, taskID, input, fence, false)
 }
 
-// stepLockedAs is stepLocked; decided is true only inside the locked approval
-// decision, the one place a question decision may pass the runner-owned refusal.
+// stepLockedAs is stepLocked; decided is true only inside a locked decision:
+// the approval decision, the one place a question decision may pass the
+// runner-owned refusal, and the finding accept that wakes a review_limit hold.
 func stepLockedAs(ctx context.Context, tx pgx.Tx, callerID, actor, taskID string, input domain.Input, fence, decided bool) (app.Task, domain.Effect, error) {
 	if !validTaskActor(actor) {
 		return app.Task{}, domain.Effect{}, fmt.Errorf("tasks: invalid task event actor %q", actor)
@@ -938,7 +939,7 @@ func stepLockedAs(ctx context.Context, tx pgx.Tx, callerID, actor, taskID string
 	planDecision := decision && input.Reason == domain.ReasonPlan
 	// Only the locked approval decision passes a question or a review hold.
 	reviewHold := input.Reason == domain.ReasonReviewLimit || input.Reason == domain.ReasonUnknown
-	exempt := planDecision || (decided && decision && (input.Reason == domain.ReasonQuestion || reviewHold))
+	exempt := planDecision || (decided && (input.Kind == domain.Accept || (decision && (input.Reason == domain.ReasonQuestion || reviewHold))))
 	if runnerOwned && isManualRunnerRefused(input.Kind) && !exempt {
 		return app.Task{}, domain.Effect{}, app.ErrRunnerOwned
 	}
@@ -1043,7 +1044,7 @@ func validTaskActor(actor string) bool {
 
 func isManualRunnerRefused(kind domain.Kind) bool {
 	switch kind {
-	case domain.Advance, domain.Plan, domain.Chat, domain.Pass, domain.Rework, domain.Approve, domain.Deny:
+	case domain.Advance, domain.Plan, domain.Chat, domain.Pass, domain.Rework, domain.Approve, domain.Deny, domain.Accept:
 		return true
 	default:
 		return false

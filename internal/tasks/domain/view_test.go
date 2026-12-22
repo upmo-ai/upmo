@@ -62,6 +62,7 @@ func TestEventMessage(t *testing.T) {
 		{Plan, Planning, "Planning"},
 		{Pause, NeedsApproval, "Waiting for approval"},
 		{Resume, Working, "Approval given"},
+		{Accept, Verifying, "Findings accepted"},
 		{Pass, Done, "Checks passed"},
 		{Fail, Failed, "Task failed"},
 	}

@@ -560,7 +560,7 @@ func (w TaskRunWorker) reviewRead(ctx context.Context, access app.Access, taskID
 	if err != nil {
 		return app.Review{}, "", err
 	}
-	findings, err := loadFindings(ctx, tx, taskID)
+	findings, err := loadFindings(ctx, tx, taskID, false)
 	if err != nil {
 		return app.Review{}, "", err
 	}

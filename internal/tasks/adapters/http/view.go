@@ -4,6 +4,7 @@ import (
 	"time"
 
 	"github.com/upmo-ai/upmo/internal/tasks/app"
+	"github.com/upmo-ai/upmo/internal/tasks/domain"
 )
 
 // summaryJSON is a task in a list, and the head of a task in full.
@@ -25,11 +26,44 @@ type summaryJSON struct {
 // taskViewJSON is one task in full.
 type taskViewJSON struct {
 	summaryJSON
-	PauseReason *string       `json:"pause_reason"`
-	Result      string        `json:"result"`
-	Detail      string        `json:"detail"`
-	Subtasks    []subtaskJSON `json:"subtasks"`
-	Events      []eventJSON   `json:"events"`
+	PauseReason *string          `json:"pause_reason"`
+	Result      string           `json:"result"`
+	Detail      string           `json:"detail"`
+	Subtasks    []subtaskJSON    `json:"subtasks"`
+	Events      []eventJSON      `json:"events"`
+	Plan        *domain.TaskPlan `json:"plan"`
+	PlanDigest  string           `json:"plan_digest"`
+	Checks      []checkJSON      `json:"checks"`
+	Findings    []findingJSON    `json:"findings"`
+}
+
+// checkJSON is the latest check of one planned criterion.
+type checkJSON struct {
+	Unit      int    `json:"unit"`
+	Criterion int    `json:"criterion"`
+	Batch     int    `json:"batch"`
+	Name      string `json:"name"`
+	Kind      string `json:"kind"`
+	Verdict   string `json:"verdict"`
+	Code      int    `json:"code"`
+	Excerpt   string `json:"excerpt"`
+	Model     string `json:"model"`
+	SameModel bool   `json:"same_model"`
+}
+
+// findingJSON is one review finding. SettledBy is null unless it was accepted.
+type findingJSON struct {
+	Seq        int     `json:"seq"`
+	Unit       int     `json:"unit"`
+	Criterion  int     `json:"criterion"`
+	Title      string  `json:"title"`
+	Detail     string  `json:"detail"`
+	Evidence   string  `json:"evidence"`
+	Blocking   bool    `json:"blocking"`
+	State      string  `json:"state"`
+	Round      int     `json:"round"`
+	SettledBy  *string `json:"settled_by"`
+	PlanDigest string  `json:"plan_digest"`
 }
 
 type subtaskJSON struct {
@@ -87,6 +121,10 @@ func taskBody(task app.TaskView) taskViewJSON {
 		Detail:      task.Detail,
 		Subtasks:    make([]subtaskJSON, 0, len(task.Subtasks)),
 		Events:      make([]eventJSON, 0, len(task.Events)),
+		Plan:        task.Plan,
+		PlanDigest:  task.PlanDigest,
+		Checks:      make([]checkJSON, 0, len(task.Checks)),
+		Findings:    make([]findingJSON, 0, len(task.Findings)),
 	}
 	for _, sub := range task.Subtasks {
 		body.Subtasks = append(body.Subtasks, subtaskJSON{ID: sub.ID, Title: sub.Title, Status: string(sub.Status)})
@@ -94,7 +132,49 @@ func taskBody(task app.TaskView) taskViewJSON {
 	for _, event := range task.Events {
 		body.Events = append(body.Events, eventBody(event))
 	}
+	for _, check := range task.Checks {
+		body.Checks = append(body.Checks, checkBody(check))
+	}
+	for _, finding := range task.Findings {
+		body.Findings = append(body.Findings, findingBody(finding))
+	}
 	return body
+}
+
+func checkBody(check domain.Check) checkJSON {
+	return checkJSON{
+		Unit:      check.Unit,
+		Criterion: check.Criterion,
+		Batch:     check.Batch,
+		Name:      check.Name,
+		Kind:      string(check.Kind),
+		Verdict:   string(check.Verdict),
+		Code:      check.Code,
+		Excerpt:   check.Excerpt,
+		Model:     check.Model,
+		SameModel: check.SameModel,
+	}
+}
+
+func findingBody(finding domain.ReviewFinding) findingJSON {
+	var settledBy *string
+	if finding.State == domain.FindingAccepted && finding.SettledBy != "" {
+		v := finding.SettledBy
+		settledBy = &v
+	}
+	return findingJSON{
+		Seq:        finding.Seq,
+		Unit:       finding.Unit,
+		Criterion:  finding.Criterion,
+		Title:      finding.Title,
+		Detail:     finding.Detail,
+		Evidence:   finding.Evidence,
+		Blocking:   finding.Blocking,
+		State:      string(finding.State),
+		Round:      finding.Round,
+		SettledBy:  settledBy,
+		PlanDigest: finding.PlanDigest,
+	}
 }
 
 func eventBody(event app.Event) eventJSON {

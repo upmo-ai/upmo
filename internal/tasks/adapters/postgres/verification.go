@@ -175,7 +175,7 @@ func recordedPasses(ctx context.Context, tx pgx.Tx, taskID string, plan *domain.
 	if err != nil {
 		return false, nil, err
 	}
-	findings, err := loadFindings(ctx, tx, taskID)
+	findings, err := loadFindings(ctx, tx, taskID, false)
 	if err != nil {
 		return false, nil, err
 	}
@@ -187,11 +187,25 @@ func recordedPasses(ctx context.Context, tx pgx.Tx, taskID string, plan *domain.
 }
 
 func loadChecks(ctx context.Context, tx pgx.Tx, taskID string) ([]domain.Check, error) {
-	rows, err := tx.Query(ctx, `
+	return queryChecks(ctx, tx, `
 		SELECT batch, seq, unit, criterion, name, code, kind, verdict, digest, excerpt, regressed, model, same_model
 		FROM tasks.checks
 		WHERE task_id = $1::uuid
 		ORDER BY batch ASC, seq ASC`, taskID)
+}
+
+// loadLatestChecks returns the newest check of each planned criterion, by unit then criterion.
+func loadLatestChecks(ctx context.Context, tx pgx.Tx, taskID string) ([]domain.Check, error) {
+	return queryChecks(ctx, tx, `
+		SELECT DISTINCT ON (unit, criterion)
+		       batch, seq, unit, criterion, name, code, kind, verdict, digest, excerpt, regressed, model, same_model
+		FROM tasks.checks
+		WHERE task_id = $1::uuid AND unit > 0
+		ORDER BY unit, criterion, batch DESC, seq DESC`, taskID)
+}
+
+func queryChecks(ctx context.Context, tx pgx.Tx, query, taskID string) ([]domain.Check, error) {
+	rows, err := tx.Query(ctx, query, taskID)
 	if err != nil {
 		return nil, fmt.Errorf("tasks: checks: %w", err)
 	}
@@ -213,12 +227,17 @@ func loadChecks(ctx context.Context, tx pgx.Tx, taskID string) ([]domain.Check, 
 	return out, nil
 }
 
-func loadFindings(ctx context.Context, tx pgx.Tx, taskID string) ([]domain.ReviewFinding, error) {
+// loadFindings reads a task's findings in seq order. An accepted finding
+// waives its criterion only under the plan it was filed on, so unless all is
+// true an accepted row of another plan digest is left out, as tasks.follow() does.
+func loadFindings(ctx context.Context, tx pgx.Tx, taskID string, all bool) ([]domain.ReviewFinding, error) {
 	rows, err := tx.Query(ctx, `
-		SELECT seq, unit, criterion, title, detail, evidence, blocking, state, round, settled_by::text
+		SELECT seq, unit, criterion, title, detail, evidence, blocking, state, round, settled_by::text, plan_digest
 		FROM tasks.review_findings
 		WHERE task_id = $1::uuid
-		ORDER BY seq ASC`, taskID)
+		  AND ($2::boolean OR state <> 'accepted' OR plan_digest = (
+		        SELECT task.plan_digest FROM tasks.tasks AS task WHERE task.id = $1::uuid))
+		ORDER BY seq ASC`, taskID, all)
 	if err != nil {
 		return nil, fmt.Errorf("tasks: findings: %w", err)
 	}
@@ -228,7 +247,7 @@ func loadFindings(ctx context.Context, tx pgx.Tx, taskID string) ([]domain.Revie
 		var finding domain.ReviewFinding
 		var state string
 		var settled *string
-		if err := rows.Scan(&finding.Seq, &finding.Unit, &finding.Criterion, &finding.Title, &finding.Detail, &finding.Evidence, &finding.Blocking, &state, &finding.Round, &settled); err != nil {
+		if err := rows.Scan(&finding.Seq, &finding.Unit, &finding.Criterion, &finding.Title, &finding.Detail, &finding.Evidence, &finding.Blocking, &state, &finding.Round, &settled, &finding.PlanDigest); err != nil {
 			return nil, fmt.Errorf("tasks: findings: %w", err)
 		}
 		finding.State = domain.FindingState(state)

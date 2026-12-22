@@ -72,6 +72,8 @@ func EventMessage(kind Kind, to Status) (string, bool) {
 		return "Approval given", true
 	case Deny:
 		return "Approval denied", true
+	case Accept:
+		return "Findings accepted", true
 	case Pass:
 		return "Checks passed", true
 	case Fail:

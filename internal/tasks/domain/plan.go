@@ -113,16 +113,17 @@ type TaskPlan struct {
 
 // ReviewFinding is one reviewer finding stored in tasks.review_findings.
 type ReviewFinding struct {
-	Seq       int          `json:"seq"`
-	Unit      int          `json:"unit"`
-	Criterion int          `json:"criterion"`
-	Title     string       `json:"title"`
-	Detail    string       `json:"detail"`
-	Evidence  string       `json:"evidence"`
-	Blocking  bool         `json:"blocking"`
-	State     FindingState `json:"state"`
-	Round     int          `json:"round"`
-	SettledBy string       `json:"settled_by,omitempty"`
+	Seq        int          `json:"seq"`
+	Unit       int          `json:"unit"`
+	Criterion  int          `json:"criterion"`
+	Title      string       `json:"title"`
+	Detail     string       `json:"detail"`
+	Evidence   string       `json:"evidence"`
+	Blocking   bool         `json:"blocking"`
+	State      FindingState `json:"state"`
+	Round      int          `json:"round"`
+	SettledBy  string       `json:"settled_by,omitempty"`
+	PlanDigest string       `json:"plan_digest"`
 }
 
 // DueCheck is one criterion that needs verification on the current pass.

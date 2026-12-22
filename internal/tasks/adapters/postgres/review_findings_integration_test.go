@@ -132,8 +132,8 @@ func TestRunnerFindingUpdateGuard(t *testing.T) {
 	if got := taskText(t, owner, `SELECT state FROM tasks.review_findings WHERE task_id = $1::uuid AND seq = 1`, task); got != "fixed" {
 		t.Fatalf("finding state = %q, want fixed", got)
 	}
-	if taskBool(t, owner, `SELECT has_column_privilege('upmo_app', 'tasks.review_findings', 'state', 'UPDATE') OR $1 = ''`, task) {
-		t.Fatal("upmo_app may update finding state")
+	if taskBool(t, owner, `SELECT has_column_privilege('upmo_app', 'tasks.review_findings', 'title', 'UPDATE') OR $1 = ''`, task) {
+		t.Fatal("upmo_app may update finding title")
 	}
 }
 
@@ -466,16 +466,22 @@ func TestDownDropsReviewFindingsGuard(t *testing.T) {
 	if _, err := owner.Exec(ctx, string(raw)[idx+len(marker):]); err != nil {
 		t.Fatalf("exec goose Down SQL: %v", err)
 	}
-	var procs, triggers int
+	var procs, triggers, policies int
 	if err := owner.QueryRow(ctx, `
 		SELECT count(*)
 		FROM pg_proc p
 		JOIN pg_namespace n ON n.oid = p.pronamespace
-		WHERE n.nspname = 'tasks' AND p.proname = 'guard_review_findings'`).Scan(&procs); err != nil {
+		WHERE n.nspname = 'tasks' AND p.proname IN ('follow', 'guard_review_findings')`).Scan(&procs); err != nil {
 		t.Fatal(err)
 	}
 	if procs != 0 {
-		t.Fatalf("remaining guard_review_findings functions after Down = %d, want 0", procs)
+		t.Fatalf("remaining follow and guard_review_findings functions after Down = %d, want 0", procs)
+	}
+	if err := owner.QueryRow(ctx, `SELECT count(*) FROM pg_policy WHERE polname = 'review_findings_app_accept'`).Scan(&policies); err != nil {
+		t.Fatal(err)
+	}
+	if policies != 0 {
+		t.Fatalf("remaining review_findings_app_accept policies after Down = %d, want 0", policies)
 	}
 	if err := owner.QueryRow(ctx, `SELECT count(*) FROM pg_trigger WHERE tgname = 'review_findings_guard'`).Scan(&triggers); err != nil {
 		t.Fatal(err)

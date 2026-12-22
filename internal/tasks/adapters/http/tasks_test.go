@@ -151,6 +151,7 @@ func TestGetReturnsATask(t *testing.T) {
 		"events": []any{map[string]any{
 			"id": "ev-1", "time": "2026-11-07T09:30:00Z", "phase": "Working", "type": "pause", "message": "Waiting for approval",
 		}},
+		"plan": nil, "plan_digest": "", "checks": []any{}, "findings": []any{},
 	}
 	if !reflect.DeepEqual(got, want) {
 		t.Fatalf("task = %#v", got)
@@ -730,4 +731,57 @@ func TestAutoRunOpenInputValidation(t *testing.T) {
 			t.Fatalf("replay above default without step-up = %d calls=%d body=%s", recReplay.Code, autoReplay.calls, recReplay.Body.String())
 		}
 	})
+}
+
+type fakeFindings struct {
+	calls   int
+	taskID  string
+	seq     int
+	finding domain.ReviewFinding
+}
+
+func (f *fakeFindings) AcceptFinding(_ context.Context, _ app.Access, taskID string, seq int) (domain.ReviewFinding, error) {
+	f.calls++
+	f.taskID, f.seq = taskID, seq
+	return f.finding, nil
+}
+
+func TestAcceptFindingRoute(t *testing.T) {
+	const person = "018f3b2c-7a10-7c4a-8e11-111111111111"
+	digest := strings.Repeat("a", 64)
+	accept := func(findings app.FindingBook, body string) (int, string) {
+		t.Helper()
+		book := &fakeBook{}
+		mux := http.NewServeMux()
+		Handler{
+			StepUp:   func(*http.Request) bool { return true },
+			Book:     book,
+			List:     book,
+			View:     book,
+			Findings: findings,
+			Access: func(*http.Request) (app.Access, bool) {
+				return app.Access{UserID: person, Allow: "task:view,task:edit"}, true
+			},
+		}.Mount(mux, nil)
+		req := httptest.NewRequest(http.MethodPost, "/api/tasks/"+taskID+"/findings/1/accept", strings.NewReader(body))
+		rec := httptest.NewRecorder()
+		mux.ServeHTTP(rec, req)
+		return rec.Code, strings.TrimSpace(rec.Body.String())
+	}
+
+	if code, body := accept(nil, ""); code != http.StatusInternalServerError || body != `{"error":"task"}` {
+		t.Fatalf("accept with no finding book = %d %s, want 500 task", code, body)
+	}
+
+	findings := &fakeFindings{finding: domain.ReviewFinding{
+		Seq: 1, Unit: 1, Criterion: 1, Title: "Source data missing", Detail: "no ledger", Evidence: "worker detail",
+		Blocking: true, State: domain.FindingAccepted, Round: 3, SettledBy: person, PlanDigest: digest,
+	}}
+	want := `{"seq":1,"unit":1,"criterion":1,"title":"Source data missing","detail":"no ledger","evidence":"worker detail","blocking":true,"state":"accepted","round":3,"settled_by":"` + person + `","plan_digest":"` + digest + `"}`
+	if code, body := accept(findings, "{not-json"); code != http.StatusOK || body != want {
+		t.Fatalf("accept with a non-JSON body = %d %s, want 200 %s", code, body, want)
+	}
+	if findings.calls != 1 || findings.taskID != taskID || findings.seq != 1 {
+		t.Fatalf("book calls %d task %q seq %d, want 1 call for %s seq 1", findings.calls, findings.taskID, findings.seq, taskID)
+	}
 }
