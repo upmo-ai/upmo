@@ -61,9 +61,6 @@ func prepareSCRAMPassword(password string) string {
 			mapped = append(mapped, r)
 		}
 	}
-	if len(mapped) == 0 {
-		return password
-	}
 	prepared := norm.NFKC.String(string(mapped))
 	var rtl, ltr bool
 	for _, r := range prepared {

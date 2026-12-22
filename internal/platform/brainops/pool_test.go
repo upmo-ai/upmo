@@ -544,10 +544,18 @@ func TestSASLprep(t *testing.T) {
 		{"invalid UTF-8", "\xff", "\xff"},
 		{"bidi RTL mixed with LTR", "\u05D0a\u05D1", "\u05D0a\u05D1"},
 		{"bidi RTL not last", "\u05D01", "\u05D01"},
-		{"only B.1", "\u00ad", "\u00ad"},
+		{"only B.1 maps to empty", "\u00ad", ""},
 	} {
 		if got := prepareSCRAMPassword(c.in); got != c.want {
 			t.Errorf("%s: prepareSCRAMPassword(%q) = %q, want %q", c.name, c.in, got, c.want)
 		}
+	}
+	salt := make([]byte, 16)
+	b1, err := scramVerifier("\u00ad", salt)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if empty, err := scramVerifier("", salt); err != nil || b1 != empty {
+		t.Errorf("only B.1: verifier = %q, want the empty-password verifier %q (%v)", b1, empty, err)
 	}
 }
