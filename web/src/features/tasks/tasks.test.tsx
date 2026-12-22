@@ -6,6 +6,7 @@ import { App } from "../../App";
 import { BrainError, createStubApi, type ApiClient, type Task } from "../../app/api";
 import { AppProviders } from "../../theme";
 import { ApprovalAnnouncer } from "./approval-card";
+import type { Subtask } from "./types";
 
 const placeholder = "The final result shows up here when the task is done.";
 
@@ -835,6 +836,70 @@ describe("tasks", () => {
     expect(await stub.getTask(id)).toMatchObject({ run_state: "awaiting", pause_reason: null });
     expect(await stub.endTask(id)).toMatchObject({ run_state: "awaiting", pause_reason: "ended" });
     expect(await stub.resumeTask(id)).toMatchObject({ run_state: "awaiting", pause_reason: null });
+  });
+
+  async function endWith(subtasks: Subtask[], endTask?: ApiClient["endTask"]) {
+    const stub = createStubApi();
+    const { id } = await stub.createTask("File the receipts", undefined, {
+      agentId: "agent-research", budgetMicroUsd: 2_000_000, idempotencyKey: "01990000-0000-7000-8000-000000000026",
+    });
+    const end = vi.fn<ApiClient["endTask"]>(endTask ?? stub.endTask);
+    renderAt(`/tasks/${id}`, {
+      ...stub,
+      endTask: end,
+      getTask: async (taskId) => ({ ...await stub.getTask(taskId), subtasks }),
+    });
+    fireEvent.click(await screen.findByRole("button", { name: "End" }));
+    const dialog = within(await screen.findByRole("dialog", { name: "Stop this run?" }));
+    return { id, end, dialog };
+  }
+
+  it("UPM-529 asks before ending a run with no open subtasks and Cancel ends nothing", async () => {
+    const { end, dialog } = await endWith([{ id: "s1", title: "Sort the receipts", status: "Done" }]);
+    expect(dialog.getByText("You can resume this run later.")).toBeTruthy();
+    expect(dialog.queryByText(/subtask/)).toBeNull();
+    fireEvent.click(dialog.getByRole("button", { name: "Cancel" }));
+    await waitFor(() => expect(screen.queryByRole("dialog", { name: "Stop this run?" })).toBeNull());
+    expect(end).not.toHaveBeenCalled();
+    expect(screen.getByRole("button", { name: "End" })).toBeTruthy();
+    expect(screen.queryByText("Ended by the owner. Resume to continue.")).toBeNull();
+  });
+
+  it("UPM-529 names the one open subtask that fails and ends the run on Stop run", async () => {
+    const { id, end, dialog } = await endWith([
+      { id: "s1", title: "Sort the receipts", status: "Working" },
+      { id: "s2", title: "File the scans", status: "Failed" },
+    ]);
+    expect(dialog.getByText("It permanently fails 1 open subtask. You can resume this run later.")).toBeTruthy();
+    fireEvent.click(dialog.getByRole("button", { name: "Stop run" }));
+    expect(await screen.findByText("Ended by the owner. Resume to continue.")).toBeTruthy();
+    await waitFor(() => expect(screen.queryByRole("dialog", { name: "Stop this run?" })).toBeNull());
+    expect(end).toHaveBeenCalledTimes(1);
+    expect(end).toHaveBeenCalledWith(id);
+  });
+
+  it("UPM-529 counts open subtasks at every depth", async () => {
+    const { end, dialog } = await endWith([
+      {
+        id: "s1", title: "Sort the receipts", status: "Working", children: [
+          { id: "s1a", title: "Read the inbox", status: "Needs approval" },
+          { id: "s1b", title: "Read the drafts", status: "Done" },
+        ],
+      },
+    ]);
+    expect(dialog.getByText("It permanently fails 2 open subtasks. You can resume this run later.")).toBeTruthy();
+    expect(end).not.toHaveBeenCalled();
+  });
+
+  it("UPM-529 keeps the dialog open with the error when ending fails", async () => {
+    const { end, dialog } = await endWith([], async () => {
+      throw new BrainError(409, "conflict", "The task cannot take that step.");
+    });
+    fireEvent.click(dialog.getByRole("button", { name: "Stop run" }));
+    expect((await dialog.findByRole("alert")).textContent).toBe("The task cannot take that step.");
+    expect(end).toHaveBeenCalledTimes(1);
+    expect(screen.getByRole("dialog", { name: "Stop this run?" })).toBeTruthy();
+    expect(screen.queryByText("Ended by the owner. Resume to continue.")).toBeNull();
   });
 
   it("blocks auto-run submission for an amount with more than two decimal places", async () => {
