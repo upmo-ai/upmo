@@ -84,7 +84,7 @@ export function PasswordConfirm() {
         }
         return;
       }
-      if (response.status === 403) {
+      if (response.status === 403 && body?.error === "use passkey") {
         ask?.(new Error("This account has a passkey now. Try again to use it."));
         close();
         return;

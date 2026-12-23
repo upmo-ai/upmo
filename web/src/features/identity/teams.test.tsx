@@ -210,14 +210,15 @@ describe("teams page when the step-up asks for a password", () => {
     ["too many tries", () => Response.json({ error: "slow down" }, { status: 429 }), "Too many tries. Wait a minute, then try again."],
     ["a worker that is down", () => Response.json({ error: "try again" }, { status: 503 }), "Try again."],
     ["no connection", () => Promise.reject(new TypeError("Failed to fetch")), "Upmo can't reach the server. Try again."],
-  ])("UPM-532 10.b keeps the dialog open on %s and says: %s", async (_case, verify, sentence) => {
+    ["a 403 that is not use passkey", () => Response.json({ error: "sso required" }, { status: 403 }), "Try again."],
+  ])("UPM-532 10.b keeps the dialog open on %s and shows why in the dialog", async (answer, verify, sentence) => {
     const state = brain({ verify });
     renderAt("/admin/teams", createBrainApi());
     const dialog = await askForPassword();
     confirm(dialog);
 
     expect((await within(dialog).findByRole("alert")).textContent).toBe(sentence);
-    expect(within(dialog).getByLabelText("Password").value).toBe(_case === "a wrong password" ? "" : "correct horse");
+    expect((within(dialog).getByLabelText("Password") as HTMLInputElement).value).toBe(answer === "a wrong password" ? "" : "correct horse");
     expect(state.bodies["POST /api/session/verify/password"]).toEqual([{ password: "correct horse" }]);
     expect(state.bodies["POST /api/teams"]).toHaveLength(1);
   });
@@ -241,8 +242,10 @@ describe("teams page when the step-up asks for a password", () => {
     const state = brain();
     renderAt("/admin/teams", createBrainApi());
     const newTeam = await screen.findByRole("button", { name: "New team" });
-    newTeam.focus();
+    // The button is disabled until there is a name, and a disabled button takes no focus.
     fireEvent.change(screen.getByLabelText("Team name"), { target: { value: "Platform" } });
+    newTeam.focus();
+    expect(document.activeElement).toBe(newTeam);
     fireEvent.click(newTeam);
     const dialog = await screen.findByRole("dialog", dialogName);
     close(dialog);
@@ -250,7 +253,7 @@ describe("teams page when the step-up asks for a password", () => {
     await waitFor(() => expect(screen.queryByRole("dialog", dialogName)).toBeNull());
     expect(screen.getByRole("alert").textContent).toBe("Nothing was changed.");
     await waitFor(() => expect(document.activeElement).toBe(newTeam));
-    expect(screen.getByLabelText("Team name").value).toBe("Platform");
+    expect((screen.getByLabelText("Team name") as HTMLInputElement).value).toBe("Platform");
     expect(state.bodies["POST /api/teams"]).toHaveLength(1);
     expect(state.bodies["POST /api/session/verify/password"]).toBeUndefined();
   });
