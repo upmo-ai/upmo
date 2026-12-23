@@ -23,7 +23,7 @@ export function LinkPage() {
     try {
       await createPasskeyFromLink(token);
       queryClient.clear();
-      await navigate({ to: takeSignInReturn() });
+      await navigate({ href: takeSignInReturn() });
     } catch (err) {
       setMessage(
         isCanceled(err)

@@ -1,7 +1,44 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
 import { BrainError } from "./api";
-import { fresh, PasskeyRejected, withStepUp } from "./passkeys";
+import { endThisSession, fresh, PasskeyRejected, withStepUp } from "./passkeys";
+
+describe("endThisSession()", () => {
+  afterEach(() => {
+    vi.unstubAllGlobals();
+  });
+
+  const answer = (respond: () => Promise<Response>) => {
+    const calls: [string, RequestInit | undefined][] = [];
+    vi.stubGlobal(
+      "fetch",
+      vi.fn<(input: RequestInfo | URL, init?: RequestInit) => Promise<Response>>(async (input, init) => {
+        calls.push([String(input), init]);
+        return respond();
+      }),
+    );
+    return calls;
+  };
+
+  it.each([204, 401])("resolves when DELETE /api/session answers %i", async (status) => {
+    const calls = answer(async () => new Response(null, { status }));
+    await expect(endThisSession()).resolves.toBeUndefined();
+    expect(calls).toEqual([["/api/session", { method: "DELETE", credentials: "include" }]]);
+  });
+
+  it("throws when DELETE /api/session answers 500", async () => {
+    answer(async () => Response.json({ error: "session" }, { status: 500 }));
+    await expect(endThisSession()).rejects.toThrow("Could not confirm logout (HTTP 500).");
+  });
+
+  it("throws when the network fails", async () => {
+    const failure = new TypeError("Failed to fetch");
+    answer(async () => {
+      throw failure;
+    });
+    await expect(endThisSession()).rejects.toBe(failure);
+  });
+});
 
 describe("passkey step-up and fresh()", () => {
   beforeEach(() => {

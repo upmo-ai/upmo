@@ -5,6 +5,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { App } from "../../App";
 import { BrainError, createStubApi, type ApiClient } from "../../app/api";
 import { createBrainApi } from "../../app/brain-api";
+import { StepUpRefused } from "../../app/passkeys";
 import { AppProviders } from "../../theme";
 
 // The first findBy after a route render waits on a lazy chunk and a fetch. The 1000ms default
@@ -414,7 +415,6 @@ describe("connectors", () => {
 
   it.each([
     [403, "forbidden", "You are not allowed to change these rules. Nothing was saved."],
-    [401, "unauthorized", "You are not allowed to change these rules. Nothing was saved."],
     [500, "server", "Rules could not be saved. Nothing changed. Try again."],
   ])("UPM-103 explains a failed save (%i) and keeps the person signed in", async (status, code, message) => {
     const stub = createStubApi();
@@ -452,6 +452,53 @@ describe("connectors", () => {
     expect(screen.queryByLabelText("Email")).toBeNull();
     expect(screen.getByRole("button", { name: /^User account:/ })).toBeTruthy();
     expect(within(screen.getByRole("group", { name: "GitHub rules" })).getByText("Change: Ask first")).toBeTruthy();
+  });
+
+  // Saves the GitHub rules with a put that throws failure; returns the history.
+  async function failSave(failure: Error) {
+    const stub = createStubApi();
+    const client: ApiClient = {
+      ...stub,
+      connectors: {
+        ...stub.connectors,
+        rules: {
+          get: stub.connectors.rules.get,
+          async put() {
+            throw failure;
+          },
+        },
+      },
+    };
+    const history = renderAt("/connectors?tab=rules", client);
+    fireEvent.click(await screen.findByRole("button", { name: "Edit rules for GitHub" }));
+    const dialog = await screen.findByRole("dialog", { name: "GitHub rules" });
+    act(() => {
+      within(within(dialog).getByRole("radiogroup", { name: "Change rule" })).getByRole("radio", { name: "Block" }).click();
+    });
+    act(() => {
+      within(dialog).getByRole("button", { name: "Save rules" }).click();
+    });
+    return { history, dialog };
+  }
+
+  it("UPM-535 a save that answers 401 unauthorized goes to /login and remembers the page", async () => {
+    sessionStorage.clear();
+    const { history } = await failSave(new BrainError(401, "unauthorized"));
+    expect(await screen.findByLabelText("Email")).toBeTruthy();
+    expect(history.location.pathname).toBe("/login");
+    expect(sessionStorage.getItem("upmo.return")).toBe("/connectors?tab=rules");
+    expect(sessionStorage.getItem("upmo.clip.return")).toBeNull();
+  });
+
+  it("UPM-535 a refused passkey step-up keeps the person on the page", async () => {
+    sessionStorage.clear();
+    const { history, dialog } = await failSave(new StepUpRefused());
+    expect((await within(dialog).findByRole("alert")).textContent).toContain(
+      "That passkey was not accepted. Use a passkey saved for this account.",
+    );
+    expect(history.location.pathname).toBe("/connectors");
+    expect(screen.queryByLabelText("Email")).toBeNull();
+    expect(sessionStorage.getItem("upmo.return")).toBeNull();
   });
 
   it("UPM-103 shows no rules, and no edit button, when the rules cannot be read", async () => {

@@ -165,11 +165,11 @@ export async function removePasskey(id: string): Promise<void> {
   });
 }
 
+/** Ends this device's session. A 2xx or a 401 means it is over; anything else throws. */
 export async function endThisSession(): Promise<void> {
-  try {
-    await fetch("/api/session", { method: "DELETE", credentials: "include" });
-  } catch {
-    // The prototype has no session service. Sign-out still leaves the app.
+  const response = await fetch("/api/session", { method: "DELETE", credentials: "include" });
+  if (!response.ok && response.status !== 401) {
+    throw new Error(`Could not confirm logout (HTTP ${response.status}).`);
   }
 }
 

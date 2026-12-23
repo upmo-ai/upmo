@@ -35,6 +35,7 @@ import { membersQueryKey, sessionQueryKey, useApi, type ApiClient } from "./api"
 import { PasskeyOffer } from "../features/identity/passkey-offer";
 import { canManageMembers } from "../features/identity/rules";
 import type { Member } from "../features/identity/types";
+import { beginSignOut, clearSignInReturn, endSignOut } from "../features/knowledge/clip";
 import { NotificationsBell } from "../features/notifications/bell";
 import { TasksLiveness } from "../features/tasks/liveness";
 import { adminSections, settingsSections } from "../features/settings/settings";
@@ -322,10 +323,8 @@ function ReadError({ message, onRetry }: { message: string; onRetry: () => void 
   );
 }
 
-function ShellFooter({ user, workspace }: { user: ShellUser; workspace: string }) {
+function ShellFooter({ user, workspace, onLogout }: { user: ShellUser; workspace: string; onLogout: () => void }) {
   const { rail, closeDrawer } = useAppFrame();
-  const queryClient = useQueryClient();
-  const navigate = useNavigate();
   const { setChoice } = useThemeChoice();
   const resolvedTheme = useUpmoTheme();
   const [failedAvatarUrl, setFailedAvatarUrl] = useState<string | null>(null);
@@ -421,11 +420,9 @@ function ShellFooter({ user, workspace }: { user: ShellUser; workspace: string }
           color="red"
           className="shell-menu-logout"
           leftSection={<IconLogout size={16} stroke={1.75} aria-hidden="true" />}
-          onClick={async () => {
+          onClick={() => {
             closeDrawer();
-            await endThisSession();
-            queryClient.clear();
-            await navigate({ to: "/login" });
+            onLogout();
           }}
         >
           Log out
@@ -467,10 +464,38 @@ function ShellFooter({ user, workspace }: { user: ShellUser; workspace: string }
 
 export function Shell() {
   const api = useApi();
+  const queryClient = useQueryClient();
+  const navigate = useNavigate();
   const pathname = useRouterState({ select: (state) => state.location.pathname });
   const [collapsed, setCollapsed] = useState(false);
   const [drawerOpened, setDrawerOpened] = useState(false);
   const [dismissedAt, setDismissedAt] = useState<number>(0);
+  const [loggingOut, setLoggingOut] = useState(false);
+  const [logoutError, setLogoutError] = useState(false);
+
+  // Live, the app is left only once the brain confirms the session ended; the sample has no session to end.
+  const logOut = async () => {
+    setLoggingOut(true);
+    try {
+      if (api.live) {
+        beginSignOut();
+        await endThisSession();
+      }
+    } catch {
+      endSignOut();
+      setLogoutError(true);
+      setLoggingOut(false);
+      return;
+    }
+    try {
+      await queryClient.cancelQueries();
+      await navigate({ to: "/login" });
+      queryClient.clear();
+      clearSignInReturn();
+    } finally {
+      endSignOut();
+    }
+  };
 
   const fillMain = fillsMain(pathname);
 
@@ -556,6 +581,22 @@ export function Shell() {
     return () => window.removeEventListener("keydown", handleKeyDown);
   }, [toggleSidebar]);
 
+  // The cached workspace stays hidden until the logout is confirmed.
+  if (logoutError) {
+    return (
+      <main id="content" className="sign-in">
+        <div className="sign-in-actions">
+          <StatusAlert tone="critical" title="Could not confirm logout">
+            Upmo could not confirm that you are logged out. Try again.
+          </StatusAlert>
+          <Button type="button" disabled={loggingOut} onClick={() => void logOut()}>
+            Retry
+          </Button>
+        </div>
+      </main>
+    );
+  }
+
   return (
     <AppFrame
       className="shell"
@@ -568,7 +609,7 @@ export function Shell() {
       header={<ShellHeader workspace={workspaceLabel} />}
       navigation={<ShellNavigation pathname={pathname} management={user.management} />}
       topBar={<ShellTopBar pathname={pathname} management={user.management} />}
-      footer={<ShellFooter user={user} workspace={workspaceLabel} />}
+      footer={<ShellFooter user={user} workspace={workspaceLabel} onLogout={() => void logOut()} />}
     >
       {errorMessage ? (
         <StatusAlert

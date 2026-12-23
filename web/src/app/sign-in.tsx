@@ -42,7 +42,7 @@ export function SignInPage() {
       .then(async (signedIn) => {
         if (!liveRef.current || !signedIn) return;
         queryClient.clear();
-        await navigate({ to: takeSignInReturn() });
+        await navigate({ href: takeSignInReturn() });
       })
       .catch(() => {
         // A missing passkey or a canceled prompt leaves the person on this page.
@@ -89,7 +89,7 @@ export function SignInPage() {
       await api.me.signIn("password");
       if (!body.offer_passkey) await api.me.dismissPasskeyOffer();
       queryClient.clear();
-      await navigate({ to: takeSignInReturn() });
+      await navigate({ href: takeSignInReturn() });
     } catch (err) {
       if (err instanceof TypeError) {
         setMessage("Try again.");
@@ -109,7 +109,7 @@ export function SignInPage() {
     try {
       await signInWithPasskey();
       queryClient.clear();
-      await navigate({ to: takeSignInReturn() });
+      await navigate({ href: takeSignInReturn() });
     } catch (err) {
       setMessage(
         isCanceled(err)
