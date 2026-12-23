@@ -1838,12 +1838,21 @@ describe("the live shell", () => {
   }
 
   /** A brain for ada, signed in with a passkey so no offer shows. `answers` can be changed while the test runs. */
+  // After a confirmed logout every read answers 401 unauthorized until a password sign-in, as the brain does.
   function brain(answers: { members: Answer; workspace: Answer; logout?: Answer }) {
+    let loggedOut = false;
     const fetcher = vi.fn<typeof fetch>(async (input, init) => {
       const path = String(input);
       if (path === "/api/session" && init?.method === "DELETE") {
-        return answers.logout ? answers.logout() : new Response(null, { status: 204 });
+        const response = await (answers.logout ? answers.logout() : new Response(null, { status: 204 }));
+        loggedOut ||= response.ok;
+        return response;
       }
+      if (path === "/api/sign-in/password" && init?.method === "POST") {
+        loggedOut = false;
+        return Response.json({ offer_passkey: false });
+      }
+      if (loggedOut) return Response.json({ error: "unauthorized" }, { status: 401 });
       if (path === "/api/session") {
         return Response.json({ user_id: "ada", sign_in_method: "passkey", signed_in_at: "2026-12-20T09:00:00Z", has_password: false });
       }
@@ -2093,5 +2102,29 @@ describe("the live shell", () => {
     expect(screen.queryByText("Could not confirm logout")).toBeNull();
     const deletes = vi.mocked(fetch).mock.calls.filter(([path, init]) => path === "/api/session" && init?.method === "DELETE");
     expect(deletes).toHaveLength(2);
+  });
+
+  it("UPM-535 Log out keeps no return page, so signing back in lands on Home", async () => {
+    sessionStorage.clear();
+    brain({ members: members("Owner", "owner"), workspace: northwind });
+    renderAt("/tasks", createBrainApi());
+    await screen.findByRole("heading", { level: 1, name: "Tasks" });
+    act(() => {
+      screen.getByRole("button", { name: /^User account:/ }).click();
+    });
+    const logoutItem = await screen.findByRole("menuitem", { name: "Log out" });
+    act(() => {
+      logoutItem.click();
+    });
+    expect(await screen.findByRole("button", { name: /^Log in$/ })).toBeTruthy();
+    // Any read that was still on its way answers 401 now; give it the time to land.
+    await act(() => new Promise((resolve) => setTimeout(resolve, 50)));
+    expect(sessionStorage.getItem("upmo.return")).toBeNull();
+    expect(sessionStorage.getItem("upmo.clip.return")).toBeNull();
+
+    fireEvent.change(screen.getByLabelText("Email"), { target: { value: "ada@example.com" } });
+    fireEvent.change(screen.getByLabelText("Password"), { target: { value: "correct horse battery" } });
+    fireEvent.click(screen.getByRole("button", { name: /^Log in$/ }));
+    expect(await screen.findByRole("heading", { level: 1, name: "Home" })).toBeTruthy();
   });
 });

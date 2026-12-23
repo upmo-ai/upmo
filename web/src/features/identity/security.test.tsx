@@ -299,18 +299,31 @@ describe("security on the brain, ending sessions", () => {
   ];
 
   // A brain for ada with two sessions. ends answers DELETE /api/sessions/{id}, all answers DELETE /api/sessions.
+  // Once this device's session is over, every read answers 401 unauthorized until a password sign-in, as the brain does.
   function stubSessions(answers: { ends?: Answer; all?: Answer }) {
+    let signedOut = false;
     const fetcher = vi.fn<typeof fetch>(async (input, init) => {
       const path = String(input);
       const method = init?.method ?? "GET";
+      if (path === "/api/sign-in/password" && method === "POST") {
+        signedOut = false;
+        return Response.json({ offer_passkey: false });
+      }
+      if (path === "/api/sessions" && method === "DELETE") {
+        const response = (answers.all ?? (() => new Response(null, { status: 204 })))();
+        signedOut ||= response.ok || response.status === 401;
+        return response;
+      }
+      if (path.startsWith("/api/sessions/") && method === "DELETE") {
+        const response = (answers.ends ?? (() => new Response(null, { status: 204 })))();
+        signedOut ||= (response.ok && path === "/api/sessions/s-this") || response.status === 401;
+        return response;
+      }
+      if (signedOut) return Response.json({ error: "unauthorized" }, { status: 401 });
       if (path === "/api/passkeys" && method === "GET") {
         return Response.json([{ id: "pk-1", name: "Desk key", added: "2026-12-01T10:00:00Z", last_used: null }]);
       }
-      if (path === "/api/sessions" && method === "DELETE") return (answers.all ?? (() => new Response(null, { status: 204 })))();
       if (path === "/api/sessions") return Response.json(sessions);
-      if (path.startsWith("/api/sessions/") && method === "DELETE") {
-        return (answers.ends ?? (() => new Response(null, { status: 204 })))();
-      }
       if (path === "/api/session") {
         return Response.json({ user_id: "ada", has_password: true, sign_in_method: "passkey", passkey_count: 1 });
       }
@@ -343,11 +356,41 @@ describe("security on the brain, ending sessions", () => {
 
   beforeEach(() => {
     localStorage.clear();
+    sessionStorage.clear();
   });
 
   afterEach(() => {
     cleanup();
     vi.unstubAllGlobals();
+  });
+
+  it.each([
+    ["this session is logged out", "This session", () => new Response(null, { status: 204 })],
+    ["logging out a session answers 401", "Phone", () => Response.json({ error: "unauthorized" }, { status: 401 })],
+    ["Log out everywhere succeeds", null, () => new Response(null, { status: 204 })],
+  ] as const)("UPM-535 keeps no return page when %s, so signing back in lands on Home", async (_name, row, answer) => {
+    stubSessions(row === null ? { all: answer } : { ends: answer });
+    const history = renderSecurity();
+    if (row === null) {
+      await screen.findByRole("list", { name: "Sessions" });
+      fireEvent.click(screen.getByRole("button", { name: "Log out everywhere" }));
+      const dialog = await screen.findByRole("dialog", { name: "Log out everywhere?" });
+      fireEvent.click(within(dialog).getByRole("button", { name: "Log out everywhere" }));
+    } else {
+      fireEvent.click(within(await sessionRow(row)).getByRole("button", { name: "Log out" }));
+    }
+    expect(await screen.findByRole("button", { name: /^Log in$/ })).toBeTruthy();
+    expect(history.location.pathname).toBe("/login");
+    // Any read that was still on its way answers 401 now; give it the time to land.
+    await act(() => new Promise((resolve) => setTimeout(resolve, 50)));
+    expect(sessionStorage.getItem("upmo.return")).toBeNull();
+    expect(sessionStorage.getItem("upmo.clip.return")).toBeNull();
+
+    fireEvent.change(screen.getByLabelText("Email"), { target: { value: "ada@example.com" } });
+    fireEvent.change(screen.getByLabelText("Password"), { target: { value: "correct horse battery" } });
+    fireEvent.click(screen.getByRole("button", { name: /^Log in$/ }));
+    expect(await screen.findByRole("heading", { level: 1, name: "Home" })).toBeTruthy();
+    expect(history.location.pathname).toBe("/");
   });
 
   it("UPM-535 shows an error and keeps the list when a session cannot be logged out", async () => {
