@@ -28,7 +28,7 @@ import { EditProviderPage, NewProviderPage } from "../features/providers/provide
 import { OpenRouterCallbackPage } from "../features/providers/openrouter-callback";
 import { ProviderPricesPage } from "../features/providers/prices";
 import { TaskPage, TasksPage } from "../features/tasks/tasks";
-import { ClipPage, rememberClipReturn } from "../features/knowledge/clip";
+import { ClipPage, rememberSignInReturn } from "../features/knowledge/clip";
 import { KnowledgeFolderPage } from "../features/knowledge/folder";
 import { KnowledgePage } from "../features/knowledge/knowledge";
 import { ModelsPage } from "../features/models/models";
@@ -104,7 +104,7 @@ const shellRoute = createRoute({
         (err instanceof BrainError && err.status === 401 && err.error === "unauthorized") ||
         (err && typeof err === "object" && (err as { status?: unknown }).status === 401 && (err as { error?: unknown }).error === "unauthorized")
       ) {
-        if (location.pathname === "/clip") rememberClipReturn();
+        rememberSignInReturn(location.pathname + location.searchStr);
         throw redirect({ to: "/login" });
       }
       throw err;

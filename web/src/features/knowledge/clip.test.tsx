@@ -534,7 +534,7 @@ describe("Clip page", () => {
     expect(sessionStorage.getItem("upmo.clip.return")).toBeNull();
   });
 
-  it("UPM-52.1 a folder read that answers 401 on /knowledge signs in to Home", async () => {
+  it("UPM-535 a folder read that answers 401 on /knowledge signs in back to Knowledge", async () => {
     let expired = true;
     signedInBrain({
       folders: () => (expired ? Response.json({ error: "unauthorized" }, { status: 401 }) : Response.json(folderRows)),
@@ -545,10 +545,12 @@ describe("Clip page", () => {
     const history = renderAt("/knowledge", createBrainApi());
     expect(await screen.findByLabelText("Email")).toBeTruthy();
     expect(sessionStorage.getItem("upmo.clip.return")).toBeNull();
+    expect(sessionStorage.getItem("upmo.return")).toBe("/knowledge");
 
     await submitPassword();
-    expect(await screen.findByRole("heading", { level: 1, name: "Home" })).toBeTruthy();
-    expect(history.location.pathname).toBe("/");
+    expect(await screen.findByRole("heading", { level: 1, name: "Knowledge" })).toBeTruthy();
+    expect(history.location.pathname).toBe("/knowledge");
+    expect(sessionStorage.getItem("upmo.return")).toBeNull();
   });
 });
 

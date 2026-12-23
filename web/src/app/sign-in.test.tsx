@@ -266,6 +266,49 @@ describe("sign in", () => {
     expect(sessionStorage.getItem("upmo.clip.return")).toBeNull();
   });
 
+  it("UPM-535 an unsigned visit to /tasks?tab=all asks for sign-in, then password sign-in returns there", async () => {
+    let signedIn = false;
+    vi.stubGlobal(
+      "fetch",
+      vi.fn<typeof fetch>(async (input, init) => {
+        const url = String(input);
+        if (url === "/api/sign-in/password" && init?.method === "POST") {
+          signedIn = true;
+          return Response.json({ offer_passkey: false });
+        }
+        if (url === "/api/session") {
+          if (!signedIn) return Response.json({ error: "unauthorized" }, { status: 401 });
+          return Response.json({ user_id: "ada", sign_in_method: "password", has_password: true, passkey_count: 1 });
+        }
+        return new Response("missing", { status: 404 });
+      }),
+    );
+    const history = renderAt("/tasks?tab=all", createBrainApi());
+    expect(await screen.findByLabelText("Email")).toBeTruthy();
+    expect(history.location.pathname).toBe("/login");
+    expect(sessionStorage.getItem("upmo.return")).toBe("/tasks?tab=all");
+    expect(sessionStorage.getItem("upmo.clip.return")).toBeNull();
+
+    await submitPassword();
+    expect(await screen.findByRole("heading", { level: 1, name: "Tasks" })).toBeTruthy();
+    expect(history.location.pathname).toBe("/tasks");
+    expect(history.location.search).toBe("?tab=all");
+    expect(sessionStorage.getItem("upmo.return")).toBeNull();
+  });
+
+  it.each(["https://evil.example", "//evil.example", "/login", "/knowledge#secret", "/\\evil.example"])(
+    "UPM-535 a stored return of %s lands on Home after password sign-in and is cleared",
+    async (stored) => {
+      sessionStorage.setItem("upmo.return", stored);
+      stubPassword(false);
+      const history = renderAt("/login");
+      await submitPassword();
+      expect(await screen.findByRole("heading", { level: 1, name: "Home" })).toBeTruthy();
+      expect(history.location.pathname).toBe("/");
+      expect(sessionStorage.getItem("upmo.return")).toBeNull();
+    },
+  );
+
   it.each(["/knowledge", "https://evil.example"])(
     "UPM-52.1 a stored return of %s lands on Home after password sign-in",
     async (stored) => {

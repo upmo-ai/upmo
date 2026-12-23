@@ -1,4 +1,4 @@
-import { QueryCache, QueryClient, QueryClientProvider } from "@tanstack/react-query";
+import { MutationCache, QueryCache, QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import { RouterProvider } from "@tanstack/react-router";
 import { useState } from "react";
 
@@ -7,7 +7,7 @@ import { createBrainApi } from "./app/brain-api";
 import { DEFAULT_STALE_MS } from "./app/live";
 import { createAppRouter, type RouterHistory } from "./app/router";
 import { stubMode } from "./app/stub-mode";
-import { rememberClipReturn } from "./features/knowledge/clip";
+import { isSigningOut, rememberSignInReturn } from "./features/knowledge/clip";
 
 function isUnauthorized(error: unknown): boolean {
   if (error instanceof BrainError) {
@@ -37,31 +37,32 @@ export function App({
 } = {}) {
   const [api] = useState(() => client ?? (stubMode() ? createStubApi() : createBrainApi()));
   const [router] = useState(() => createAppRouter(history));
-  const [queryClient] = useState(
-    () =>
-      new QueryClient({
-        queryCache: new QueryCache({
-          onError: (error) => {
-            if (!isUnauthorized(error)) return;
-            const path = router.state.location.pathname;
-            if (path === "/login" || path === "/login/link" || path === "/terms" || path === "/privacy") {
-              return;
-            }
-            if (path === "/clip") rememberClipReturn();
-            void router.navigate({ to: "/login" });
-          },
-        }),
-        defaultOptions: {
-          queries: {
-            retry: shouldRetryQuery,
-            retryDelay: (attemptIndex) => Math.min(1000, 250 * 2 ** attemptIndex),
-            retryOnMount: false,
-            refetchOnWindowFocus: true,
-            staleTime: DEFAULT_STALE_MS,
-          },
+  const [queryClient] = useState(() => {
+    // A read or a write the brain refuses as signed out sends the person to sign in, then back here.
+    const toLogin = (error: unknown) => {
+      // A 401 while a logout is on its way is that logout; the logout itself leaves for /login.
+      if (!isUnauthorized(error) || isSigningOut()) return;
+      const { pathname, searchStr } = router.state.location;
+      if (pathname === "/login" || pathname === "/login/link" || pathname === "/terms" || pathname === "/privacy") {
+        return;
+      }
+      rememberSignInReturn(pathname + searchStr);
+      void router.navigate({ to: "/login" });
+    };
+    return new QueryClient({
+      queryCache: new QueryCache({ onError: toLogin }),
+      mutationCache: new MutationCache({ onError: toLogin }),
+      defaultOptions: {
+        queries: {
+          retry: shouldRetryQuery,
+          retryDelay: (attemptIndex) => Math.min(1000, 250 * 2 ** attemptIndex),
+          retryOnMount: false,
+          refetchOnWindowFocus: true,
+          staleTime: DEFAULT_STALE_MS,
         },
-      }),
-  );
+      },
+    });
+  });
 
   return (
     <ApiProvider client={api}>

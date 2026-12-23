@@ -1,7 +1,8 @@
 import { Group, Stack, Text, Title } from "@mantine/core";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
+import { useNavigate } from "@tanstack/react-router";
 import { useState } from "react";
-import { Button, ConfirmDialog, Input, PageHeader } from "@upmo-ai/components";
+import { Button, ConfirmDialog, Input, PageHeader, StatusAlert } from "@upmo-ai/components";
 
 import {
   PASSKEYS_KEY,
@@ -13,6 +14,7 @@ import {
   type Passkey,
 } from "../../app/api";
 import { addPasskey, confirmWithPasskey, removePasskey, renamePasskey, StepUpRefused } from "../../app/passkeys";
+import { beginSignOut, clearSignInReturn, endSignOut } from "../knowledge/clip";
 import { formatDate } from "./format";
 import { canRemovePasskey, canRemovePassword, lastPasskeyReason, lastPasswordReason } from "./rules";
 import { RowAction } from "../../ui/icons";
@@ -20,6 +22,9 @@ import { RowAction } from "../../ui/icons";
 import "./identity.css";
 
 type PasswordMode = "set" | "change" | "remove";
+
+const sessionNotEnded = "Could not log out that session. Try again.";
+const sessionsNotEnded = "Could not log out everywhere. Try again.";
 
 const passwordCopy: Record<PasswordMode, { title: string; body: string; action: string }> = {
   set: {
@@ -72,6 +77,63 @@ export function SecurityPage() {
   const [confirmDraft, setConfirmDraft] = useState("");
   const [notice, setNotice] = useState("");
   const passkeyRead = live ? livePasskeys : passkeys;
+  const navigate = useNavigate();
+  const [sessionProblem, setSessionProblem] = useState("");
+  const [endingAll, setEndingAll] = useState(false);
+
+  // This device's session is over: drop every cached read and sign in again.
+  const leave = async () => {
+    try {
+      await queryClient.cancelQueries();
+      await navigate({ to: "/login" });
+      queryClient.clear();
+      clearSignInReturn();
+    } finally {
+      endSignOut();
+    }
+  };
+  const endSession = useMutation({
+    meta: { shown: true },
+    mutationFn: async (item: LiveSession) => {
+      const response = await fetch(`/api/sessions/${item.id}`, { method: "DELETE", credentials: "include" });
+      if (response.status === 401 || (response.ok && item.current)) return "signed out";
+      if (!response.ok) throw new Error(sessionNotEnded);
+      return "ended";
+    },
+    onMutate: (item) => {
+      setSessionProblem("");
+      if (item.current) beginSignOut();
+    },
+    onSuccess: async (result) => {
+      if (result === "signed out") {
+        await leave();
+        return;
+      }
+      endSignOut();
+      await queryClient.invalidateQueries({ queryKey: ["live-sessions"] });
+    },
+    onError: () => {
+      endSignOut();
+      setSessionProblem(sessionNotEnded);
+    },
+  });
+  const endAll = useMutation({
+    meta: { shown: true },
+    mutationFn: async () => {
+      const response = await fetch("/api/sessions", { method: "DELETE", credentials: "include" });
+      if (!response.ok && response.status !== 401) throw new Error(sessionsNotEnded);
+    },
+    onMutate: () => {
+      setSessionProblem("");
+      beginSignOut();
+    },
+    onSuccess: leave,
+    onError: () => {
+      endSignOut();
+      setEndingAll(false);
+      setSessionProblem(sessionsNotEnded);
+    },
+  });
 
   const refresh = async () => {
     await queryClient.invalidateQueries({ queryKey: passkeysQueryKey() });
@@ -291,19 +353,25 @@ export function SecurityPage() {
                     <Button
                       type="button"
                       variant="default"
-                      onClick={() => {
-                        void fetch(`/api/sessions/${item.id}`, { method: "DELETE", credentials: "include" }).then(
-                          () => {
-                            void queryClient.invalidateQueries({ queryKey: ["live-sessions"] });
-                          },
-                        );
-                      }}
+                      disabled={endSession.isPending || endAll.isPending}
+                      onClick={() => endSession.mutate(item)}
                     >
                       Log out
                     </Button>
                   </li>
                 ))}
               </ul>
+              {sessionProblem ? <StatusAlert tone="critical">{sessionProblem}</StatusAlert> : null}
+              <div>
+                <Button
+                  type="button"
+                  variant="default"
+                  disabled={endSession.isPending || endAll.isPending}
+                  onClick={() => setEndingAll(true)}
+                >
+                  Log out everywhere
+                </Button>
+              </div>
             </Stack>
           ) : null}
           <Stack gap="sm">
@@ -343,6 +411,16 @@ export function SecurityPage() {
         busy={remove.isPending}
         onClose={() => setRemoveId(null)}
         onConfirm={() => remove.mutate()}
+      />
+      <ConfirmDialog
+        opened={endingAll}
+        title="Log out everywhere?"
+        body="This ends every session, this one included. You will need to log in again."
+        action="Log out everywhere"
+        destructive
+        busy={endAll.isPending}
+        onClose={() => setEndingAll(false)}
+        onConfirm={() => endAll.mutate()}
       />
       <ConfirmDialog
         opened={passwordDialog !== null}

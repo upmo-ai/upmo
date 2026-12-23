@@ -6,6 +6,7 @@ import { App } from "../../App";
 import { createStubApi, type ApiClient } from "../../app/api";
 import { createBrainApi } from "../../app/brain-api";
 import { AppProviders } from "../../theme";
+import { isSigningOut } from "../knowledge/clip";
 import { lastPasskeyReason, lastPasswordReason } from "./rules";
 
 function renderAt(path: string) {
@@ -288,6 +289,232 @@ describe("security on the brain, when a read fails", () => {
     expect(await screen.findByText("Desk key")).toBeTruthy();
     expect(screen.queryByText("Failed to load passkeys.")).toBeNull();
     expect(reads).toBe(4);
+  });
+});
+
+describe("security on the brain, ending sessions", () => {
+  type Answer = () => Response | Promise<Response>;
+  const sessions = [
+    { id: "s-this", user_agent: "Firefox", signed_in_at: "2026-12-20T09:00:00Z", current: true },
+    { id: "s-phone", user_agent: "Phone", signed_in_at: "2026-12-21T09:00:00Z", current: false },
+  ];
+
+  // A brain for ada with two sessions. ends answers DELETE /api/sessions/{id}, all answers DELETE /api/sessions.
+  // Once this device's session is over, every read answers 401 unauthorized until a password sign-in, as the brain does.
+  // tasks, when given, answers GET /api/tasks, the shell's poll.
+  function stubSessions(answers: { ends?: Answer; all?: Answer; tasks?: () => Promise<Response> }) {
+    let signedOut = false;
+    const fetcher = vi.fn<typeof fetch>(async (input, init) => {
+      const path = String(input);
+      const method = init?.method ?? "GET";
+      if (path === "/api/sign-in/password" && method === "POST") {
+        signedOut = false;
+        return Response.json({ offer_passkey: false });
+      }
+      if (path === "/api/tasks" && method === "GET" && answers.tasks) return answers.tasks();
+      if (path === "/api/sessions" && method === "DELETE") {
+        const response = await (answers.all ?? (() => new Response(null, { status: 204 })))();
+        signedOut ||= response.ok || response.status === 401;
+        return response;
+      }
+      if (path.startsWith("/api/sessions/") && method === "DELETE") {
+        const response = await (answers.ends ?? (() => new Response(null, { status: 204 })))();
+        signedOut ||= (response.ok && path === "/api/sessions/s-this") || response.status === 401;
+        return response;
+      }
+      if (signedOut) return Response.json({ error: "unauthorized" }, { status: 401 });
+      if (path === "/api/passkeys" && method === "GET") {
+        return Response.json([{ id: "pk-1", name: "Desk key", added: "2026-12-01T10:00:00Z", last_used: null }]);
+      }
+      if (path === "/api/sessions") return Response.json(sessions);
+      if (path === "/api/session") {
+        return Response.json({ user_id: "ada", has_password: true, sign_in_method: "passkey", passkey_count: 1 });
+      }
+      return shellRead(path) ?? new Response(null, { status: 404 });
+    });
+    vi.stubGlobal("fetch", fetcher);
+    return fetcher;
+  }
+
+  function renderSecurity() {
+    const history = createMemoryHistory({ initialEntries: ["/security"] });
+    render(
+      <AppProviders>
+        <App history={history} client={createBrainApi()} />
+      </AppProviders>,
+    );
+    return history;
+  }
+
+  function deletes(fetcher: ReturnType<typeof stubSessions>) {
+    return fetcher.mock.calls
+      .filter(([, init]) => init?.method === "DELETE")
+      .map(([path]) => String(path));
+  }
+
+  async function sessionRow(name: string) {
+    const list = await screen.findByRole("list", { name: "Sessions" });
+    return within(list).getByText(name).closest("li")!;
+  }
+
+  beforeEach(() => {
+    localStorage.clear();
+    sessionStorage.clear();
+  });
+
+  afterEach(() => {
+    cleanup();
+    vi.unstubAllGlobals();
+  });
+
+  it.each([
+    ["this session is logged out", "This session", () => new Response(null, { status: 204 })],
+    ["logging out a session answers 401", "Phone", () => Response.json({ error: "unauthorized" }, { status: 401 })],
+    ["Log out everywhere succeeds", null, () => new Response(null, { status: 204 })],
+  ] as const)("UPM-535 keeps no return page when %s, so signing back in lands on Home", async (_name, row, answer) => {
+    stubSessions(row === null ? { all: answer } : { ends: answer });
+    const history = renderSecurity();
+    if (row === null) {
+      await screen.findByRole("list", { name: "Sessions" });
+      fireEvent.click(screen.getByRole("button", { name: "Log out everywhere" }));
+      const dialog = await screen.findByRole("dialog", { name: "Log out everywhere?" });
+      fireEvent.click(within(dialog).getByRole("button", { name: "Log out everywhere" }));
+    } else {
+      fireEvent.click(within(await sessionRow(row)).getByRole("button", { name: "Log out" }));
+    }
+    expect(await screen.findByRole("button", { name: /^Log in$/ })).toBeTruthy();
+    expect(history.location.pathname).toBe("/login");
+    // Any read that was still on its way answers 401 now; give it the time to land.
+    await act(() => new Promise((resolve) => setTimeout(resolve, 50)));
+    expect(sessionStorage.getItem("upmo.return")).toBeNull();
+    expect(sessionStorage.getItem("upmo.clip.return")).toBeNull();
+
+    fireEvent.change(screen.getByLabelText("Email"), { target: { value: "ada@example.com" } });
+    fireEvent.change(screen.getByLabelText("Password"), { target: { value: "correct horse battery" } });
+    fireEvent.click(screen.getByRole("button", { name: /^Log in$/ }));
+    expect(await screen.findByRole("heading", { level: 1, name: "Home" })).toBeTruthy();
+    expect(history.location.pathname).toBe("/");
+  });
+
+  /** A gate: answers stay pending until open. */
+  function gate() {
+    let open!: () => void;
+    const opened = new Promise<void>((resolve) => {
+      open = resolve;
+    });
+    return { opened, open };
+  }
+
+  /**
+   * Holds the first GET /api/tasks and the DELETE, clicks the row's Log out (or Log out everywhere when row is null),
+   * then lets the held poll answer 401 while the DELETE is still on its way. The DELETE answers `answer` on release.
+   */
+  async function endAcrossHeldPoll(row: string | null, answer: () => Response) {
+    const poll = gate();
+    const ending = gate();
+    let polled = false;
+    const held = () => ending.opened.then(answer);
+    const fetcher = stubSessions({
+      ...(row === null ? { all: held } : { ends: held }),
+      tasks: () =>
+        polled
+          ? Promise.resolve(Response.json([]))
+          : ((polled = true), poll.opened.then(() => Response.json({ error: "unauthorized" }, { status: 401 }))),
+    });
+    const history = renderSecurity();
+    if (row === null) {
+      await screen.findByRole("list", { name: "Sessions" });
+      fireEvent.click(screen.getByRole("button", { name: "Log out everywhere" }));
+      const dialog = await screen.findByRole("dialog", { name: "Log out everywhere?" });
+      fireEvent.click(within(dialog).getByRole("button", { name: "Log out everywhere" }));
+    } else {
+      fireEvent.click(within(await sessionRow(row)).getByRole("button", { name: "Log out" }));
+    }
+    expect(polled).toBe(true);
+    await waitFor(() => {
+      expect(deletes(fetcher)).toHaveLength(1);
+    });
+    poll.open();
+    await act(() => new Promise((resolve) => setTimeout(resolve, 50)));
+    return { history, release: ending.open };
+  }
+
+  it.each([
+    ["this session is logged out", "This session"],
+    ["Log out everywhere succeeds", null],
+  ] as const)("UPM-535 a poll answering 401 while %s keeps no return page, so signing back in lands on Home", async (_name, row) => {
+    const { history, release } = await endAcrossHeldPoll(row, () => new Response(null, { status: 204 }));
+    expect(sessionStorage.getItem("upmo.return")).toBeNull();
+    release();
+    expect(await screen.findByRole("button", { name: /^Log in$/ })).toBeTruthy();
+    expect(sessionStorage.getItem("upmo.return")).toBeNull();
+    expect(sessionStorage.getItem("upmo.clip.return")).toBeNull();
+    expect(isSigningOut()).toBe(false);
+
+    fireEvent.change(screen.getByLabelText("Email"), { target: { value: "ada@example.com" } });
+    fireEvent.change(screen.getByLabelText("Password"), { target: { value: "correct horse battery" } });
+    fireEvent.click(screen.getByRole("button", { name: /^Log in$/ }));
+    expect(await screen.findByRole("heading", { level: 1, name: "Home" })).toBeTruthy();
+    expect(history.location.pathname).toBe("/");
+  });
+
+  it.each([
+    ["this session", "This session", "Could not log out that session. Try again."],
+    ["everywhere", null, "Could not log out everywhere. Try again."],
+  ] as const)("UPM-535 a poll answering 401 before logging out %s fails still shows the error", async (_name, row, message) => {
+    const { history, release } = await endAcrossHeldPoll(row, () => Response.json({ error: "sessions" }, { status: 500 }));
+    release();
+    expect((await screen.findByRole("alert")).textContent).toBe(message);
+    expect(history.location.pathname).toBe("/security");
+    expect(sessionStorage.getItem("upmo.return")).toBeNull();
+    expect(isSigningOut()).toBe(false);
+  });
+
+  it("UPM-535 shows an error and keeps the list when a session cannot be logged out", async () => {
+    const fetcher = stubSessions({ ends: () => Response.json({ error: "sessions" }, { status: 500 }) });
+    const history = renderSecurity();
+    fireEvent.click(within(await sessionRow("Phone")).getByRole("button", { name: "Log out" }));
+    expect((await screen.findByRole("alert")).textContent).toBe("Could not log out that session. Try again.");
+    expect(screen.getByRole("heading", { level: 2, name: "Where you're logged in" })).toBeTruthy();
+    expect(screen.getByRole("list", { name: "Sessions" })).toBeTruthy();
+    expect(history.location.pathname).toBe("/security");
+    expect(deletes(fetcher)).toEqual(["/api/sessions/s-phone"]);
+  });
+
+  it.each([
+    ["the current session ends", "This session", () => new Response(null, { status: 204 })],
+    ["the brain answers 401", "Phone", () => Response.json({ error: "unauthorized" }, { status: 401 })],
+  ] as const)("UPM-535 goes to /login when %s", async (_name, row, answer) => {
+    stubSessions({ ends: answer });
+    const history = renderSecurity();
+    fireEvent.click(within(await sessionRow(row)).getByRole("button", { name: "Log out" }));
+    expect(await screen.findByRole("button", { name: /^Log in$/ })).toBeTruthy();
+    expect(history.location.pathname).toBe("/login");
+  });
+
+  it("UPM-535 Log out everywhere asks first, then ends every session and goes to /login", async () => {
+    const fetcher = stubSessions({});
+    const history = renderSecurity();
+    await screen.findByRole("list", { name: "Sessions" });
+    fireEvent.click(screen.getByRole("button", { name: "Log out everywhere" }));
+    const dialog = await screen.findByRole("dialog", { name: "Log out everywhere?" });
+    expect(deletes(fetcher)).toEqual([]);
+    fireEvent.click(within(dialog).getByRole("button", { name: "Log out everywhere" }));
+    expect(await screen.findByRole("button", { name: /^Log in$/ })).toBeTruthy();
+    expect(history.location.pathname).toBe("/login");
+    expect(deletes(fetcher)).toEqual(["/api/sessions"]);
+  });
+
+  it("UPM-535 Log out everywhere shows an error when the brain refuses", async () => {
+    stubSessions({ all: () => Response.json({ error: "session" }, { status: 500 }) });
+    const history = renderSecurity();
+    await screen.findByRole("list", { name: "Sessions" });
+    fireEvent.click(screen.getByRole("button", { name: "Log out everywhere" }));
+    const dialog = await screen.findByRole("dialog", { name: "Log out everywhere?" });
+    fireEvent.click(within(dialog).getByRole("button", { name: "Log out everywhere" }));
+    expect((await screen.findByRole("alert")).textContent).toBe("Could not log out everywhere. Try again.");
+    expect(screen.getByRole("list", { name: "Sessions" })).toBeTruthy();
+    expect(history.location.pathname).toBe("/security");
   });
 });
 
