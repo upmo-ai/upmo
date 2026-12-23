@@ -1206,6 +1206,7 @@ describe("toAgent", () => {
     expect(toAgent(full)).toEqual(full);
     expect(toAgent({ ...sent, plan_approval: "never" }).plan_approval).toBe("never");
     expect(() => toAgent({ ...sent, plan_approval: "maybe" })).toThrow("The brain sent an unknown plan approval mode.");
+    expect(() => toAgent({ ...sent, plan_approval: null })).toThrow("The brain sent an unknown plan approval mode.");
     expect(() => toAgent({ ...sent, tool_classes: "shell" })).toThrow("The brain sent no tool_classes.");
   });
 });

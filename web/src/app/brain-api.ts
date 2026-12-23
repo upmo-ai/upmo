@@ -844,7 +844,7 @@ export function toAgent(value: unknown): AgentProfile {
   if (typeof source.usable !== "boolean") throw new Error("The brain sent no usable.");
   if (typeof source.can_manage !== "boolean") throw new Error("The brain sent no can_manage.");
   if (typeof source.can_use !== "boolean") throw new Error("The brain sent no can_use.");
-  const planApproval = source.plan_approval ?? "risky";
+  const planApproval = source.plan_approval === undefined ? "risky" : source.plan_approval;
   if (!planApprovals.some((known) => known === planApproval)) {
     throw new Error("The brain sent an unknown plan approval mode.");
   }

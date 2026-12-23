@@ -199,8 +199,21 @@ export function changesOf(agent: AgentProfile, draft: AgentDraft): Partial<Agent
     if ([...draft[key]].sort().join("\n") !== [...before[key]].sort().join("\n")) out[key] = [...draft[key]];
   }
   const criteria = JSON.parse(draft.check_criteria) as unknown[];
-  if (JSON.stringify(criteria) !== JSON.stringify(agent.check_criteria ?? [])) out.check_criteria = criteria;
+  if (criteriaKey(criteria) !== criteriaKey(agent.check_criteria ?? [])) out.check_criteria = criteria;
   return out;
+}
+
+/** The check criteria as one string that ignores the order of the items and of the keys in each object. */
+function criteriaKey(criteria: readonly unknown[]): string {
+  const sortedKeys = (_key: string, value: unknown) =>
+    value && typeof value === "object" && !Array.isArray(value)
+      ? Object.fromEntries(Object.entries(value).sort(([a], [b]) => (a < b ? -1 : a > b ? 1 : 0)))
+      : value;
+  // JSON escapes every newline, so joining on one cannot merge two items.
+  return criteria
+    .map((item) => JSON.stringify(item, sortedKeys))
+    .sort()
+    .join("\n");
 }
 
 /** One model a person can give an agent: a provider name and a model id. */

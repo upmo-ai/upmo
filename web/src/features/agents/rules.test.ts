@@ -121,6 +121,15 @@ describe("agent rules", () => {
     });
   });
 
+  it("UPM-543 sends nothing when the check criteria come back in another order", () => {
+    const saved: AgentProfile = { ...agent, check_criteria: [{ rule: "vat", max: 2 }, { rule: "iban" }] };
+    const draft = { ...draftOf(saved), check_criteria: '[{ "rule": "iban" }, { "max": 2, "rule": "vat" }]' };
+    expect(changesOf(saved, draft)).toEqual({});
+    expect(changesOf(saved, { ...draft, check_criteria: '[{ "rule": "iban" }, { "rule": "iban" }]' })).toEqual({
+      check_criteria: [{ rule: "iban" }, { rule: "iban" }],
+    });
+  });
+
   it("UPM-543 takes check criteria only as a JSON array of at most 64 items", () => {
     expect(checkCriteriaProblem("{bad")).toBe("The check criteria are not valid JSON.");
     expect(checkCriteriaProblem("{}")).toBe("The check criteria must be a JSON array.");
