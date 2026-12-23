@@ -1170,7 +1170,14 @@ describe("toAgent", () => {
   };
 
   it("reads an agent as the brain sends it", () => {
-    expect(toAgent(sent)).toEqual(sent);
+    expect(toAgent(sent)).toEqual({
+      ...sent,
+      plan_approval: "risky",
+      tool_classes: [],
+      connector_ids: [],
+      knowledge_folder_ids: [],
+      check_criteria: [],
+    });
     expect(toAgent({ ...sent, visibility: "everyone", can_manage: false, route: "", model_provider: "", model_id: "" })).toMatchObject({
       visibility: "everyone",
       can_manage: false,
@@ -1185,6 +1192,22 @@ describe("toAgent", () => {
     expect(() => toAgent({ ...sent, usable: undefined })).toThrow("The brain sent no usable.");
     expect(() => toAgent({ ...sent, can_manage: undefined })).toThrow("no can_manage");
     expect(() => toAgent({ ...sent, name: 5 })).toThrow("The brain sent no name.");
+  });
+
+  it("UPM-543 reads the plan approval, tools, connectors, folders and checks", () => {
+    const full = {
+      ...sent,
+      plan_approval: "always",
+      tool_classes: ["shell", "web"],
+      connector_ids: ["github"],
+      knowledge_folder_ids: ["00000000-0000-0000-0000-000000000001"],
+      check_criteria: [{ rule: "vat" }],
+    };
+    expect(toAgent(full)).toEqual(full);
+    expect(toAgent({ ...sent, plan_approval: "never" }).plan_approval).toBe("never");
+    expect(() => toAgent({ ...sent, plan_approval: "maybe" })).toThrow("The brain sent an unknown plan approval mode.");
+    expect(() => toAgent({ ...sent, plan_approval: null })).toThrow("The brain sent an unknown plan approval mode.");
+    expect(() => toAgent({ ...sent, tool_classes: "shell" })).toThrow("The brain sent no tool_classes.");
   });
 });
 

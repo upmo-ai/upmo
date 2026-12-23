@@ -315,7 +315,17 @@ export type AgentProfile = {
   team_names: string[];
   can_use: boolean;
   can_manage: boolean;
+  /** When a task run on this agent stops for a person to approve its plan. */
+  plan_approval?: PlanApproval;
+  /** The tool classes a task run on this agent may use: shell, file, connector, knowledge, web. */
+  tool_classes?: string[];
+  connector_ids?: string[];
+  knowledge_folder_ids?: string[];
+  /** Checks a task result must pass, each one JSON the brain keeps as sent. */
+  check_criteria?: unknown[];
 };
+
+export type PlanApproval = "always" | "risky" | "never";
 
 /** POST /api/agents. Private when visibility is left out. */
 export type AgentInput = {
@@ -328,6 +338,12 @@ export type AgentInput = {
   enabled: boolean;
   visibility?: ProviderVisibility;
   team_ids?: string[];
+  /** Left out: risky, and empty lists. */
+  plan_approval?: PlanApproval;
+  tool_classes?: string[];
+  connector_ids?: string[];
+  knowledge_folder_ids?: string[];
+  check_criteria?: unknown[];
 };
 
 /** PATCH /api/agents/{id}. A field left out stays as it is; an empty route or model clears it. */

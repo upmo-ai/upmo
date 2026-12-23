@@ -43,6 +43,11 @@ type Row = {
   team_names: string[];
   can_use: boolean;
   can_manage: boolean;
+  plan_approval?: string;
+  tool_classes?: string[];
+  connector_ids?: string[];
+  knowledge_folder_ids?: string[];
+  check_criteria?: unknown[];
 };
 
 const mine: Row = {
@@ -296,6 +301,10 @@ describe("agents page", () => {
     brain([]);
     renderLive();
     expect(await screen.findByRole("heading", { name: "Add an agent" })).toBeTruthy();
+    expect(
+      screen.getByText("An agent is a saved profile you pick for chat and tasks: instructions, route, model, tools, and checks."),
+    ).toBeTruthy();
+    expect(screen.getByText("Give a way of working a name, then pick it when you start a chat or a task.")).toBeTruthy();
   });
 
   it("omits the sharing choice when the brain says the person may not share", async () => {
@@ -496,6 +505,90 @@ describe("UPM-503 the agent route is picked from the person's routes", () => {
   });
 });
 
+const folderId = "00000000-0000-0000-0000-000000000001";
+
+/** The connector grants and knowledge folders the person can see. */
+const lists = (call: Call): Response | undefined => {
+  if (call.path === "/api/connector-grants") {
+    return Response.json([{ connector: "github", resource_scope: "all", resource_ids: [], changes: "ask" }]);
+  }
+  if (call.path === "/api/knowledge/folders") {
+    return Response.json([
+      { id: folderId, name: "Policies", source_count: 0, updated_at: "2026-12-01T00:00:00Z", can_edit: true },
+    ]);
+  }
+  return undefined;
+};
+
+describe("UPM-543 plan approval, tools, connectors, folders and checks", () => {
+  beforeEach(() => localStorage.clear());
+  afterEach(() => {
+    cleanup();
+    vi.unstubAllGlobals();
+  });
+
+  it("UPM-543 sends all five fields when an agent is created with them", async () => {
+    const calls = brain([house], lists);
+    renderLive();
+
+    click(await screen.findByRole("button", { name: "New agent" }));
+    const dialog = await screen.findByRole("dialog");
+    fireEvent.change(within(dialog).getByLabelText(/^Name/), { target: { value: "Auditor" } });
+    const plan = screen.getByRole("listbox", { name: "Plan approval", hidden: true });
+    click(within(plan).getByRole("option", { name: "Always", hidden: true }));
+    click(within(dialog).getByRole("checkbox", { name: "shell" }));
+    click(within(dialog).getByRole("checkbox", { name: "web" }));
+    click(await within(dialog).findByRole("checkbox", { name: "GitHub" }));
+    click(await within(dialog).findByRole("checkbox", { name: "Policies" }));
+    fireEvent.change(within(dialog).getByLabelText(/^Check criteria/), { target: { value: '[{"rule":"vat"}]' } });
+    click(within(dialog).getByRole("button", { name: "Create agent" }));
+
+    await waitFor(() => expect(calls.some((c) => c.method === "POST")).toBe(true));
+    expect(calls.find((c) => c.method === "POST")?.body).toEqual({
+      name: "Auditor",
+      description: "",
+      prompt_overlay: "",
+      route: "",
+      model_provider: "",
+      model_id: "",
+      enabled: true,
+      plan_approval: "always",
+      tool_classes: ["shell", "web"],
+      connector_ids: ["github"],
+      knowledge_folder_ids: [folderId],
+      check_criteria: [{ rule: "vat" }],
+    });
+    expect(calls.some((c) => c.path === "/api/connectors")).toBe(false);
+  });
+
+  it("UPM-543 keeps saved ids no list offers and sends only the new name", async () => {
+    const saved = "00000000-0000-0000-0000-000000000099";
+    const calls = brain([
+      { ...mine, connector_ids: ["legacy-conn"], tool_classes: ["custom"], knowledge_folder_ids: [saved] },
+    ]);
+    renderLive();
+
+    click(await screen.findByRole("button", { name: "Edit Writer" }));
+    const dialog = await screen.findByRole("dialog");
+    expect(await within(dialog).findByText("Connectors could not be loaded.", undefined, { timeout: 3000 })).toBeTruthy();
+    expect(await within(dialog).findByText("Knowledge folders could not be loaded.", undefined, { timeout: 3000 })).toBeTruthy();
+    for (const name of ["custom", "legacy-conn", saved]) {
+      expect((within(dialog).getByRole("checkbox", { name }) as HTMLInputElement).checked).toBe(true);
+    }
+
+    const criteria = within(dialog).getByLabelText(/^Check criteria/);
+    fireEvent.change(criteria, { target: { value: "{bad" } });
+    expect(within(dialog).getByText("The check criteria are not valid JSON.")).toBeTruthy();
+    expect(within(dialog).getByRole("button", { name: "Save agent" }).hasAttribute("disabled")).toBe(true);
+    fireEvent.change(criteria, { target: { value: "[]" } });
+
+    fireEvent.change(within(dialog).getByLabelText(/^Name/), { target: { value: "Writer 2" } });
+    click(within(dialog).getByRole("button", { name: "Save agent" }));
+    await waitFor(() => expect(calls.some((c) => c.method === "PATCH")).toBe(true));
+    expect(calls.find((c) => c.method === "PATCH")?.body).toEqual({ name: "Writer 2" });
+  });
+});
+
 /**
  * The brain asks for a fresh passkey on the agent write (403 "sign in again")
  * and step-up finish refuses the passkey with 401. The browser hands over a
@@ -577,6 +670,8 @@ describe("agents page without a brain", () => {
 
     click(screen.getByRole("button", { name: "New agent" }));
     const dialog = await screen.findByRole("dialog");
+    expect(await within(dialog).findByRole("checkbox", { name: "GitHub" })).toBeTruthy();
+    expect(await within(dialog).findByRole("checkbox", { name: "Product" })).toBeTruthy();
     fireEvent.change(within(dialog).getByLabelText(/^Name/), { target: { value: "Mine" } });
     click(within(dialog).getByRole("button", { name: "Create agent" }));
 

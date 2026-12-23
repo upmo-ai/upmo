@@ -9,6 +9,7 @@ import {
   type EnabledModel,
   type MicroRates,
   type ModelPricing,
+  type PlanApproval,
   type PriceOverride,
   type PriceRate,
   type PriceSource,
@@ -843,6 +844,11 @@ export function toAgent(value: unknown): AgentProfile {
   if (typeof source.usable !== "boolean") throw new Error("The brain sent no usable.");
   if (typeof source.can_manage !== "boolean") throw new Error("The brain sent no can_manage.");
   if (typeof source.can_use !== "boolean") throw new Error("The brain sent no can_use.");
+  const planApproval = source.plan_approval === undefined ? "risky" : source.plan_approval;
+  if (!planApprovals.some((known) => known === planApproval)) {
+    throw new Error("The brain sent an unknown plan approval mode.");
+  }
+  const names = (key: string) => (source[key] === undefined ? [] : strings(source[key], key));
   return {
     id: text(source, "id"),
     name: text(source, "name"),
@@ -858,8 +864,15 @@ export function toAgent(value: unknown): AgentProfile {
     team_names: strings(source.team_names, "team_names"),
     can_use: source.can_use,
     can_manage: source.can_manage,
+    plan_approval: planApproval as PlanApproval,
+    tool_classes: names("tool_classes"),
+    connector_ids: names("connector_ids"),
+    knowledge_folder_ids: names("knowledge_folder_ids"),
+    check_criteria: source.check_criteria === undefined ? [] : list(source.check_criteria, "check_criteria"),
   };
 }
+
+const planApprovals: readonly PlanApproval[] = ["always", "risky", "never"];
 
 /** A kind the web knows. Any other string is a file with no viewer. */
 function artifactKind(value: unknown): ArtifactKind {
