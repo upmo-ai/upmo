@@ -61,11 +61,13 @@ export const ADMIN_PERMISSIONS = [
   { to: "/admin/members", permission: "members:manage" },
   { to: "/admin/teams", permission: "teams:manage" },
   { to: "/admin/roles", permission: "roles:manage" },
+  { to: "/admin/workspace", permission: "settings:manage" },
+  { to: "/admin/audit", permission: "audit:view" },
 ] as const;
 
 export type AdminPath = (typeof ADMIN_PERMISSIONS)[number]["to"];
 
-/** The sample has no role permissions: owner and admin hold all three admin permissions, the rest none. */
+/** The sample has no role permissions: owner and admin hold every admin permission, the rest none. */
 export function sampleAdminPermissions(role: WorkspaceRole): string[] {
   return canManageMembers(role) ? ADMIN_PERMISSIONS.map((item) => item.permission) : [];
 }

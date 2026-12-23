@@ -40,6 +40,11 @@ import {
   type UsageTask,
   type UsageTaskModel,
   type WorkspaceUsage,
+  type AuditEvent,
+  type AuditEventsPage,
+  type AuditFilter,
+  type WorkspaceSettings,
+  type WorkspaceSettingsUpdate,
 } from "./api";
 import {
   noticeKinds,
@@ -1277,6 +1282,85 @@ export function toUsageLimits(value: unknown): UsageLimits {
   };
 }
 
+/** GET /api/workspace. Every field is required: a save sends them all back. */
+export function toWorkspaceSettings(value: unknown): WorkspaceSettings {
+  const source = record(value, "workspace");
+  return {
+    name: text(source, "name"),
+    logo_url: text(source, "logo_url"),
+    time_zone: text(source, "time_zone"),
+    locale: text(source, "locale"),
+    default_route: text(source, "default_route"),
+    default_agent_id: textOrNull(source, "default_agent_id"),
+    allow_member_providers: flag(source, "allow_member_providers"),
+    allow_member_routes: flag(source, "allow_member_routes"),
+    allow_member_connectors: flag(source, "allow_member_connectors"),
+    allow_member_agents: flag(source, "allow_member_agents"),
+    sso_required: flag(source, "sso_required"),
+    updated_at: text(source, "updated_at"),
+  };
+}
+
+/**
+ * The PUT /api/workspace body: the fresh settings with only the name and the
+ * default agent changed. It names each field, so updated_at is never sent
+ * (the brain refuses unknown fields). An empty agent clears to null.
+ */
+export function workspaceUpdate(fresh: WorkspaceSettingsUpdate, name: string, agentId: string): WorkspaceSettingsUpdate {
+  return {
+    name,
+    logo_url: fresh.logo_url,
+    time_zone: fresh.time_zone,
+    locale: fresh.locale,
+    default_route: fresh.default_route,
+    default_agent_id: agentId === "" ? null : agentId,
+    allow_member_providers: fresh.allow_member_providers,
+    allow_member_routes: fresh.allow_member_routes,
+    allow_member_connectors: fresh.allow_member_connectors,
+    allow_member_agents: fresh.allow_member_agents,
+    sso_required: fresh.sso_required,
+  };
+}
+
+/** A nested OCSF string, or "" when any step is missing. */
+function nested(value: unknown, ...keys: (string | number)[]): string {
+  let at: unknown = value;
+  for (const key of keys) {
+    if (typeof key === "number" ? !Array.isArray(at) : !isRecord(at)) return "";
+    at = (at as Record<string | number, unknown>)[key];
+  }
+  return typeof at === "string" ? at : "";
+}
+
+function toAuditEvent(value: unknown): AuditEvent {
+  const source = record(value, "audit event");
+  const metadata = record(source.metadata, "metadata");
+  return {
+    uid: text(metadata, "uid"),
+    sequence: whole(metadata, "sequence"),
+    time: whole(source, "time"),
+    action: nested(source, "api", "operation"),
+    outcome: nested(source, "status_detail"),
+    actor: nested(source, "actor", "user", "uid"),
+    resource: [nested(source, "resources", 0, "type"), nested(source, "resources", 0, "uid")].filter(Boolean).join(" "),
+  };
+}
+
+/** GET /api/audit/events: {events, next, more}. */
+export function toAuditEventsPage(value: unknown): AuditEventsPage {
+  const source = record(value, "audit events");
+  if (typeof source.more !== "boolean") throw new Error("The brain sent no more.");
+  return { events: list(source.events, "events").map(toAuditEvent), next: whole(source, "next"), more: source.more };
+}
+
+/** The audit read: after and limit first, then each filter that is set. */
+export function auditPath(after: number, filter: AuditFilter): string {
+  const query = new URLSearchParams({ after: String(after), limit: "50" });
+  if (filter.action) query.set("action", filter.action);
+  if (filter.outcome) query.set("outcome", filter.outcome);
+  return `/api/audit/events?${query.toString()}`;
+}
+
 /** Whole micro-USD that can never be below zero, such as a spend counter. */
 function nonNegativeMicro(source: Json, key: string): number {
   const value = micro(source, key);
@@ -1509,6 +1593,17 @@ export function createBrainApi(): ApiClient {
       const name = text(record(await call("/api/workspace"), "workspace"), "name");
       if (name.trim() === "") throw new Error("The brain sent no name.");
       return name;
+    },
+    async workspace() {
+      return toWorkspaceSettings(await call("/api/workspace"));
+    },
+    // The Workspace page saves through memberWrite, which also handles the password step-up.
+    updateWorkspace: notAvailable,
+    async setUsageLimit(kind, amountMicroUsd) {
+      await call("/api/usage/limits", { method: "PUT", body: { kind, amount_micro_usd: amountMicroUsd } });
+    },
+    async auditEvents(after, filter) {
+      return toAuditEventsPage(await call(auditPath(after, filter)));
     },
     async postTaskMessage(taskId, body) {
       return toEvent(await call(taskPath(taskId), { method: "POST", body: { kind: "chat", body } }));

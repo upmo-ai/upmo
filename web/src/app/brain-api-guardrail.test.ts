@@ -25,6 +25,7 @@ const notAvailable = [
   "tokens.create",
   "tokens.list",
   "tokens.revoke",
+  "updateWorkspace",
 ];
 
 type Fn = (...args: unknown[]) => unknown;

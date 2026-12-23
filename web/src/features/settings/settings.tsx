@@ -11,6 +11,8 @@ export const adminSections = [
   { to: "/admin/members", label: "Members" },
   { to: "/admin/teams", label: "Teams" },
   { to: "/admin/roles", label: "Roles" },
+  { to: "/admin/workspace", label: "Workspace" },
+  { to: "/admin/audit", label: "Audit log" },
 ] as const;
 
 export function AdminSettingsLayout() {
