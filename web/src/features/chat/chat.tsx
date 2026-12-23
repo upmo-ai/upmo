@@ -934,7 +934,7 @@ export function ChatPage() {
                       <span id={`chat-allowance-${index}`} className="chat-allowance-tool">
                         {item.tool}
                       </span>
-                      {viewOnly ? null : (
+                      {thread.data?.can_edit === true ? (
                         <Button
                           size="xs"
                           variant="subtle"
@@ -946,7 +946,7 @@ export function ChatPage() {
                         >
                           Revoke
                         </Button>
-                      )}
+                      ) : null}
                     </li>
                   ))}
                 </ul>

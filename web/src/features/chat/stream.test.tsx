@@ -1048,6 +1048,7 @@ describe("chat composer picks", () => {
         return undefined;
       },
     });
+    chats[0].can_edit = true;
     chats[0].allowances = [{ tool: "open_task", created_at: "2026-12-01T09:30:00.123456789Z" }];
     chats[1].can_edit = false;
     chats[1].allowances = [{ tool: "save_memory", created_at: "2026-12-01T09:30:00Z" }];
@@ -1082,6 +1083,30 @@ describe("chat composer picks", () => {
     const viewed = await screen.findByRole("region", { name: "Allowed in this chat" });
     expect(await within(viewed).findByText("save_memory")).toBeTruthy();
     expect(within(viewed).queryByRole("button", { name: "Revoke" })).toBeNull();
+  });
+
+  it("offers Revoke only once the chat read says the viewer can edit", async () => {
+    let release = () => {};
+    const gate = new Promise<void>((resolve) => {
+      release = resolve;
+    });
+    const { fetcher, calls, chats } = brain({ readGate: () => gate });
+    chats[0].can_edit = true;
+    chats[0].allowances = [{ tool: "open_task", created_at: "2026-12-01T09:30:00Z" }];
+    vi.stubGlobal("fetch", fetcher);
+    renderChat();
+
+    // The allowances answer while the chat read is still held.
+    const section = await screen.findByRole("region", { name: "Allowed in this chat" });
+    expect(within(section).getByText("open_task")).toBeTruthy();
+    expect(threadReads(calls, askedId)).toBeGreaterThan(0);
+    expect(within(section).queryByRole("button", { name: "Revoke" })).toBeNull();
+
+    await act(async () => {
+      release();
+    });
+    expect(await within(section).findByRole("button", { name: "Revoke" })).toBeTruthy();
+    expect(calls.filter((call) => call.method === "DELETE")).toEqual([]);
   });
 
   it("retried done reply replaces old answer live without duplicate", async () => {
