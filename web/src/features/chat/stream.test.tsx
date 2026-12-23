@@ -16,6 +16,7 @@ import {
   parseDelta,
   parseLine,
   parseNotice,
+  reconcileLines,
   resumeAfter,
   streamUrl,
   withDelta,
@@ -97,7 +98,7 @@ describe("chat stream rules", () => {
     expect(withLine(next, final)).toBe(next);
   });
 
-  it("adds a user line once, and a reply takes the place of a failed one to the same line", () => {
+  it("adds a user line once, and a done reply takes the place of a failed one to the same line", () => {
     const base: Chat = { id: "c", lines: [] };
     const added = withLine(base, user);
     expect(added?.lines).toEqual([user]);
@@ -105,10 +106,39 @@ describe("chat stream rules", () => {
 
     const failed = stored("f1", "assistant", "No model could answer.", { status: "failed", reply_to: "u1" });
     const retried = withLine({ id: "c", lines: [user, failed] }, stored("f2", "assistant", "Still no.", { status: "failed", reply_to: "u1" }));
-    expect(retried?.lines.map((line) => line.id)).toEqual(["u1", "f2"]);
+    // A failure replaces nothing: the store keeps both, so the page does too.
+    expect(retried?.lines.map((line) => line.id)).toEqual(["u1", "f1", "f2"]);
     const answered = withLine(retried, stored("r2", "assistant", "Here.", { status: "done", reply_to: "u1" }));
     expect(answered?.lines.map((line) => line.id)).toEqual(["u1", "r2"]);
     expect(withLine(undefined, user)).toBeUndefined();
+  });
+
+  it("reconciles superseded done, stopped, and failed replies identically", () => {
+    // Stored lines carry no seq on the wire: only their place says which came later.
+    const reply = (id: string, status: "done" | "stopped" | "failed") => stored(id, "assistant", id, { status, reply_to: "u1" });
+    for (const earlier of ["done", "stopped", "failed"] as const) {
+      const old = reply("a1", earlier);
+      const live = withLine({ id: "c", lines: [user, old] }, reply("a2", "done"));
+      expect(live?.lines.map((line) => line.id)).toEqual(["u1", "a2"]);
+      // A read keeps a done reply's predecessor out the same way.
+      expect(reconcileLines([user, old, reply("a2", "done")]).map((line) => line.id)).toEqual(["u1", "a2"]);
+      for (const after of ["stopped", "failed"] as const) {
+        const kept = withLine({ id: "c", lines: [user, old] }, reply("a2", after));
+        expect(kept?.lines.map((line) => line.id)).toEqual(["u1", "a1", "a2"]);
+      }
+    }
+    // An absent status is done, a pending reply replaces nothing, and another user line's reply stays.
+    const bare = stored("a1", "assistant", "a1", { reply_to: "u1" });
+    expect(reconcileLines([user, bare, stored("a2", "assistant", "a2", { reply_to: "u1" })]).map((line) => line.id)).toEqual(["u1", "a2"]);
+    expect(reconcileLines([user, reply("a1", "done"), { ...pending, reply_to: "u1" }]).map((line) => line.id)).toEqual(["u1", "a1", "r1"]);
+    const other = stored("b1", "assistant", "b1", { status: "done", reply_to: "u2" });
+    const lines = [user, other, reply("a2", "done")];
+    expect(reconcileLines(lines)).toBe(lines);
+    // Replacing the pending reply in place with a done one drops the earlier reply before it.
+    const streaming: Chat = { id: "c", lines: [user, reply("a1", "done"), pending] };
+    expect(withLine(streaming, stored("r1", "assistant", "New", { status: "done", reply_to: "u1" }))?.lines.map((line) => line.id)).toEqual(["u1", "r1"]);
+    // A read that the page holds a pending reply over is reconciled too.
+    expect(keepPending({ id: "c", lines: [user, reply("a1", "failed"), reply("a2", "done")] }, undefined).lines.map((line) => line.id)).toEqual(["u1", "a2"]);
   });
 
   it("a stored line for the hold's line clears the hold", () => {
@@ -181,7 +211,14 @@ describe("chat stream rules", () => {
 });
 
 type Call = { method: string; path: string; body: unknown };
-type BrainChat = { id: string; at: number; lines: ChatLine[]; hold?: unknown };
+type BrainChat = {
+  id: string;
+  at: number;
+  lines: ChatLine[];
+  hold?: unknown;
+  can_edit?: boolean;
+  allowances?: Array<{ tool: string; created_at: string }>;
+};
 
 /**
  * A brain that keeps two chats in memory. The first has only the person's line,
@@ -261,9 +298,23 @@ function brain(
     const chat = match ? chats.find((item) => item.id === match[1]) : undefined;
     if (chat && method === "GET") {
       await options.readGate?.();
-      return Response.json({ id: chat.id, lines: chat.lines, hold: chat.hold ?? null });
+      return Response.json({
+        id: chat.id,
+        lines: chat.lines,
+        hold: chat.hold ?? null,
+        ...(chat.can_edit === undefined ? {} : { can_edit: chat.can_edit }),
+      });
     }
     if (chat && method === "POST") return new Response(null, { status: 202 });
+    const allowed = /^\/api\/chats\/([^/]+)\/allowances(?:\/([^/]+))?$/.exec(path);
+    const allowedIn = allowed ? chats.find((item) => item.id === allowed[1]) : undefined;
+    if (allowed && allowedIn && method === "GET" && allowed[2] === undefined) return Response.json(allowedIn.allowances ?? []);
+    if (allowed && allowedIn && method === "DELETE" && allowed[2] !== undefined) {
+      const tool = decodeURIComponent(allowed[2]);
+      if (!allowedIn.allowances?.some((item) => item.tool === tool)) return Response.json({ error: "no such allowance" }, { status: 404 });
+      allowedIn.allowances = allowedIn.allowances.filter((item) => item.tool !== tool);
+      return new Response(null, { status: 204 });
+    }
     if (/^\/api\/chats\/[^/]+\/lines\/[^/]+\/retry$/.test(path) && method === "POST") {
       return new Response(null, { status: 202 });
     }
@@ -987,6 +1038,88 @@ describe("chat composer picks", () => {
 
     expect(await groupNames("Agent")).toEqual(["Auto"]);
     expect(await groupNames("Model or route")).toEqual(["Auto"]);
+  });
+
+  it("lists and revokes standing chat allowances", async () => {
+    const { fetcher, calls, chats } = brain({
+      // The brain stores the allowance when the approve asks for it.
+      decide: (path) => {
+        if (path === holdPath(holdB, "approve")) chats[0].allowances = [{ tool: "open_task", created_at: "2026-12-01T09:31:00Z" }];
+        return undefined;
+      },
+    });
+    chats[0].allowances = [{ tool: "open_task", created_at: "2026-12-01T09:30:00.123456789Z" }];
+    chats[1].can_edit = false;
+    chats[1].allowances = [{ tool: "save_memory", created_at: "2026-12-01T09:30:00Z" }];
+    vi.stubGlobal("fetch", fetcher);
+    renderChat();
+    const source = await openStream();
+    const allowedHere = () => screen.queryByRole("region", { name: "Allowed in this chat" });
+
+    const section = await screen.findByRole("region", { name: "Allowed in this chat" });
+    expect(within(section).getByText("open_task")).toBeTruthy();
+    fireEvent.click(within(section).getByRole("button", { name: "Revoke" }));
+    await waitFor(() => {
+      expect(allowedHere()).toBeNull();
+    });
+    expect(calls.filter((call) => call.method === "DELETE")).toEqual([
+      { method: "DELETE", path: `/api/chats/${askedId}/allowances/open_task`, body: undefined },
+    ]);
+
+    // An approve that allows for this chat reads the allowances again.
+    const card = await holdArrives(source, chats, wireHold(holdB));
+    fireEvent.click(allowBox());
+    chats[0].hold = null;
+    fireEvent.click(within(card).getByRole("button", { name: "Approve" }));
+    const again = await screen.findByRole("region", { name: "Allowed in this chat" });
+    expect(within(again).getByText("open_task")).toBeTruthy();
+    expect(within(again).getByRole("button", { name: "Revoke" })).toBeTruthy();
+
+    // A viewer sees what is allowed and has nothing to revoke it with.
+    const list = await screen.findByRole("navigation", { name: "Chat list" });
+    fireEvent.click(within(list).getByRole("button", { name: /Summarize the prices/ }));
+    await within(log()).findByText("No model could answer.");
+    const viewed = await screen.findByRole("region", { name: "Allowed in this chat" });
+    expect(await within(viewed).findByText("save_memory")).toBeTruthy();
+    expect(within(viewed).queryByRole("button", { name: "Revoke" })).toBeNull();
+  });
+
+  it("retried done reply replaces old answer live without duplicate", async () => {
+    const { fetcher, calls, chats } = brain();
+    const asked = stored("u1", "user", "Plan the offsite");
+    chats[0].lines = [asked, stored("a1", "assistant", "First answer", { status: "done", reply_to: "u1" })];
+    vi.stubGlobal("fetch", fetcher);
+    renderChat();
+    const source = await openStream();
+    expect(await within(log()).findByText("First answer")).toBeTruthy();
+
+    const retries = within(log()).getAllByRole("button", { name: "Retry" });
+    fireEvent.click(retries[retries.length - 1]);
+    await waitFor(() => {
+      expect(calls.some((call) => call.method === "POST" && call.path === `/api/chats/${askedId}/lines/a1/retry`)).toBe(true);
+    });
+    expect(await within(log()).findByText("Thinking")).toBeTruthy();
+    expect(within(log()).queryByText("First answer")).toBeNull();
+    expect(log().getAttribute("aria-busy")).toBe("true");
+
+    act(() => {
+      source.emit("delta", { line_id: "r2", seq: 1, body: "New" }, "e1");
+    });
+    expect(await within(log()).findByText("New")).toBeTruthy();
+    expect(within(log()).queryByText("First answer")).toBeNull();
+
+    const replaced = stored("r2", "assistant", "New answer", { status: "done", reply_to: "u1" });
+    // The brain's read from now on, so a refresh shows the same thread.
+    chats[0].lines = [asked, replaced];
+    act(() => {
+      source.emit("line", replaced, "e2");
+    });
+    expect(await within(log()).findByText("New answer")).toBeTruthy();
+    expect(within(log()).queryByText("First answer")).toBeNull();
+    expect(log().querySelectorAll(".upmo-chat-msg--assistant")).toHaveLength(1);
+    await waitFor(() => {
+      expect(log().getAttribute("aria-busy")).toBe("false");
+    });
   });
 
   describe("UPM-471 hold card", () => {

@@ -40,7 +40,7 @@ import { createChatsStub } from "../features/chat/stub";
 import { pickableAgents } from "../features/chat/picks";
 import { stubLimits, usageFor, workspaceUsageFor } from "../features/usage/stub";
 import { formatMicroUsd } from "../features/usage/format";
-import type { Chat, ChatSummary } from "../features/chat/types";
+import type { Chat, ChatAllowance, ChatSummary } from "../features/chat/types";
 import { sampleRoutes } from "../features/models/sample";
 import type {
   ChatDefaultChoice,
@@ -845,6 +845,10 @@ export interface ApiClient {
     approveHold(id: string, holdId: string, allowForChat: boolean): Promise<void>;
     /** POST /api/chats/{id}/holds/{hold}/deny with no body (202). */
     denyHold(id: string, holdId: string): Promise<void>;
+    /** GET /api/chats/{id}/allowances: the tools the viewer allowed for this chat, oldest first. */
+    listAllowances(id: string): Promise<ChatAllowance[]>;
+    /** DELETE /api/chats/{id}/allowances/{tool} (204). The next reply asks again before it uses the tool. */
+    revokeAllowance(id: string, tool: string): Promise<void>;
     /**
      * POST /api/chats/{id}/branch. Copies the chat up to one line into a new
      * private chat. retry asks for a new reply on the cloned user line.
@@ -1044,6 +1048,10 @@ export function chatQueryKey(id: string) {
 
 export function chatShareQueryKey(chatId: string) {
   return ["chat-share", chatId] as const;
+}
+
+export function chatAllowancesQueryKey(chatId: string) {
+  return ["chat-allowances", chatId] as const;
 }
 
 export const ARTIFACTS_KEY = ["artifacts"] as const;

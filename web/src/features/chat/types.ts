@@ -97,3 +97,10 @@ export interface ChatHold {
   can_allow_for_chat: boolean;
   calls: ChatHoldCall[];
 }
+
+/** One row of GET /api/chats/{id}/allowances: a tool the viewer let run without a hold in this chat. */
+export interface ChatAllowance {
+  tool: string;
+  /** ISO 8601 instant. */
+  created_at: string;
+}

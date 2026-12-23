@@ -1469,6 +1469,41 @@ describe("createBrainApi chats", () => {
       `DELETE /api/chats/${summary.id}`,
     ]);
   });
+
+  it("UPM-539 reads a chat's allowances and revokes one by its encoded name", async () => {
+    const calls: string[] = [];
+    let rows: unknown = [{ tool: "open_task", created_at: "2026-12-01T09:30:00.123456789Z" }];
+    vi.stubGlobal(
+      "fetch",
+      vi.fn<typeof fetch>(async (input: RequestInfo | URL, init?: RequestInit) => {
+        const path = String(input);
+        calls.push(`${init?.method ?? "GET"} ${path}`);
+        if (path === `/api/chats/${summary.id}/allowances`) return Response.json(rows);
+        if (path === `/api/chats/${summary.id}/allowances/open%2Ftask%20%23x` && init?.method === "DELETE") {
+          return new Response(null, { status: 204 });
+        }
+        return Response.json({ error: "no such allowance" }, { status: 404 });
+      }),
+    );
+
+    const api = createBrainApi();
+    expect(await api.chats.listAllowances(summary.id)).toEqual([{ tool: "open_task", created_at: "2026-12-01T09:30:00.123456789Z" }]);
+    await api.chats.revokeAllowance(summary.id, "open/task #x");
+    expect(calls).toEqual([
+      `GET /api/chats/${summary.id}/allowances`,
+      `DELETE /api/chats/${summary.id}/allowances/open%2Ftask%20%23x`,
+    ]);
+    await expect(api.chats.revokeAllowance(summary.id, "open_task")).rejects.toMatchObject({ status: 404 });
+    for (const [bad, message] of [
+      [null, "The brain sent no allowances."],
+      [{}, "The brain sent no allowances."],
+      [[{ tool: 7, created_at: "2026-12-01T09:30:00Z" }], "The brain sent no tool."],
+      [[{ tool: "open_task" }], "The brain sent no created_at."],
+    ] as const) {
+      rows = bad;
+      await expect(api.chats.listAllowances(summary.id)).rejects.toThrow(message);
+    }
+  });
 });
 
 describe("createBrainApi knowledge", () => {

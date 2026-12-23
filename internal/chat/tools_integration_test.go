@@ -9,6 +9,7 @@ import (
 	"fmt"
 	"net/http"
 	"net/http/httptest"
+	"reflect"
 	"slices"
 	"strings"
 	"sync/atomic"
@@ -2135,5 +2136,171 @@ func TestHeldCallIdsDistinctAndPresent(t *testing.T) {
 	}
 	if err := r.owner.QueryRow(ctx, `SELECT count(*) FROM chat.turns WHERE chat_id = $1::uuid AND role = 'blocked' AND body IN ('duplicate_call_id', 'missing_call_id')`, chatID).Scan(&blocked); err != nil || blocked != 2 {
 		t.Fatalf("blocked events = %d: %v, want 2", blocked, err)
+	}
+}
+
+func TestListAndRevokeChatAllowances(t *testing.T) {
+	r, _ := newToolsRig(t)
+	seedToolsIdentity(t, r)
+	ctx := context.Background()
+	alice := chat.Access{UserID: ownerUser, Allow: "chat:create,chat:view,chat:edit,task:create,task:view,task:edit", Teams: "{" + toolsTeamA + "}"}
+	r.setAccess(ownerUser, alice)
+	chatID := r.open()
+	hidden := r.open()
+	if _, err := r.owner.Exec(ctx, `INSERT INTO identity.shares (object_type, object_id, user_id, level, granted_by) VALUES ('chat', $1::uuid, $2::uuid, 'viewer', $3::uuid)`, chatID, otherUser, ownerUser); err != nil {
+		t.Fatal(err)
+	}
+	if err := app.Say(ctx, r.store, alice, chatID, "open a task", app.Picks{}); err != nil {
+		t.Fatal(err)
+	}
+	r.stub.reply(func(call int, s *frames) {
+		if call == 1 {
+			s.doneCalls("m1", 1, 1, nil, stubTool{ID: "open1", Name: "open_task", Args: `{"goal":"Prepare Q4 deck"}`})
+			return
+		}
+		s.delta("created")
+		s.done("m1", 1, 1, nil)
+	})
+	if err := r.run(r.lastJob(), 1); err != nil {
+		t.Fatal(err)
+	}
+	var holdID string
+	if err := r.owner.QueryRow(ctx, `SELECT id::text FROM chat.holds WHERE chat_id = $1::uuid AND state = 'pending'`, chatID).Scan(&holdID); err != nil {
+		t.Fatal(err)
+	}
+	do := func(access chat.Access, method, path, body string) *httptest.ResponseRecorder {
+		t.Helper()
+		rec := httptest.NewRecorder()
+		r.httpMux(access).ServeHTTP(rec, httptest.NewRequest(method, path, strings.NewReader(body)))
+		return rec
+	}
+	if got := do(alice, http.MethodPost, "/api/chats/"+chatID+"/holds/"+holdID+"/approve", `{"allow_for_chat":true}`); got.Code != http.StatusAccepted {
+		t.Fatalf("approve = %d %s", got.Code, got.Body.String())
+	}
+	if err := r.run(r.lastJob(), 1); err != nil {
+		t.Fatal(err)
+	}
+	var createdAt time.Time
+	if err := r.owner.QueryRow(ctx, `SELECT created_at FROM chat.tool_allowances WHERE chat_id = $1::uuid AND user_id = $2::uuid AND tool = 'open_task'`, chatID, ownerUser).Scan(&createdAt); err != nil {
+		t.Fatal(err)
+	}
+	listPath := "/api/chats/" + chatID + "/allowances"
+	revokePath := listPath + "/open_task"
+
+	// 1.a Alice sees her allowance; Bob, who can view the chat, sees none.
+	want := `[{"tool":"open_task","created_at":"` + createdAt.UTC().Format(time.RFC3339Nano) + `"}]` + "\n"
+	if got := do(alice, http.MethodGet, listPath, ""); got.Code != http.StatusOK || got.Body.String() != want {
+		t.Fatalf("alice list = %d %q, want 200 %q", got.Code, got.Body.String(), want)
+	}
+	bobView := chat.Access{UserID: otherUser, Allow: "chat:view", SharedView: "{" + chatID + "}", SharedEdit: "{}"}
+	if got := do(bobView, http.MethodGet, listPath, ""); got.Code != http.StatusOK || got.Body.String() != "[]\n" {
+		t.Fatalf("bob list = %d %q, want 200 []", got.Code, got.Body.String())
+	}
+
+	// 1.b A bad id, a missing chat, a chat Bob cannot read and a token are refused.
+	missing := "018f3b2c-7a10-7c4a-8e11-ffffffffffff"
+	for name, tc := range map[string]struct {
+		access chat.Access
+		path   string
+		want   int
+	}{
+		"bad id":       {alice, "/api/chats/not-a-uuid/allowances", http.StatusBadRequest},
+		"missing chat": {alice, "/api/chats/" + missing + "/allowances", http.StatusNotFound},
+		"unreadable":   {bobView, "/api/chats/" + hidden + "/allowances", http.StatusNotFound},
+	} {
+		if got := do(tc.access, http.MethodGet, tc.path, ""); got.Code != tc.want {
+			t.Fatalf("%s list = %d %s, want %d", name, got.Code, got.Body.String(), tc.want)
+		}
+	}
+	bearer := httptest.NewRequest(http.MethodGet, listPath, nil)
+	bearer.Header.Set("Authorization", "Bearer upmo_pat_secret")
+	rec := httptest.NewRecorder()
+	r.httpMux(alice).ServeHTTP(rec, bearer)
+	if rec.Code != http.StatusForbidden {
+		t.Fatalf("bearer list = %d, want 403", rec.Code)
+	}
+
+	// 2.b Bob cannot revoke Alice's allowance, with or without edit rights.
+	bobViewEdit := chat.Access{UserID: otherUser, Allow: "chat:view,chat:edit", SharedView: "{" + chatID + "}", SharedEdit: "{}"}
+	for name, access := range map[string]chat.Access{"view only": bobView, "chat:edit on a view share": bobViewEdit} {
+		if got := do(access, http.MethodDelete, revokePath, ""); got.Code != http.StatusForbidden {
+			t.Fatalf("bob %s revoke = %d %s, want 403", name, got.Code, got.Body.String())
+		}
+	}
+	if _, err := r.owner.Exec(ctx, `UPDATE identity.shares SET level = 'editor' WHERE object_type = 'chat' AND object_id = $1::uuid AND user_id = $2::uuid`, chatID, otherUser); err != nil {
+		t.Fatal(err)
+	}
+	bobEdit := chat.Access{UserID: otherUser, Allow: "chat:view,chat:edit", SharedView: "{" + chatID + "}", SharedEdit: "{" + chatID + "}"}
+	if got := do(bobEdit, http.MethodDelete, revokePath, ""); got.Code != http.StatusNotFound || got.Body.String() != `{"error":"no such allowance"}`+"\n" {
+		t.Fatalf("bob editor revoke = %d %q, want 404 no such allowance", got.Code, got.Body.String())
+	}
+	if got := do(bobView, http.MethodDelete, "/api/chats/"+hidden+"/allowances/open_task", ""); got.Code != http.StatusNotFound || got.Body.String() != `{"error":"no such chat"}`+"\n" {
+		t.Fatalf("bob revoke on unreadable chat = %d %q, want 404 no such chat", got.Code, got.Body.String())
+	}
+	if got := do(alice, http.MethodDelete, "/api/chats/not-a-uuid/allowances/open_task", ""); got.Code != http.StatusBadRequest {
+		t.Fatalf("bad id revoke = %d, want 400", got.Code)
+	}
+	count := func() int {
+		t.Helper()
+		var n int
+		if err := r.owner.QueryRow(ctx, `SELECT count(*) FROM chat.tool_allowances WHERE chat_id = $1::uuid AND user_id = $2::uuid AND tool = 'open_task'`, chatID, ownerUser).Scan(&n); err != nil {
+			t.Fatal(err)
+		}
+		return n
+	}
+	if n := count(); n != 1 {
+		t.Fatalf("alice allowance rows after bob's tries = %d, want 1", n)
+	}
+	if ok, err := r.store.HasAllowance(ctx, alice, chatID, "open_task"); err != nil || !ok {
+		t.Fatalf("alice allowance before revoke = %v %v, want true", ok, err)
+	}
+
+	// 2.a Alice revokes it, once, audited in the same transaction.
+	if got := do(alice, http.MethodDelete, revokePath, ""); got.Code != http.StatusNoContent || got.Body.Len() != 0 {
+		t.Fatalf("alice revoke = %d %q, want 204", got.Code, got.Body.String())
+	}
+	if n := count(); n != 0 {
+		t.Fatalf("alice allowance rows after revoke = %d, want 0", n)
+	}
+	audited := func() (int, string, string, string) {
+		t.Helper()
+		var n int
+		var targetType, targetID, tool string
+		if err := r.owner.QueryRow(ctx, `
+			SELECT count(*) OVER (), target_type, target_id, changes -> 'values' -> 'tool' ->> 'from'
+			FROM audit.pending WHERE action = 'chat.allowance_revoke'`).Scan(&n, &targetType, &targetID, &tool); err != nil {
+			t.Fatal(err)
+		}
+		return n, targetType, targetID, tool
+	}
+	if n, targetType, targetID, tool := audited(); n != 1 || targetType != "chat" || targetID != chatID || tool != "open_task" {
+		t.Fatalf("revoke audit = %d %s %s %s, want 1 chat %s open_task", n, targetType, targetID, tool, chatID)
+	}
+	if got := do(alice, http.MethodDelete, revokePath, ""); got.Code != http.StatusNotFound || got.Body.String() != `{"error":"no such allowance"}`+"\n" {
+		t.Fatalf("second revoke = %d %q, want 404 no such allowance", got.Code, got.Body.String())
+	}
+	if n, _, _, _ := audited(); n != 1 {
+		t.Fatalf("revoke audit rows after the second revoke = %d, want 1", n)
+	}
+	if got := do(alice, http.MethodGet, listPath, ""); got.Code != http.StatusOK || got.Body.String() != "[]\n" {
+		t.Fatalf("alice list after revoke = %d %q, want 200 []", got.Code, got.Body.String())
+	}
+
+	// 2.c The allowance is gone for the next check and the next claim.
+	if ok, err := r.store.HasAllowance(ctx, alice, chatID, "open_task"); err != nil || ok {
+		t.Fatalf("alice allowance after revoke = %v %v, want false", ok, err)
+	}
+	if err := r.store.AllowToolForChat(ctx, alice, chatID, "save_memory"); err != nil {
+		t.Fatal(err)
+	}
+	if err := app.Say(ctx, r.store, alice, chatID, "open another", app.Picks{}); err != nil {
+		t.Fatal(err)
+	}
+	claim, err := r.store.Claim(ctx, alice, r.lastJob().Args, "018f3b2c-7a10-7c4a-8e11-eeeeeeeeeee1")
+	if err != nil || claim.State != app.ClaimGo {
+		t.Fatalf("claim = %+v %v", claim.State, err)
+	}
+	if wantTools := map[string]bool{"save_memory": true}; !reflect.DeepEqual(claim.AllowedTools, wantTools) {
+		t.Fatalf("claim allowed tools = %v, want %v", claim.AllowedTools, wantTools)
 	}
 }

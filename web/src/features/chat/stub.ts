@@ -281,6 +281,13 @@ export function createChatsStub(
     async denyHold() {
       throw new BrainError(404, "no such hold");
     },
+    // With no holds, the sample chats allow nothing.
+    async listAllowances() {
+      return [];
+    },
+    async revokeAllowance() {
+      throw new BrainError(404, "no such allowance");
+    },
     async branch(id: string, upToLineId: string, opts?: { retry?: boolean; picks?: ChatPicks }) {
       const source = find(id);
       let index = source.lines.findIndex((line) => line.id === upToLineId);

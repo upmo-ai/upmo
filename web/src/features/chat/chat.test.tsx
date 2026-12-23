@@ -1532,6 +1532,7 @@ describe("UPM-319 stop, retry and branch", () => {
       last_activity: "2026-11-23T02:15:00.000Z",
     }));
     let branched = false;
+    let answered = false;
     const base = quick();
     const client: ApiClient = {
       ...base,
@@ -1551,6 +1552,10 @@ describe("UPM-319 stop, retry and branch", () => {
           ];
         },
         async get(id) {
+          if (id === "roadmap-priorities" && answered) {
+            const chat = await base.chats.get(id);
+            return { ...chat, lines: [chat.lines[0], retriedReply("roadmap-3", "A fresh answer.", "done")] };
+          }
           if (id === "branched-chat") {
             return {
               id,
@@ -1585,6 +1590,9 @@ describe("UPM-319 stop, retry and branch", () => {
     const retries = within(log).getAllByRole("button", { name: "Retry" });
     fireEvent.click(retries[retries.length - 1]);
     await waitFor(() => expect(retry).toHaveBeenCalledWith("roadmap-priorities", "roadmap-2", expect.anything()));
+    // The retried reply waits until its replacement is stored, then Branch is offered again.
+    answered = true;
+    expect(await within(log).findByText("A fresh answer.")).toBeTruthy();
     fireEvent.click(within(log).getByRole("button", { name: "Branch from here" }));
     await waitFor(() =>
       expect(branch).toHaveBeenCalledWith(
@@ -1595,6 +1603,132 @@ describe("UPM-319 stop, retry and branch", () => {
     );
     expect(await screen.findByRole("heading", { level: 2, name: "Branched chat" })).toBeTruthy();
     expect(screen.getByText("branched turn")).toBeTruthy();
+  });
+});
+
+/** An assistant reply to the roadmap chat's user line. */
+function retriedReply(id: string, body: string, status: "done" | "stopped" | "failed") {
+  return {
+    id,
+    role: "assistant" as const,
+    body,
+    model: "m1",
+    tokens: 4,
+    cost_usd: null,
+    at: "2026-11-23T02:15:00.000Z",
+    status,
+    reply_to: "roadmap-1",
+  };
+}
+
+describe("UPM-539 retry waits the same for every reply", () => {
+  afterEach(() => {
+    cleanup();
+  });
+
+  /** The stub, with the roadmap chat's thread read from lines() and retry answered by retry. */
+  function retryClient(lines: () => ReturnType<typeof retriedReply>[], retry: ApiClient["chats"]["retry"]): ApiClient {
+    const base = quick();
+    return {
+      ...base,
+      chats: {
+        ...base.chats,
+        async get(id) {
+          const chat = await base.chats.get(id);
+          return id === "roadmap-priorities" ? { ...chat, lines: [chat.lines[0], ...lines()] } : chat;
+        },
+        retry,
+      },
+    };
+  }
+
+  async function clickLastRetry() {
+    const log = messageLog();
+    const retries = within(log).getAllByRole("button", { name: "Retry" });
+    fireEvent.click(retries[retries.length - 1]);
+    return log;
+  }
+
+  it("retried stopped reply shows waiting state and reconciles", async () => {
+    let answered = false;
+    const retry = vi.fn<ApiClient["chats"]["retry"]>(async () => {});
+    renderChat(
+      "/chat",
+      retryClient(
+        () => [answered ? retriedReply("roadmap-3", "Full answer", "done") : retriedReply("stopped-1", "partial answer", "stopped")],
+        retry,
+      ),
+    );
+    expect(await screen.findByText("partial answer")).toBeTruthy();
+    const log = await clickLastRetry();
+    await waitFor(() => expect(retry).toHaveBeenCalledWith("roadmap-priorities", "stopped-1", expect.anything()));
+    expect(await within(log).findByText("Thinking")).toBeTruthy();
+    expect(within(log).queryByText("partial answer")).toBeNull();
+    expect(log.getAttribute("aria-busy")).toBe("true");
+
+    answered = true;
+    expect(await within(log).findByText("Full answer")).toBeTruthy();
+    expect(within(log).queryByText("partial answer")).toBeNull();
+    await waitFor(() => expect(within(log).queryByText("Thinking")).toBeNull());
+    expect(log.getAttribute("aria-busy")).toBe("false");
+  });
+
+  it("a retried done reply whose replacement failed shows both, as a refresh does", async () => {
+    let failed = false;
+    const retry = vi.fn<ApiClient["chats"]["retry"]>(async () => {});
+    const first = retriedReply("done-1", "First answer", "done");
+    renderChat("/chat", retryClient(() => (failed ? [first, retriedReply("failed-2", "No model could answer.", "failed")] : [first]), retry));
+    expect(await screen.findByText("First answer")).toBeTruthy();
+    const log = await clickLastRetry();
+    await waitFor(() => expect(retry).toHaveBeenCalledWith("roadmap-priorities", "done-1", expect.anything()));
+    expect(await within(log).findByText("Thinking")).toBeTruthy();
+    expect(within(log).queryByText("First answer")).toBeNull();
+
+    failed = true;
+    expect(await within(log).findByText("No model could answer.")).toBeTruthy();
+    expect(within(log).getByText("First answer")).toBeTruthy();
+    await waitFor(() => expect(within(log).queryByText("Thinking")).toBeNull());
+    expect(log.getAttribute("aria-busy")).toBe("false");
+  });
+
+  it("switching chats ends the wait for a retried reply", async () => {
+    const retry = vi.fn<ApiClient["chats"]["retry"]>(async () => {});
+    renderChat("/chat", retryClient(() => [retriedReply("done-1", "First answer", "done")], retry));
+    expect(await screen.findByText("First answer")).toBeTruthy();
+    const log = await clickLastRetry();
+    await waitFor(() => expect(retry).toHaveBeenCalledTimes(1));
+    expect(await within(log).findByText("Thinking")).toBeTruthy();
+    expect(within(log).queryByText("First answer")).toBeNull();
+
+    const list = await findChatList();
+    fireEvent.click(within(list).getByRole("button", { name: /Research summary/ }));
+    expect(await screen.findByRole("heading", { level: 2, name: "Research summary" })).toBeTruthy();
+    fireEvent.click(within(list).getByRole("button", { name: /Roadmap priorities/ }));
+    expect(await within(messageLog()).findByText("First answer")).toBeTruthy();
+    expect(within(messageLog()).queryByText("Thinking")).toBeNull();
+  });
+
+  it("a refused retry shows the reply again with the reason", async () => {
+    let refuse: (error: Error) => void = () => {};
+    const retry = vi.fn<ApiClient["chats"]["retry"]>(
+      () =>
+        new Promise<void>((_, reject) => {
+          refuse = reject;
+        }),
+    );
+    renderChat("/chat", retryClient(() => [retriedReply("done-1", "First answer", "done")], retry));
+    expect(await screen.findByText("First answer")).toBeTruthy();
+    const log = await clickLastRetry();
+    await waitFor(() => expect(retry).toHaveBeenCalledTimes(1));
+    expect(await within(log).findByText("Thinking")).toBeTruthy();
+    expect(within(log).queryByText("First answer")).toBeNull();
+
+    await act(async () => {
+      refuse(new BrainError(409, "a reply is already on its way"));
+    });
+    expect(await within(log).findByText("First answer")).toBeTruthy();
+    expect(await screen.findByText("A reply is already under way in this chat.")).toBeTruthy();
+    await waitFor(() => expect(within(log).queryByText("Thinking")).toBeNull());
   });
 });
 

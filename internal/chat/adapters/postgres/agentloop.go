@@ -13,6 +13,7 @@ import (
 
 	"github.com/upmo-ai/upmo/internal/chat/app"
 	"github.com/upmo-ai/upmo/internal/platform/agentloop"
+	"github.com/upmo-ai/upmo/internal/platform/audit"
 )
 
 const uniqueViolation = "23505"
@@ -140,6 +141,69 @@ func (s Store) AllowToolForChat(ctx context.Context, access app.Access, chatID, 
 	}
 	defer func() { _ = tx.Rollback(ctx) }()
 	if err := allowToolForChatTx(ctx, tx, chatID, access.UserID, toolName); err != nil {
+		return err
+	}
+	return tx.Commit(ctx)
+}
+
+// ListAllowances lists the tools this person allowed for a chat they can view,
+// oldest first. A chat they cannot view is ErrGone, not an empty list.
+func (s Store) ListAllowances(ctx context.Context, access app.Access, chatID string) ([]app.Allowance, error) {
+	tx, err := s.begin(ctx, access)
+	if err != nil {
+		return nil, err
+	}
+	defer func() { _ = tx.Rollback(ctx) }()
+	var one int
+	err = tx.QueryRow(ctx, `SELECT 1 FROM chat.chats WHERE id = $1::uuid`, chatID).Scan(&one)
+	if errors.Is(err, pgx.ErrNoRows) {
+		return nil, app.ErrGone
+	}
+	if err != nil {
+		return nil, fmt.Errorf("chat: allowances chat: %w", err)
+	}
+	rows, err := tx.Query(ctx, `
+		SELECT tool, created_at FROM chat.tool_allowances
+		WHERE chat_id = $1::uuid AND user_id = $2::uuid
+		ORDER BY created_at, tool`, chatID, access.UserID)
+	if err != nil {
+		return nil, fmt.Errorf("chat: allowances: %w", err)
+	}
+	got, err := pgx.CollectRows(rows, pgx.RowToStructByPos[app.Allowance])
+	if err != nil {
+		return nil, fmt.Errorf("chat: allowances: %w", err)
+	}
+	return got, tx.Commit(ctx)
+}
+
+// RevokeAllowance deletes this person's allowance of one tool for a chat they
+// can edit, and records it in the same transaction. A chat they cannot see is
+// ErrGone, one they can only view is ErrSay, and a tool they never allowed is
+// ErrNoAllowance.
+func (s Store) RevokeAllowance(ctx context.Context, access app.Access, chatID, tool string) error {
+	tx, err := s.begin(ctx, access)
+	if err != nil {
+		return err
+	}
+	defer func() { _ = tx.Rollback(ctx) }()
+	if err := lockChat(ctx, tx, chatID); err != nil {
+		return err
+	}
+	tag, err := tx.Exec(ctx, `
+		DELETE FROM chat.tool_allowances
+		WHERE chat_id = $1::uuid AND user_id = $2::uuid AND tool = $3`, chatID, access.UserID, tool)
+	if err != nil {
+		return fmt.Errorf("chat: revoke allowance: %w", err)
+	}
+	if tag.RowsAffected() == 0 {
+		return app.ErrNoAllowance
+	}
+	if err := audit.Record(ctx, tx, audit.Event{
+		Action:   audit.ChatAllowanceRevoke,
+		Outcome:  audit.Success,
+		TargetID: chatID,
+		Changes:  audit.Changes{Fields: []string{"tool"}, Values: map[string]audit.Change{"tool": {From: tool}}},
+	}); err != nil {
 		return err
 	}
 	return tx.Commit(ctx)

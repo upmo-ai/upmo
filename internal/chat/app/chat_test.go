@@ -287,3 +287,7 @@ func (f *fakeBook) Read(context.Context, Access, string) (Chat, error) {
 }
 func (f *fakeBook) ApproveHold(context.Context, Access, string, string, bool) error { return nil }
 func (f *fakeBook) DenyHold(context.Context, Access, string, string) error          { return nil }
+func (f *fakeBook) ListAllowances(context.Context, Access, string) ([]Allowance, error) {
+	return nil, nil
+}
+func (f *fakeBook) RevokeAllowance(context.Context, Access, string, string) error { return nil }

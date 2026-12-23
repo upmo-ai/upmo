@@ -18,6 +18,8 @@ const (
 	ChatDelete      Action = "chat.delete"
 	ChatHoldApprove Action = "chat.hold_approve"
 	ChatHoldDeny    Action = "chat.hold_deny"
+	// ChatAllowanceRevoke takes back one tool a person allowed for a chat.
+	ChatAllowanceRevoke Action = "chat.allowance_revoke"
 	// ChatShare replaces one chat's share.
 	ChatShare Action = "chat.share"
 	// ChatDefaultSet saves the person's own chat default: a route id, or an
@@ -47,6 +49,7 @@ func init() {
 	register(ChatDelete, "chat", classAPIActivity, activityUnknown)
 	register(ChatHoldApprove, "hold", classAPIActivity, activityUnknown, "state", "allow_for_chat")
 	register(ChatHoldDeny, "hold", classAPIActivity, activityUnknown, "state")
+	register(ChatAllowanceRevoke, "chat", classAPIActivity, activityUnknown, "tool")
 	register(ChatShare, "chat", classAPIActivity, activityUnknown, "grants", "visibility")
 	register(ChatDefaultSet, "chat_default", classAPIActivity, activityUnknown, "role", "route_id", "account_id", "model_id")
 	register(ChatDefaultClear, "chat_default", classAPIActivity, activityUnknown, "role")

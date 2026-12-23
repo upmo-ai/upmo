@@ -10,6 +10,7 @@ import type { ComposerOption } from "@upmo-ai/components";
 import {
   agentsQueryKey,
   BrainError,
+  chatAllowancesQueryKey,
   chatQueryKey,
   chatShareQueryKey,
   chatsQueryKey,
@@ -170,7 +171,9 @@ export function ChatPage() {
   // A reply the page asked for in this session is a wait even before the brain marks the
   // line pending, which tells it from a chat whose last line is simply the person's.
   const [asked, setAsked] = useState<Record<string, boolean>>({});
-  // Failed replies being asked for again: hidden until the new reply or failure lands.
+  // Replies being asked for again, whatever they ended as: each is hidden and
+  // the chat waits until a newer reply to its user line is stored, the retry is
+  // refused, or another chat is opened.
   const [retrying, setRetrying] = useState<ReadonlySet<string>>(new Set());
   // Lines sent in each chat, so that chat's thread returns to its newest
   // message and no other thread is moved.
@@ -257,7 +260,7 @@ export function ChatPage() {
     const last = data?.lines.at(-1);
     return (
       last?.status === "pending" ||
-      (last?.status === "failed" && retried.has(last.id)) ||
+      (last !== undefined && retried.has(last.id)) ||
       awaitingReply(data?.lines, repliesExpected)
     );
   };
@@ -275,6 +278,18 @@ export function ChatPage() {
       waiting(current.state.data, retrying) && !(streams && streamState === "streaming") ? REPLY_POLL_MS : false,
   });
   const lines = thread.data?.lines ?? noLines;
+  // A retry is over once its reply left the thread (a done reply replaced it,
+  // or another chat is open) or a newer stored reply answers the same user line.
+  const settled = [...retrying].filter((id) => {
+    const at = lines.findIndex((line) => line.id === id);
+    return (
+      at === -1 ||
+      lines
+        .slice(at + 1)
+        .some((later) => later.role === "assistant" && later.status !== "pending" && !!later.reply_to && later.reply_to === lines[at].reply_to)
+    );
+  });
+  if (settled.length > 0) setRetrying((ids) => new Set([...ids].filter((id) => !settled.includes(id))));
   const thinking = waiting(thread.data, retrying);
   const pending = lines.at(-1)?.status === "pending";
   const hold = thread.data?.hold;
@@ -418,7 +433,14 @@ export function ChatPage() {
     (input: { chatId: string; holdId: string; allowForChat: boolean }) =>
       api.chats.approveHold(input.chatId, input.holdId, input.allowForChat),
     [],
-    { shown: true, onSuccess: (_, input) => decided(input), onError: refused },
+    {
+      shown: true,
+      onSuccess: (_, input) => {
+        decided(input);
+        if (input.allowForChat) void queryClient.invalidateQueries({ queryKey: chatAllowancesQueryKey(input.chatId) });
+      },
+      onError: refused,
+    },
   );
   const deny = useWrite(
     (input: { chatId: string; holdId: string }) => api.chats.denyHold(input.chatId, input.holdId),
@@ -429,6 +451,20 @@ export function ChatPage() {
     hold !== undefined &&
     ((approve.isPending && approve.variables?.holdId === hold.id) ||
       (deny.isPending && deny.variables?.holdId === hold.id));
+
+  // The tools the viewer let run without a hold in the open chat. A failed
+  // revoke keeps the row and the shell banner words the failure.
+  const allowances = useQuery({
+    queryKey: chatAllowancesQueryKey(activeId ?? ""),
+    queryFn: () => api.chats.listAllowances(activeId ?? ""),
+    enabled: activeId !== undefined,
+  });
+  const allowed = allowances.data ?? [];
+  const revoke = useWrite(
+    (input: { chatId: string; tool: string }) => api.chats.revokeAllowance(input.chatId, input.tool),
+    [],
+    { onSuccess: (_, input) => void queryClient.invalidateQueries({ queryKey: chatAllowancesQueryKey(input.chatId) }) },
+  );
 
   const branch = useWrite(
     (input: { id: string; lineId: string; retry: boolean; picks: ChatPicks }) =>
@@ -792,7 +828,7 @@ export function ChatPage() {
             empty={threadEmpty}
           >
             {(thread.isError ? noLines : lines).map((line) => {
-              if ((line.status === "failed" || line.status === "stopped") && retrying.has(line.id)) return null;
+              if (retrying.has(line.id)) return null;
               if (line.status === "pending") {
                 return <ChatMessage key={line.id} role="assistant" content={line.body} streaming copyable={false} />;
               }
@@ -887,6 +923,35 @@ export function ChatPage() {
           </ChatThread>
 
           <div className="chat-composer-wrap">
+            {allowed.length > 0 ? (
+              <section className="chat-allowances" aria-labelledby="chat-allowances-title">
+                <Text id="chat-allowances-title" className="chat-allowances-title">
+                  Allowed in this chat
+                </Text>
+                <ul className="chat-allowances-list">
+                  {allowed.map((item, index) => (
+                    <li className="chat-allowance" key={item.tool}>
+                      <span id={`chat-allowance-${index}`} className="chat-allowance-tool">
+                        {item.tool}
+                      </span>
+                      {viewOnly ? null : (
+                        <Button
+                          size="xs"
+                          variant="subtle"
+                          aria-describedby={`chat-allowance-${index}`}
+                          disabled={revoke.isPending}
+                          onClick={() => {
+                            if (activeId) revoke.mutate({ chatId: activeId, tool: item.tool });
+                          }}
+                        >
+                          Revoke
+                        </Button>
+                      )}
+                    </li>
+                  ))}
+                </ul>
+              </section>
+            ) : null}
             {sendError ? (
               <div className="chat-send-error">
                 <StatusAlert tone="critical">{sendError}</StatusAlert>

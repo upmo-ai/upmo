@@ -10,6 +10,7 @@ import (
 	"mime/multipart"
 	"net/http"
 	"strings"
+	"time"
 
 	"github.com/upmo-ai/upmo/internal/chat/app"
 	"github.com/upmo-ai/upmo/internal/chat/domain"
@@ -47,6 +48,8 @@ func (h Handler) Mount(mux *http.ServeMux, guard func(http.Handler) http.Handler
 	mux.Handle("POST /api/chats/{id}/stop", wrap(http.HandlerFunc(h.stop)))
 	mux.Handle("POST /api/chats/{id}/holds/{hold}/approve", wrap(http.HandlerFunc(h.approveHold)))
 	mux.Handle("POST /api/chats/{id}/holds/{hold}/deny", wrap(http.HandlerFunc(h.denyHold)))
+	mux.Handle("GET /api/chats/{id}/allowances", wrap(http.HandlerFunc(h.listAllowances)))
+	mux.Handle("DELETE /api/chats/{id}/allowances/{tool}", wrap(http.HandlerFunc(h.revokeAllowance)))
 	mux.Handle("PATCH /api/chats/{id}", wrap(http.HandlerFunc(h.update)))
 	mux.Handle("DELETE /api/chats/{id}", wrap(http.HandlerFunc(h.delete)))
 	mux.Handle("GET /api/chats/{id}", wrap(http.HandlerFunc(h.read)))
@@ -84,6 +87,36 @@ func (h Handler) denyHold(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	w.WriteHeader(http.StatusAccepted)
+}
+
+// listAllowances answers the tools this person allowed for the chat.
+func (h Handler) listAllowances(w http.ResponseWriter, r *http.Request) {
+	access, ok := h.person(w, r)
+	if !ok {
+		return
+	}
+	got, err := app.ListAllowances(r.Context(), h.Book, access, r.PathValue("id"))
+	if refuse(w, err) {
+		return
+	}
+	body := make([]allowanceJSON, 0, len(got))
+	for _, allowance := range got {
+		body = append(body, allowanceJSON{Tool: allowance.Tool, CreatedAt: allowance.CreatedAt.UTC().Format(time.RFC3339Nano)})
+	}
+	writeJSON(w, http.StatusOK, body)
+}
+
+// revokeAllowance takes back one tool this person allowed for the chat. It
+// narrows what a reply may do, so it needs no step-up.
+func (h Handler) revokeAllowance(w http.ResponseWriter, r *http.Request) {
+	access, ok := h.person(w, r)
+	if !ok {
+		return
+	}
+	if refuse(w, app.RevokeAllowance(r.Context(), h.Book, access, r.PathValue("id"), r.PathValue("tool"))) {
+		return
+	}
+	w.WriteHeader(http.StatusNoContent)
 }
 
 func (h Handler) stop(w http.ResponseWriter, r *http.Request) {
@@ -409,6 +442,10 @@ func refuse(w http.ResponseWriter, err error) bool {
 		writeError(w, http.StatusNotFound, "no such hold")
 	case errors.Is(err, app.ErrHoldDecided):
 		writeError(w, http.StatusConflict, "that hold was already decided")
+	case errors.Is(err, app.ErrTool):
+		writeError(w, http.StatusBadRequest, "invalid tool name")
+	case errors.Is(err, app.ErrNoAllowance):
+		writeError(w, http.StatusNotFound, "no such allowance")
 	case errors.Is(err, app.ErrRetry):
 		writeError(w, http.StatusConflict, "that line cannot be retried")
 	case errors.Is(err, app.ErrBusy):

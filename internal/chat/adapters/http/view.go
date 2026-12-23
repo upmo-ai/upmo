@@ -94,6 +94,12 @@ type attemptJSON struct {
 	Reason string `json:"reason"`
 }
 
+// allowanceJSON is one tool a person allowed for a chat, and when.
+type allowanceJSON struct {
+	Tool      string `json:"tool"`
+	CreatedAt string `json:"created_at"`
+}
+
 func summaryBody(summary app.ChatSummary) summaryJSON {
 	return summaryJSON{
 		ID:           summary.ID,

@@ -9,6 +9,7 @@ func chatRoutes() []entry {
 		{pattern: "POST /api/chats/{id}/stop", route: Route{Action: ChatStop}},
 		{pattern: "POST /api/chats/{id}/holds/{hold}/approve", route: Route{Action: ChatHoldApprove}},
 		{pattern: "POST /api/chats/{id}/holds/{hold}/deny", route: Route{Action: ChatHoldDeny}},
+		{pattern: "DELETE /api/chats/{id}/allowances/{tool}", route: Route{Action: ChatAllowanceRevoke}},
 		{pattern: "PUT /api/chats/{id}/share", route: Route{Action: ChatShare}},
 		{pattern: "PATCH /api/chats/{id}", route: Route{Action: ChatUpdate}},
 		{pattern: "DELETE /api/chats/{id}", route: Route{Action: ChatDelete}},
