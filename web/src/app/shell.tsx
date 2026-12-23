@@ -35,6 +35,7 @@ import { membersQueryKey, sessionQueryKey, useApi, type ApiClient } from "./api"
 import { PasskeyOffer } from "../features/identity/passkey-offer";
 import { canManageMembers } from "../features/identity/rules";
 import type { Member } from "../features/identity/types";
+import { beginSignOut, clearSignInReturn, endSignOut } from "../features/knowledge/clip";
 import { NotificationsBell } from "../features/notifications/bell";
 import { TasksLiveness } from "../features/tasks/liveness";
 import { adminSections, settingsSections } from "../features/settings/settings";
@@ -476,14 +477,24 @@ export function Shell() {
   const logOut = async () => {
     setLoggingOut(true);
     try {
-      if (api.live) await endThisSession();
+      if (api.live) {
+        beginSignOut();
+        await endThisSession();
+      }
     } catch {
+      endSignOut();
       setLogoutError(true);
       setLoggingOut(false);
       return;
     }
-    queryClient.clear();
-    await navigate({ to: "/login" });
+    try {
+      await queryClient.cancelQueries();
+      await navigate({ to: "/login" });
+      queryClient.clear();
+      clearSignInReturn();
+    } finally {
+      endSignOut();
+    }
   };
 
   const fillMain = fillsMain(pathname);

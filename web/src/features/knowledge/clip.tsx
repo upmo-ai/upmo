@@ -34,8 +34,34 @@ function safeReturn(path: string): string | null {
   return signedOutPages.has(pathname) ? null : path;
 }
 
+// True from the moment a logout is sent until it settles: a 401 on the way then is the logout, not an expiry.
+let signingOut = false;
+
+export function beginSignOut(): void {
+  signingOut = true;
+}
+
+export function endSignOut(): void {
+  signingOut = false;
+}
+
+export function isSigningOut(): boolean {
+  return signingOut;
+}
+
+/** Forgets any page sign-in would come back to. */
+export function clearSignInReturn(): void {
+  try {
+    sessionStorage.removeItem(CLIP_RETURN_KEY);
+    sessionStorage.removeItem(RETURN_KEY);
+  } catch {
+    // Without storage nothing was kept.
+  }
+}
+
 /** Remembers that sign-in should come back to /clip. */
 export function rememberClipReturn(): void {
+  if (signingOut) return;
   try {
     sessionStorage.setItem(CLIP_RETURN_KEY, "/clip");
   } catch {
@@ -45,6 +71,7 @@ export function rememberClipReturn(): void {
 
 /** Remembers the page (pathname + search) sign-in should come back to; an unsafe path is not kept. */
 export function rememberSignInReturn(path: string): void {
+  if (signingOut) return;
   const safe = safeReturn(path);
   if (safe === null) return;
   if (safe === "/clip") {

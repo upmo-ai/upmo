@@ -18,6 +18,7 @@ import {
   type Team,
 } from "./api";
 import { createBrainApi } from "./brain-api";
+import { isSigningOut } from "../features/knowledge/clip";
 
 const sidebarRoutes = [
   ["/", "Home", "Home"],
@@ -1839,7 +1840,7 @@ describe("the live shell", () => {
 
   /** A brain for ada, signed in with a passkey so no offer shows. `answers` can be changed while the test runs. */
   // After a confirmed logout every read answers 401 unauthorized until a password sign-in, as the brain does.
-  function brain(answers: { members: Answer; workspace: Answer; logout?: Answer }) {
+  function brain(answers: { members: Answer; workspace: Answer; logout?: Answer; tasks?: Answer }) {
     let loggedOut = false;
     const fetcher = vi.fn<typeof fetch>(async (input, init) => {
       const path = String(input);
@@ -1858,6 +1859,7 @@ describe("the live shell", () => {
       }
       if (path === "/api/members") return answers.members();
       if (path === "/api/workspace") return answers.workspace();
+      if (path === "/api/tasks" && answers.tasks) return answers.tasks();
       if (path === "/api/tasks" || path === "/api/approvals" || path === "/api/providers" || path.startsWith("/api/notifications")) {
         return Response.json([]);
       }
@@ -2102,6 +2104,62 @@ describe("the live shell", () => {
     expect(screen.queryByText("Could not confirm logout")).toBeNull();
     const deletes = vi.mocked(fetch).mock.calls.filter(([path, init]) => path === "/api/session" && init?.method === "DELETE");
     expect(deletes).toHaveLength(2);
+  });
+
+  /** Opens /tasks with its first GET /api/tasks held, then clicks Log out with DELETE /api/session held too. */
+  async function logOutAcrossHeldPoll() {
+    sessionStorage.clear();
+    const poll = held();
+    const logout = held();
+    let polled = false;
+    brain({
+      members: members("Owner", "owner"),
+      workspace: northwind,
+      logout: logout.answer,
+      tasks: () => (polled ? Response.json([]) : ((polled = true), poll.answer())),
+    });
+    renderAt("/tasks", createBrainApi());
+    await screen.findByRole("heading", { level: 1, name: "Tasks" });
+    expect(polled).toBe(true);
+    act(() => {
+      screen.getByRole("button", { name: /^User account:/ }).click();
+    });
+    const logoutItem = await screen.findByRole("menuitem", { name: "Log out" });
+    act(() => {
+      logoutItem.click();
+    });
+    await waitFor(() => {
+      expect(vi.mocked(fetch).mock.calls.some(([path, init]) => path === "/api/session" && init?.method === "DELETE")).toBe(true);
+    });
+    // The brain has ended the session: the held poll answers 401 while DELETE is still on its way.
+    poll.release(Response.json({ error: "unauthorized" }, { status: 401 }));
+    await act(() => new Promise((resolve) => setTimeout(resolve, 50)));
+    return logout;
+  }
+
+  it("UPM-535 a poll answering 401 during Log out keeps no return page, so signing back in lands on Home", async () => {
+    const logout = await logOutAcrossHeldPoll();
+    expect(sessionStorage.getItem("upmo.return")).toBeNull();
+    logout.release(new Response(null, { status: 204 }));
+    expect(await screen.findByRole("button", { name: /^Log in$/ })).toBeTruthy();
+    expect(sessionStorage.getItem("upmo.return")).toBeNull();
+    expect(sessionStorage.getItem("upmo.clip.return")).toBeNull();
+    expect(isSigningOut()).toBe(false);
+
+    fireEvent.change(screen.getByLabelText("Email"), { target: { value: "ada@example.com" } });
+    fireEvent.change(screen.getByLabelText("Password"), { target: { value: "correct horse battery" } });
+    fireEvent.click(screen.getByRole("button", { name: /^Log in$/ }));
+    expect(await screen.findByRole("heading", { level: 1, name: "Home" })).toBeTruthy();
+  });
+
+  it("UPM-535 a poll answering 401 before Log out fails still shows Could not confirm logout", async () => {
+    const logout = await logOutAcrossHeldPoll();
+    logout.release(Response.json({ error: "unavailable" }, { status: 500 }));
+    expect(await screen.findByText("Could not confirm logout")).toBeTruthy();
+    expect(screen.getByRole("button", { name: "Retry" })).toBeTruthy();
+    expect(screen.queryByRole("button", { name: /^Log in$/ })).toBeNull();
+    expect(sessionStorage.getItem("upmo.return")).toBeNull();
+    expect(isSigningOut()).toBe(false);
   });
 
   it("UPM-535 Log out keeps no return page, so signing back in lands on Home", async () => {

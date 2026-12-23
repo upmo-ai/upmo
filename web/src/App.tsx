@@ -7,7 +7,7 @@ import { createBrainApi } from "./app/brain-api";
 import { DEFAULT_STALE_MS } from "./app/live";
 import { createAppRouter, type RouterHistory } from "./app/router";
 import { stubMode } from "./app/stub-mode";
-import { rememberSignInReturn } from "./features/knowledge/clip";
+import { isSigningOut, rememberSignInReturn } from "./features/knowledge/clip";
 
 function isUnauthorized(error: unknown): boolean {
   if (error instanceof BrainError) {
@@ -40,7 +40,8 @@ export function App({
   const [queryClient] = useState(() => {
     // A read or a write the brain refuses as signed out sends the person to sign in, then back here.
     const toLogin = (error: unknown) => {
-      if (!isUnauthorized(error)) return;
+      // A 401 while a logout is on its way is that logout; the logout itself leaves for /login.
+      if (!isUnauthorized(error) || isSigningOut()) return;
       const { pathname, searchStr } = router.state.location;
       if (pathname === "/login" || pathname === "/login/link" || pathname === "/terms" || pathname === "/privacy") {
         return;

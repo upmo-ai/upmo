@@ -14,6 +14,7 @@ import {
   type Passkey,
 } from "../../app/api";
 import { addPasskey, confirmWithPasskey, removePasskey, renamePasskey, StepUpRefused } from "../../app/passkeys";
+import { beginSignOut, clearSignInReturn, endSignOut } from "../knowledge/clip";
 import { formatDate } from "./format";
 import { canRemovePasskey, canRemovePassword, lastPasskeyReason, lastPasswordReason } from "./rules";
 import { RowAction } from "../../ui/icons";
@@ -82,8 +83,14 @@ export function SecurityPage() {
 
   // This device's session is over: drop every cached read and sign in again.
   const leave = async () => {
-    queryClient.clear();
-    await navigate({ to: "/login" });
+    try {
+      await queryClient.cancelQueries();
+      await navigate({ to: "/login" });
+      queryClient.clear();
+      clearSignInReturn();
+    } finally {
+      endSignOut();
+    }
   };
   const endSession = useMutation({
     meta: { shown: true },
@@ -93,15 +100,22 @@ export function SecurityPage() {
       if (!response.ok) throw new Error(sessionNotEnded);
       return "ended";
     },
-    onMutate: () => setSessionProblem(""),
+    onMutate: (item) => {
+      setSessionProblem("");
+      if (item.current) beginSignOut();
+    },
     onSuccess: async (result) => {
       if (result === "signed out") {
         await leave();
         return;
       }
+      endSignOut();
       await queryClient.invalidateQueries({ queryKey: ["live-sessions"] });
     },
-    onError: () => setSessionProblem(sessionNotEnded),
+    onError: () => {
+      endSignOut();
+      setSessionProblem(sessionNotEnded);
+    },
   });
   const endAll = useMutation({
     meta: { shown: true },
@@ -109,9 +123,13 @@ export function SecurityPage() {
       const response = await fetch("/api/sessions", { method: "DELETE", credentials: "include" });
       if (!response.ok && response.status !== 401) throw new Error(sessionsNotEnded);
     },
-    onMutate: () => setSessionProblem(""),
+    onMutate: () => {
+      setSessionProblem("");
+      beginSignOut();
+    },
     onSuccess: leave,
     onError: () => {
+      endSignOut();
       setEndingAll(false);
       setSessionProblem(sessionsNotEnded);
     },
