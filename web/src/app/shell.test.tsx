@@ -1840,7 +1840,19 @@ describe("the live shell", () => {
 
   /** A brain for ada, signed in with a passkey so no offer shows. `answers` can be changed while the test runs. */
   // After a confirmed logout every read answers 401 unauthorized until a password sign-in, as the brain does.
-  function brain(answers: { members: Answer; workspace: Answer; logout?: Answer; tasks?: Answer }) {
+  /** The roles the brain lists: owner and admin hold the three admin permissions, Coach teams:manage alone, Keeper roles:manage alone. */
+  const roleList: Answer = () =>
+    Response.json([
+      { id: "role-owner", name: "Owner", system: "owner", permissions: ["members:manage", "teams:manage", "roles:manage", "owners:manage"] },
+      { id: "role-admin", name: "Admin", system: "admin", permissions: ["members:manage", "teams:manage", "roles:manage"] },
+      { id: "role-member", name: "Member", system: "member", permissions: ["task:view"] },
+      { id: "role-viewer", name: "Viewer", system: "viewer", permissions: ["task:view"] },
+      { id: "role-auditor", name: "Auditor", system: "", permissions: ["task:view", "audit:view"] },
+      { id: "role-coach", name: "Coach", system: "", permissions: ["teams:manage", "task:view"] },
+      { id: "role-keeper", name: "Keeper", system: "", permissions: ["roles:manage", "task:view"] },
+    ]);
+
+  function brain(answers: { members: Answer; workspace: Answer; roles?: Answer; logout?: Answer; tasks?: Answer }) {
     let loggedOut = false;
     const fetcher = vi.fn<typeof fetch>(async (input, init) => {
       const path = String(input);
@@ -1858,6 +1870,7 @@ describe("the live shell", () => {
         return Response.json({ user_id: "ada", sign_in_method: "passkey", signed_in_at: "2026-12-20T09:00:00Z", has_password: false });
       }
       if (path === "/api/members") return answers.members();
+      if (path === "/api/roles") return (answers.roles ?? roleList)();
       if (path === "/api/workspace") return answers.workspace();
       if (path === "/api/tasks" && answers.tasks) return answers.tasks();
       if (path === "/api/tasks" || path === "/api/approvals" || path === "/api/providers" || path.startsWith("/api/notifications")) {
@@ -1920,6 +1933,72 @@ describe("the live shell", () => {
     expect(management() !== null).toBe(shown);
     // No "Admin" from the session shortcut: only the Admin role's own name says it.
     expect(document.body.textContent?.includes("Admin")).toBe(roleName === "Admin");
+  });
+
+  function launcherLinks() {
+    return within(screen.getByRole("dialog", { name: "Go to" }))
+      .getAllByRole("link")
+      .map((link) => link.getAttribute("href"));
+  }
+
+  async function openLauncher() {
+    await act(async () => {
+      window.dispatchEvent(new KeyboardEvent("keydown", { key: "k", metaKey: true, bubbles: true }));
+    });
+    await screen.findByRole("dialog", { name: "Go to" });
+  }
+
+  it("shows only Teams in Management, the breadcrumb and the launcher for a custom role with teams:manage alone", async () => {
+    brain({ members: members("Coach", ""), workspace: northwind });
+    renderAt("/admin/teams", createBrainApi());
+    expect(await screen.findByRole("heading", { level: 1, name: "Teams" })).toBeTruthy();
+    await waitFor(() => {
+      expect(within(sidebar()).getByRole("link", { name: "Teams" })).toBeTruthy();
+    });
+    expect(within(sidebar()).queryByRole("link", { name: "Members" })).toBeNull();
+    expect(within(sidebar()).queryByRole("link", { name: "Roles" })).toBeNull();
+    const topBar = document.querySelector<HTMLElement>(".shell-top-bar")!;
+    expect(within(topBar).getByRole("link", { name: "Management" }).getAttribute("href")).toBe("/admin/teams");
+
+    await openLauncher();
+    const links = launcherLinks();
+    expect(links).toContain("/admin/teams");
+    expect(links).not.toContain("/admin/members");
+    expect(links).not.toContain("/admin/roles");
+  });
+
+  it("shows only Roles in Management for a custom role with roles:manage alone", async () => {
+    brain({ members: members("Keeper", ""), workspace: northwind });
+    renderAt("/admin/roles", createBrainApi());
+    expect(await screen.findByRole("heading", { level: 1, name: "Roles" })).toBeTruthy();
+    await waitFor(() => {
+      expect(within(sidebar()).getByRole("link", { name: "Roles" })).toBeTruthy();
+    });
+    expect(within(sidebar()).queryByRole("link", { name: "Members" })).toBeNull();
+    expect(within(sidebar()).queryByRole("link", { name: "Teams" })).toBeNull();
+  });
+
+  it("hides Management for a custom role with none of the admin permissions", async () => {
+    brain({ members: members("Auditor", ""), workspace: northwind });
+    await home();
+    await waitFor(() => {
+      expect(summary()).toBe("Auditor · Northwind");
+    });
+    expect(management()).toBeNull();
+  });
+
+  it("shows the roles error and Retry, then Management after Retry", async () => {
+    const answers = brain({ members: members("Owner", "owner"), workspace: northwind, roles: failed });
+    await home();
+    expect(await screen.findByText("Failed to load roles.", undefined, { timeout: 3000 })).toBeTruthy();
+    expect(management()).toBeNull();
+
+    answers.roles = roleList;
+    fireEvent.click(screen.getByRole("button", { name: "Retry" }));
+    await waitFor(() => {
+      expect(management()).not.toBeNull();
+    });
+    expect(screen.queryByText("Failed to load roles.")).toBeNull();
   });
 
   it("UPM-499 shows the workspace name from GET /api/workspace", async () => {

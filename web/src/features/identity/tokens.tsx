@@ -27,6 +27,7 @@ const objectLabel: Record<ScopeObject, string> = {
   folder: "Folder",
   automation: "Automation",
   agent: "Agent",
+  artifact: "Artifact",
 };
 
 const actionLabel: Record<ScopeAction, string> = {

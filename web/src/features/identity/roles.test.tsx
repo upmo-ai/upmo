@@ -17,28 +17,39 @@ function renderAt(path: string) {
 
 // Only owner and admin open Admin Settings, so the actor cy is an Admin; the
 // permissions the brain lists for that role decide the controls.
-const roles = (adminPermissions: string[]) => [
+type Role = { id: string; name: string; system: string; permissions: string[]; members: number };
+
+const roles = (adminPermissions: string[], extra: Role[]) => [
   { id: "role-admin", name: "Admin", system: "admin", permissions: adminPermissions, members: 1 },
   { id: "role-people", name: "People lead", system: "", permissions: ["roles:manage", "task:view"], members: 0 },
   { id: "role-member", name: "Member", system: "member", permissions: ["task:view", "task:create"], members: 1 },
+  ...extra,
 ];
+
+type Write = { method: string; path: string; body: unknown };
 
 // The live roles are answered last, after the session and the members, so the
 // live role names only reach the table once the actor's own role is resolvable.
-function live(adminPermissions: string[]) {
+function live(adminPermissions: string[], extra: Role[] = []) {
+  const writes: Write[] = [];
   let release: () => void = () => {};
   const actorServed = new Promise<void>((resolve) => {
     release = resolve;
   });
   const served = new Set<string>();
-  const fetcher = (async (input: RequestInfo | URL) => {
+  const fetcher = (async (input: RequestInfo | URL, init?: RequestInit) => {
     const url = String(input);
     const path = url.slice(url.indexOf("/api/"));
+    const method = init?.method ?? "GET";
+    if (method !== "GET") {
+      writes.push({ method, path, body: init?.body ? JSON.parse(String(init.body)) : null });
+      return new Response(null, { status: 204 });
+    }
     served.add(path);
     if (served.has("/api/session") && served.has("/api/members")) release();
     if (path === "/api/roles") {
       await actorServed;
-      return Response.json(roles(adminPermissions));
+      return Response.json(roles(adminPermissions, extra));
     }
     if (path === "/api/session") return Response.json({ user_id: "cy", has_password: true, sign_in_method: "passkey" });
     if (path === "/api/passkeys") return Response.json([{ id: "passkey" }]);
@@ -64,7 +75,7 @@ function live(adminPermissions: string[]) {
     }
     return shellRead(String(input)) ?? new Response("missing", { status: 404 });
   }) as typeof fetch;
-  return { fetcher };
+  return { fetcher, writes };
 }
 
 async function settled() {
@@ -112,16 +123,98 @@ describe("roles page", () => {
     });
   });
 
-  it("hides role management from a person whose own role lacks roles:manage", async () => {
+  it("sends a person whose own role lacks roles:manage from the Roles page to Home with a notice", async () => {
     const { fetcher } = live(["task:view"]);
+    globalThis.fetch = fetcher;
+    renderAt("/admin/roles");
+
+    expect(await screen.findByRole("heading", { level: 1, name: "Home" })).toBeTruthy();
+    expect(screen.getByText("You do not have permission to view that page.")).toBeTruthy();
+    expect(screen.queryByRole("table", { name: "Roles" })).toBeNull();
+    expect(screen.queryByRole("button", { name: "New role" })).toBeNull();
+  });
+
+  it("confirms before deleting a custom role", async () => {
+    const recruiter = { id: "role-recruiter", name: "Recruiter", system: "", permissions: ["task:view"], members: 0 };
+    const { fetcher, writes } = live(["roles:manage", "task:view"], [recruiter]);
     globalThis.fetch = fetcher;
     renderAt("/admin/roles");
     await settled();
 
-    expect(screen.getByRole("table", { name: "Roles" })).toBeTruthy();
+    const row = within(screen.getByRole("table", { name: "Roles" })).getByText("Recruiter").closest("tr")!;
+    fireEvent.click(within(row).getByRole("button", { name: "Delete" }));
+    const dialog = await screen.findByRole("dialog", { name: "Delete Recruiter?" });
+    expect(within(dialog).getByRole("button", { name: "Delete role" })).toBeTruthy();
+    expect(writes).toEqual([]);
+
+    fireEvent.click(within(dialog).getByRole("button", { name: "Cancel" }));
     await waitFor(() => {
-      expect(screen.queryByRole("button", { name: "New role" })).toBeNull();
-      expect(screen.queryByRole("button", { name: "Duplicate People lead" })).toBeNull();
+      expect(screen.queryByRole("dialog", { name: "Delete Recruiter?" })).toBeNull();
+    });
+    expect(writes).toEqual([]);
+
+    fireEvent.click(within(row).getByRole("button", { name: "Delete" }));
+    const again = await screen.findByRole("dialog", { name: "Delete Recruiter?" });
+    fireEvent.click(within(again).getByRole("button", { name: "Delete role" }));
+    await waitFor(() => {
+      expect(writes).toEqual([{ method: "DELETE", path: "/api/roles/role-recruiter", body: null }]);
+    });
+  });
+
+  it("shows the full grantable permission catalog", async () => {
+    const { fetcher } = live(["roles:manage", "task:view"]);
+    globalThis.fetch = fetcher;
+    renderAt("/admin/roles");
+    await settled();
+
+    fireEvent.click(await screen.findByRole("button", { name: "New role" }));
+    const dialog = await screen.findByRole("dialog", { name: "New role" });
+    expect(within(dialog).getAllByRole("checkbox")).toHaveLength(37);
+    for (const name of [
+      "artifact:create",
+      "artifact:view",
+      "artifact:edit",
+      "artifact:share",
+      "artifact:delete",
+      "audit:view",
+      "usage:view",
+    ]) {
+      expect(within(dialog).getByLabelText(name)).toBeTruthy();
+    }
+    expect(within(dialog).queryByLabelText("owners:manage")).toBeNull();
+  });
+
+  it("displays all existing permissions on a duplicated role", async () => {
+    const copy = {
+      id: "role-copy",
+      name: "People lead copy",
+      system: "",
+      permissions: ["audit:view", "usage:view", "artifact:edit", "custom:legacy"],
+      members: 0,
+    };
+    const { fetcher, writes } = live(["roles:manage", "audit:view", "usage:view", "artifact:edit"], [copy]);
+    globalThis.fetch = fetcher;
+    renderAt("/admin/roles");
+    await settled();
+
+    const row = within(screen.getByRole("table", { name: "Roles" })).getByText("People lead copy").closest("tr")!;
+    fireEvent.click(within(row).getByRole("button", { name: "Edit" }));
+    const dialog = await screen.findByRole("dialog", { name: "Edit role" });
+    for (const name of ["audit:view", "usage:view", "artifact:edit", "custom:legacy"]) {
+      expect((within(dialog).getByLabelText(name) as HTMLInputElement).checked).toBe(true);
+    }
+    expect((within(dialog).getByLabelText("custom:legacy") as HTMLInputElement).disabled).toBe(true);
+    expect((within(dialog).getByLabelText("audit:view") as HTMLInputElement).disabled).toBe(false);
+
+    fireEvent.click(within(dialog).getByRole("button", { name: "Save role" }));
+    await waitFor(() => {
+      expect(writes).toEqual([
+        {
+          method: "PUT",
+          path: "/api/roles/role-copy",
+          body: { name: "People lead copy", permissions: ["audit:view", "usage:view", "artifact:edit"] },
+        },
+      ]);
     });
   });
 
@@ -132,7 +225,8 @@ describe("roles page", () => {
     globalThis.fetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
       if (String(input).endsWith("/api/roles")) {
         reads += 1;
-        if (failing) return Response.json({ error: "internal" }, { status: 500 });
+        // The /admin guard's read, shared with the shell, comes first; the page's own read is the one that fails.
+        if (failing && reads > 1) return Response.json({ error: "internal" }, { status: 500 });
       }
       return fetcher(input, init);
     }) as typeof fetch;
@@ -144,14 +238,14 @@ describe("roles page", () => {
       expect(within(table).queryByText(name)).toBeNull();
     }
     expect(screen.queryByRole("button", { name: "New role" })).toBeNull();
-    // The first read and two retries on a 500.
-    expect(reads).toBe(3);
+    // The guard's read, then the page's first read and two retries on a 500.
+    expect(reads).toBe(4);
 
     failing = false;
     fireEvent.click(screen.getByRole("button", { name: "Retry" }));
     await settled();
     expect(screen.queryByText("Failed to load roles.")).toBeNull();
-    expect(reads).toBe(4);
+    expect(reads).toBe(5);
   });
 });
 

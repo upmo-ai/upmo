@@ -518,7 +518,7 @@ describe("security on the brain, ending sessions", () => {
   });
 });
 
-/** The reads every live shell makes: ada as Owner, and the workspace name. */
+/** The reads every live shell makes: ada as Owner, the roles, and the workspace name. */
 function shellRead(path: string): Response | undefined {
   if (path.endsWith("/api/members")) {
     return Response.json([
@@ -531,6 +531,9 @@ function shellRead(path: string): Response | undefined {
         role: { id: "role-owner", name: "Owner", system: "owner" },
       },
     ]);
+  }
+  if (path.endsWith("/api/roles")) {
+    return Response.json([{ id: "role-owner", name: "Owner", system: "owner", permissions: ["members:manage", "teams:manage", "roles:manage"] }]);
   }
   if (path.endsWith("/api/workspace")) return Response.json({ name: "Northwind" });
   return undefined;

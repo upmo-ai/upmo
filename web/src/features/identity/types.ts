@@ -17,6 +17,8 @@ export interface Member {
   role: WorkspaceRole;
   /** The role's own name as the brain sends it, custom roles included. Absent in the stub. */
   roleName?: string;
+  /** The role's id as the brain sends it, to find its permissions in GET /api/roles. Absent in the stub. */
+  roleId?: string;
   teams: string[];
   avatarUrl?: string | null;
 }
@@ -99,7 +101,7 @@ export interface Team {
   name: string;
 }
 
-export const scopeObjects = ["task", "chat", "folder", "automation", "agent"] as const;
+export const scopeObjects = ["task", "chat", "folder", "automation", "agent", "artifact"] as const;
 
 export type ScopeObject = (typeof scopeObjects)[number];
 
