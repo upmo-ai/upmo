@@ -56,7 +56,7 @@ export function WorkspaceSettingsPage() {
   const [saved, setSaved] = useState(false);
   const [saving, setSaving] = useState(false);
   const [password, setPassword] = useState("");
-  const [confirm, setConfirm] = useState<null | (() => Promise<void>)>(null);
+  const [confirm, setConfirm] = useState<null | (() => Promise<boolean>)>(null);
 
   const form = typed ?? (settings.data ? { name: settings.data.name, agentId: settings.data.default_agent_id ?? "" } : null);
   const current = settings.data?.default_agent_id ?? null;
@@ -69,13 +69,13 @@ export function WorkspaceSettingsPage() {
       : []),
   ];
 
-  async function run(action: () => Promise<void>) {
+  async function run(action: () => Promise<boolean>) {
     setSaving(true);
     setSaved(false);
     try {
-      await action();
+      const done = await action();
       setError("");
-      setSaved(true);
+      setSaved(done);
     } catch (cause) {
       if (cause instanceof ConfirmPassword) {
         setConfirm(() => action);
@@ -108,10 +108,14 @@ export function WorkspaceSettingsPage() {
     return async () => {
       // A fresh read, so a change someone else made to a field this page does not edit is kept.
       const body = workspaceUpdate(await api.workspace(), name, agentId);
-      if (api.live) await memberWrite("/api/workspace", "PUT", body, passkeys.data?.length ?? 0);
-      else await api.updateWorkspace(body);
+      if (api.live) {
+        // undefined means the passkey prompt was canceled, so nothing was saved.
+        const updated = await memberWrite("/api/workspace", "PUT", body, passkeys.data?.length ?? 0);
+        if (updated === undefined) return false;
+      } else await api.updateWorkspace(body);
       await queryClient.invalidateQueries({ queryKey: WORKSPACE_KEY });
       await queryClient.invalidateQueries({ queryKey: SETTINGS_KEY });
+      return true;
     };
   }
 

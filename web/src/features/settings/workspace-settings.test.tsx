@@ -89,6 +89,7 @@ function brain(overrides: Partial<Record<"agents" | "limits" | "passkeys" | "put
       if (path === "/api/usage/limits") return state.limits ? state.limits() : Response.json(withRows);
       if (path === "/api/passkeys") return state.passkeys ? state.passkeys() : Response.json([{ id: "passkey" }]);
       if (path === "/api/session/verify/password") return state.verify ? state.verify(init) : Response.json({});
+      if (path === "/api/passkeys/step-up/options") return Response.json({ publicKey: {} });
       if (path === "/api/tasks" || path === "/api/approvals" || path === "/api/providers" || path.startsWith("/api/notifications")) {
         return Response.json([]);
       }
@@ -254,6 +255,36 @@ describe("workspace settings on a live brain", () => {
     expect(state.bodies["POST /api/session/verify/password"]).toEqual([{ password: "correct horse" }]);
     expect(state.bodies["PUT /api/workspace"]).toHaveLength(2);
     expect((state.bodies["PUT /api/workspace"]![1] as { name: string }).name).toBe("Acme Labs");
+  });
+
+  it("keeps typed values and shows no success when the passkey step-up is canceled", async () => {
+    const state = brain({ putWorkspace: () => Response.json({ error: "sign in again" }, { status: 403 }) });
+    vi.stubGlobal("PublicKeyCredential", { parseRequestOptionsFromJSON: (value: unknown) => value });
+    const { platform, userAgent } = navigator;
+    vi.stubGlobal("navigator", {
+      platform,
+      userAgent,
+      credentials: { get: async () => Promise.reject(new DOMException("dismissed", "NotAllowedError")) },
+    });
+    renderAt("/admin/workspace");
+    await loaded();
+    await waitFor(() => {
+      expect(state.log).toContain("GET /api/passkeys");
+      expect((screen.getByRole("button", { name: "Save workspace" }) as HTMLButtonElement).disabled).toBe(false);
+    });
+    type("Name", "Acme Labs");
+    fireEvent.click(screen.getByRole("button", { name: "Save workspace" }));
+
+    await waitFor(() => {
+      expect(state.log).toContain("POST /api/passkeys/step-up/options");
+      expect((screen.getByRole("button", { name: "Save workspace" }) as HTMLButtonElement).disabled).toBe(false);
+    });
+    const put = state.log.indexOf("PUT /api/workspace");
+    expect(state.log.slice(put)).not.toContain("GET /api/workspace");
+    expect(screen.queryByText("Workspace saved.")).toBeNull();
+    expect(screen.queryByRole("alert")).toBeNull();
+    expect(input("Name").value).toBe("Acme Labs");
+    expect(state.bodies["PUT /api/workspace"]).toHaveLength(1);
   });
 
   it("saves and clears limits from rows in micro-USD and ignores ceiling", async () => {
