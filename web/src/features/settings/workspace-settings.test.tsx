@@ -54,7 +54,9 @@ const withoutRows = {
 type Answer = (init?: RequestInit) => Response | Promise<Response>;
 
 /** A live brain for ada as Owner with settings:manage. Answers can change while a test runs; `log` records each call. */
-function brain(overrides: Partial<Record<"agents" | "limits" | "passkeys" | "putWorkspace" | "putLimit" | "verify", Answer>> = {}) {
+function brain(
+  overrides: Partial<Record<"agents" | "limits" | "passkeys" | "putWorkspace" | "putLimit" | "verify" | "options", Answer>> = {},
+) {
   const state = { workspace: { ...stored }, log: [] as string[], bodies: {} as Record<string, unknown[]>, ...overrides };
   vi.stubGlobal(
     "fetch",
@@ -89,7 +91,7 @@ function brain(overrides: Partial<Record<"agents" | "limits" | "passkeys" | "put
       if (path === "/api/usage/limits") return state.limits ? state.limits() : Response.json(withRows);
       if (path === "/api/passkeys") return state.passkeys ? state.passkeys() : Response.json([{ id: "passkey" }]);
       if (path === "/api/session/verify/password") return state.verify ? state.verify(init) : Response.json({});
-      if (path === "/api/passkeys/step-up/options") return Response.json({ publicKey: {} });
+      if (path === "/api/passkeys/step-up/options") return state.options ? state.options() : Response.json({ publicKey: {} });
       if (path === "/api/tasks" || path === "/api/approvals" || path === "/api/providers" || path.startsWith("/api/notifications")) {
         return Response.json([]);
       }
@@ -230,8 +232,9 @@ describe("workspace settings on a live brain", () => {
 
   it("handles password step-up on workspace save", async () => {
     let puts = 0;
+    // The server finds no passkey, so it asks for the password. The dialog is the shell's.
     const state = brain({
-      passkeys: () => Response.json([]),
+      options: () => Response.json({ error: "use password" }, { status: 409 }),
       putWorkspace: (init) => {
         puts += 1;
         if (puts === 1) return Response.json({ error: "sign in again" }, { status: 403 });
@@ -241,7 +244,6 @@ describe("workspace settings on a live brain", () => {
     renderAt("/admin/workspace");
     await loaded();
     await waitFor(() => {
-      expect(state.log).toContain("GET /api/passkeys");
       expect((screen.getByRole("button", { name: "Save workspace" }) as HTMLButtonElement).disabled).toBe(false);
     });
     type("Name", "Acme Labs");
@@ -269,7 +271,6 @@ describe("workspace settings on a live brain", () => {
     renderAt("/admin/workspace");
     await loaded();
     await waitFor(() => {
-      expect(state.log).toContain("GET /api/passkeys");
       expect((screen.getByRole("button", { name: "Save workspace" }) as HTMLButtonElement).disabled).toBe(false);
     });
     type("Name", "Acme Labs");
@@ -282,7 +283,7 @@ describe("workspace settings on a live brain", () => {
     const put = state.log.indexOf("PUT /api/workspace");
     expect(state.log.slice(put)).not.toContain("GET /api/workspace");
     expect(screen.queryByText("Workspace saved.")).toBeNull();
-    expect(screen.queryByRole("alert")).toBeNull();
+    expect(screen.getByRole("alert").textContent).toBe("Nothing was changed.");
     expect(input("Name").value).toBe("Acme Labs");
     expect(state.bodies["PUT /api/workspace"]).toHaveLength(1);
   });

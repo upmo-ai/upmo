@@ -64,14 +64,12 @@ export function RolesCard({
   roles,
   held,
   canManage,
-  passkeys,
   onChanged,
   run,
 }: {
   roles: LiveRole[];
   held: Set<string>;
   canManage: boolean;
-  passkeys: number;
   onChanged: () => Promise<void>;
   run: (action: () => Promise<void>) => Promise<void>;
 }) {
@@ -144,7 +142,6 @@ export function RolesCard({
                               `/api/roles/${role.id}/duplicate`,
                               "POST",
                               { name: `${role.name} copy` },
-                              passkeys,
                             );
                             await onChanged();
                           });
@@ -188,8 +185,8 @@ export function RolesCard({
           const payload = { name, permissions: granted };
           setOpen(false);
           void run(async () => {
-            if (id) await memberWrite(`/api/roles/${id}`, "PUT", payload, passkeys);
-            else await memberWrite("/api/roles", "POST", payload, passkeys);
+            if (id) await memberWrite(`/api/roles/${id}`, "PUT", payload);
+            else await memberWrite("/api/roles", "POST", payload);
             await onChanged();
           });
         }}
@@ -231,7 +228,7 @@ export function RolesCard({
           setDeleting(null);
           if (!role) return;
           void run(async () => {
-            await memberWrite(`/api/roles/${role.id}`, "DELETE", null, passkeys);
+            await memberWrite(`/api/roles/${role.id}`, "DELETE", null);
             await onChanged();
           });
         }}
@@ -258,14 +255,8 @@ export function RolesPage() {
     queryFn: () => liveJSON<LiveMember[]>("/api/members"),
     enabled: live,
   });
-  const passkeys = useQuery({
-    queryKey: ["live-member-passkeys"],
-    queryFn: () => liveJSON<{ id: string }[]>("/api/passkeys"),
-    enabled: live,
-  });
 
   const [error, setError] = useState("");
-  const passkeyCount = passkeys.data?.length ?? 0;
   // The stub has no roles: it shows the default ones to an owner.
   const roleList = live ? (roles.data ?? []) : defaultStubRoles;
   const actor = members.data?.find((member) => member.id === session.data?.user_id);
@@ -307,7 +298,6 @@ export function RolesPage() {
         roles={roleList}
         held={new Set(held.length > 0 ? held : roleList.flatMap((r) => r.permissions ?? []))}
         canManage={canManage}
-        passkeys={passkeyCount}
         onChanged={async () => {
           // The shell and the /admin guard read the actor's permissions from the admin roles.
           await Promise.all([roles.refetch(), queryClient.invalidateQueries({ queryKey: adminRolesQuery().queryKey })]);

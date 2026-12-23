@@ -10,10 +10,14 @@ import (
 
 	"github.com/upmo-ai/upmo/internal/identity/app"
 	"github.com/upmo-ai/upmo/internal/identity/domain"
+	"github.com/upmo-ai/upmo/internal/platform/audit"
 	"github.com/upmo-ai/upmo/internal/platform/httpserver"
 )
 
-const wrongPassword = `{"error":"Email or password is wrong"}` + "\n"
+const (
+	wrongPassword = `{"error":"Email or password is wrong"}` + "\n"
+	usePasskey    = `{"error":"use passkey"}` + "\n"
+)
 
 func (h Passkeys) passwordSignIn(w http.ResponseWriter, r *http.Request) {
 	var input struct {
@@ -72,6 +76,16 @@ func (h Passkeys) passwordVerify(w http.ResponseWriter, r *http.Request) {
 	if !ok {
 		return
 	}
+	// A password never freshens an account that has a passkey. It is answered
+	// here, before the throttle and the worker, so a guess spends nothing.
+	rows, err := h.Pass.Store.ListPasskeys(r.Context(), session.UserID)
+	if writePasswordErr(w, 0, err) {
+		return
+	}
+	if len(rows) > 0 {
+		h.refusePassword(w, r, session.UserID)
+		return
+	}
 	var input struct {
 		Password string `json:"password"`
 	}
@@ -84,10 +98,22 @@ func (h Passkeys) passwordVerify(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	retry, err := h.Password.Verify(r.Context(), session.UserID, session.ID, session.TokenHash, email, input.Password, httpserver.ClientIP(r.RemoteAddr, r.Header.Get("X-Forwarded-For"), h.Trusted))
+	if errors.Is(err, app.ErrUsePasskey) {
+		// A passkey was added while the password was checked.
+		h.refusePassword(w, r, session.UserID)
+		return
+	}
 	if writePasswordErr(w, retry, err) {
 		return
 	}
 	w.WriteHeader(http.StatusNoContent)
+}
+
+// refusePassword answers the step-up a password cannot pass, and names the
+// account for the denied event the middleware writes.
+func (h Passkeys) refusePassword(w http.ResponseWriter, r *http.Request, user domain.UserID) {
+	audit.Annotate(r.Context(), audit.Event{Reason: "passkey_required", TargetType: "user", TargetID: user.String()})
+	writePasswordErr(w, 0, app.ErrUsePasskey)
 }
 
 func (h Passkeys) passwordFresh(w http.ResponseWriter, r *http.Request) (app.Session, bool) {
@@ -112,6 +138,8 @@ func writePasswordErr(w http.ResponseWriter, retry time.Duration, err error) boo
 		writeRaw(w, http.StatusUnauthorized, unauthorized)
 	case errors.Is(err, app.ErrWrong):
 		writeRaw(w, http.StatusUnauthorized, wrongPassword)
+	case errors.Is(err, app.ErrUsePasskey):
+		writeRaw(w, http.StatusForbidden, usePasskey)
 	case errors.Is(err, domain.ErrSSORequired):
 		writeRaw(w, http.StatusForbidden, ssoRequired)
 	case errors.Is(err, app.ErrLimited):

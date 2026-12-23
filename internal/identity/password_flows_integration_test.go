@@ -173,6 +173,18 @@ func TestPasswordFlowsThroughTheWorker(t *testing.T) {
 		t.Fatalf("invited set = %d %s", rec.Code, rec.Body.String())
 	}
 	storedPassword(t, ctx, owner, invited.ID)
+	// The re-check below is a password-only step-up, so Bob gives up the passkey he made from the link.
+	var keys []struct {
+		ID string `json:"id"`
+	}
+	if rec := call(mux, http.MethodGet, "/api/passkeys", bob, nil); rec.Code != http.StatusOK || json.Unmarshal(rec.Body.Bytes(), &keys) != nil {
+		t.Fatalf("bob passkeys = %d %s", rec.Code, rec.Body.String())
+	}
+	for _, key := range keys {
+		if rec := call(mux, http.MethodDelete, "/api/passkeys/"+key.ID, bob, nil); rec.Code != http.StatusOK {
+			t.Fatalf("bob removes his passkey = %d %s", rec.Code, rec.Body.String())
+		}
+	}
 	signed := signIn("bob@example.com", "tide copper leaflet")
 	if signed.Code != http.StatusOK {
 		t.Fatalf("invited sign-in = %d %s", signed.Code, signed.Body.String())
@@ -216,5 +228,88 @@ func TestPasswordFlowsThroughTheWorker(t *testing.T) {
 	}
 	if stored := storedPassword(t, ctx, owner, invited.ID); stored != before {
 		t.Fatal("the stored password changed while the worker was down")
+	}
+}
+
+// Five wrong passwords a minute is the worker's limit for an address. The
+// sixth check is refused with the right password too, and the session stays stale.
+func TestStepUpPasswordVerifyIsLimited(t *testing.T) {
+	owner, pool, ctx := upBoth(t)
+	clock := dbNow(t, ctx, owner)
+	now := func() time.Time { return clock }
+	log := slog.New(slog.NewTextHandler(io.Discard, nil))
+	worker := workerkeys.Start(t, owner, sealer.Ring(t))
+	sessions := identity.Sessions(pool, domain.IdleTimeout, domain.MaxAge)
+	sessions.Now = now
+	emails := sealer.WorkerEmailOn(t, worker)
+	passkeys, err := identity.Passkeys(pool, emails, sessions, "http://localhost:5173", "localhost", log)
+	if err != nil {
+		t.Fatal(err)
+	}
+	passkeys.Now = now
+	passwords := identity.Passwords(pool, emails, sessions)
+	passwords.Keys = sealer.PasswordsOn(t, worker)
+	passwords.Now = now
+	mux := http.NewServeMux()
+	identity.MountPasskeys(mux, passkeys, passwords, nil)
+
+	// The install needs a joined owner before anyone else is added.
+	link, err := passkeys.Bootstrap(ctx, "ada@example.com", "Ada")
+	if err != nil {
+		t.Fatal(err)
+	}
+	soft, err := webauthn.NewSoft()
+	if err != nil {
+		t.Fatal(err)
+	}
+	finishLink(t, mux, soft, link)
+
+	const password = "correct horse battery"
+	var id string
+	if err := owner.QueryRow(ctx, `
+		INSERT INTO identity.users (email, email_hash, email_hash_key_id, name, role_id, joined_at)
+		VALUES ($1, $2, $3, 'Cy', (SELECT id FROM identity.roles WHERE key = 'member'), now())
+		RETURNING id::text`, sealUser(t, emails, "cy@example.com")...).Scan(&id); err != nil {
+		t.Fatal(err)
+	}
+	cy, err := domain.ParseUserID(id)
+	if err != nil {
+		t.Fatal(err)
+	}
+	cyCookie, cySession, err := sessions.Start(ctx, cy, "password", "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := passwords.Set(ctx, cy, cySession.ID, "cy@example.com", "Cy", password); err != nil {
+		t.Fatal(err)
+	}
+	clock = clock.Add(11 * time.Minute)
+	verify := func(typed string) *httptest.ResponseRecorder {
+		return postPassword(t, mux, http.MethodPost, "/api/session/verify/password", cyCookie, map[string]string{"password": typed})
+	}
+	session := func() (string, time.Time) {
+		t.Helper()
+		var method string
+		var signed time.Time
+		if err := owner.QueryRow(ctx, `SELECT sign_in_method, signed_in_at FROM identity.sessions WHERE user_id = $1`, cy).Scan(&method, &signed); err != nil {
+			t.Fatal(err)
+		}
+		return method, signed.UTC()
+	}
+	method, stale := session()
+	if method != "password" {
+		t.Fatalf("method before = %s, want password", method)
+	}
+
+	for range 5 {
+		if rec := verify("wrong horse battery"); rec.Code != http.StatusUnauthorized || rec.Body.String() != wrongPasswordBody {
+			t.Fatalf("wrong verify = %d %q, want 401 %q", rec.Code, rec.Body.String(), wrongPasswordBody)
+		}
+	}
+	if rec := verify(password); rec.Code != http.StatusTooManyRequests || rec.Body.String() != "{\"error\":\"slow down\"}\n" || rec.Header().Get("Retry-After") != "60" {
+		t.Fatalf("sixth verify = %d %q retry %q, want 429 slow down and Retry-After 60", rec.Code, rec.Body.String(), rec.Header().Get("Retry-After"))
+	}
+	if method, signed := session(); method != "password" || !signed.Equal(stale) {
+		t.Fatalf("session after the limited verify = %s %s, want password %s", method, signed, stale)
 	}
 }

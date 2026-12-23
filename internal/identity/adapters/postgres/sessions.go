@@ -176,6 +176,21 @@ func (s Sessions) Refresh(ctx context.Context, id, method string, at time.Time) 
 		return err
 	}
 	defer func() { _ = tx.Rollback(ctx) }()
+	if method == "password" {
+		// A password never freshens an account that has a passkey. The row lock is
+		// the one every passkey insert takes, so a passkey added meanwhile commits
+		// first and is seen.
+		if _, err := tx.Exec(ctx, `SELECT 1 FROM identity.users WHERE id = (SELECT user_id FROM identity.sessions WHERE id = $1) FOR NO KEY UPDATE`, id); err != nil {
+			return err
+		}
+		var hasPasskey bool
+		if err := tx.QueryRow(ctx, `SELECT EXISTS (SELECT 1 FROM identity.passkeys WHERE user_id = (SELECT user_id FROM identity.sessions WHERE id = $1))`, id).Scan(&hasPasskey); err != nil {
+			return err
+		}
+		if hasPasskey {
+			return app.ErrUsePasskey
+		}
+	}
 	if _, err := tx.Exec(ctx, `UPDATE identity.sessions SET sign_in_method = $2, signed_in_at = $3 WHERE id = $1`, id, method, at); err != nil {
 		return err
 	}

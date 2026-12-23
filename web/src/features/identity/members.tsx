@@ -4,6 +4,7 @@ import { useState } from "react";
 import { Badge, Button, Checkbox, ConfirmDialog, Input, PageHeader, Select, Table } from "@upmo-ai/components";
 
 import {
+  BrainError,
   MEMBERS_KEY,
   SESSION_KEY,
   meQueryKey,
@@ -15,7 +16,7 @@ import {
   type ViewRole,
   type WorkspaceRole,
 } from "../../app/api";
-import { fresh } from "../../app/passkeys";
+import { withStepUp } from "../../app/passkeys";
 import { RowAction } from "../../ui/icons";
 import {
   canManageMembers,
@@ -327,10 +328,6 @@ function LiveMembers() {
     queryKey: ["live-member-session"],
     queryFn: () => liveObject<{ user_id: string; has_password: boolean }>("/api/session"),
   });
-  const passkeys = useQuery({
-    queryKey: ["live-member-passkeys"],
-    queryFn: () => liveJSON<{ id: string }[]>("/api/passkeys"),
-  });
   const [email, setEmail] = useState("");
   const [name, setName] = useState("");
   const [roleId, setRoleId] = useState("");
@@ -349,7 +346,6 @@ function LiveMembers() {
   const teamChoices = teams.data ?? [];
   const choices = roleChoices(roles.data ?? [], actor);
   const actorOwns = actor?.role.system === "owner";
-  const passkeyCount = passkeys.data?.length ?? 0;
   const removing = list.find((member) => member.id === removeId) ?? null;
 
   async function run(action: () => Promise<void>) {
@@ -422,7 +418,6 @@ function LiveMembers() {
                 "/api/members",
                 "POST",
                 { email, name, role_id: roleId },
-                passkeyCount,
               );
               const token = typeof body === "object" && body && "token" in body ? String(body.token) : "";
               setLink(`${window.location.origin}/login/link#${token}`);
@@ -500,9 +495,9 @@ function LiveMembers() {
                             const on = event.currentTarget.checked;
                             void run(async () => {
                               if (on) {
-                                await memberWrite(`/api/teams/${team.id}/members`, "POST", { user_id: member.id }, passkeyCount);
+                                await memberWrite(`/api/teams/${team.id}/members`, "POST", { user_id: member.id });
                               } else {
-                                await memberWrite(`/api/teams/${team.id}/members/${member.id}`, "DELETE", null, passkeyCount);
+                                await memberWrite(`/api/teams/${team.id}/members/${member.id}`, "DELETE", null);
                               }
                               await members.refetch();
                             });
@@ -532,7 +527,7 @@ function LiveMembers() {
                               ? `/api/members/${member.id}/invite-link`
                               : `/api/members/${member.id}/reset-link`;
                             void run(async () => {
-                              const body = await memberWrite(path, "POST", null, passkeyCount);
+                              const body = await memberWrite(path, "POST", null);
                               const token = typeof body === "object" && body && "token" in body ? String(body.token) : "";
                               setLink(`${window.location.origin}/login/link#${token}`);
                             });
@@ -568,7 +563,7 @@ function LiveMembers() {
           setRemoveId(null);
           if (!id) return;
           void run(async () => {
-            await memberWrite(`/api/members/${id}`, "DELETE", null, passkeyCount);
+            await memberWrite(`/api/members/${id}`, "DELETE", null);
             await members.refetch();
           });
         }}
@@ -588,7 +583,7 @@ function LiveMembers() {
           setPendingRole(null);
           if (!pending) return;
           void run(async () => {
-            await memberWrite(`/api/members/${pending.member.id}/role`, "PUT", { role_id: pending.role.id }, passkeyCount);
+            await memberWrite(`/api/members/${pending.member.id}/role`, "PUT", { role_id: pending.role.id });
             await members.refetch();
           });
         }}
@@ -627,8 +622,9 @@ export async function liveObject<T extends object>(path: string): Promise<T> {
   return (await response.json()) as T;
 }
 
-export async function memberWrite(path: string, method: string, body: unknown, passkeys: number): Promise<unknown> {
-  const send = async () => {
+/** Sends one admin write. On a stale session it steps up, with a passkey or with the password dialog, and sends it once more. */
+export async function memberWrite(path: string, method: string, body: unknown): Promise<unknown> {
+  return withStepUp(async () => {
     const response = await fetch(path, {
       method,
       credentials: "include",
@@ -637,14 +633,11 @@ export async function memberWrite(path: string, method: string, body: unknown, p
     });
     const payload = await readPayload(response);
     if (response.status === 403 && payload.error === "sign in again") {
-      if (passkeys === 0) throw new ConfirmPassword();
-      throw { status: 403, error: "sign in again" };
+      throw new BrainError(403, "sign in again");
     }
     if (!response.ok) throw new Error(payload.error || "Try again.");
     return payload.value;
-  };
-  if (passkeys === 0) return send();
-  return fresh(send);
+  });
 }
 
 export const roleObjects = ["task", "chat", "folder", "automation", "agent", "artifact"] as const;

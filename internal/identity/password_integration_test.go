@@ -101,13 +101,14 @@ func TestPasswordSignIn(t *testing.T) {
 	if stale.Code != http.StatusForbidden {
 		t.Fatalf("stale %d %s", stale.Code, stale.Body.String())
 	}
+	// The account has a passkey, so its password never freshens the session.
 	verified := postPassword(t, mux, http.MethodPost, "/api/session/verify/password", token, map[string]string{"password": password})
-	if verified.Code != http.StatusNoContent {
-		t.Fatalf("verify %d %s", verified.Code, verified.Body.String())
+	if verified.Code != http.StatusForbidden || verified.Body.String() != usePasskeyBody {
+		t.Fatalf("verify %d %q, want 403 %q", verified.Code, verified.Body.String(), usePasskeyBody)
 	}
 	again := postPassword(t, mux, http.MethodPut, "/api/password", token, map[string]string{"password": password})
-	if again.Code != http.StatusNoContent {
-		t.Fatalf("set after verify %d %s", again.Code, again.Body.String())
+	if again.Code != http.StatusForbidden || again.Body.String() != signInAgain {
+		t.Fatalf("set after a refused verify %d %q, want 403 %q", again.Code, again.Body.String(), signInAgain)
 	}
 
 	signed := postPassword(t, mux, http.MethodPost, "/api/sign-in/password", "", map[string]string{"email": "ada@example.com", "password": password})

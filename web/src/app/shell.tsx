@@ -45,6 +45,7 @@ import { ThemeSwitch, useThemeChoice } from "../theme";
 import { ShellIcon } from "../ui/icons";
 import { CommandLauncher } from "./command-launcher";
 import { fillsMain } from "./layout";
+import { PasswordConfirm } from "./password-confirm";
 import { endThisSession } from "./passkeys";
 import { redirectNotice, useRedirectNotice } from "./redirect-notice";
 
@@ -652,6 +653,7 @@ export function Shell() {
         <ReadError message="Failed to load workspace." onRetry={() => void workspace.refetch()} />
       ) : null}
       <PasskeyOffer />
+      <PasswordConfirm />
       <Outlet />
     </AppFrame>
   );

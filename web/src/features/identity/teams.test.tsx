@@ -1,5 +1,5 @@
 import { createMemoryHistory } from "@tanstack/react-router";
-import { cleanup, fireEvent, render, screen, within } from "@testing-library/react";
+import { cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
 import { App } from "../../App";
@@ -14,6 +14,7 @@ function renderAt(path: string, client?: ApiClient) {
       <App history={history} client={client} />
     </AppProviders>,
   );
+  return history;
 }
 
 describe("teams page", () => {
@@ -87,6 +88,182 @@ describe("teams page", () => {
     expect(within(table).getByText("Ops")).toBeTruthy();
     const asked = fetcher.mock.calls.map(([input]) => String(input));
     expect(asked.filter((url) => url !== "/api/session")).toEqual([]);
+  });
+});
+
+type Answer = (init?: RequestInit) => Response | Promise<Response>;
+
+/**
+ * The Teams page on a live brain for ada, who has a password and no passkey.
+ * The first new team is stale; answers can change while a test runs.
+ */
+function brain(overrides: { postTeam?: Answer; verify?: Answer } = {}) {
+  const state = { log: [] as string[], bodies: {} as Record<string, unknown[]>, ...overrides };
+  vi.stubGlobal(
+    "fetch",
+    vi.fn<typeof fetch>(async (request, init) => {
+      const path = String(request);
+      const method = init?.method ?? "GET";
+      state.log.push(`${method} ${path}`);
+      if (typeof init?.body === "string") (state.bodies[`${method} ${path}`] ??= []).push(JSON.parse(init.body));
+      if (path === "/api/session") return Response.json({ user_id: "ada", sign_in_method: "password", has_password: true });
+      if (path === "/api/members") {
+        return Response.json([
+          { id: "ada", name: "Ada Lovelace", email: "ada@example.com", invited: false, teams: [], role: { id: "role-owner", name: "Owner", system: "owner" } },
+        ]);
+      }
+      if (path === "/api/roles") {
+        return Response.json([{ id: "role-owner", name: "Owner", system: "owner", permissions: ["teams:manage"] }]);
+      }
+      if (path === "/api/teams" && method === "POST") {
+        const first = state.bodies["POST /api/teams"]?.length === 1;
+        return state.postTeam ? state.postTeam(init) : first ? stale() : Response.json({ id: "team-platform" });
+      }
+      if (path === "/api/teams") return Response.json([]);
+      if (path === "/api/passkeys") return Response.json([]);
+      // The server decides: with no passkey to prompt for, it names the password.
+      if (path === "/api/passkeys/step-up/options") return Response.json({ error: "use password" }, { status: 409 });
+      if (path === "/api/session/verify/password") return state.verify ? state.verify(init) : new Response(null, { status: 204 });
+      if (path === "/api/workspace") return Response.json({ name: "Northwind" });
+      if (path === "/api/tasks" || path === "/api/approvals" || path === "/api/providers" || path.startsWith("/api/notifications")) {
+        return Response.json([]);
+      }
+      return Response.json({ error: "not found" }, { status: 404 });
+    }),
+  );
+  return state;
+}
+
+const dialogName = { name: "Confirm your password" };
+const stale = (): Response => Response.json({ error: "sign in again" }, { status: 403 });
+
+/** Submits a new team, which is stale, so the step-up opens. */
+async function askForPassword() {
+  await screen.findByRole("button", { name: "New team" });
+  fireEvent.change(screen.getByLabelText("Team name"), { target: { value: "Platform" } });
+  fireEvent.click(screen.getByRole("button", { name: "New team" }));
+  return screen.findByRole("dialog", dialogName);
+}
+
+function confirm(dialog: HTMLElement) {
+  fireEvent.change(within(dialog).getByLabelText("Password"), { target: { value: "correct horse" } });
+  fireEvent.click(within(dialog).getByRole("button", { name: "Confirm password" }));
+}
+
+describe("teams page when the step-up asks for a password", () => {
+  beforeEach(() => {
+    localStorage.clear();
+    sessionStorage.clear();
+  });
+
+  afterEach(() => {
+    cleanup();
+    vi.unstubAllGlobals();
+  });
+
+  it("UPM-532 7.a asks once, and a change that is stale again is shown and not asked for again", async () => {
+    const state = brain({ postTeam: stale });
+    renderAt("/admin/teams", createBrainApi());
+    const dialog = await askForPassword();
+    confirm(dialog);
+
+    await waitFor(() => expect(screen.getByRole("alert").textContent).toBe("sign in again"));
+    // The dialog closed after the password was taken.
+    await waitFor(() => expect(screen.queryByRole("dialog", dialogName)).toBeNull());
+    expect(state.bodies["POST /api/session/verify/password"]).toEqual([{ password: "correct horse" }]);
+    expect(state.bodies["POST /api/teams"]).toEqual([{ name: "Platform" }, { name: "Platform" }]);
+    expect(state.log.filter((line) => line === "POST /api/passkeys/step-up/options")).toHaveLength(1);
+  });
+
+  it("UPM-532 10.a goes to sign in and keeps this page for the way back when the session is gone", async () => {
+    const state = brain({ verify: () => Response.json({ error: "unauthorized" }, { status: 401 }) });
+    const history = renderAt("/admin/teams", createBrainApi());
+    const dialog = await askForPassword();
+    confirm(dialog);
+
+    await waitFor(() => expect(history.location.pathname).toBe("/login"));
+    expect(sessionStorage.getItem("upmo.return")).toBe("/admin/teams");
+    expect(state.bodies["POST /api/teams"]).toHaveLength(1);
+  });
+
+  it("UPM-532 10.b starts in the password field and keeps Confirm password disabled until there is a password", async () => {
+    const state = brain();
+    renderAt("/admin/teams", createBrainApi());
+    const dialog = await askForPassword();
+    const field = within(dialog).getByLabelText("Password");
+    const button = within(dialog).getByRole("button", { name: "Confirm password" }) as HTMLButtonElement;
+    expect(document.activeElement).toBe(field);
+    expect(button.disabled).toBe(true);
+
+    fireEvent.change(field, { target: { value: "correct horse" } });
+    expect(button.disabled).toBe(false);
+    expect(within(dialog).queryByRole("alert")).toBeNull();
+    expect(state.bodies["POST /api/session/verify/password"]).toBeUndefined();
+  });
+
+  it.each([
+    [
+      "a wrong password",
+      () => Response.json({ error: "Email or password is wrong" }, { status: 401 }),
+      "That password is wrong.",
+    ],
+    ["too many tries", () => Response.json({ error: "slow down" }, { status: 429 }), "Too many tries. Wait a minute, then try again."],
+    ["a worker that is down", () => Response.json({ error: "try again" }, { status: 503 }), "Try again."],
+    ["no connection", () => Promise.reject(new TypeError("Failed to fetch")), "Upmo can't reach the server. Try again."],
+  ])("UPM-532 10.b keeps the dialog open on %s and says: %s", async (_case, verify, sentence) => {
+    const state = brain({ verify });
+    renderAt("/admin/teams", createBrainApi());
+    const dialog = await askForPassword();
+    confirm(dialog);
+
+    expect((await within(dialog).findByRole("alert")).textContent).toBe(sentence);
+    expect(within(dialog).getByLabelText("Password").value).toBe(_case === "a wrong password" ? "" : "correct horse");
+    expect(state.bodies["POST /api/session/verify/password"]).toEqual([{ password: "correct horse" }]);
+    expect(state.bodies["POST /api/teams"]).toHaveLength(1);
+  });
+
+  it("UPM-532 10.b sends the password when Enter is pressed in the field", async () => {
+    const state = brain();
+    renderAt("/admin/teams", createBrainApi());
+    const dialog = await askForPassword();
+    fireEvent.change(within(dialog).getByLabelText("Password"), { target: { value: "correct horse" } });
+    fireEvent.keyDown(within(dialog).getByLabelText("Password"), { key: "Enter" });
+
+    await waitFor(() => expect(state.bodies["POST /api/teams"]).toHaveLength(2));
+    expect(state.bodies["POST /api/session/verify/password"]).toEqual([{ password: "correct horse" }]);
+    await waitFor(() => expect(screen.queryByRole("dialog", dialogName)).toBeNull());
+  });
+
+  it.each([
+    ["Escape", (dialog: HTMLElement) => fireEvent.keyDown(within(dialog).getByLabelText("Password"), { key: "Escape" })],
+    ["Cancel", (dialog: HTMLElement) => fireEvent.click(within(dialog).getByRole("button", { name: "Cancel" }))],
+  ])("UPM-532 10.b closes on %s, changes nothing and returns focus to the button that opened it", async (_how, close) => {
+    const state = brain();
+    renderAt("/admin/teams", createBrainApi());
+    const newTeam = await screen.findByRole("button", { name: "New team" });
+    newTeam.focus();
+    fireEvent.change(screen.getByLabelText("Team name"), { target: { value: "Platform" } });
+    fireEvent.click(newTeam);
+    const dialog = await screen.findByRole("dialog", dialogName);
+    close(dialog);
+
+    await waitFor(() => expect(screen.queryByRole("dialog", dialogName)).toBeNull());
+    expect(screen.getByRole("alert").textContent).toBe("Nothing was changed.");
+    await waitFor(() => expect(document.activeElement).toBe(newTeam));
+    expect(screen.getByLabelText("Team name").value).toBe("Platform");
+    expect(state.bodies["POST /api/teams"]).toHaveLength(1);
+    expect(state.bodies["POST /api/session/verify/password"]).toBeUndefined();
+  });
+
+  it("UPM-532 10.b closes on a passkey added meanwhile and the page says to use it", async () => {
+    const state = brain({ verify: () => Response.json({ error: "use passkey" }, { status: 403 }) });
+    renderAt("/admin/teams", createBrainApi());
+    const dialog = await askForPassword();
+    confirm(dialog);
+
+    await waitFor(() => expect(screen.getByRole("alert").textContent).toBe("This account has a passkey now. Try again to use it."));
+    await waitFor(() => expect(screen.queryByRole("dialog", dialogName)).toBeNull());
+    expect(state.bodies["POST /api/teams"]).toHaveLength(1);
   });
 });
 

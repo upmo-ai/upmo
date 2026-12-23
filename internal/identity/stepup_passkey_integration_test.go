@@ -261,32 +261,52 @@ func TestStepUpRefusesSignInChallenge(t *testing.T) {
 func TestStepUpOptionsRefuseWithoutPasskeys(t *testing.T) {
 	r := newStepUpRig(t)
 	bob := r.seedPerson(t, "bob@example.com", "Bob")
-	bobCookie, _, err := r.passkeys.Sessions.Start(r.ctx, bob, "password", "")
+	bobCookie, bobSession, err := r.passkeys.Sessions.Start(r.ctx, bob, "password", "")
 	if err != nil {
 		t.Fatal(err)
 	}
-	rec := call(r.mux, http.MethodPost, "/api/passkeys/step-up/options", bobCookie, nil)
-	if rec.Code != http.StatusBadRequest || rec.Body.String() != unauthorizedBody {
-		t.Fatalf("options without a passkey = %d %q, want 400 %q", rec.Code, rec.Body.String(), unauthorizedBody)
+	options := func() *httptest.ResponseRecorder {
+		return call(r.mux, http.MethodPost, "/api/passkeys/step-up/options", bobCookie, nil)
 	}
-	if signedOut(rec) {
-		t.Fatal("options without a passkey cleared the session cookie")
-	}
-	for _, item := range rec.Result().Cookies() {
-		if item.Name == httpapi.ChallengeCookie && item.Value != "" {
-			t.Fatal("options without a passkey set a challenge cookie")
+	// No ceremony starts, and the session stays signed in.
+	untouched := func(rec *httptest.ResponseRecorder) {
+		t.Helper()
+		if signedOut(rec) {
+			t.Fatal("options without a passkey cleared the session cookie")
+		}
+		for _, item := range rec.Result().Cookies() {
+			if item.Name == httpapi.ChallengeCookie && item.Value != "" {
+				t.Fatal("options without a passkey set a challenge cookie")
+			}
+		}
+		var saved int
+		if err := r.owner.QueryRow(r.ctx, `SELECT count(*) FROM identity.webauthn_challenges WHERE user_id = $1 OR user_id IS NULL`, bob).Scan(&saved); err != nil {
+			t.Fatal(err)
+		}
+		if saved != 0 {
+			t.Fatalf("challenges saved = %d, want 0", saved)
+		}
+		if session := call(r.mux, http.MethodGet, "/api/session", bobCookie, nil); session.Code != http.StatusOK {
+			t.Fatalf("bob session after = %d %s, want 200", session.Code, session.Body.String())
 		}
 	}
-	var saved int
-	if err := r.owner.QueryRow(r.ctx, `SELECT count(*) FROM identity.webauthn_challenges WHERE user_id = $1 OR user_id IS NULL`, bob).Scan(&saved); err != nil {
+
+	// No passkey and no password: there is no way to step up.
+	rec := options()
+	if rec.Code != http.StatusBadRequest || rec.Body.String() != unauthorizedBody {
+		t.Fatalf("options with no passkey and no password = %d %q, want 400 %q", rec.Code, rec.Body.String(), unauthorizedBody)
+	}
+	untouched(rec)
+
+	// No passkey but a password: the server says which one to ask for.
+	if err := r.passwords.Set(r.ctx, bob, bobSession.ID, "bob@example.com", "Bob", stepUpPassword); err != nil {
 		t.Fatal(err)
 	}
-	if saved != 0 {
-		t.Fatalf("challenges saved = %d, want 0", saved)
+	rec = options()
+	if rec.Code != http.StatusConflict || rec.Body.String() != usePasswordBody {
+		t.Fatalf("options with a password and no passkey = %d %q, want 409 %q", rec.Code, rec.Body.String(), usePasswordBody)
 	}
-	if session := call(r.mux, http.MethodGet, "/api/session", bobCookie, nil); session.Code != http.StatusOK {
-		t.Fatalf("bob session after = %d %s, want 200", session.Code, session.Body.String())
-	}
+	untouched(rec)
 }
 
 func TestStepUpRefusesAnotherPersonsChallenge(t *testing.T) {

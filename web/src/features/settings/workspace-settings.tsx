@@ -12,7 +12,7 @@ import {
 } from "../../app/api";
 import { workspaceUpdate } from "../../app/brain-api";
 import { WORKSPACE_KEY } from "../../app/shell";
-import { ConfirmPassword, liveJSON, memberWrite } from "../identity/members";
+import { ConfirmPassword, memberWrite } from "../identity/members";
 import { microToUsdText, usdToMicro } from "../providers/models";
 import { formatMicroUsd } from "../usage/format";
 
@@ -45,12 +45,6 @@ export function WorkspaceSettingsPage() {
   const settings = useQuery({ queryKey: SETTINGS_KEY, queryFn: () => api.workspace() });
   const agents = useQuery({ queryKey: agentsQueryKey(), queryFn: () => api.agents.list() });
   const limits = useQuery({ queryKey: usageLimitsQueryKey(), queryFn: () => api.usageLimits() });
-  // The same read the Members page makes: no passkey means a password step-up.
-  const passkeys = useQuery({
-    queryKey: ["live-member-passkeys"],
-    queryFn: () => liveJSON<{ id: string }[]>("/api/passkeys"),
-    enabled: api.live,
-  });
   const [typed, setTyped] = useState<{ name: string; agentId: string } | null>(null);
   const [error, setError] = useState("");
   const [saved, setSaved] = useState(false);
@@ -110,7 +104,7 @@ export function WorkspaceSettingsPage() {
       const body = workspaceUpdate(await api.workspace(), name, agentId);
       if (api.live) {
         // undefined means the passkey prompt was canceled, so nothing was saved.
-        const updated = await memberWrite("/api/workspace", "PUT", body, passkeys.data?.length ?? 0);
+        const updated = await memberWrite("/api/workspace", "PUT", body);
         if (updated === undefined) return false;
       } else await api.updateWorkspace(body);
       await queryClient.invalidateQueries({ queryKey: WORKSPACE_KEY });
