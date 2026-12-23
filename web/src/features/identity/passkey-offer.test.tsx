@@ -248,6 +248,37 @@ describe("passkey offer", () => {
     expect(await offerAppears()).toBe(false);
   });
 
+  it("UPM-532 8.k passkey offer: a canceled step-up before Add passkey keeps the offer up", async () => {
+    vi.stubGlobal("PublicKeyCredential", { parseCreationOptionsFromJSON: (value: unknown) => value });
+    const fetcher = vi.fn<typeof fetch>(async (input) => {
+      const path = String(input);
+      if (path === "/api/session") return Response.json({ user_id: "ada", sign_in_method: "password", has_password: true });
+      if (path === "/api/passkeys") return Response.json([]);
+      // A stale session on an account with no passkey: the server names the password.
+      if (path === "/api/passkeys/options") return Response.json({ error: "sign in again" }, { status: 403 });
+      if (path === "/api/passkeys/step-up/options") return Response.json({ error: "use password" }, { status: 409 });
+      return liveRead(path) ?? Response.json({ error: "not found" }, { status: 404 });
+    });
+    vi.stubGlobal("fetch", fetcher);
+    const client = createBrainApi();
+    const dismiss = vi.spyOn(client.me, "dismissPasskeyOffer");
+
+    renderHome(client);
+    const offer = await screen.findByRole("region", { name: offerName });
+    act(() => {
+      within(offer).getByRole("button", { name: "Add passkey" }).click();
+    });
+    const dialog = await screen.findByRole("dialog", { name: "Confirm your password" });
+    act(() => {
+      within(dialog).getByRole("button", { name: "Cancel" }).click();
+    });
+    await waitFor(() => expect(screen.queryByRole("dialog", { name: "Confirm your password" })).toBeNull());
+
+    expect(screen.getByRole("region", { name: offerName })).toBeTruthy();
+    expect(dismiss).not.toHaveBeenCalled();
+    expect(fetcher.mock.calls.filter(([input]) => String(input) === "/api/passkeys/options")).toHaveLength(1);
+  });
+
   /** A live brain for ada after a password sign-in; GET /api/passkeys gives `passkeys()`. The session sends no passkey count. */
   function brain(passkeys: () => Response | Promise<Response>) {
     vi.stubGlobal(

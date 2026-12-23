@@ -460,9 +460,7 @@ function LiveCreate({
       onCreated(created.secret ?? "");
       await client.invalidateQueries({ queryKey: ["tokens-live-list"] });
     },
-    onError: (cause: Error) => {
-      if (cause.message !== "canceled") setError(cause.message);
-    },
+    onError: (cause: Error) => setError(cause.message),
   });
   if (!opened) return null;
   return (

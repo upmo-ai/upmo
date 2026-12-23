@@ -250,6 +250,9 @@ describe("workspace settings on a live brain", () => {
     fireEvent.click(screen.getByRole("button", { name: "Save workspace" }));
 
     const dialog = await screen.findByRole("dialog", { name: "Confirm your password" });
+    // The shell's one dialog: the page has none of its own.
+    expect(screen.getAllByRole("dialog", { name: "Confirm your password" })).toHaveLength(1);
+    expect(within(dialog).getByLabelText("Password").getAttribute("autocomplete")).toBe("current-password");
     fireEvent.change(within(dialog).getByLabelText("Password"), { target: { value: "correct horse" } });
     fireEvent.click(within(dialog).getByRole("button", { name: "Confirm password" }));
 
@@ -257,6 +260,43 @@ describe("workspace settings on a live brain", () => {
     expect(state.bodies["POST /api/session/verify/password"]).toEqual([{ password: "correct horse" }]);
     expect(state.bodies["PUT /api/workspace"]).toHaveLength(2);
     expect((state.bodies["PUT /api/workspace"]![1] as { name: string }).name).toBe("Acme Labs");
+  });
+
+  it("UPM-532 6.a two stale saves share one password dialog and each is sent again once", async () => {
+    const tries: Record<string, number> = {};
+    const staleFirst = (name: string) => (init?: RequestInit) => {
+      tries[name] = (tries[name] ?? 0) + 1;
+      if (tries[name] === 1) return Response.json({ error: "sign in again" }, { status: 403 });
+      return Response.json(JSON.parse(String(init?.body)));
+    };
+    const state = brain({
+      options: () => Response.json({ error: "use password" }, { status: 409 }),
+      putWorkspace: staleFirst("workspace"),
+      putLimit: staleFirst("limit"),
+    });
+    renderAt("/admin/workspace");
+    await loaded();
+    await waitFor(() => {
+      expect((screen.getByRole("button", { name: "Save workspace" }) as HTMLButtonElement).disabled).toBe(false);
+      expect(input("Workspace limit").value).toBe("200");
+    });
+    fireEvent.click(screen.getByRole("button", { name: "Save workspace limit" }));
+    fireEvent.click(screen.getByRole("button", { name: "Save workspace" }));
+
+    const dialog = await screen.findByRole("dialog", { name: "Confirm your password" });
+    await waitFor(() => {
+      expect(state.bodies["PUT /api/workspace"]).toHaveLength(1);
+      expect(state.bodies["PUT /api/usage/limits"]).toHaveLength(1);
+    });
+    expect(screen.getAllByRole("dialog", { name: "Confirm your password" })).toHaveLength(1);
+    fireEvent.change(within(dialog).getByLabelText("Password"), { target: { value: "correct horse" } });
+    fireEvent.click(within(dialog).getByRole("button", { name: "Confirm password" }));
+
+    expect(await screen.findByText("Workspace saved.")).toBeTruthy();
+    await waitFor(() => expect(state.bodies["PUT /api/usage/limits"]).toHaveLength(2));
+    expect(state.bodies["PUT /api/workspace"]).toHaveLength(2);
+    expect(state.log.filter((line) => line === "POST /api/passkeys/step-up/options")).toHaveLength(1);
+    expect(state.bodies["POST /api/session/verify/password"]).toEqual([{ password: "correct horse" }]);
   });
 
   it("keeps typed values and shows no success when the passkey step-up is canceled", async () => {

@@ -5,6 +5,7 @@ import { useState } from "react";
 import { Button, ConfirmDialog, Input, PageHeader, StatusAlert } from "@upmo-ai/components";
 
 import {
+  BrainError,
   PASSKEYS_KEY,
   SESSION_KEY,
   meQueryKey,
@@ -15,12 +16,14 @@ import {
 } from "../../app/api";
 import {
   addPasskey,
-  confirmWithPasskey,
+  isCanceled,
   isUnsupported,
   removePasskey,
   renamePasskey,
+  StepUpCanceled,
   StepUpRefused,
   unsupportedSentence,
+  withStepUp,
 } from "../../app/passkeys";
 import { beginSignOut, clearSignInReturn, endSignOut } from "../knowledge/clip";
 import { formatDate } from "./format";
@@ -81,8 +84,6 @@ export function SecurityPage() {
   });
   const [passwordMode, setPasswordMode] = useState<PasswordMode | null>(null);
   const [passwordDraft, setPasswordDraft] = useState("");
-  const [confirming, setConfirming] = useState(false);
-  const [confirmDraft, setConfirmDraft] = useState("");
   const [notice, setNotice] = useState("");
   const passkeyRead = live ? livePasskeys : passkeys;
   const navigate = useNavigate();
@@ -167,14 +168,11 @@ export function SecurityPage() {
         await queryClient.invalidateQueries({ queryKey: ["live-sessions"] });
       },
       onError: (err) => {
-        const canceled =
-          err instanceof Error &&
-          (err.message === "canceled" || err.name === "NotAllowedError" || err.name === "AbortError");
         setNotice(
-          canceled
-            ? "The passkey prompt was canceled. Try again."
-            : err instanceof StepUpRefused
-              ? err.message
+          err instanceof StepUpCanceled || err instanceof StepUpRefused
+            ? err.message
+            : isCanceled(err)
+              ? "The passkey prompt was canceled. Try again."
               : isUnsupported(err)
                 ? unsupportedSentence
                 : "Try again.",
@@ -228,7 +226,7 @@ export function SecurityPage() {
   const savePassword = useMutation({
     meta: { shown: true },
     mutationFn: async () => {
-      if (live) return saveLivePassword(passwordMode, passwordDraft, list.length);
+      if (live) return saveLivePassword(passwordMode, passwordDraft);
       if (passwordMode === "set") return api.password.set();
       if (passwordMode === "change") return api.password.change();
       return api.password.remove();
@@ -236,17 +234,11 @@ export function SecurityPage() {
     onSuccess: async () => {
       setPasswordMode(null);
       setPasswordDraft("");
-      setConfirming(false);
-      setConfirmDraft("");
       setNotice("");
       await refresh();
       await queryClient.invalidateQueries({ queryKey: ["live-session"] });
     },
     onError: (err) => {
-      if (err instanceof ConfirmPassword) {
-        setConfirming(true);
-        return;
-      }
       setNotice(err instanceof Error ? err.message : "Try again.");
     },
   });
@@ -257,32 +249,8 @@ export function SecurityPage() {
   const allowPasskeyRemoval = canRemovePasskey(list.length, passwordSet);
   const allowPasswordRemoval = canRemovePassword(list.length, passwordSet);
   const removing = list.find((item) => item.id === removeId) ?? null;
-  const passwordDialog = confirming
-    ? { title: "Confirm it is you", body: "Enter your password to continue.", action: "Confirm password" }
-    : passwordMode
-      ? passwordCopy[passwordMode]
-      : null;
-  const passwordNeedsValue = !confirming && (passwordMode === "set" || passwordMode === "change");
-
-  const confirmThenSave = async () => {
-    const response = await fetch("/api/session/verify/password", {
-      method: "POST",
-      credentials: "include",
-      headers: { "content-type": "application/json" },
-      body: JSON.stringify({ password: confirmDraft }),
-    });
-    if (response.status === 401) {
-      setNotice("Email or password is wrong.");
-      return;
-    }
-    if (!response.ok) {
-      setNotice("Try again.");
-      return;
-    }
-    setConfirming(false);
-    setConfirmDraft("");
-    savePassword.mutate();
-  };
+  const passwordDialog = passwordMode ? passwordCopy[passwordMode] : null;
+  const passwordNeedsValue = passwordMode === "set" || passwordMode === "change";
 
   return (
     <Stack gap="lg">
@@ -438,31 +406,14 @@ export function SecurityPage() {
         body={passwordDialog?.body ?? ""}
         action={passwordDialog?.action ?? "Continue"}
         busy={savePassword.isPending}
-        confirmDisabled={
-          confirming ? [...confirmDraft].length < 15 : passwordNeedsValue && [...passwordDraft].length < 15
-        }
+        confirmDisabled={passwordNeedsValue && [...passwordDraft].length < 15}
         onClose={() => {
           setPasswordMode(null);
           setPasswordDraft("");
-          setConfirming(false);
-          setConfirmDraft("");
         }}
-        onConfirm={() => {
-          if (confirming) {
-            void confirmThenSave();
-            return;
-          }
-          savePassword.mutate();
-        }}
+        onConfirm={() => savePassword.mutate()}
       >
-        {confirming ? (
-          <Input
-            label="Password"
-            type="password"
-            value={confirmDraft}
-            onChange={(event) => setConfirmDraft(event.currentTarget.value)}
-          />
-        ) : passwordNeedsValue ? (
+        {passwordNeedsValue ? (
           <Input
             label="New password"
             type="password"
@@ -490,38 +441,30 @@ async function liveObject<T extends object>(path: string): Promise<T | null> {
   }
 }
 
-class ConfirmPassword extends Error {
-  constructor() {
-    super("sign in again");
-    this.name = "ConfirmPassword";
-  }
-}
-
-async function saveLivePassword(mode: PasswordMode | null, password: string, passkeys: number): Promise<void> {
-  const send = () =>
-    mode === "remove"
-      ? fetch("/api/password", { method: "DELETE", credentials: "include" })
-      : fetch("/api/password", {
-          method: "PUT",
-          credentials: "include",
-          headers: { "content-type": "application/json" },
-          body: JSON.stringify({ password }),
-        });
-  let response = await send();
-  if (response.status === 403) {
-    if (passkeys === 0) throw new ConfirmPassword();
-    await confirmWithPasskey();
-    response = await send();
-  }
-  if (response.ok) return;
-  let message = "Try again.";
-  try {
-    const body = (await response.json()) as { error?: string };
-    if (body.error) message = body.error;
-  } catch {
-    // The status is enough when the body is not JSON.
-  }
-  throw new Error(message);
+async function saveLivePassword(mode: PasswordMode | null, password: string): Promise<void> {
+  // A refusal must throw here: withStepUp counts any returned Response as done.
+  const send = async () => {
+    const response =
+      mode === "remove"
+        ? await fetch("/api/password", { method: "DELETE", credentials: "include" })
+        : await fetch("/api/password", {
+            method: "PUT",
+            credentials: "include",
+            headers: { "content-type": "application/json" },
+            body: JSON.stringify({ password }),
+          });
+    if (response.ok) return;
+    let message = "";
+    try {
+      const body = (await response.json()) as { error?: string };
+      message = body.error ?? "";
+    } catch {
+      // The status is enough when the body is not JSON.
+    }
+    if (response.status === 403 && message === "sign in again") throw new BrainError(403, "sign in again");
+    throw new Error(message || "Try again.");
+  };
+  await withStepUp(send);
 }
 
 export async function liveJSON<T>(path: string, failure: string): Promise<T> {

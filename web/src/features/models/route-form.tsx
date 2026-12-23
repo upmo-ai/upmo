@@ -16,7 +16,7 @@ import {
   type RouteHopInput,
   type RouteVisibility,
 } from "../../app/api";
-import { StepUpRefused } from "../../app/passkeys";
+import { StepUpCanceled, StepUpRefused } from "../../app/passkeys";
 import { modelChoices, type ModelChoice } from "../chat/picks";
 import { fetchCanShare } from "../providers/sharing";
 
@@ -83,6 +83,7 @@ function pickerData(choices: readonly ModelChoice[], row: StepRow) {
 }
 
 function problemOf(error: Error, fallback: string): string {
+  if (error instanceof StepUpCanceled) return error.message;
   if (error instanceof StepUpRefused) return error.message;
   if (error instanceof BrainError && error.error) return error.error;
   return fallback;

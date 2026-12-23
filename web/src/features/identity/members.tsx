@@ -304,13 +304,6 @@ export type LiveMember = {
   role: LiveRole;
 };
 
-export class ConfirmPassword extends Error {
-  constructor() {
-    super("Confirm your password to continue.");
-    this.name = "ConfirmPassword";
-  }
-}
-
 function LiveMembers() {
   const members = useQuery({
     queryKey: ["live-members"],
@@ -333,8 +326,6 @@ function LiveMembers() {
   const [roleId, setRoleId] = useState("");
   const [link, setLink] = useState("");
   const [error, setError] = useState("");
-  const [password, setPassword] = useState("");
-  const [confirm, setConfirm] = useState<null | (() => Promise<void>)>(null);
   const [removeId, setRemoveId] = useState<string | null>(null);
   const [pendingRole, setPendingRole] = useState<{ member: LiveMember; role: LiveRole } | null>(null);
 
@@ -353,29 +344,8 @@ function LiveMembers() {
       await action();
       setError("");
     } catch (cause) {
-      if (cause instanceof ConfirmPassword) {
-        setConfirm(() => action);
-        return;
-      }
       setError(cause instanceof Error ? cause.message : "Try again.");
     }
-  }
-
-  async function confirmPassword() {
-    const response = await fetch("/api/session/verify/password", {
-      method: "POST",
-      credentials: "include",
-      headers: { "content-type": "application/json" },
-      body: JSON.stringify({ password }),
-    });
-    if (!response.ok) {
-      setError("Email or password is wrong.");
-      return;
-    }
-    const action = confirm;
-    setConfirm(null);
-    setPassword("");
-    if (action) await run(action);
   }
 
   return (
@@ -413,14 +383,14 @@ function LiveMembers() {
         <form
           onSubmit={(event) => {
             event.preventDefault();
+            setLink("");
             void run(async () => {
               const body = await memberWrite(
                 "/api/members",
                 "POST",
                 { email, name, role_id: roleId },
               );
-              const token = typeof body === "object" && body && "token" in body ? String(body.token) : "";
-              setLink(`${window.location.origin}/login/link#${token}`);
+              setLink(signInLink(body));
               setEmail("");
               setName("");
               await members.refetch();
@@ -526,10 +496,9 @@ function LiveMembers() {
                             const path = member.invited
                               ? `/api/members/${member.id}/invite-link`
                               : `/api/members/${member.id}/reset-link`;
+                            setLink("");
                             void run(async () => {
-                              const body = await memberWrite(path, "POST", null);
-                              const token = typeof body === "object" && body && "token" in body ? String(body.token) : "";
-                              setLink(`${window.location.origin}/login/link#${token}`);
+                              setLink(signInLink(await memberWrite(path, "POST", null)));
                             });
                           }}
                         >
@@ -588,26 +557,15 @@ function LiveMembers() {
           });
         }}
       />
-      <ConfirmDialog
-        opened={confirm !== null}
-        title="Confirm your password"
-        body="Enter your password to continue."
-        action="Confirm password"
-        confirmDisabled={!password}
-        onClose={() => setConfirm(null)}
-        onConfirm={() => {
-          void confirmPassword();
-        }}
-      >
-        <Input
-          label="Password"
-          type="password"
-          value={password}
-          onChange={(event) => setPassword(event.currentTarget.value)}
-        />
-      </ConfirmDialog>
     </Stack>
   );
+}
+
+/** The sign-in link for a minted token. A body without a token is an error, so no empty link is ever shown. */
+function signInLink(body: unknown): string {
+  const token = typeof body === "object" && body && "token" in body ? body.token : undefined;
+  if (typeof token !== "string" || token === "") throw new Error("No link came back. Try again.");
+  return `${window.location.origin}/login/link#${token}`;
 }
 
 export async function liveJSON<T>(path: string): Promise<T> {

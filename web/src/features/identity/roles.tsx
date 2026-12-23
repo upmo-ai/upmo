@@ -7,7 +7,6 @@ import { useApi } from "../../app/api";
 import { adminRolesQuery } from "../../app/shell";
 import { RowAction } from "../../ui/icons";
 import {
-  ConfirmPassword,
   type LiveMember,
   type LiveRole,
   canManageRoles,
@@ -78,6 +77,7 @@ export function RolesCard({
   const [selected, setSelected] = useState<string[]>([]);
   const [editing, setEditing] = useState<string | null>(null);
   const [deleting, setDeleting] = useState<LiveRole | null>(null);
+  const [saving, setSaving] = useState(false);
 
   function start(role: LiveRole | null, copyName: string) {
     setEditing(role && role.system === "" ? role.id : null);
@@ -178,17 +178,20 @@ export function RolesCard({
         title={editing ? "Edit role" : "New role"}
         body="Choose permissions this role may use."
         action="Save role"
+        busy={saving}
         confirmDisabled={!name.trim() || granted.length === 0}
         onClose={() => setOpen(false)}
         onConfirm={() => {
           const id = editing;
           const payload = { name, permissions: granted };
-          setOpen(false);
+          // Closed only once the write is done, so a refused or canceled save keeps what was typed.
+          setSaving(true);
           void run(async () => {
             if (id) await memberWrite(`/api/roles/${id}`, "PUT", payload);
             else await memberWrite("/api/roles", "POST", payload);
+            setOpen(false);
             await onChanged();
-          });
+          }).finally(() => setSaving(false));
         }}
       >
         <Input label="Role name" value={name} onChange={(event) => setName(event.currentTarget.value)} />
@@ -269,10 +272,6 @@ export function RolesPage() {
       setError("");
       await action();
     } catch (err) {
-      if (err instanceof ConfirmPassword) {
-        setError(err.message);
-        return;
-      }
       setError(err instanceof Error ? err.message : String(err));
     }
   }

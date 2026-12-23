@@ -1,6 +1,6 @@
 import { createMemoryHistory } from "@tanstack/react-router";
 import { act, cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
-import { afterEach, beforeEach, describe, expect, it } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
 import { App } from "../../App";
 import { createStubApi, type ApiClient } from "../../app/api";
@@ -442,6 +442,145 @@ describe("live members", () => {
     expect(await screen.findByText("ada@example.com")).toBeTruthy();
     expect(screen.queryByText("Failed to load members.")).toBeNull();
     expect(reads).toBe(before + 1);
+  });
+});
+
+type Answer = () => Response | Promise<Response>;
+
+/**
+ * Members on a live brain for ada, the Owner, with Bob joined. `invite` answers
+ * POST /api/members and `reset` POST /api/members/bob/reset-link. With a passkey
+ * the step-up prompts for it, else the server names the password.
+ */
+function linkBrain(answers: { invite?: Answer; reset?: Answer; passkey?: boolean }) {
+  const posts: string[] = [];
+  vi.stubGlobal(
+    "fetch",
+    vi.fn<typeof fetch>(async (input, init) => {
+      const path = String(input);
+      const method = init?.method ?? "GET";
+      if (method === "POST") posts.push(path);
+      if (path === "/api/session") return Response.json({ user_id: "ada", has_password: true, sign_in_method: "password" });
+      if (path === "/api/roles") {
+        return Response.json([
+          { id: "role-owner", name: "Owner", system: "owner", permissions: ["members:manage", "teams:manage", "roles:manage"], members: 1 },
+          { id: "role-member", name: "Member", system: "member", permissions: ["task:view"], members: 1 },
+        ]);
+      }
+      if (path === "/api/teams") return Response.json([]);
+      if (path === "/api/members" && method === "POST") return (answers.invite ?? (() => Response.json({ token: "invite-token" })))();
+      if (path === "/api/members/bob/reset-link") return (answers.reset ?? (() => Response.json({ token: "reset-token" })))();
+      if (path === "/api/members") {
+        return Response.json([
+          { id: "ada", name: "Ada", email: "ada@example.com", invited: false, teams: [], role: { id: "role-owner", name: "Owner", system: "owner" } },
+          { id: "bob", name: "Bob", email: "bob@example.com", invited: false, teams: [], role: { id: "role-member", name: "Member", system: "member" } },
+        ]);
+      }
+      if (path === "/api/passkeys/step-up/options") {
+        return answers.passkey ? Response.json({ publicKey: {} }) : Response.json({ error: "use password" }, { status: 409 });
+      }
+      if (path === "/api/workspace") return Response.json({ name: "Northwind" });
+      if (path === "/api/tasks" || path === "/api/approvals" || path === "/api/providers" || path.startsWith("/api/notifications")) {
+        return Response.json([]);
+      }
+      return Response.json({ error: "not found" }, { status: 404 });
+    }),
+  );
+  return posts;
+}
+
+const stale = () => Response.json({ error: "sign in again" }, { status: 403 });
+
+function typeInvite() {
+  fireEvent.change(screen.getByLabelText("Email"), { target: { value: "ned@example.com" } });
+  fireEvent.change(screen.getByLabelText("Name"), { target: { value: "Ned" } });
+  chooseOption("Invite role", "Member");
+  fireEvent.click(screen.getByRole("button", { name: "Invite" }));
+}
+
+function expectNoLink() {
+  expect(screen.queryByLabelText("Invite link")).toBeNull();
+  expect(document.body.textContent).not.toContain("/login/link#");
+}
+
+function expectInviteKept() {
+  expect((screen.getByLabelText("Email") as HTMLInputElement).value).toBe("ned@example.com");
+  expect((screen.getByLabelText("Name") as HTMLInputElement).value).toBe("Ned");
+}
+
+describe("UPM-532 live members when the step-up is canceled or no link comes back", () => {
+  beforeEach(() => {
+    localStorage.clear();
+  });
+
+  afterEach(() => {
+    cleanup();
+    vi.unstubAllGlobals();
+  });
+
+  it("UPM-532 8.a a canceled password dialog changes nothing and shows no link", async () => {
+    const posts = linkBrain({ invite: stale });
+    renderAt("/admin", createBrainApi());
+    await screen.findByRole("button", { name: "Reset link" });
+    typeInvite();
+    const dialog = await screen.findByRole("dialog", { name: "Confirm your password" });
+    fireEvent.click(within(dialog).getByRole("button", { name: "Cancel" }));
+
+    await waitFor(() => expect(screen.getByRole("alert").textContent).toBe("Nothing was changed."));
+    expectInviteKept();
+    expectNoLink();
+    expect(posts.filter((path) => path === "/api/members")).toHaveLength(1);
+  });
+
+  it("UPM-532 8.b a canceled passkey prompt changes nothing and shows no link", async () => {
+    vi.stubGlobal("PublicKeyCredential", { parseRequestOptionsFromJSON: (value: unknown) => value });
+    const { platform, userAgent } = navigator;
+    vi.stubGlobal("navigator", {
+      platform,
+      userAgent,
+      credentials: { get: async () => Promise.reject(new DOMException("dismissed", "NotAllowedError")) },
+    });
+    const posts = linkBrain({ invite: stale, passkey: true });
+    renderAt("/admin", createBrainApi());
+    await screen.findByRole("button", { name: "Reset link" });
+    typeInvite();
+
+    await waitFor(() => expect(screen.getByRole("alert").textContent).toBe("Nothing was changed."));
+    expectInviteKept();
+    expectNoLink();
+    expect(posts.filter((path) => path === "/api/members")).toHaveLength(1);
+  });
+
+  it.each([
+    ["a reset link answers {}", { reset: () => Response.json({}) }, "Reset link"],
+    ["an invite answers an empty token", { invite: () => Response.json({ id: "ned", token: "" }) }, "Invite"],
+  ] as const)("UPM-532 9.a shows no link when %s", async (_case, answers, button) => {
+    linkBrain(answers);
+    renderAt("/admin", createBrainApi());
+    await screen.findByRole("button", { name: "Reset link" });
+    if (button === "Invite") typeInvite();
+    else fireEvent.click(screen.getByRole("button", { name: "Reset link" }));
+
+    await waitFor(() => expect(screen.getByRole("alert").textContent).toBe("No link came back. Try again."));
+    expectNoLink();
+    if (button === "Invite") expectInviteKept();
+  });
+
+  it("UPM-532 9.b a new reset drops the link shown before, even when it is canceled", async () => {
+    let resets = 0;
+    linkBrain({ reset: () => (resets++ === 0 ? Response.json({ token: "reset-token" }) : stale()) });
+    renderAt("/admin", createBrainApi());
+    fireEvent.click(await screen.findByRole("button", { name: "Reset link" }));
+    expect(((await screen.findByLabelText("Invite link")) as HTMLInputElement).value).toBe(
+      `${window.location.origin}/login/link#reset-token`,
+    );
+
+    fireEvent.click(screen.getByRole("button", { name: "Reset link" }));
+    const dialog = await screen.findByRole("dialog", { name: "Confirm your password" });
+    fireEvent.click(within(dialog).getByRole("button", { name: "Cancel" }));
+
+    await waitFor(() => expect(screen.getByRole("alert").textContent).toBe("Nothing was changed."));
+    expectNoLink();
   });
 });
 

@@ -1,7 +1,7 @@
 import { Group, Stack, Text, Title } from "@mantine/core";
 import { useQuery, useQueryClient } from "@tanstack/react-query";
 import { useState } from "react";
-import { Button, ConfirmDialog, Input, PageHeader, Panel, Select } from "@upmo-ai/components";
+import { Button, Input, PageHeader, Panel, Select } from "@upmo-ai/components";
 
 import {
   agentsQueryKey,
@@ -12,7 +12,7 @@ import {
 } from "../../app/api";
 import { workspaceUpdate } from "../../app/brain-api";
 import { WORKSPACE_KEY } from "../../app/shell";
-import { ConfirmPassword, memberWrite } from "../identity/members";
+import { memberWrite } from "../identity/members";
 import { microToUsdText, usdToMicro } from "../providers/models";
 import { formatMicroUsd } from "../usage/format";
 
@@ -49,8 +49,6 @@ export function WorkspaceSettingsPage() {
   const [error, setError] = useState("");
   const [saved, setSaved] = useState(false);
   const [saving, setSaving] = useState(false);
-  const [password, setPassword] = useState("");
-  const [confirm, setConfirm] = useState<null | (() => Promise<boolean>)>(null);
 
   const form = typed ?? (settings.data ? { name: settings.data.name, agentId: settings.data.default_agent_id ?? "" } : null);
   const current = settings.data?.default_agent_id ?? null;
@@ -63,53 +61,28 @@ export function WorkspaceSettingsPage() {
       : []),
   ];
 
-  async function run(action: () => Promise<boolean>) {
+  async function run(action: () => Promise<void>) {
     setSaving(true);
     setSaved(false);
     try {
-      const done = await action();
+      await action();
       setError("");
-      setSaved(done);
+      setSaved(true);
     } catch (cause) {
-      if (cause instanceof ConfirmPassword) {
-        setConfirm(() => action);
-        return;
-      }
       setError(message(cause));
     } finally {
       setSaving(false);
     }
   }
 
-  async function confirmPassword() {
-    const response = await fetch("/api/session/verify/password", {
-      method: "POST",
-      credentials: "include",
-      headers: { "content-type": "application/json" },
-      body: JSON.stringify({ password }),
-    });
-    if (!response.ok) {
-      setError("Email or password is wrong.");
-      return;
-    }
-    const action = confirm;
-    setConfirm(null);
-    setPassword("");
-    if (action) await run(action);
-  }
-
   function save(name: string, agentId: string) {
     return async () => {
       // A fresh read, so a change someone else made to a field this page does not edit is kept.
       const body = workspaceUpdate(await api.workspace(), name, agentId);
-      if (api.live) {
-        // undefined means the passkey prompt was canceled, so nothing was saved.
-        const updated = await memberWrite("/api/workspace", "PUT", body);
-        if (updated === undefined) return false;
-      } else await api.updateWorkspace(body);
+      if (api.live) await memberWrite("/api/workspace", "PUT", body);
+      else await api.updateWorkspace(body);
       await queryClient.invalidateQueries({ queryKey: WORKSPACE_KEY });
       await queryClient.invalidateQueries({ queryKey: SETTINGS_KEY });
-      return true;
     };
   }
 
@@ -154,24 +127,6 @@ export function WorkspaceSettingsPage() {
       ) : null}
       {limits.isError ? <LoadError text="Could not load monthly limits." retry={() => void limits.refetch()} /> : null}
       {limits.data ? <MonthlyLimits limits={limits.data} /> : null}
-      <ConfirmDialog
-        opened={confirm !== null}
-        title="Confirm your password"
-        body="Enter your password to continue."
-        action="Confirm password"
-        confirmDisabled={!password}
-        onClose={() => setConfirm(null)}
-        onConfirm={() => {
-          void confirmPassword();
-        }}
-      >
-        <Input
-          label="Password"
-          type="password"
-          value={password}
-          onChange={(event) => setPassword(event.currentTarget.value)}
-        />
-      </ConfirmDialog>
     </Stack>
   );
 }

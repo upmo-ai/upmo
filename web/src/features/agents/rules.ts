@@ -1,5 +1,5 @@
 import { BrainError, type AgentInput, type AgentProfile, type PlanApproval, type ProviderAccount } from "../../app/api";
-import { StepUpRefused } from "../../app/passkeys";
+import { StepUpCanceled, StepUpRefused } from "../../app/passkeys";
 
 export const nameMax = 60;
 export const descriptionMax = 300;
@@ -263,6 +263,7 @@ const plainStatuses: ReadonlySet<number> = new Set([403, 404, 409, 422]);
  * wrote is passed on; anything else reads as one fixed sentence.
  */
 export function agentProblem(error: unknown): string {
+  if (error instanceof StepUpCanceled) return error.message;
   if (error instanceof StepUpRefused) return error.message;
   if (error instanceof BrainError && plainStatuses.has(error.status) && error.error) return error.error;
   return unknownSentence;

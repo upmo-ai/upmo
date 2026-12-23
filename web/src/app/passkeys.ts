@@ -175,10 +175,6 @@ export async function endThisSession(): Promise<void> {
   }
 }
 
-export async function confirmWithPasskey(): Promise<void> {
-  await stepUp();
-}
-
 // The person canceled the step-up: the change was not made and nothing was retried.
 export class StepUpCanceled extends Error {
   constructor() {
@@ -202,7 +198,7 @@ export function setPasswordPrompt(prompt: PasswordPrompt | null): void {
 // server keeps one challenge and the person answers one prompt or one dialog.
 let steppingUp: Promise<void> | null = null;
 
-export function stepUp(): Promise<void> {
+function stepUp(): Promise<void> {
   steppingUp ??= runStepUp().finally(() => {
     steppingUp = null;
   });

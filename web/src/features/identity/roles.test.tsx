@@ -257,6 +257,36 @@ describe("roles page", () => {
     expect(within(nav).getByRole("link", { name: "Roles" })).toBeTruthy();
   });
 
+  it("UPM-532 8.d keeps the role dialog open as typed when the password step-up is canceled", async () => {
+    const { fetcher, writes } = live(["roles:manage", "task:view"]);
+    globalThis.fetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
+      const path = String(input);
+      const method = init?.method ?? "GET";
+      if (method === "PUT" && path === "/api/roles/role-people") {
+        writes.push({ method, path, body: JSON.parse(String(init?.body)) });
+        return Response.json({ error: "sign in again" }, { status: 403 });
+      }
+      if (path === "/api/passkeys/step-up/options") return Response.json({ error: "use password" }, { status: 409 });
+      return fetcher(input, init);
+    }) as typeof fetch;
+    renderAt("/admin/roles");
+    await settled();
+
+    const row = within(screen.getByRole("table", { name: "Roles" })).getByText("People lead").closest("tr")!;
+    fireEvent.click(within(row).getByRole("button", { name: "Edit" }));
+    const editing = await screen.findByRole("dialog", { name: "Edit role" });
+    fireEvent.change(within(editing).getByLabelText("Role name"), { target: { value: "Finance leads" } });
+    fireEvent.click(within(editing).getByRole("button", { name: "Save role" }));
+    const password = await screen.findByRole("dialog", { name: "Confirm your password" });
+    fireEvent.click(within(password).getByRole("button", { name: "Cancel" }));
+
+    await waitFor(() => expect(screen.getByRole("alert").textContent).toBe("Nothing was changed."));
+    await waitFor(() => expect(screen.queryByRole("dialog", { name: "Confirm your password" })).toBeNull());
+    const still = screen.getByRole("dialog", { name: "Edit role" });
+    expect((within(still).getByLabelText("Role name") as HTMLInputElement).value).toBe("Finance leads");
+    expect(writes.filter((write) => write.method === "PUT")).toHaveLength(1);
+  });
+
   it("UPM-498 shows the error and Retry when the brain cannot list roles, never the default roles", async () => {
     let reads = 0;
     let failing = true;

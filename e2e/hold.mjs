@@ -59,6 +59,11 @@ try {
     }
   });
   const decisions = (kind) => answers.filter((answer) => answer.kind === kind);
+  // A passkey account keeps the passkey path: no password dialog and no password verify.
+  let passwordVerifies = 0;
+  page.on("request", (request) => {
+    if (request.method() === "POST" && new URL(request.url()).pathname === "/api/session/verify/password") passwordVerifies += 1;
+  });
 
   await signInWithPassword(page, url);
 
@@ -191,6 +196,10 @@ try {
   }
   if (steps[0].chat !== chatId || steps[0].hold === firstHold) {
     throw new Error(`step 6: approve went to chat ${steps[0].chat} hold ${steps[0].hold}, the denied hold was ${firstHold}`);
+  }
+
+  if (passwordVerifies !== 0 || (await page.getByRole("dialog", { name: "Confirm your password" }).count()) !== 0) {
+    throw new Error(`step 6: the approve asked for the password: ${passwordVerifies} verify request(s), want 0, and no dialog`);
   }
 
   // 7. The card goes and the task opens.

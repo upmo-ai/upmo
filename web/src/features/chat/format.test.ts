@@ -1,6 +1,7 @@
 import { describe, expect, it } from "vitest";
 
 import { BrainError } from "../../app/api";
+import { StepUpCanceled } from "../../app/passkeys";
 import { awaitingReply, chatDay, formatActivity, formatCost, groupByDay, holdRefusal, sendRefusal } from "./format";
 import type { ChatLine, ChatSummary } from "./types";
 
@@ -103,5 +104,9 @@ describe("UPM-471 hold refusals", () => {
     expect(holdRefusal(new BrainError(404, "no such hold"))).toBe("This approval was already decided or has expired.");
     expect(holdRefusal(new BrainError(403, "unauthorized"))).toBe("You can read this chat but not write in it.");
     expect(holdRefusal(new Error("x"))).toBe("x");
+  });
+
+  it("UPM-532 8.j says nothing was changed when the step-up before a decision is canceled", () => {
+    expect(holdRefusal(new StepUpCanceled())).toBe("Nothing was changed.");
   });
 });
