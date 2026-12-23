@@ -32,8 +32,9 @@ import {
 } from "@upmo-ai/components";
 
 import { membersQueryKey, sessionQueryKey, useApi, type ApiClient } from "./api";
+import { choicesFor, liveJSON, type LiveRole } from "../features/identity/members";
 import { PasskeyOffer } from "../features/identity/passkey-offer";
-import { canManageMembers } from "../features/identity/rules";
+import { adminPathsFor, sampleAdminPermissions } from "../features/identity/rules";
 import type { Member } from "../features/identity/types";
 import { beginSignOut, clearSignInReturn, endSignOut } from "../features/knowledge/clip";
 import { NotificationsBell } from "../features/notifications/bell";
@@ -45,6 +46,7 @@ import { ShellIcon } from "../ui/icons";
 import { CommandLauncher } from "./command-launcher";
 import { fillsMain } from "./layout";
 import { endThisSession } from "./passkeys";
+import { redirectNotice, useRedirectNotice } from "./redirect-notice";
 
 import "./shell.css";
 
@@ -87,6 +89,11 @@ export function membersQuery(api: ApiClient) {
   };
 }
 
+/** The roles read the shell and the /admin guard share: the person's role names their admin permissions. */
+export function adminRolesQuery() {
+  return { queryKey: ["admin-roles"] as const, queryFn: () => liveJSON<LiveRole[]>("/api/roles") };
+}
+
 /** On a live brain, the signed-in person's row. Null when it is missing or names no role: a failed members read. */
 export function signedInRow(members: Member[] | undefined, memberId: string | undefined): Member | null {
   const row = members?.find((member) => member.id === memberId);
@@ -119,7 +126,7 @@ function crumb(label: string, to: string): BreadcrumbItem {
   return { label, component: Link, linkProps: { to } };
 }
 
-function shellCrumbs(pathname: string): BreadcrumbItem[] {
+function shellCrumbs(pathname: string, adminHome: string): BreadcrumbItem[] {
   if (pathname === "/connectors") {
     return [crumb("Workspace", "/connectors"), { label: "Connectors" }];
   }
@@ -180,7 +187,7 @@ function shellCrumbs(pathname: string): BreadcrumbItem[] {
     (item) => item.to === pathname || (item.to === "/admin/members" && pathname === "/admin"),
   );
   if (adminSection) {
-    return [crumb("Management", "/admin/members"), { label: adminSection.label }];
+    return [crumb("Management", adminHome), { label: adminSection.label }];
   }
 
   const personalSection = settingsSections.find((item) => item.to === pathname);
@@ -203,7 +210,8 @@ type ShellUser = {
   name: string;
   initials: string;
   roleName: string;
-  management: boolean;
+  /** The admin pages the person may open; none hides Management. */
+  adminPaths: string[];
   avatarUrl?: string | null;
 };
 
@@ -221,10 +229,10 @@ function ShellHeader({ workspace }: { workspace: string }) {
 
 function ShellNavigation({
   pathname,
-  management,
+  adminPaths,
 }: {
   pathname: string;
-  management: boolean;
+  adminPaths: string[];
 }) {
   const { rail } = useAppFrame();
   const inAdmin = underAdmin(pathname);
@@ -269,7 +277,7 @@ function ShellNavigation({
           active={isCurrent(pathname, "/settings/models")}
         />
       </NavSection>
-      {management ? (
+      {adminPaths.length > 0 ? (
         <NavSection>
           <NavItem
             label="Management"
@@ -278,7 +286,7 @@ function ShellNavigation({
             opened={managementOpened}
             onOpenedChange={setManagementOpened}
           >
-            {managementSubItems.map((item) => (
+            {managementSubItems.filter((item) => adminPaths.includes(item.to)).map((item) => (
               <NavItem
                 key={item.to}
                 label={item.label}
@@ -294,13 +302,13 @@ function ShellNavigation({
   );
 }
 
-function ShellTopBar({ pathname, management }: { pathname: string; management: boolean }) {
+function ShellTopBar({ pathname, adminPaths }: { pathname: string; adminPaths: string[] }) {
   return (
     <div className="shell-top-bar">
       <div className="shell-top-bar-start">
-        <Breadcrumbs items={shellCrumbs(pathname)} />
+        <Breadcrumbs items={shellCrumbs(pathname, adminPaths[0] ?? "/admin/members")} />
       </div>
-      <CommandLauncher management={management} />
+      <CommandLauncher adminPaths={adminPaths} />
       <div className="shell-top-bar-end">
         <TasksLiveness />
         <NotificationsBell />
@@ -522,6 +530,7 @@ export function Shell() {
     queryFn: () => api.session.get(),
   });
   const members = useQuery(membersQuery(api));
+  const roles = useQuery({ ...adminRolesQuery(), enabled: api.live });
   const workspace = useQuery({
     queryKey: WORKSPACE_KEY,
     queryFn: () => api.workspaceName(),
@@ -536,6 +545,13 @@ export function Shell() {
   const userName = currentMember?.name ?? "You";
   const stubRole = session.data?.view ?? currentMember?.role ?? "owner";
   const workspaceLabel = api.live ? (workspace.isError ? "" : (workspace.data ?? "")) : workspaceName;
+  // Live, the role's permissions in GET /api/roles open each admin page; a failed read opens none.
+  const held = !api.live
+    ? sampleAdminPermissions(stubRole)
+    : workspace.isError || roles.isError || liveRow === null
+      ? []
+      : choicesFor(liveRow.roleId, roles.data ?? []);
+  const [denied, dismissDenied] = useRedirectNotice();
   const user: ShellUser = {
     name: userName,
     initials:
@@ -547,7 +563,7 @@ export function Shell() {
         .slice(0, 2)
         .toUpperCase() || "U",
     roleName: api.live ? (liveRow?.roleName ?? "") : stubRole.charAt(0).toUpperCase() + stubRole.slice(1),
-    management: api.live ? !workspace.isError && liveRow !== null && canManageMembers(liveRow.role) : canManageMembers(stubRole),
+    adminPaths: adminPathsFor(held),
     avatarUrl: session.data?.avatarUrl ?? currentMember?.avatarUrl ?? null,
   };
 
@@ -607,8 +623,8 @@ export function Shell() {
       fill={fillMain}
       mainClassName={fillMain ? "shell-main-fill" : undefined}
       header={<ShellHeader workspace={workspaceLabel} />}
-      navigation={<ShellNavigation pathname={pathname} management={user.management} />}
-      topBar={<ShellTopBar pathname={pathname} management={user.management} />}
+      navigation={<ShellNavigation pathname={pathname} adminPaths={user.adminPaths} />}
+      topBar={<ShellTopBar pathname={pathname} adminPaths={user.adminPaths} />}
       footer={<ShellFooter user={user} workspace={workspaceLabel} onLogout={() => void logOut()} />}
     >
       {errorMessage ? (
@@ -620,7 +636,15 @@ export function Shell() {
           {errorMessage}
         </StatusAlert>
       ) : null}
+      {denied ? (
+        <StatusAlert tone="attention" className="shell-message" onDismiss={dismissDenied}>
+          {redirectNotice}
+        </StatusAlert>
+      ) : null}
       {membersFailed ? <ReadError message="Failed to load members." onRetry={() => void members.refetch()} /> : null}
+      {api.live && roles.isError ? (
+        <ReadError message="Failed to load roles." onRetry={() => void roles.refetch()} />
+      ) : null}
       {api.live && workspace.isError ? (
         <ReadError message="Failed to load workspace." onRetry={() => void workspace.refetch()} />
       ) : null}

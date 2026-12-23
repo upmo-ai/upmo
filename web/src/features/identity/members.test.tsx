@@ -131,6 +131,8 @@ describe("members", () => {
 
     await screen.findAllByLabelText("Role for Lee Chen");
     chooseOption("Role for Lee Chen", "Admin");
+    const dialog = await screen.findByRole("dialog", { name: "Change Lee Chen's role?" });
+    fireEvent.click(within(dialog).getByRole("button", { name: "Change role" }));
 
     const alert = await screen.findByRole("alert");
     expect(alert.textContent).toContain("Role change refused.");
@@ -141,6 +143,43 @@ describe("members", () => {
     });
     await waitFor(() => {
       expect(screen.queryByText("Role change refused.")).toBeNull();
+    });
+  });
+
+  it("confirms before changing a stub member role", async () => {
+    const base = createStubApi();
+    const calls: [string, string][] = [];
+    const client: ApiClient = {
+      ...base,
+      members: {
+        ...base.members,
+        async setRole(id, role) {
+          calls.push([id, role]);
+          return base.members.setRole(id, role);
+        },
+      },
+    };
+    renderAt("/admin", client);
+
+    await screen.findAllByLabelText("Role for Lee Chen");
+    chooseOption("Role for Lee Chen", "Admin");
+    const dialog = await screen.findByRole("dialog", { name: "Change Lee Chen's role?" });
+    expect(dialog.textContent).toContain("Member");
+    expect(dialog.textContent).toContain("Admin");
+    expect(calls).toEqual([]);
+
+    fireEvent.click(within(dialog).getByRole("button", { name: "Cancel" }));
+    await waitFor(() => {
+      expect(screen.queryByRole("dialog", { name: "Change Lee Chen's role?" })).toBeNull();
+    });
+    expect(calls).toEqual([]);
+    expect(selectInput("Role for Lee Chen").value).toBe("Member");
+
+    chooseOption("Role for Lee Chen", "Admin");
+    const again = await screen.findByRole("dialog", { name: "Change Lee Chen's role?" });
+    fireEvent.click(within(again).getByRole("button", { name: "Change role" }));
+    await waitFor(() => {
+      expect(calls).toEqual([["lee", "admin"]]);
     });
   });
 });
@@ -303,9 +342,61 @@ describe("live members", () => {
 
     globalThis.fetch = live(["task:view"]);
     renderAt("/admin", createBrainApi());
-    expect(await screen.findByText("Bob")).toBeTruthy();
+    expect(await screen.findByRole("heading", { level: 1, name: "Home" })).toBeTruthy();
+    expect(screen.getByText("You do not have permission to view that page.")).toBeTruthy();
     expect(screen.queryByLabelText("Role for Bob")).toBeNull();
     expect(screen.queryByRole("button", { name: "Invite" })).toBeNull();
+  });
+
+  it("confirms before changing a live member role", async () => {
+    const { fetcher, writes } = team("cy");
+    globalThis.fetch = fetcher;
+    renderAt("/admin", createBrainApi());
+
+    await screen.findAllByLabelText("Role for Bob");
+    chooseOption("Role for Bob", "Admin");
+    const dialog = await screen.findByRole("dialog", { name: "Change Bob's role?" });
+    expect(dialog.textContent).toContain("Member");
+    expect(dialog.textContent).toContain("Admin");
+    expect(within(dialog).getByRole("button", { name: "Change role" })).toBeTruthy();
+    expect(writes).toEqual([]);
+
+    fireEvent.click(within(dialog).getByRole("button", { name: "Cancel" }));
+    await waitFor(() => {
+      expect(screen.queryByRole("dialog", { name: "Change Bob's role?" })).toBeNull();
+    });
+    expect(writes).toEqual([]);
+    expect(selectInput("Role for Bob").value).toBe("Member");
+
+    chooseOption("Role for Bob", "Admin");
+    const again = await screen.findByRole("dialog", { name: "Change Bob's role?" });
+    fireEvent.click(within(again).getByRole("button", { name: "Change role" }));
+    await waitFor(() => {
+      expect(writes).toEqual([{ method: "PUT", path: "/api/members/bob/role", body: { role_id: "role-admin" } }]);
+    });
+  });
+
+  it("hides Owner from non-owners in the member row select", async () => {
+    globalThis.fetch = team("cy").fetcher;
+    renderAt("/admin", createBrainApi());
+
+    await screen.findAllByLabelText("Role for Bob");
+    act(() => {
+      fireEvent.click(selectInput("Role for Bob"));
+    });
+    expect(selectOptions("Role for Bob")).toEqual(["Admin", "Member"]);
+    expect(screen.queryByLabelText("Role for Alice")).toBeNull();
+    const aliceRow = screen.getByText("alice@example.com").closest("tr")!;
+    expect(within(aliceRow).getByText("Owner")).toBeTruthy();
+    cleanup();
+
+    globalThis.fetch = team("alice").fetcher;
+    renderAt("/admin", createBrainApi());
+    await screen.findAllByLabelText("Role for Bob");
+    act(() => {
+      fireEvent.click(selectInput("Role for Bob"));
+    });
+    expect(selectOptions("Role for Bob")).toEqual(["Owner", "Admin", "Member"]);
   });
 
   it("UPM-498 shows the error and Retry when the brain cannot list members, never the sample members", async () => {
@@ -353,6 +444,47 @@ describe("live members", () => {
     expect(reads).toBe(before + 1);
   });
 });
+
+/** A live workspace where Alice is the Owner, Cy an Admin and Bob a Member, signed in as `actor`. Writes are recorded. */
+function team(actor: "alice" | "cy") {
+  const writes: { method: string; path: string; body: unknown }[] = [];
+  const person = (id: string, name: string, role: { id: string; name: string; system: string }) => ({
+    id,
+    name,
+    email: `${id}@example.com`,
+    invited: false,
+    teams: [],
+    role,
+  });
+  const owner = { id: "role-owner", name: "Owner", system: "owner" };
+  const admin = { id: "role-admin", name: "Admin", system: "admin" };
+  const member = { id: "role-member", name: "Member", system: "member" };
+  const fetcher = (async (input: RequestInfo | URL, init?: RequestInit) => {
+    const url = String(input);
+    const path = url.slice(url.indexOf("/api/"));
+    const method = init?.method ?? "GET";
+    if (method !== "GET") {
+      writes.push({ method, path, body: init?.body ? JSON.parse(String(init.body)) : null });
+      return Response.json({});
+    }
+    if (path === "/api/teams") return Response.json([]);
+    if (path === "/api/roles") {
+      return Response.json([
+        { ...owner, permissions: ["members:manage", "teams:manage", "roles:manage", "owners:manage"], members: 1 },
+        { ...admin, permissions: ["members:manage", "teams:manage", "roles:manage"], members: 1 },
+        { ...member, permissions: ["task:view"], members: 1 },
+      ]);
+    }
+    if (path === "/api/session") return Response.json({ user_id: actor, has_password: true, sign_in_method: "passkey" });
+    if (path === "/api/passkeys") return Response.json([{ id: "passkey" }]);
+    if (path === "/api/members") {
+      return Response.json([person("alice", "Alice", owner), person("cy", "Cy", admin), person("bob", "Bob", member)]);
+    }
+    if (path === "/api/workspace") return Response.json({ name: "Northwind" });
+    return new Response("missing", { status: 404 });
+  }) as typeof fetch;
+  return { fetcher, writes };
+}
 
 /** The reads every live shell makes: ada as Owner, and the workspace name. */
 function shellRead(path: string): Response | undefined {

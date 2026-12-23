@@ -4,6 +4,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
 import { App } from "../App";
 import { AppProviders } from "../theme";
+import { createStubApi, type ApiClient } from "./api";
 import { createBrainApi } from "./brain-api";
 
 function row(roleName: string, system: string) {
@@ -19,12 +20,37 @@ function row(roleName: string, system: string) {
 
 const ada = row("Owner", "owner");
 
-/** A brain whose GET /api/session gives `session()` and GET /api/members gives `members()`; the rest is empty. */
-function brain(session: () => Response, members: () => Response = () => Response.json([ada])) {
+const admin = ["members:manage", "teams:manage", "roles:manage"];
+
+/** The roles the brain lists: owner and admin hold the three admin permissions, the rest none. */
+function roles(custom: Record<string, string[]> = {}) {
+  return () =>
+    Response.json([
+      { id: "role-owner", name: "Owner", system: "owner", permissions: [...admin, "owners:manage"] },
+      { id: "role-admin", name: "Admin", system: "admin", permissions: admin },
+      { id: "role-member", name: "Member", system: "member", permissions: ["task:view"] },
+      { id: "role-viewer", name: "Viewer", system: "viewer", permissions: ["task:view"] },
+      { id: "role-auditor", name: "Auditor", system: "", permissions: ["task:view", "audit:view"] },
+      ...Object.entries(custom).map(([name, permissions]) => ({
+        id: `role-${name.toLowerCase()}`,
+        name,
+        system: "",
+        permissions,
+      })),
+    ]);
+}
+
+/** A brain whose GET /api/session gives `session()`, GET /api/members `members()` and GET /api/roles `roleList()`; the rest is empty. */
+function brain(
+  session: () => Response,
+  members: () => Response = () => Response.json([ada]),
+  roleList: () => Response = roles(),
+) {
   const fetcher = vi.fn<typeof fetch>(async (input) => {
     const path = String(input);
     if (path === "/api/session") return session();
     if (path === "/api/members") return members();
+    if (path === "/api/roles") return roleList();
     if (path === "/api/workspace") return Response.json({ name: "Northwind" });
     if (path === "/api/tasks" || path === "/api/approvals" || path === "/api/providers" || path.startsWith("/api/notifications")) {
       return Response.json([]);
@@ -37,15 +63,17 @@ function brain(session: () => Response, members: () => Response = () => Response
 
 const signedIn = () => Response.json({ user_id: "ada", sign_in_method: "passkey", has_password: false });
 
-function renderAt(path: string) {
+function renderAt(path: string, client: ApiClient = createBrainApi()) {
   const history = createMemoryHistory({ initialEntries: [path] });
   render(
     <AppProviders>
-      <App history={history} client={createBrainApi()} />
+      <App history={history} client={client} />
     </AppProviders>,
   );
   return history;
 }
+
+const notice = "You do not have permission to view that page.";
 
 const html = "<html><body>Bad gateway</body></html>";
 
@@ -110,6 +138,7 @@ describe("the /admin guard on a live brain", () => {
     renderAt("/admin");
     expect(await screen.findByRole("heading", { level: 1, name: "Home" })).toBeTruthy();
     expect(screen.queryByRole("heading", { level: 1, name: "Members" })).toBeNull();
+    expect(screen.getByText(notice)).toBeTruthy();
   });
 
   it("UPM-499 sends a person to Home when the members read fails on /admin, with the error and Retry", async () => {
@@ -119,6 +148,70 @@ describe("the /admin guard on a live brain", () => {
     expect(await screen.findByText("Failed to load members.")).toBeTruthy();
     expect(screen.getByRole("button", { name: "Retry" })).toBeTruthy();
     expect(screen.queryByRole("heading", { level: 1, name: "Members" })).toBeNull();
+    expect(screen.queryByText(notice)).toBeNull();
+  });
+
+  it("sends a person to Home when the roles read fails on /admin, with the error and Retry and no notice", async () => {
+    brain(signedIn, () => Response.json([ada]), () => Response.json({ error: "unavailable" }, { status: 500 }));
+    const history = renderAt("/admin");
+    expect(await screen.findByRole("heading", { level: 1, name: "Home" }, { timeout: 3000 })).toBeTruthy();
+    expect(history.location.pathname).toBe("/");
+    expect(await screen.findByText("Failed to load roles.")).toBeTruthy();
+    expect(screen.getByRole("button", { name: "Retry" })).toBeTruthy();
+    expect(screen.queryByRole("heading", { level: 1, name: "Members" })).toBeNull();
+    expect(screen.queryByText(notice)).toBeNull();
+  });
+
+  it("opens only the Teams page for a custom role that holds teams:manage alone", async () => {
+    brain(signedIn, () => Response.json([row("Coach", "")]), roles({ Coach: ["teams:manage", "task:view"] }));
+    renderAt("/admin/teams");
+    expect(await screen.findByRole("heading", { level: 1, name: "Teams" })).toBeTruthy();
+    cleanup();
+
+    let history = renderAt("/admin");
+    expect(await screen.findByRole("heading", { level: 1, name: "Teams" })).toBeTruthy();
+    expect(history.location.pathname).toBe("/admin/teams");
+    cleanup();
+
+    history = renderAt("/admin/roles");
+    expect(await screen.findByRole("heading", { level: 1, name: "Home" })).toBeTruthy();
+    expect(history.location.pathname).toBe("/");
+    expect(screen.getByText(notice)).toBeTruthy();
+    expect(screen.queryByRole("heading", { level: 1, name: "Roles" })).toBeNull();
+
+    fireEvent.click(screen.getByRole("button", { name: "Dismiss" }));
+    await waitFor(() => {
+      expect(screen.queryByText(notice)).toBeNull();
+    });
+
+    act(() => {
+      history.push("/admin/roles");
+    });
+    expect(await screen.findByText(notice)).toBeTruthy();
+    expect(history.location.pathname).toBe("/");
+  });
+
+  it("opens only the Roles page for a custom role that holds roles:manage alone", async () => {
+    brain(signedIn, () => Response.json([row("Keeper", "")]), roles({ Keeper: ["roles:manage", "task:view"] }));
+    renderAt("/admin/roles");
+    expect(await screen.findByRole("heading", { level: 1, name: "Roles" })).toBeTruthy();
+    cleanup();
+
+    const history = renderAt("/admin/members");
+    expect(await screen.findByRole("heading", { level: 1, name: "Home" })).toBeTruthy();
+    expect(history.location.pathname).toBe("/");
+    expect(screen.getByText(notice)).toBeTruthy();
+  });
+
+  it("sends a custom role with no admin permission from /admin and /admin/members to Home with the notice", async () => {
+    brain(signedIn, () => Response.json([row("Auditor", "")]));
+    for (const path of ["/admin", "/admin/members"]) {
+      const history = renderAt(path);
+      expect(await screen.findByRole("heading", { level: 1, name: "Home" })).toBeTruthy();
+      expect(history.location.pathname).toBe("/");
+      expect(screen.getByText(notice)).toBeTruthy();
+      cleanup();
+    }
   });
 
   it("UPM-499 sends an Owner to Home from /admin once a later members read fails", async () => {
@@ -148,5 +241,36 @@ describe("the /admin guard on a live brain", () => {
     expect(screen.getByRole("heading", { level: 1, name: "Home" })).toBeTruthy();
     expect(screen.getByText("Failed to load members.")).toBeTruthy();
     expect(screen.queryByRole("heading", { level: 1, name: "Members" })).toBeNull();
+  });
+});
+
+describe("the /admin guard in the sample", () => {
+  beforeEach(() => {
+    localStorage.clear();
+  });
+
+  afterEach(() => {
+    cleanup();
+  });
+
+  it.each(["member", "viewer"] as const)("sends a %s from /admin to Home with the notice", async (view) => {
+    const api = createStubApi();
+    await api.me.viewAs(view);
+    const history = renderAt("/admin", api);
+    expect(await screen.findByRole("heading", { level: 1, name: "Home" })).toBeTruthy();
+    expect(history.location.pathname).toBe("/");
+    expect(screen.getByText(notice)).toBeTruthy();
+  });
+
+  it("keeps Members, Teams and Roles for an admin", async () => {
+    const api = createStubApi();
+    await api.me.viewAs("admin");
+    renderAt("/admin", api);
+    expect(await screen.findByRole("heading", { level: 1, name: "Members" })).toBeTruthy();
+    const nav = screen.getByRole("navigation", { name: "Main" });
+    for (const name of ["Members", "Teams", "Roles"]) {
+      expect(within(nav).getByRole("link", { name })).toBeTruthy();
+    }
+    expect(screen.queryByText(notice)).toBeNull();
   });
 });

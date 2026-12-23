@@ -1,9 +1,10 @@
 import { Group, Stack, Text } from "@mantine/core";
-import { useQuery } from "@tanstack/react-query";
+import { useQuery, useQueryClient } from "@tanstack/react-query";
 import { useState } from "react";
 import { Badge, Button, Checkbox, ConfirmDialog, Input, PageHeader, Table } from "@upmo-ai/components";
 
 import { useApi } from "../../app/api";
+import { adminRolesQuery } from "../../app/shell";
 import { RowAction } from "../../ui/icons";
 import {
   ConfirmPassword,
@@ -78,6 +79,7 @@ export function RolesCard({
   const [name, setName] = useState("");
   const [selected, setSelected] = useState<string[]>([]);
   const [editing, setEditing] = useState<string | null>(null);
+  const [deleting, setDeleting] = useState<LiveRole | null>(null);
 
   function start(role: LiveRole | null, copyName: string) {
     setEditing(role && role.system === "" ? role.id : null);
@@ -86,10 +88,13 @@ export function RolesCard({
     setOpen(true);
   }
 
-  const catalog = [
+  const catalog: string[] = [
     ...roleObjects.flatMap((object) => roleActions.map((action) => `${object}:${action}`)),
     ...roleInstall,
   ];
+  // A permission the web does not know stays visible but is never sent: the brain refuses unknown names.
+  const granted = selected.filter((permission) => catalog.includes(permission));
+  const extra = selected.filter((permission) => !catalog.includes(permission));
 
   return (
     <Stack gap="sm">
@@ -160,12 +165,7 @@ export function RolesCard({
                           label="Delete"
                           concept="action.delete"
                           size={30}
-                          onClick={() => {
-                            void run(async () => {
-                              await memberWrite(`/api/roles/${role.id}`, "DELETE", null, passkeys);
-                              await onChanged();
-                            });
-                          }}
+                          onClick={() => setDeleting(role)}
                         />
                       )}
                     </Group>
@@ -181,11 +181,11 @@ export function RolesCard({
         title={editing ? "Edit role" : "New role"}
         body="Choose permissions this role may use."
         action="Save role"
-        confirmDisabled={!name.trim() || selected.length === 0}
+        confirmDisabled={!name.trim() || granted.length === 0}
         onClose={() => setOpen(false)}
         onConfirm={() => {
           const id = editing;
-          const payload = { name, permissions: selected };
+          const payload = { name, permissions: granted };
           setOpen(false);
           void run(async () => {
             if (id) await memberWrite(`/api/roles/${id}`, "PUT", payload, passkeys);
@@ -214,14 +214,35 @@ export function RolesCard({
               />
             );
           })}
+          {extra.map((permission) => (
+            <Checkbox key={permission} label={permission} checked readOnly disabled />
+          ))}
         </Stack>
       </ConfirmDialog>
+      <ConfirmDialog
+        opened={deleting !== null}
+        title={deleting ? `Delete ${deleting.name}?` : "Delete this role?"}
+        body={deleting ? `${deleting.name} will be deleted from this workspace.` : ""}
+        action="Delete role"
+        destructive
+        onClose={() => setDeleting(null)}
+        onConfirm={() => {
+          const role = deleting;
+          setDeleting(null);
+          if (!role) return;
+          void run(async () => {
+            await memberWrite(`/api/roles/${role.id}`, "DELETE", null, passkeys);
+            await onChanged();
+          });
+        }}
+      />
     </Stack>
   );
 }
 
 export function RolesPage() {
   const live = useApi().live;
+  const queryClient = useQueryClient();
   const roles = useQuery({
     queryKey: ["live-roles"],
     queryFn: () => liveJSON<LiveRole[]>("/api/roles"),
@@ -288,7 +309,8 @@ export function RolesPage() {
         canManage={canManage}
         passkeys={passkeyCount}
         onChanged={async () => {
-          await roles.refetch();
+          // The shell and the /admin guard read the actor's permissions from the admin roles.
+          await Promise.all([roles.refetch(), queryClient.invalidateQueries({ queryKey: adminRolesQuery().queryKey })]);
         }}
         run={run}
       />
