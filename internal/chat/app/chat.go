@@ -6,6 +6,7 @@ import (
 	"slices"
 	"strings"
 	"time"
+	"unicode"
 	"unicode/utf8"
 
 	"github.com/google/uuid"
@@ -47,6 +48,11 @@ var (
 	ErrReplies     = errors.New("chat: replies are off")
 	ErrNoHold      = errors.New("chat: no such hold")
 	ErrHoldDecided = errors.New("chat: hold already decided")
+	// ErrTool is a tool name that cannot be an allowance: empty, over 120
+	// runes, or with a slash or a control character.
+	ErrTool = errors.New("chat: tool")
+	// ErrNoAllowance is a tool this person has not allowed for the chat.
+	ErrNoAllowance = errors.New("chat: no such allowance")
 )
 
 // Access is the signed-in person and the allow list on this call.
@@ -160,6 +166,56 @@ type Book interface {
 	Read(ctx context.Context, access Access, chatID string) (Chat, error)
 	ApproveHold(ctx context.Context, access Access, chatID, holdID string, allowForChat bool) error
 	DenyHold(ctx context.Context, access Access, chatID, holdID string) error
+	ListAllowances(ctx context.Context, access Access, chatID string) ([]Allowance, error)
+	RevokeAllowance(ctx context.Context, access Access, chatID, tool string) error
+}
+
+// Allowance is one tool a person allowed for a chat, and when.
+type Allowance struct {
+	Tool      string
+	CreatedAt time.Time
+}
+
+// ListAllowances returns the tools this person allowed for a chat they can
+// view, oldest first. It is never nil.
+func ListAllowances(ctx context.Context, book Book, access Access, chatID string) ([]Allowance, error) {
+	if err := caller(access); err != nil {
+		return nil, err
+	}
+	if _, err := uuid.Parse(chatID); err != nil {
+		return nil, ErrChat
+	}
+	got, err := book.ListAllowances(ctx, access, chatID)
+	if err != nil {
+		return nil, err
+	}
+	if got == nil {
+		got = []Allowance{}
+	}
+	return got, nil
+}
+
+// RevokeAllowance takes back one tool this person allowed for a chat they can
+// edit. The tool is checked before the chat.
+func RevokeAllowance(ctx context.Context, book Book, access Access, chatID, tool string) error {
+	if err := caller(access); err != nil {
+		return err
+	}
+	if !allowanceTool(tool) {
+		return ErrTool
+	}
+	if _, err := uuid.Parse(chatID); err != nil {
+		return ErrChat
+	}
+	return book.RevokeAllowance(ctx, access, chatID, tool)
+}
+
+// allowanceTool reports whether tool can name an allowance: 1 to 120 runes of
+// valid UTF-8, no slash and no control character.
+func allowanceTool(tool string) bool {
+	n := utf8.RuneCountInString(tool)
+	return n >= 1 && n <= 120 && utf8.ValidString(tool) &&
+		!strings.ContainsFunc(tool, func(r rune) bool { return r == '/' || unicode.IsControl(r) })
 }
 
 func ApproveHold(ctx context.Context, book Book, access Access, chatID, holdID string, allowForChat bool) error {

@@ -6,6 +6,7 @@ import (
 	"context"
 	"encoding/base64"
 	"encoding/json"
+	"fmt"
 	"mime/multipart"
 	"net/http"
 	"net/http/httptest"
@@ -40,6 +41,10 @@ type fakeBook struct {
 	lines     []app.Line
 	summaries []app.ChatSummary
 	err       error
+	// allowances is what ListAllowances answers; revoked is the tool last revoked.
+	allowances []app.Allowance
+	revokes    int
+	revoked    string
 }
 
 func (f *fakeBook) Open(context.Context, app.Access) (app.ChatSummary, error) {
@@ -107,6 +112,102 @@ func (f *fakeBook) Read(context.Context, app.Access, string) (app.Chat, error) {
 }
 func (f *fakeBook) ApproveHold(context.Context, app.Access, string, string, bool) error { return nil }
 func (f *fakeBook) DenyHold(context.Context, app.Access, string, string) error          { return nil }
+func (f *fakeBook) ListAllowances(context.Context, app.Access, string) ([]app.Allowance, error) {
+	return f.allowances, f.err
+}
+func (f *fakeBook) RevokeAllowance(_ context.Context, _ app.Access, _, tool string) error {
+	f.revokes++
+	f.revoked = tool
+	return f.err
+}
+
+func TestListAllowancesAnswersTheCallersRows(t *testing.T) {
+	path := "/api/chats/" + chatID + "/allowances"
+	at := time.Date(2026, 12, 1, 9, 30, 0, 123456789, time.UTC)
+	rec := call(t, &fakeBook{allowances: []app.Allowance{{Tool: "open_task", CreatedAt: at}}}, http.MethodGet, path, "", true)
+	if want := `[{"tool":"open_task","created_at":"2026-12-01T09:30:00.123456789Z"}]` + "\n"; rec.Code != http.StatusOK || rec.Body.String() != want {
+		t.Fatalf("list = %d %q, want 200 %q", rec.Code, rec.Body.String(), want)
+	}
+	if rec := call(t, &fakeBook{}, http.MethodGet, path, "", true); rec.Code != http.StatusOK || rec.Body.String() != "[]\n" {
+		t.Fatalf("empty list = %d %q, want 200 []", rec.Code, rec.Body.String())
+	}
+	if rec := call(t, &fakeBook{}, http.MethodGet, path, "", false); rec.Code != http.StatusUnauthorized {
+		t.Fatalf("no session = %d, want 401", rec.Code)
+	}
+	if rec := bearerCall(&fakeBook{}, http.MethodGet, path); rec.Code != http.StatusForbidden {
+		t.Fatalf("bearer = %d, want 403", rec.Code)
+	}
+	if rec := call(t, &fakeBook{}, http.MethodGet, "/api/chats/not-a-uuid/allowances", "", true); rec.Code != http.StatusBadRequest {
+		t.Fatalf("bad id = %d, want 400", rec.Code)
+	}
+	if rec := call(t, &fakeBook{err: app.ErrGone}, http.MethodGet, path, "", true); rec.Code != http.StatusNotFound {
+		t.Fatalf("gone = %d, want 404", rec.Code)
+	}
+}
+
+func TestRevokeAllowanceChecksTheToolThenTheChat(t *testing.T) {
+	base := "/api/chats/" + chatID + "/allowances/"
+	book := &fakeBook{}
+	if rec := call(t, book, http.MethodDelete, base+"open_task", "", true); rec.Code != http.StatusNoContent || rec.Body.Len() != 0 || book.revoked != "open_task" {
+		t.Fatalf("revoke = %d %q revoked %q, want 204 open_task", rec.Code, rec.Body.String(), book.revoked)
+	}
+	longest := strings.Repeat("é", 120)
+	if rec := call(t, book, http.MethodDelete, base+longest, "", true); rec.Code != http.StatusNoContent || book.revoked != longest {
+		t.Fatalf("120 runes = %d revoked %q, want 204", rec.Code, book.revoked)
+	}
+	invalid := `{"error":"invalid tool name"}` + "\n"
+	for name, path := range map[string]string{
+		"121 runes":           base + strings.Repeat("é", 121),
+		"a slash":             base + "open%2Ftask",
+		"a control character": base + "open%0Atask",
+		"bad chat id too":     "/api/chats/not-a-uuid/allowances/open%2Ftask",
+	} {
+		if rec := call(t, book, http.MethodDelete, path, "", true); rec.Code != http.StatusBadRequest || rec.Body.String() != invalid {
+			t.Fatalf("%s = %d %q, want 400 %q", name, rec.Code, rec.Body.String(), invalid)
+		}
+	}
+	// The mux never routes an empty segment, so the handler is called as the mux would.
+	req := httptest.NewRequest(http.MethodDelete, base, nil)
+	req.SetPathValue("id", chatID)
+	req.SetPathValue("tool", "")
+	rec := httptest.NewRecorder()
+	Handler{Book: book, Access: func(*http.Request) (app.Access, bool) {
+		return app.Access{UserID: userID, Allow: "chat:view,chat:edit"}, true
+	}}.revokeAllowance(rec, req)
+	if rec.Code != http.StatusBadRequest || rec.Body.String() != invalid {
+		t.Fatalf("empty tool = %d %q, want 400 %q", rec.Code, rec.Body.String(), invalid)
+	}
+	if rec := call(t, book, http.MethodDelete, "/api/chats/not-a-uuid/allowances/open_task", "", true); rec.Code != http.StatusBadRequest {
+		t.Fatalf("bad chat id = %d, want 400", rec.Code)
+	}
+	if book.revokes != 2 {
+		t.Fatalf("revokes = %d, want 2: a refused input reached the store", book.revokes)
+	}
+	for err, want := range map[error]string{
+		app.ErrNoAllowance: "404 " + `{"error":"no such allowance"}`,
+		app.ErrGone:        "404 " + `{"error":"no such chat"}`,
+		app.ErrSay:         "403 " + `{"error":"needs a chat you can edit"}`,
+	} {
+		rec := call(t, &fakeBook{err: err}, http.MethodDelete, base+"open_task", "", true)
+		if got := strings.TrimSpace(fmt.Sprintf("%d %s", rec.Code, rec.Body.String())); got != want {
+			t.Fatalf("%v = %s, want %s", err, got, want)
+		}
+	}
+	if rec := call(t, book, http.MethodDelete, base+"open_task", "", false); rec.Code != http.StatusUnauthorized {
+		t.Fatalf("no session = %d, want 401", rec.Code)
+	}
+	if rec := bearerCall(book, http.MethodDelete, base+"open_task"); rec.Code != http.StatusForbidden || book.revokes != 2 {
+		t.Fatalf("bearer = %d revokes %d, want 403 and no store call", rec.Code, book.revokes)
+	}
+}
+
+func bearerCall(book *fakeBook, method, path string) *httptest.ResponseRecorder {
+	req := httptest.NewRequest(method, path, nil)
+	req.Header.Set("Authorization", "Bearer upmo_pat_secret")
+	rec := httptest.NewRecorder()
+	handler(book, true).ServeHTTP(rec, req)
+	return rec
+}
 
 func TestOpenCreatesAChat(t *testing.T) {
 	book := &fakeBook{}

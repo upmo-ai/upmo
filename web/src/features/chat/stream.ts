@@ -84,18 +84,39 @@ export function withDelta(chat: Chat | undefined, delta: Delta): Chat | undefine
 }
 
 /**
+ * The lines without the replies a later done reply to the same user line
+ * replaced: a done, stopped or failed reply goes once one comes after it in
+ * the thread, and stays when what came after it failed or stopped. This is
+ * `superseded` in the brain's store (internal/chat/adapters/postgres/store.go),
+ * so a live thread and a read one agree. "Later" is the place in the array, as
+ * a read orders lines by seq and stored lines carry no seq on the wire. An
+ * absent status is done. The same array comes back when nothing goes.
+ */
+export function reconcileLines(lines: ChatLine[]): ChatLine[] {
+  const done = (line: ChatLine) => (line.status ?? "done") === "done";
+  const kept = lines.filter(
+    (line, at) =>
+      !(
+        line.role === "assistant" &&
+        line.reply_to &&
+        line.status !== "pending" &&
+        lines.slice(at + 1).some((later) => later.role === "assistant" && later.reply_to === line.reply_to && done(later))
+      ),
+  );
+  return kept.length === lines.length ? lines : kept;
+}
+
+/**
  * The chat with a stored line in it. It replaces the pending reply of the same
- * id and is otherwise added once. A reply to a user line takes the place of any
- * other reply to that line that failed, and the notices of its own id go, as
- * does a hold on that reply.
+ * id and is otherwise added once. The thread is then reconciled (reconcileLines),
+ * and the notices of the line's own id go, as does a hold on that reply.
  */
 export function withLine(chat: Chat | undefined, line: ChatLine): Chat | undefined {
   if (!chat) return undefined;
   const same = chat.lines.find((seen) => seen.id === line.id);
   if (same && same.status !== "pending") return chat;
-  const merged = same ? chat.lines.map((seen) => (seen.id === line.id ? line : seen)) : [...chat.lines, line];
-  const lines = merged.filter(
-    (seen) => seen.id === line.id || !(line.reply_to && seen.reply_to === line.reply_to && seen.status === "failed"),
+  const lines = reconcileLines(
+    same ? chat.lines.map((seen) => (seen.id === line.id ? line : seen)) : [...chat.lines, line],
   );
   const notices = chat.notices?.filter((notice) => notice.line_id !== line.id);
   const { hold: _hold, ...rest } = chat;
@@ -125,7 +146,8 @@ export function keepPending(fresh: Chat, cached: Chat | undefined): Chat {
   const held = cached?.lines.filter(
     (line) => line.status === "pending" && !fresh.lines.some((seen) => seen.id === line.id),
   );
-  return held?.length ? { ...fresh, lines: [...fresh.lines, ...held] } : fresh;
+  const lines = reconcileLines(held?.length ? [...fresh.lines, ...held] : fresh.lines);
+  return lines === fresh.lines ? fresh : { ...fresh, lines };
 }
 
 /** The newest event id the page has: the one just heard, else the one it had. */

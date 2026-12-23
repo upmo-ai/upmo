@@ -1794,6 +1794,15 @@ export function createBrainApi(): ApiClient {
       async denyHold(id, holdId) {
         await call(`${chatPath(id)}/holds/${encodeURIComponent(holdId)}/deny`, { method: "POST" });
       },
+      async listAllowances(id) {
+        return list(await call(`${chatPath(id)}/allowances`), "allowances").map((value) => {
+          const source = record(value, "allowance");
+          return { tool: text(source, "tool"), created_at: text(source, "created_at") };
+        });
+      },
+      async revokeAllowance(id, tool) {
+        await call(`${chatPath(id)}/allowances/${encodeURIComponent(tool)}`, { method: "DELETE" });
+      },
       async branch(id, upToLineId, opts) {
         const { files: _files, ...jsonPicks } = opts?.picks ?? {};
         return toChatSummary(await call(`${chatPath(id)}/branch`, {
