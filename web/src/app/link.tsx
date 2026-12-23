@@ -7,7 +7,7 @@ import { Button, StatusAlert } from "@upmo-ai/components";
 
 import { LoginAgreement } from "./agreement";
 import { BrandLink } from "./brand";
-import { createPasskeyFromLink, isCanceled } from "./passkeys";
+import { createPasskeyFromLink, isCanceled, isUnsupported, unsupportedSentence } from "./passkeys";
 import { takeSignInReturn } from "../features/knowledge/clip";
 
 import "./sign-in.css";
@@ -28,7 +28,9 @@ export function LinkPage() {
       setMessage(
         isCanceled(err)
           ? "The passkey prompt was canceled. Try again."
-          : "This link cannot be used. Ask for a new one.",
+          : isUnsupported(err)
+            ? unsupportedSentence
+            : "This link cannot be used. Ask for a new one.",
       );
     }
   };

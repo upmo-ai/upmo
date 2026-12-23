@@ -45,6 +45,8 @@ import {
   type ShareAsk,
 } from "./rules";
 
+import "./agents.css";
+
 function matches(agent: AgentProfile, search: string): boolean {
   const q = search.toLowerCase().trim();
   if (q === "") return true;
@@ -394,7 +396,7 @@ function AgentDialog({ agent, onClose }: { agent?: AgentProfile; onClose: () => 
   return (
     <Dialog opened onClose={onClose} title={agent ? `Edit ${agent.name}` : "New agent"} withCloseButton={false}>
       <form onSubmit={submit} noValidate>
-        <Stack gap="md">
+        <Stack gap="md" className="agent-form-body">
           <Input
             label="Name"
             description={`1 to ${nameMax} characters. Unique among your agents.`}
@@ -544,15 +546,15 @@ function AgentDialog({ agent, onClose }: { agent?: AgentProfile; onClose: () => 
               {failure}
             </Text>
           ) : null}
-          <Group gap="xs">
-            <Button type="submit" disabled={save.isPending || problem !== null}>
-              {agent ? "Save agent" : "Create agent"}
-            </Button>
-            <Button type="button" variant="default" onClick={onClose}>
-              Cancel
-            </Button>
-          </Group>
         </Stack>
+        <Group gap="xs" className="agent-form-footer">
+          <Button type="submit" disabled={save.isPending || problem !== null}>
+            {agent ? "Save agent" : "Create agent"}
+          </Button>
+          <Button type="button" variant="default" onClick={onClose}>
+            Cancel
+          </Button>
+        </Group>
       </form>
     </Dialog>
   );

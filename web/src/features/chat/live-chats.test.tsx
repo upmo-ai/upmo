@@ -206,8 +206,9 @@ describe("chats from the brain", () => {
     expect(log.querySelectorAll(".upmo-chat-msg--user")).toHaveLength(1);
     expect(log.querySelectorAll(".upmo-chat-msg--assistant")).toHaveLength(1);
     expect(within(log).getByText("claude-opus-5-5 · 412 tokens · US$0.0031")).toBeTruthy();
-    // A stored user line carries no cost: unknown stays unknown, never zero.
-    expect(within(log).getByText("0 tokens · Unknown")).toBeTruthy();
+    // A user line shows no tokens or cost at all (UPM-540).
+    expect(log.querySelector(".upmo-chat-msg--user .upmo-chat-msg__meta")).toBeNull();
+    expect(within(log).queryByText("0 tokens · Unknown")).toBeNull();
 
     const list = await chatList();
     fireEvent.click(within(list).getByRole("button", { name: /Summarize the supplier prices/ }));

@@ -247,6 +247,46 @@ describe("security on the brain, when step-up refuses the passkey", () => {
   });
 });
 
+describe("UPM-540 security on a browser without passkey support", () => {
+  afterEach(() => {
+    cleanup();
+    vi.unstubAllGlobals();
+  });
+
+  it("says the browser does not support passkeys when adding one", async () => {
+    // No parseCreationOptionsFromJSON: passkeys.ts throws "unsupported" before any prompt.
+    vi.stubGlobal("PublicKeyCredential", {});
+    const create = vi.fn<() => Promise<unknown>>();
+    const { platform, userAgent } = navigator;
+    vi.stubGlobal("navigator", { platform, userAgent, credentials: { create, get: create } });
+    vi.stubGlobal(
+      "fetch",
+      vi.fn<typeof fetch>(async (input, init) => {
+        const path = String(input);
+        const method = init?.method ?? "GET";
+        if (path === "/api/passkeys" && method === "GET") {
+          return Response.json([{ id: "pk-1", name: "Desk key", added: "2026-12-01T10:00:00Z", last_used: null }]);
+        }
+        if (path === "/api/sessions") return Response.json([]);
+        if (path === "/api/session") {
+          return Response.json({ user_id: "ada", has_password: false, sign_in_method: "passkey", passkey_count: 1 });
+        }
+        if (path === "/api/passkeys/options") return Response.json({ publicKey: {} });
+        return shellRead(String(input)) ?? new Response(null, { status: 404 });
+      }),
+    );
+    renderLive();
+    expect(await screen.findByText("Desk key")).toBeTruthy();
+    const section = screen.getByRole("list", { name: "Passkeys" }).parentElement!;
+    act(() => {
+      within(section).getByRole("button", { name: "Add passkey" }).click();
+    });
+    expect(await screen.findByText("This browser does not support passkeys.")).toBeTruthy();
+    expect(screen.queryByText("Try again.")).toBeNull();
+    expect(create).not.toHaveBeenCalled();
+  });
+});
+
 describe("security on the brain, when a read fails", () => {
   beforeEach(() => {
     localStorage.clear();

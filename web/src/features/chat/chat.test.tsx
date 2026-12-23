@@ -336,13 +336,14 @@ describe("UPM-201 chats from the API", () => {
     const body = reply.closest(".upmo-chat-msg");
     expect(body?.textContent).toContain("llama3.3:70b · 61 tokens · Unknown");
     expect(messageLog().textContent).not.toMatch(/\$0\.00(?!\d)/);
-    // The user line in the same chat has an unknown cost too.
-    expect(within(messageLog()).getByText("16 tokens · Unknown")).toBeTruthy();
+    // The user line in the same chat shows no tokens or cost at all (UPM-540).
+    expect(within(messageLog()).queryByText("16 tokens · Unknown")).toBeNull();
   });
 
   it("UPM-201 keeps a known cost under a cent visible", async () => {
     renderChat();
-    expect(await within(await screen.findByRole("log", { name: "Messages" })).findByText("18 tokens · US$0.0002")).toBeTruthy();
+    const log = await screen.findByRole("log", { name: "Messages" });
+    expect(await within(log).findByText("claude-3-7-sonnet · 184 tokens · US$0.002")).toBeTruthy();
   });
 
   it("UPM-201 gives the words back and says why when a line cannot be sent", async () => {
@@ -1554,7 +1555,16 @@ describe("UPM-319 stop, retry and branch", () => {
         async get(id) {
           if (id === "roadmap-priorities" && answered) {
             const chat = await base.chats.get(id);
-            return { ...chat, lines: [chat.lines[0], retriedReply("roadmap-3", "A fresh answer.", "done")] };
+            // A later turn follows, so the fresh answer is an earlier reply to branch from (user lines offer no Branch, UPM-540).
+            return {
+              ...chat,
+              lines: [
+                chat.lines[0],
+                retriedReply("roadmap-3", "A fresh answer.", "done"),
+                { id: "roadmap-4", role: "user", body: "And then?", model: null, tokens: 1, cost_usd: null, at: "2026-11-23T02:16:00.000Z" },
+                { ...retriedReply("roadmap-5", "Then ship it.", "done"), reply_to: "roadmap-4" },
+              ],
+            };
           }
           if (id === "branched-chat") {
             return {
@@ -1597,7 +1607,7 @@ describe("UPM-319 stop, retry and branch", () => {
     await waitFor(() =>
       expect(branch).toHaveBeenCalledWith(
         "roadmap-priorities",
-        "roadmap-1",
+        "roadmap-3",
         expect.objectContaining({ retry: false }),
       ),
     );
@@ -1830,5 +1840,24 @@ describe("UPM-531 chat reads that fail", () => {
     };
     renderChat("/chat", { ...base, gateway: { ...base.gateway, routes } });
     expect(await screen.findByRole("button", { name: /^Log in$/ })).toBeTruthy();
+  });
+});
+
+describe("UPM-540 chat message chrome", () => {
+  afterEach(() => {
+    cleanup();
+  });
+
+  it("shows no tokens, cost or Retry under a user line, and keeps them on the reply", async () => {
+    renderChat();
+    await screen.findByRole("button", { name: "Copy reply" });
+    const log = messageLog();
+    const user = within(log)
+      .getByText("Summarize the launch notes and highlight anything that needs a decision.")
+      .closest(".upmo-chat-msg") as HTMLElement;
+    expect(user.querySelector(".upmo-chat-msg__meta")).toBeNull();
+    expect(within(log).queryByText(/^18 tokens/)).toBeNull();
+    expect(within(log).getByText(/ · 184 tokens · /)).toBeTruthy();
+    expect(within(log).getAllByRole("button", { name: "Retry" })).toHaveLength(1);
   });
 });

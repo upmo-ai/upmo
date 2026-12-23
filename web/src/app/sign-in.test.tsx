@@ -744,6 +744,46 @@ describe("sign in", () => {
     },
   );
 
+  it("UPM-540 password sign-in: says single sign-on is required when the server answers 403 sso required", async () => {
+    vi.stubGlobal(
+      "fetch",
+      vi.fn<() => Promise<Response>>(async () => Response.json({ error: "sso required" }, { status: 403 })),
+    );
+    renderAt("/login");
+    await submitPassword();
+    expect(await screen.findByRole("alert")).toHaveProperty(
+      "textContent",
+      "Single sign-on is required for this workspace.",
+    );
+  });
+
+  it("UPM-540 passkey sign-in: says single sign-on is required when finish answers 403 sso required", async () => {
+    stubModalPasskey(credential, passkeyServer(() => Response.json({ error: "sso required" }, { status: 403 })));
+    renderAt("/login");
+    await clickButton("Log in with a passkey");
+    expect(await screen.findByRole("alert")).toHaveProperty(
+      "textContent",
+      "Single sign-on is required for this workspace.",
+    );
+  });
+
+  // A credential with no toJSON: the browser cannot send it, so passkeys.ts throws "unsupported".
+  const oldCredential = async () => ({});
+
+  it("UPM-540 passkey sign-in: says the browser does not support passkeys", async () => {
+    stubModalPasskey(oldCredential, passkeyServer(() => new Response(null, { status: 204 })));
+    renderAt("/login");
+    await clickButton("Log in with a passkey");
+    expect(await screen.findByRole("alert")).toHaveProperty("textContent", "This browser does not support passkeys.");
+  });
+
+  it("UPM-540 link page: says the browser does not support passkeys", async () => {
+    stubModalPasskey(oldCredential, passkeyServer(() => new Response(null, { status: 204 })));
+    renderAt("/login/link#tok");
+    await clickButton("Create your passkey");
+    expect(await screen.findByRole("alert")).toHaveProperty("textContent", "This browser does not support passkeys.");
+  });
+
   it("link page: says the link cannot be used when the server answers 400", async () => {
     stubModalPasskey(credential, async () => Response.json({ error: "invalid link" }, { status: 400 }));
     renderAt("/login/link#tok");

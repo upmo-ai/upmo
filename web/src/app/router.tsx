@@ -35,7 +35,7 @@ import { KnowledgeFolderPage } from "../features/knowledge/folder";
 import { KnowledgePage } from "../features/knowledge/knowledge";
 import { ModelsPage } from "../features/models/models";
 import { EditRoutePage, NewRoutePage } from "../features/models/route-form";
-import { PersonalisationPage } from "../features/memory/memory";
+import { PersonalizationPage } from "../features/memory/memory";
 import { UsagePage } from "../features/usage/usage";
 import { validateUsageSearch } from "../features/usage/range";
 import { PrivacyPage, TermsPage } from "./legal";
@@ -239,17 +239,17 @@ const legacyEditProviderRoute = createRoute({
   },
 });
 
-const personalisationRoute = createRoute({
-  getParentRoute: () => shellRoute,
-  path: "/personalisation",
-  component: PersonalisationPage,
-});
-
-const legacyPersonalizationRoute = createRoute({
+const personalizationRoute = createRoute({
   getParentRoute: () => shellRoute,
   path: "/personalization",
+  component: PersonalizationPage,
+});
+
+const legacyPersonalisationRoute = createRoute({
+  getParentRoute: () => shellRoute,
+  path: "/personalisation",
   beforeLoad: () => {
-    throw redirect({ to: "/personalisation" });
+    throw redirect({ to: "/personalization" });
   },
 });
 
@@ -279,11 +279,11 @@ const settingsIndexRoute = createRoute({
   },
 });
 
-const settingsPersonalisationRoute = createRoute({
+const settingsPersonalizationRoute = createRoute({
   getParentRoute: () => settingsRoute,
   path: "personalization",
   beforeLoad: () => {
-    throw redirect({ to: "/personalisation" });
+    throw redirect({ to: "/personalization" });
   },
 });
 
@@ -291,7 +291,7 @@ const settingsPersonalisationUKRoute = createRoute({
   getParentRoute: () => settingsRoute,
   path: "personalisation",
   beforeLoad: () => {
-    throw redirect({ to: "/personalisation" });
+    throw redirect({ to: "/personalization" });
   },
 });
 
@@ -465,13 +465,13 @@ const routeTree = rootRoute.addChildren([
     legacyProvidersRoute,
     legacyNewProviderRoute,
     legacyEditProviderRoute,
-    personalisationRoute,
-    legacyPersonalizationRoute,
+    personalizationRoute,
+    legacyPersonalisationRoute,
     securityRoute,
     tokensRoute,
     settingsRoute.addChildren([
       settingsIndexRoute,
-      settingsPersonalisationRoute,
+      settingsPersonalizationRoute,
       settingsPersonalisationUKRoute,
       settingsTokensRoute,
       settingsConnectorsRoute,

@@ -289,6 +289,13 @@ export function isCanceled(err: unknown): boolean {
   return false;
 }
 
+// The browser cannot run the passkey ceremony at all.
+export function isUnsupported(err: unknown): boolean {
+  return err instanceof Error && err.message === "unsupported";
+}
+
+export const unsupportedSentence = "This browser does not support passkeys.";
+
 export async function fresh<T>(action: () => Promise<T>): Promise<T | undefined> {
   try {
     return await action();

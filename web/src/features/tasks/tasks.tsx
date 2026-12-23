@@ -324,7 +324,8 @@ export function TaskPage() {
   const [activityView, setActivityView] = useState<"summary" | "events">("summary");
   const [following, setFollowing] = useState(true);
   const [taskMessage, setTaskMessage] = useState("");
-  const [tab, setTab] = useState<string | null>("activity");
+  // The tab the person picked, for this task only; a new task starts on its default tab.
+  const [picked, setPicked] = useState<{ taskId: string; tab: string | null }>();
 
   // The stream carries status and events, so while it is open a working task
   // is read only now and then for the rest; otherwise it is polled as before.
@@ -400,6 +401,7 @@ export function TaskPage() {
   const pauseReason = task.runner_owned && task.status === "Working" ? task.pause_reason : null;
   const isPaused = pauseReason != null;
   const status = taskStatus(task, isPaused);
+  const tab = picked?.taskId === taskId ? picked.tab : task.status === "Done" ? "result" : "activity";
   // Fail closed: approvals that could not be read may hold one, so steer as if one is pending.
   const hasPendingApproval = approvals.data === undefined || pending.length > 0;
   const controls = taskControls(task, hasPendingApproval);
@@ -452,7 +454,7 @@ export function TaskPage() {
           startedAt: task.startedAt,
           cost: task.cost,
         }}
-        detail={task.detail}
+        detail={task.detail?.trim().toLowerCase() === status.toLowerCase() ? undefined : task.detail}
         paused={isPaused}
         onShare={() => setShareOpen(true)}
       />
@@ -462,7 +464,7 @@ export function TaskPage() {
       {pauseReason ? <Text size="sm" c="dimmed">{pauseSentences[pauseReason]}</Text> : null}
 
       {controls.fail ? (
-        <Group>
+        <Group justify="flex-end">
           <Button variant="default" disabled={fail.isPending} onClick={() => {
             fail.reset();
             setFailTaskId(taskId);
@@ -489,7 +491,7 @@ export function TaskPage() {
       <div className="u-task-layout">
         <div className="task-main-col">
           <PreparingBlock task={task} />
-          <Tabs defaultValue="activity" onChange={setTab}>
+          <Tabs value={tab} onChange={(value) => setPicked({ taskId, tab: value })}>
             <Tabs.List>
               <Tabs.Tab value="activity">Activity</Tabs.Tab>
               <Tabs.Tab value="result">Result</Tabs.Tab>

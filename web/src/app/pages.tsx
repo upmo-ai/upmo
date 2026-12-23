@@ -1,6 +1,6 @@
 import { Stack, Title } from "@mantine/core";
 import { useQuery } from "@tanstack/react-query";
-import { StatusAlert } from "@upmo-ai/components";
+import { Badge, StatusAlert } from "@upmo-ai/components";
 
 import { pickableAgents } from "../features/chat/picks";
 import { Section } from "../ui/section";
@@ -78,6 +78,10 @@ export function AutomationsPage() {
       title="Automations"
       emptyTitle="Run tasks on a schedule"
       emptyBody="A daily digest, a weekly review, a check every hour."
-    />
+    >
+      <Badge color="gray" w="fit-content">
+        Not available yet
+      </Badge>
+    </Section>
   );
 }

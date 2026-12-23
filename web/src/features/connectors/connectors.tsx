@@ -127,13 +127,16 @@ function ConnectorsView({ live }: { live: boolean }) {
               style={{ width: 220 }}
             />
           )}
-          <Button
-            component={Link}
-            to="/connectors/new"
-            leftSection={<IconPlus size={16} aria-hidden="true" />}
-          >
-            Add connector
-          </Button>
+          {/* The empty card carries the one Add connector while nothing is connected. */}
+          {grantsQuery.isSuccess && grants.length === 0 ? null : (
+            <Button
+              component={Link}
+              to="/connectors/new"
+              leftSection={<IconPlus size={16} aria-hidden="true" />}
+            >
+              Add connector
+            </Button>
+          )}
         </Group>
       </Group>
 
@@ -158,7 +161,7 @@ function ConnectorsView({ live }: { live: boolean }) {
             </ThemeIcon>
             <Title order={3}>Connect your tools</Title>
             <Text c="dimmed" size="sm" maw={360} ta="center">
-              GitHub, email, calendar and any MCP server. Agents use only the connectors you add.
+              Nothing is connected yet. Add your first connector to let agents reach it.
             </Text>
             <Button
               mt="xs"

@@ -259,20 +259,22 @@ export function KnowledgeFolderPage() {
         title={folder.name}
         description={sources.data ? sourceCount(list.length) : undefined}
         actions={
-          <>
-            <Button
-              variant="default"
-              onClick={() => {
-                setRenameError("");
-                setRenaming(true);
-              }}
-            >
-              Rename
-            </Button>
-            <Button variant="default" color="red" onClick={() => setDeletingFolder(true)}>
-              Delete folder
-            </Button>
-          </>
+          folder.can_edit ? (
+            <>
+              <Button
+                variant="default"
+                onClick={() => {
+                  setRenameError("");
+                  setRenaming(true);
+                }}
+              >
+                Rename
+              </Button>
+              <Button variant="default" color="red" onClick={() => setDeletingFolder(true)}>
+                Delete folder
+              </Button>
+            </>
+          ) : undefined
         }
       />
       {folder.can_edit ? <AddSource folderId={folderId} /> : null}
@@ -289,11 +291,15 @@ export function KnowledgeFolderPage() {
           </Text>
         ) : null}
         {sources.data && list.length === 0 ? (
-          <EmptyState
-            title="Nothing in this folder yet"
-            description="Add a file, a web page or some Markdown above. Upmo reads it once and keeps it searchable."
-            icon={<CaretIcon size={24} />}
-          />
+          folder.can_edit ? (
+            <EmptyState
+              title="Nothing in this folder yet"
+              description="Add a file, a web page or some Markdown above. Upmo reads it once and keeps it searchable."
+              icon={<CaretIcon size={24} />}
+            />
+          ) : (
+            <EmptyState title="This folder has no sources yet." icon={<CaretIcon size={24} />} />
+          )
         ) : null}
         {list.length > 0 ? (
           <DataTable

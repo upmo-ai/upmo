@@ -53,7 +53,13 @@ const connected = {
  * answer can be held, to see what the form does while it waits.
  */
 function brain(
-  options: { accounts?: object[]; canShare?: boolean; start?: () => Promise<Response>; finish?: () => Response } = {},
+  options: {
+    accounts?: object[];
+    canShare?: boolean;
+    start?: () => Promise<Response>;
+    finish?: () => Response;
+    test?: () => Response;
+  } = {},
 ) {
   const calls: Call[] = [];
   const fetcher = vi.fn<typeof fetch>(async (input, init) => {
@@ -71,7 +77,7 @@ function brain(
     if (path.startsWith("/api/providers/catalog?")) return Response.json([]);
     if (path === START && method === "POST") return options.start?.() ?? Response.json({ auth_url: authUrl, state: "s1" });
     if (path === FINISH && method === "POST") return options.finish?.() ?? Response.json(connected, { status: 201 });
-    if (path === "/api/providers/test" && method === "POST") return Response.json({ ok: true, models: [] });
+    if (path === "/api/providers/test" && method === "POST") return options.test?.() ?? Response.json({ ok: true, models: [] });
     if (path === "/api/providers" && method === "GET") return Response.json(options.accounts ?? []);
     return shellRead(String(input)) ?? new Response(null, { status: 404 });
   });
@@ -260,7 +266,7 @@ describe("connect OpenRouter", () => {
     expect(finish?.search).toBe("");
     expect(finish?.body).toEqual({ state: "s1", code: "c1", name: "Team OpenRouter", visibility: "team", team_ids: ["finance"] });
     expect(window.location.pathname + window.location.search).toBe(CALLBACK);
-    expect(sessionStorage.length).toBe(0);
+    expect(sessionStorage.getItem(ENTRY)).toBeNull();
 
     // The new account is tested once by id, then its edit page opens to pick its models.
     await waitFor(() => {
@@ -271,6 +277,28 @@ describe("connect OpenRouter", () => {
     expect(order.indexOf("/api/providers/test")).toBeLessThan(order.lastIndexOf("/api/providers"));
     expect(calls.find((call) => call.path === "/api/providers/test")?.body).toEqual({ provider: "openrouter", id: "made-1" });
     expect(await screen.findByText("OpenRouter Credentials & Plan")).toBeTruthy();
+  });
+
+  it("UPM-540 shows the key test's failure once on the edit page", async () => {
+    const { fetcher } = brain({
+      accounts: [connected],
+      test: () => Response.json({ ok: false, error: "OpenRouter refused the key." }),
+    });
+    vi.stubGlobal("fetch", fetcher);
+    sessionStorage.setItem(ENTRY, JSON.stringify({ name: "Team OpenRouter", visibility: "team", team_ids: ["finance"] }));
+    const history = openCallback("?state=s1&code=c1");
+
+    await waitFor(() => {
+      expect(history.location.pathname).toBe("/settings/providers/made-1/edit");
+    });
+    expect(await screen.findByText("OpenRouter refused the key.")).toBeTruthy();
+    // One shot: read once, then gone, so a later visit starts untested.
+    expect(sessionStorage.getItem("upmo.openrouter.test.made-1")).toBeNull();
+    cleanup();
+
+    renderAt("/settings/providers/made-1/edit");
+    expect(await screen.findByText("OpenRouter Credentials & Plan")).toBeTruthy();
+    expect(screen.queryByText("OpenRouter refused the key.")).toBeNull();
   });
 
   it("finishes the OpenRouter sign-in once in StrictMode", async () => {

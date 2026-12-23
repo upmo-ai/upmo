@@ -16,5 +16,9 @@ export function TasksLiveness() {
   const count = (tasks.data ?? []).filter((task) => task.status === "Working").length;
   const label = count === 1 ? "1 task underway" : count > 0 ? `${count} tasks underway` : "No tasks underway";
 
-  return <LivenessIndicator count={count} label={label} />;
+  return (
+    <span className="shell-liveness" title={label}>
+      <LivenessIndicator count={count} label={label} />
+    </span>
+  );
 }

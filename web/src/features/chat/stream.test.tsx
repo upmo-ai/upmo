@@ -580,7 +580,8 @@ describe("chat stream page", () => {
       source?.emit("line", stored("r2", "assistant", "Here are the prices.", { status: "done", reply_to: "u2" }), "e5");
     });
     expect(await within(log()).findByText("Here are the prices.")).toBeTruthy();
-    expect(within(log()).getAllByRole("button", { name: "Retry" })).toHaveLength(2);
+    // One Retry per reply, none under user lines (UPM-540).
+    expect(within(log()).getAllByRole("button", { name: "Retry" })).toHaveLength(1);
   });
 
   it("shows a reply under way when the page is opened again, from the replayed deltas", async () => {

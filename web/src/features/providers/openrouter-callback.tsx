@@ -4,10 +4,27 @@ import { Link, useNavigate } from "@tanstack/react-router";
 import { useEffect, useRef, useState } from "react";
 import { StatusAlert } from "@upmo-ai/components";
 
-import { PROVIDERS_KEY, useApi, type OpenRouterFinish, type ProviderVisibility } from "../../app/api";
+import { PROVIDERS_KEY, useApi, type OpenRouterFinish, type ProviderVisibility, type TestResult } from "../../app/api";
+import { providerProblem } from "./rules";
 
 const callbackPath = "/settings/providers/openrouter/callback";
 const failed = "OpenRouter did not connect. Try again.";
+
+/** Where the callback leaves the new account's key test for its edit page to show once. */
+export function openRouterTestKey(providerId: string): string {
+  return `upmo.openrouter.test.${providerId}`;
+}
+
+/** The key test the callback left for this account, or null. The edit page clears it once shown. */
+export function savedOpenRouterTest(providerId: string | undefined): TestResult | null {
+  if (!providerId) return null;
+  try {
+    const saved: unknown = JSON.parse(sessionStorage.getItem(openRouterTestKey(providerId)) ?? "");
+    return saved && typeof saved === "object" && typeof (saved as TestResult).ok === "boolean" ? (saved as TestResult) : null;
+  } catch {
+    return null;
+  }
+}
 
 function savedForm(state: string): Pick<OpenRouterFinish, "name" | "visibility" | "team_ids"> | null {
   try {
@@ -60,7 +77,10 @@ export function OpenRouterCallbackPage() {
     void (async () => {
       try {
         const provider = await api.providers.openRouterFinish({ state, code, ...form });
-        await api.providers.test({ provider: provider.provider, id: provider.id }).catch(() => undefined);
+        const tested = await api.providers
+          .test({ provider: provider.provider, id: provider.id })
+          .catch((err: unknown): TestResult => ({ ok: false, error: providerProblem(err) }));
+        sessionStorage.setItem(openRouterTestKey(provider.id), JSON.stringify(tested));
         await queryClient.invalidateQueries({ queryKey: PROVIDERS_KEY });
         await navigate({ to: "/settings/providers/$providerId/edit", params: { providerId: provider.id } });
       } catch {

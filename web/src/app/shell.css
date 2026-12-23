@@ -413,9 +413,23 @@
   text-decoration: underline;
 }
 
+/* The list scrolls under the popover heading; the cap cue stays pinned below it. */
+.upmo-notification-bell__list {
+  max-height: min(400px, 60vh);
+  overflow-y: auto;
+}
+
+.shell-liveness {
+  display: inline-flex;
+}
+
 .shell-bell-more {
+  position: sticky;
+  bottom: 0;
   padding: var(--space-3);
   border-block-start: 1px solid var(--border);
+  background: var(--surface-200);
+  text-align: center;
   font-family: var(--font-ui);
   font-size: var(--text-caption-size);
   line-height: var(--text-caption-line);

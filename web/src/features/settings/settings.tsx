@@ -1,7 +1,7 @@
 import { Outlet } from "@tanstack/react-router";
 
 export const settingsSections = [
-  { to: "/personalisation", label: "Personalisation" },
+  { to: "/personalization", label: "Personalization" },
   { to: "/security", label: "Security" },
   { to: "/tokens", label: "API tokens" },
   { to: "/connectors", label: "Connectors" },
