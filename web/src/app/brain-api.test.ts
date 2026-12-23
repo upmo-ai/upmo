@@ -159,10 +159,10 @@ describe("toTask", () => {
 
   it("reads the cause code of a failed task as a sentence, and leaves other details alone", () => {
     expect(toTask({ ...head, status: "Failed", detail: "parent_canceled" }).detail).toBe(
-      "The parent task was canceled.",
+      "The parent task was canceled. Start a new task if you still need this work.",
     );
-    expect(toTask({ ...head, status: "Failed", detail: "access" }).detail).toBe(
-      "The task owner lost access.",
+    expect(toTask({ ...head, status: "Failed", detail: "review_limit" }).detail).toBe(
+      "The task reached its review round limit. Review the findings and continue in a new task.",
     );
     expect(toTask({ ...head, status: "Done", detail: "parent_canceled" }).detail).toBe("parent_canceled");
   });
@@ -302,10 +302,17 @@ describe("toNotification", () => {
 });
 
 describe("causeSentence", () => {
-  it("turns a known cause code into a sentence", () => {
-    expect(causeSentence("parent_canceled")).toBe("The parent task was canceled.");
-    expect(causeSentence("parent_ended")).toBe("The parent task was ended.");
-    expect(causeSentence("access")).toBe("The task owner lost access.");
+  it.each([
+    ["parent_canceled", "The parent task was canceled. Start a new task if you still need this work."],
+    ["parent_ended", "The parent task was ended. Start a new task if you still need this work."],
+    ["canceled", "This task was canceled. Start a new task if you still need this work."],
+    ["access", "The task owner lost access. Ask the owner to restore access or start a new task."],
+    ["stalled", "The task stalled while checking progress. Review the timeline and start a new task with clearer steps."],
+    ["failing", "The task kept failing verification checks. Review the findings and start a new task."],
+    ["review_limit", "The task reached its review round limit. Review the findings and continue in a new task."],
+    ["unknown", "A check outcome could not be read. Review the timeline and try again in a new task."],
+  ])("turns the cause code %s into a sentence with a next step", (code, sentence) => {
+    expect(causeSentence(code)).toBe(sentence);
   });
 
   it("shows an unknown code as it is, including names that exist on every object", () => {
@@ -1103,6 +1110,27 @@ describe("createBrainApi gateway routes", () => {
       `PUT /api/gateway/routes/${stored.id}/share {"visibility":"everyone","team_ids":[]}`,
       `DELETE /api/gateway/routes/${stored.id}`,
     ]);
+  });
+});
+
+describe("createBrainApi task refusals", () => {
+  afterEach(() => {
+    vi.unstubAllGlobals();
+  });
+
+  it("keeps the failed task id a 503 sends, and none when the body has no id", async () => {
+    const answers = [
+      Response.json({ id: "t-fail", status: "Failed", goal: "G", error: "the task sandbox could not start" }, { status: 503 }),
+      Response.json({ error: "task runner unavailable" }, { status: 503 }),
+    ];
+    vi.stubGlobal("fetch", vi.fn<typeof fetch>(async () => answers.shift() ?? new Response(null, { status: 500 })));
+    const api = createBrainApi();
+    const failed = await api.createTask("G").catch((cause: unknown) => cause);
+    expect(failed).toBeInstanceOf(BrainError);
+    expect(failed).toMatchObject({ status: 503, error: "the task sandbox could not start", taskId: "t-fail" });
+    const busy = await api.createTask("G").catch((cause: unknown) => cause);
+    expect(busy).toMatchObject({ status: 503, error: "task runner unavailable" });
+    expect((busy as BrainError).taskId).toBeUndefined();
   });
 });
 

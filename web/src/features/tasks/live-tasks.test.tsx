@@ -60,6 +60,7 @@ type Call = { method: string; path: string; body: unknown };
 function brain(options: { list?: () => Response; refuseCreate?: boolean } = {}) {
   const tasks: Stored[] = [
     stored(mailId, "Sort the morning mail", "Working", "Working", {
+      can_edit: true,
       spent_micro_usd: 450_000,
       budget_micro_usd: 2_000_000,
       subtasks: [{ id: "child-1", title: "Flag the invoices", status: "Done" }],
@@ -379,6 +380,43 @@ describe("tasks from the brain", () => {
     const list = screen.getByRole("list", { name: "Tasks" });
     expect(await within(list).findByText("Tidy the shared drive")).toBeTruthy();
     expect(badges()).toEqual(["Working", "Planning", "Done", "Failed"]);
+  });
+
+  it("names each sandbox 503 and links the failed task the brain kept", async () => {
+    const { fetcher } = brain();
+    const agent = {
+      id: "01990000-0000-7000-8000-000000000010", name: "Research", description: "", prompt_overlay: "",
+      route: "", model_provider: "", model_id: "", enabled: true, usable: true, visibility: "everyone",
+      team_ids: [], team_names: [], can_use: true, can_manage: false,
+    };
+    const refusals = [
+      { error: "the task needs a sandbox and none is configured" },
+      { id: "t-fail", status: "Failed", goal: "File the receipts", error: "the task sandbox could not start" },
+    ];
+    vi.stubGlobal("fetch", vi.fn<typeof fetch>(async (path, init) => {
+      if (path === "/api/agents") return Response.json([agent]);
+      if (path === "/api/workspace") return Response.json({ default_agent_id: agent.id });
+      if (path === "/api/tasks" && init?.method === "POST") return Response.json(refusals.shift(), { status: 503 });
+      return fetcher(path, init);
+    }));
+    const history = renderAt("/tasks");
+    fireEvent.click(await screen.findByRole("button", { name: "New task" }));
+    const dialog = within(await screen.findByRole("dialog", { name: "New task" }));
+    await dialog.findByLabelText("Agent");
+    fireEvent.change(dialog.getByLabelText(/Goal/), { target: { value: "File the receipts" } });
+    fireEvent.click(dialog.getByRole("button", { name: "Create task" }));
+    expect((await dialog.findByRole("alert")).textContent).toBe("This workspace has no sandbox configured for this task.");
+    expect(dialog.queryByRole("link", { name: "View failed task" })).toBeNull();
+
+    fireEvent.click(dialog.getByRole("button", { name: "Create task" }));
+    const link = await dialog.findByRole("link", { name: "View failed task" });
+    expect(dialog.getByRole("alert").textContent).toBe("The task sandbox could not start.");
+    expect(link.getAttribute("href")).toBe("/tasks/t-fail");
+    fireEvent.click(link);
+    await waitFor(() => {
+      expect(screen.queryByRole("dialog", { name: "New task" })).toBeNull();
+      expect(history.location.pathname).toBe("/tasks/t-fail");
+    });
   });
 
   it("reuses an auto-run key on retry, replaces it after an edit, and confirms Fail through the API", async () => {

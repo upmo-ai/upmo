@@ -23,15 +23,15 @@ type TaskSummary struct {
 	RunState       domain.RunState
 	CanControl     bool
 	CanEdit        bool
+	PauseReason    domain.PauseReason
 }
 
 // TaskView is the read model of one task for the person who can see it.
 type TaskView struct {
 	TaskSummary
-	PauseReason domain.PauseReason
-	Result      string
-	Detail      string
-	Subtasks    []SubtaskView
+	Result   string
+	Detail   string
+	Subtasks []SubtaskView
 	// Events are the task events and chat lines in time order.
 	Events []Event
 	// Plan is the stored plan, nil without one. Checks holds the latest check

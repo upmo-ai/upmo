@@ -1,9 +1,17 @@
+import { QueryClient } from "@tanstack/react-query";
 import { createMemoryHistory } from "@tanstack/react-router";
 import { act, cleanup, render, screen, waitFor, within } from "@testing-library/react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
 import { App } from "../../App";
-import { createStubApi, type ApiClient } from "../../app/api";
+import {
+  artifactDiffQueryKey,
+  artifactTextQueryKey,
+  createStubApi,
+  taskArtifactsQueryKey,
+  taskQueryKey,
+  type ApiClient,
+} from "../../app/api";
 import { createBrainApi } from "../../app/brain-api";
 import { AppProviders } from "../../theme";
 import { WORKING_POLL_MS } from "./preparing";
@@ -11,6 +19,7 @@ import {
   STREAM_ERROR_LIMIT,
   STREAM_RETRY_MS,
   STREAM_SILENCE_MS,
+  evictTask,
   newestEventId,
   parseLine,
   parseStatus,
@@ -48,6 +57,15 @@ const advanced = {
 
 type Call = { method: string; path: string };
 
+const artifact = {
+  id: "018f3b2c-7a10-7c4a-8e11-444444444444",
+  name: "close-notes.txt",
+  kind: "text",
+  mime: "text/plain",
+  size: 11,
+  created_at: "2026-11-08T09:00:03Z",
+};
+
 type StoredApproval = { id: string; task_id: string; title: string; action: string; reason: string; state: string };
 
 /** A brain that keeps its tasks in memory and answers like the real routes. */
@@ -75,6 +93,8 @@ function brain() {
     const match = /^\/api\/tasks\/([^/]+)$/.exec(path);
     const task = match ? tasks.find((item) => item.id === match[1]) : undefined;
     if (match && task && method === "GET") return Response.json(task);
+    if (method === "GET" && path === `/api/tasks/${workId}/artifacts`) return Response.json([artifact]);
+    if (method === "GET" && path === `/api/artifacts/${artifact.id}/text`) return new Response("Close notes");
     return shellRead(String(input)) ?? new Response(null, { status: 404 });
   });
   return { fetcher, calls, tasks, approvals };
@@ -267,6 +287,35 @@ describe("stream rules", () => {
   });
 });
 
+describe("evictTask", () => {
+  it("cancels and removes the task, its artifact list and each listed artifact's text and diff", async () => {
+    const client = new QueryClient();
+    const task: Task = { id: workId, title: "T", status: "Working", phase: "Working", result: "", detail: "" };
+    const other = "018f3b2c-7a10-7c4a-8e11-555555555555";
+    client.setQueryData(taskArtifactsQueryKey(workId), [{ ...artifact, kind: "text" }]);
+    client.setQueryData(artifactTextQueryKey(artifact.id), "Close notes");
+    client.setQueryData(artifactDiffQueryKey(artifact.id), { files: [] });
+    client.setQueryData(artifactTextQueryKey(other), "Kept");
+    client.setQueryData(taskQueryKey(prepId), { ...task, id: prepId });
+    // A read still in flight must not put the task back once it lands.
+    const late = client.fetchQuery({
+      queryKey: taskQueryKey(workId),
+      queryFn: () => new Promise<Task>((resolve) => setTimeout(() => resolve(task), 5)),
+    }).catch(() => undefined);
+
+    await evictTask(client, workId);
+    await late;
+    await new Promise((resolve) => setTimeout(resolve, 10));
+
+    expect(client.getQueryData(taskQueryKey(workId))).toBeUndefined();
+    expect(client.getQueryData(taskArtifactsQueryKey(workId))).toBeUndefined();
+    expect(client.getQueryData(artifactTextQueryKey(artifact.id))).toBeUndefined();
+    expect(client.getQueryData(artifactDiffQueryKey(artifact.id))).toBeUndefined();
+    expect(client.getQueryData(artifactTextQueryKey(other))).toBe("Kept");
+    expect(client.getQueryData(taskQueryKey(prepId))).toMatchObject({ id: prepId });
+  });
+});
+
 describe("task stream", () => {
   beforeEach(() => {
     localStorage.clear();
@@ -348,6 +397,50 @@ describe("task stream", () => {
     // The task, the list, the approvals and the bell are all read once more.
     await waitFor(() => {
       expect(delta(calls, before)).toEqual({ detail: 1, list: 1, approvals: 1, notes: 1 });
+    });
+  });
+
+  it("reads the artifact list again when the stream ends", async () => {
+    const { fetcher, calls } = brain();
+    vi.stubGlobal("fetch", fetcher);
+    vi.stubGlobal("EventSource", FakeEventSource);
+    const source = await openWorkTask();
+    act(() => {
+      screen.getByRole("tab", { name: "Artifacts" }).click();
+    });
+    expect(await screen.findByRole("button", { name: "close-notes.txt" })).toBeTruthy();
+    const listed = () => calls.filter((call) => call.path === `/api/tasks/${workId}/artifacts`).length;
+    expect(listed()).toBe(1);
+
+    act(() => {
+      source.emit("end", '{"reason":"finished"}');
+    });
+    await waitFor(() => {
+      expect(listed()).toBe(2);
+    });
+  });
+
+  it("drops the task and its artifacts when the stream ends for lost access", async () => {
+    const { fetcher, calls } = brain();
+    vi.stubGlobal("fetch", fetcher);
+    vi.stubGlobal("EventSource", FakeEventSource);
+    const source = await openWorkTask();
+    act(() => {
+      screen.getByRole("tab", { name: "Artifacts" }).click();
+    });
+    expect(await screen.findByRole("button", { name: "close-notes.txt" })).toBeTruthy();
+    await act(async () => {});
+    const before = readCounts(calls);
+
+    act(() => {
+      source.emit("end", '{"reason":"access"}');
+    });
+    expect(source.closed).toBe(1);
+    expect(await screen.findByText("You no longer have access to this task.")).toBeTruthy();
+    expect(screen.queryByRole("heading", { level: 1, name: "Stream the October close" })).toBeNull();
+    expect(screen.queryByRole("button", { name: "close-notes.txt" })).toBeNull();
+    await waitFor(() => {
+      expect(delta(calls, before)).toMatchObject({ detail: 0, list: 1 });
     });
   });
 

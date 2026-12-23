@@ -603,12 +603,15 @@ export type WorkspaceUsage = {
 export class BrainError extends Error {
   readonly status: number;
   readonly error?: string;
+  /** The task a refused request still made, when the brain names one. */
+  readonly taskId?: string;
 
-  constructor(status: number, error?: string, message?: string) {
+  constructor(status: number, error?: string, message?: string, taskId?: string) {
     super(message ?? error ?? `HTTP ${status}`);
     this.name = "BrainError";
     this.status = status;
     this.error = error;
+    if (taskId !== undefined) this.taskId = taskId;
   }
 }
 

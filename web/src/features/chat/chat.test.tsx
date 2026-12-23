@@ -793,6 +793,37 @@ describe("UPM-201 chats from the API", () => {
     expect(screen.getByRole("button", { name: "Delete chat" })).toBeTruthy();
   });
 
+  it("blocks sending in a chat the person can only view, and keeps a new chat open", async () => {
+    const base = quick();
+    const send = vi.fn<ApiClient["chats"]["send"]>(base.chats.send);
+    const viewer: ApiClient = {
+      ...base,
+      chats: {
+        ...base.chats,
+        send,
+        async get(id): Promise<Chat> {
+          return { ...(await base.chats.get(id)), can_edit: false };
+        },
+      },
+    };
+    renderChat("/chat", viewer);
+    await screen.findByRole("heading", { level: 2, name: "Roadmap priorities" });
+    expect(await screen.findByText("You have view-only access to this chat.")).toBeTruthy();
+    const box = await type("Can I still post?");
+    fireEvent.keyDown(box, { key: "Enter" });
+    fireEvent.click(screen.getByRole("button", { name: "Send" }));
+    expect(screen.getByRole("button", { name: "Send" }).getAttribute("aria-disabled")).toBe("true");
+    expect(send).not.toHaveBeenCalled();
+
+    cleanup();
+    const empty = await emptyStub();
+    renderChat("/chat", { ...empty, chats: { ...empty.chats, get: viewer.chats.get } });
+    const fresh = await type("Plan the offsite");
+    expect(screen.queryByText("You have view-only access to this chat.")).toBeNull();
+    expect(screen.getByRole("button", { name: "Send" }).getAttribute("aria-disabled")).not.toBe("true");
+    expect(fresh.disabled).toBe(false);
+  });
+
   it("UPM-320 clicking Delete chat and confirming calls remove and drops the chat from the sidebar", async () => {
     const base = quick();
     const remove = vi.fn<ApiClient["chats"]["remove"]>(base.chats.remove);
