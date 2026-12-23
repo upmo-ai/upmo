@@ -567,6 +567,48 @@ export type UsageLimits = {
   rows?: UsageLimitRow[];
 };
 
+/** PUT /api/workspace takes exactly these fields; it refuses any other, updated_at included. */
+export type WorkspaceSettingsUpdate = {
+  name: string;
+  logo_url: string;
+  time_zone: string;
+  locale: string;
+  default_route: string;
+  default_agent_id: string | null;
+  allow_member_providers: boolean;
+  allow_member_routes: boolean;
+  allow_member_connectors: boolean;
+  allow_member_agents: boolean;
+  sso_required: boolean;
+};
+
+/** GET /api/workspace: every workspace setting. Any signed-in person may read it; saving needs settings:manage. */
+export type WorkspaceSettings = WorkspaceSettingsUpdate & { updated_at: string };
+
+/** The limits the Workspace page may set. The ceiling belongs to the control plane. */
+export type EditableLimitKind = "workspace" | "person_default";
+
+/** One OCSF line from GET /api/audit/events. A field the line leaves out is "". */
+export type AuditEvent = {
+  /** metadata.uid, the key to dedupe on. */
+  uid: string;
+  /** metadata.sequence, the position the next page starts after. */
+  sequence: number;
+  /** Unix milliseconds, UTC. */
+  time: number;
+  /** api.operation, the audit action. */
+  action: string;
+  /** status_detail: the outcome, plus ": reason" when there is one. */
+  outcome: string;
+  actor: string;
+  resource: string;
+};
+
+export type AuditEventsPage = { events: AuditEvent[]; next: number; more: boolean };
+
+/** The audit log's filters. An empty one is not sent. */
+export type AuditFilter = { action: string; outcome: string };
+
 // Workspace usage: GET /api/usage/workspace?range=&group=. Needs usage:view.
 export type UsageGroup = "person" | "team" | "agent" | "model" | "provider" | "source";
 
@@ -661,6 +703,17 @@ export interface ApiClient {
   defaultAgentId(): Promise<string | null>;
   /** GET /api/workspace `name`. A missing or blank name is refused. */
   workspaceName(): Promise<string>;
+  /** GET /api/workspace with every setting. */
+  workspace(): Promise<WorkspaceSettings>;
+  /**
+   * PUT /api/workspace, in the sample only. Live, the Workspace page sends it
+   * through memberWrite, so a person with no passkey can confirm their password.
+   */
+  updateWorkspace(update: WorkspaceSettingsUpdate): Promise<WorkspaceSettings>;
+  /** PUT /api/usage/limits {kind, amount_micro_usd}. A null amount clears the limit. */
+  setUsageLimit(kind: EditableLimitKind, amountMicroUsd: number | null): Promise<void>;
+  /** GET /api/audit/events?after=&limit=50, plus each filter that is set. Needs audit:view. */
+  auditEvents(after: number, filter: AuditFilter): Promise<AuditEventsPage>;
   /**
    * POST /api/tasks/{id} {kind: "chat", body}. The message shows up as a task
    * event of type "message".
@@ -1719,6 +1772,25 @@ export function createStubApi(options: StubOptions = {}): ApiClient {
   const offer = passkeyOffer();
   let view: ViewRole = "admin";
   let currentMemberId: string = viewPersona.admin;
+  let workspaceSettings: WorkspaceSettings = {
+    name: workspaceName,
+    logo_url: "",
+    time_zone: "UTC",
+    locale: "en-US",
+    default_route: "",
+    default_agent_id: null,
+    allow_member_providers: true,
+    allow_member_routes: true,
+    allow_member_connectors: true,
+    allow_member_agents: true,
+    sso_required: false,
+    updated_at: "2026-11-01T00:00:00Z",
+  };
+  let usageLimits = copy(options.usageLimits ?? stubLimits);
+  const auditEvents: AuditEvent[] = [
+    { uid: "audit-1", sequence: 1, time: Date.UTC(2026, 10, 3, 9, 0, 0), action: "member.invite", outcome: "success", actor: viewPersona.admin, resource: "person lin" },
+    { uid: "audit-2", sequence: 2, time: Date.UTC(2026, 10, 4, 14, 30, 0), action: "workspace.update", outcome: "denied: settings:manage required", actor: viewPersona.member, resource: "workspace default" },
+  ];
 
   function nextId(prefix: string) {
     serial += 1;
@@ -2028,7 +2100,31 @@ export function createStubApi(options: StubOptions = {}): ApiClient {
       return null;
     },
     async workspaceName() {
-      return workspaceName;
+      return workspaceSettings.name;
+    },
+    async workspace() {
+      return copy(workspaceSettings);
+    },
+    async updateWorkspace(update) {
+      if (view !== "admin") throw new BrainError(403, "you cannot manage workspace settings");
+      workspaceSettings = { ...copy(update), updated_at: new Date().toISOString() };
+      return copy(workspaceSettings);
+    },
+    async setUsageLimit(kind, amountMicroUsd) {
+      if (view !== "admin") throw new BrainError(403, "Only workspace admins can change spend limits.");
+      const rows = (usageLimits.rows ?? []).filter((row) => row.kind !== kind);
+      const row = { kind, amount_micro_usd: amountMicroUsd, spent_micro_usd: 0, held_micro_usd: 0 };
+      usageLimits = { ...usageLimits, rows: amountMicroUsd === null ? rows : [...rows, row] };
+    },
+    async auditEvents(after, filter) {
+      if (view !== "admin") throw new BrainError(403, "audit:view required");
+      const events = auditEvents.filter(
+        (event) =>
+          event.sequence > after &&
+          (!filter.action || event.action === filter.action) &&
+          (!filter.outcome || event.outcome.split(":")[0] === filter.outcome),
+      );
+      return { events: copy(events), next: events.at(-1)?.sequence ?? after, more: false };
     },
     async postTaskMessage(taskId, body) {
       const problem = messageProblem(body);
@@ -2563,7 +2659,7 @@ export function createStubApi(options: StubOptions = {}): ApiClient {
       return usageFor(range, { empty: options.emptyUsage });
     },
     async usageLimits() {
-      const limits = copy(options.usageLimits ?? stubLimits);
+      const limits = copy(usageLimits);
       // Like the brain, send the rows and the workspace's spend only to a person who holds usage:view.
       if (view === "admin") return { ...limits, rows: limits.rows ?? [] };
       const { workspace_spent_micro_usd: _spent, workspace_held_micro_usd: _held, ...own } = limits.own;

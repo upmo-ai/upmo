@@ -77,9 +77,12 @@ const managementSubItems = [
   { to: "/admin/members", label: "Members" },
   { to: "/admin/teams", label: "Teams" },
   { to: "/admin/roles", label: "Roles" },
+  { to: "/admin/workspace", label: "Workspace" },
+  { to: "/admin/audit", label: "Audit log" },
 ] as const;
 
-const WORKSPACE_KEY = ["workspace"] as const;
+/** The workspace name, a string. The Workspace page keeps the full settings under its own key. */
+export const WORKSPACE_KEY = ["workspace"] as const;
 
 /** The members read the shell and the /admin guard share, so one GET /api/members serves both. */
 export function membersQuery(api: ApiClient) {

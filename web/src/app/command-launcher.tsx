@@ -3,9 +3,11 @@ import { useDisclosure } from "@mantine/hooks";
 import { Link, useNavigate } from "@tanstack/react-router";
 import {
   IconBrain,
+  IconBuilding,
   IconCalendar,
   IconChartBar,
   IconChecklist,
+  IconHistory,
   IconHome,
   IconKey,
   IconLock,
@@ -48,6 +50,8 @@ const items: PaletteItem[] = [
   { to: "/admin/members", label: "Members", group: "Management", icon: IconUserCheck, meta: "Go to" },
   { to: "/admin/teams", label: "Teams", group: "Management", icon: IconUsers, meta: "Go to" },
   { to: "/admin/roles", label: "Roles", group: "Management", icon: IconLock, meta: "Go to" },
+  { to: "/admin/workspace", label: "Workspace", group: "Management", icon: IconBuilding, meta: "Go to" },
+  { to: "/admin/audit", label: "Audit log", group: "Management", icon: IconHistory, meta: "Go to" },
 ];
 
 function highlightMatch(text: string, query: string): ReactNode {
@@ -74,7 +78,7 @@ export function CommandLauncher({ adminPaths }: { adminPaths: string[] }) {
   const navigate = useNavigate();
 
   const filtered = useMemo(() => {
-    // Members, Teams and Roles each show only to a person whose role opens that page. Security and API tokens stay.
+    // Each admin page shows only to a person whose role opens that page. Security and API tokens stay.
     const shown = items.filter((item) => !item.to.startsWith("/admin/") || adminPaths.includes(item.to));
     if (!query.trim()) return shown;
     const q = query.toLowerCase().trim();

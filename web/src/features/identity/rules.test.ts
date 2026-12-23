@@ -186,14 +186,18 @@ describe("scopes a role may grant", () => {
 });
 
 describe("admin pages a person may open", () => {
-  it("opens each admin page by its own permission, in the order Members, Teams, Roles", () => {
-    expect(adminPathsFor(["roles:manage", "teams:manage", "members:manage"])).toEqual([
+  it("opens each admin page by its own permission, in the order Members, Teams, Roles, Workspace, Audit log", () => {
+    expect(adminPathsFor(["audit:view", "settings:manage", "roles:manage", "teams:manage", "members:manage"])).toEqual([
       "/admin/members",
       "/admin/teams",
       "/admin/roles",
+      "/admin/workspace",
+      "/admin/audit",
     ]);
     expect(adminPathsFor(["teams:manage", "task:view"])).toEqual(["/admin/teams"]);
-    expect(adminPathsFor(["task:view", "settings:manage"])).toEqual([]);
+    expect(adminPathsFor(["task:view", "settings:manage"])).toEqual(["/admin/workspace"]);
+    expect(adminPathsFor(["audit:view"])).toEqual(["/admin/audit"]);
+    expect(adminPathsFor(["task:view", "usage:view"])).toEqual([]);
   });
 
   it("starts at the first admin page the person may open, or none", () => {
@@ -202,9 +206,10 @@ describe("admin pages a person may open", () => {
     expect(firstAdminPath(["task:view"])).toBeNull();
   });
 
-  it("gives the sample owner and admin all three admin permissions and the rest none", () => {
-    expect(sampleAdminPermissions("owner")).toEqual(["members:manage", "teams:manage", "roles:manage"]);
-    expect(sampleAdminPermissions("admin")).toEqual(["members:manage", "teams:manage", "roles:manage"]);
+  it("gives the sample owner and admin every admin permission and the rest none", () => {
+    const all = ["members:manage", "teams:manage", "roles:manage", "settings:manage", "audit:view"];
+    expect(sampleAdminPermissions("owner")).toEqual(all);
+    expect(sampleAdminPermissions("admin")).toEqual(all);
     expect(sampleAdminPermissions("member")).toEqual([]);
     expect(sampleAdminPermissions("viewer")).toEqual([]);
   });

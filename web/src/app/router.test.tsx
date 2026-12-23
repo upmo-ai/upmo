@@ -132,7 +132,6 @@ describe("the /admin guard on a live brain", () => {
   it.each([
     ["Member", "member"],
     ["Viewer", "viewer"],
-    ["Auditor", ""],
   ] as const)("UPM-499 sends a %s who opens /admin to Home", async (roleName, system) => {
     brain(signedIn, () => Response.json([row(roleName, system)]));
     renderAt("/admin");
@@ -204,14 +203,58 @@ describe("the /admin guard on a live brain", () => {
   });
 
   it("sends a custom role with no admin permission from /admin and /admin/members to Home with the notice", async () => {
-    brain(signedIn, () => Response.json([row("Auditor", "")]));
-    for (const path of ["/admin", "/admin/members"]) {
+    brain(signedIn, () => Response.json([row("Reader", "")]), roles({ Reader: ["task:view"] }));
+    for (const path of ["/admin", "/admin/members", "/admin/workspace", "/admin/audit"]) {
       const history = renderAt(path);
       expect(await screen.findByRole("heading", { level: 1, name: "Home" })).toBeTruthy();
       expect(history.location.pathname).toBe("/");
       expect(screen.getByText(notice)).toBeTruthy();
       cleanup();
     }
+  });
+
+  it("opens only the Workspace page for a custom role that holds settings:manage alone", async () => {
+    brain(signedIn, () => Response.json([row("Steward", "")]), roles({ Steward: ["settings:manage", "task:view"] }));
+    renderAt("/admin/workspace");
+    expect(await screen.findByRole("heading", { level: 1, name: "Workspace" })).toBeTruthy();
+    cleanup();
+
+    let history = renderAt("/admin");
+    expect(await screen.findByRole("heading", { level: 1, name: "Workspace" })).toBeTruthy();
+    expect(history.location.pathname).toBe("/admin/workspace");
+    cleanup();
+
+    history = renderAt("/admin/audit");
+    expect(await screen.findByRole("heading", { level: 1, name: "Home" })).toBeTruthy();
+    expect(history.location.pathname).toBe("/");
+    expect(screen.getByText(notice)).toBeTruthy();
+    expect(screen.queryByRole("heading", { level: 1, name: "Audit log" })).toBeNull();
+  });
+
+  it("opens only the Audit log page for a custom role that holds audit:view alone", async () => {
+    brain(signedIn, () => Response.json([row("Auditor", "")]));
+    renderAt("/admin/audit");
+    expect(await screen.findByRole("heading", { level: 1, name: "Audit log" })).toBeTruthy();
+    cleanup();
+
+    let history = renderAt("/admin");
+    expect(await screen.findByRole("heading", { level: 1, name: "Audit log" })).toBeTruthy();
+    expect(history.location.pathname).toBe("/admin/audit");
+    cleanup();
+
+    history = renderAt("/admin/workspace");
+    expect(await screen.findByRole("heading", { level: 1, name: "Home" })).toBeTruthy();
+    expect(history.location.pathname).toBe("/");
+    expect(screen.getByText(notice)).toBeTruthy();
+    expect(screen.queryByRole("heading", { level: 1, name: "Workspace" })).toBeNull();
+  });
+
+  it.each(["/admin/workspace", "/admin/audit"])("sends a person to Home from %s when the roles read fails, with no notice", async (path) => {
+    brain(signedIn, () => Response.json([ada]), () => Response.json({ error: "unavailable" }, { status: 500 }));
+    const history = renderAt(path);
+    expect(await screen.findByRole("heading", { level: 1, name: "Home" }, { timeout: 3000 })).toBeTruthy();
+    expect(history.location.pathname).toBe("/");
+    expect(screen.queryByText(notice)).toBeNull();
   });
 
   it("UPM-499 sends an Owner to Home from /admin once a later members read fails", async () => {

@@ -82,6 +82,8 @@ const pages: Page[] = [
   },
   { name: "teams", path: "/admin/teams", title: "Teams", settled: () => screen.findByRole("table", { name: "Teams" }) },
   { name: "roles", path: "/admin/roles", title: "Roles", settled: () => screen.findByRole("table", { name: "Roles" }) },
+  { name: "workspace", path: "/admin/workspace", title: "Workspace", settled: () => screen.findByRole("button", { name: "Save workspace" }) },
+  { name: "audit log", path: "/admin/audit", title: "Audit log", settled: () => screen.findByRole("table", { name: "Audit log" }) },
   { name: "tokens (stub)", path: "/tokens", title: "API tokens", settled: () => screen.findByRole("button", { name: "Create token" }) },
   { name: "tokens (live)", path: "/tokens", title: "API tokens", live: true, settled: () => screen.findByText("Ship") },
   { name: "security", path: "/security", title: "Security", settled: () => screen.findByRole("heading", { level: 2, name: "Passkeys" }) },

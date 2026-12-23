@@ -33,6 +33,8 @@ const sidebarRoutes = [
   ["/admin/members", "Members", "Members"],
   ["/admin/teams", "Teams", "Teams"],
   ["/admin/roles", "Roles", "Roles"],
+  ["/admin/workspace", "Workspace", "Workspace"],
+  ["/admin/audit", "Audit log", "Audit log"],
 ] as const;
 
 const userSettingsRoutes = [
@@ -503,7 +505,7 @@ describe("app shell", () => {
     await screen.findByRole("heading", { level: 1, name: "Teams" });
     const management = within(sidebar()).getByRole("button", { name: "Management" });
     expect(management.getAttribute("aria-expanded")).toBe("true");
-    expect(linkLabels(sidebar()).slice(-3)).toEqual(["Members", "Teams", "Roles"]);
+    expect(linkLabels(sidebar()).slice(-5)).toEqual(["Members", "Teams", "Roles", "Workspace", "Audit log"]);
 
     cleanup();
     renderAt("/tasks");
@@ -515,7 +517,7 @@ describe("app shell", () => {
     });
     await waitFor(() => {
       expect(closed.getAttribute("aria-expanded")).toBe("true");
-      expect(linkLabels(sidebar()).slice(-3)).toEqual(["Members", "Teams", "Roles"]);
+      expect(linkLabels(sidebar()).slice(-5)).toEqual(["Members", "Teams", "Roles", "Workspace", "Audit log"]);
     });
   });
 
@@ -770,6 +772,10 @@ describe("app shell", () => {
       async workspaceUsage(range, group) {
         return createStubApi({ emptyUsage: true }).workspaceUsage(range, group);
       },
+      workspace: createStubApi().workspace,
+      updateWorkspace: createStubApi().updateWorkspace,
+      setUsageLimit: createStubApi().setUsageLimit,
+      auditEvents: createStubApi().auditEvents,
     };
     renderAt("/tasks", client);
     expect(await screen.findByText("Custom task")).toBeTruthy();
@@ -1049,6 +1055,10 @@ describe("app shell", () => {
       async workspaceUsage(range, group) {
         return createStubApi({ emptyUsage: true }).workspaceUsage(range, group);
       },
+      workspace: createStubApi().workspace,
+      updateWorkspace: createStubApi().updateWorkspace,
+      setUsageLimit: createStubApi().setUsageLimit,
+      auditEvents: createStubApi().auditEvents,
     });
     const bell = await screen.findByRole("button", { name: /^Notifications$/ });
     act(() => {
@@ -1850,6 +1860,8 @@ describe("the live shell", () => {
       { id: "role-auditor", name: "Auditor", system: "", permissions: ["task:view", "audit:view"] },
       { id: "role-coach", name: "Coach", system: "", permissions: ["teams:manage", "task:view"] },
       { id: "role-keeper", name: "Keeper", system: "", permissions: ["roles:manage", "task:view"] },
+      { id: "role-steward", name: "Steward", system: "", permissions: ["settings:manage", "task:view"] },
+      { id: "role-reader", name: "Reader", system: "", permissions: ["task:view"] },
     ]);
 
   function brain(answers: { members: Answer; workspace: Answer; roles?: Answer; logout?: Answer; tasks?: Answer }) {
@@ -1921,9 +1933,9 @@ describe("the live shell", () => {
   it.each([
     ["Viewer", "viewer", false],
     ["Owner", "owner", true],
-    ["Auditor", "", false],
+    ["Auditor", "", true],
     ["Admin", "admin", true],
-  ] as const)("UPM-499 shows the %s role from the member record and Management only for owner and admin", async (roleName, system, shown) => {
+  ] as const)("UPM-499 shows the %s role from the member record and Management only for a role with an admin permission", async (roleName, system, shown) => {
     brain({ members: members(roleName, system), workspace: northwind });
     await home();
     await waitFor(() => {
@@ -1978,11 +1990,33 @@ describe("the live shell", () => {
     expect(within(sidebar()).queryByRole("link", { name: "Teams" })).toBeNull();
   });
 
+  it.each([
+    ["Steward", "/admin/workspace", "Workspace"],
+    ["Auditor", "/admin/audit", "Audit log"],
+  ] as const)("shows only one Management page, its breadcrumb and launcher entry for %s", async (roleName, path, label) => {
+    brain({ members: members(roleName, ""), workspace: northwind });
+    renderAt(path, createBrainApi());
+    expect(await screen.findByRole("heading", { level: 1, name: label })).toBeTruthy();
+    await waitFor(() => {
+      expect(within(sidebar()).getByRole("link", { name: label })).toBeTruthy();
+    });
+    for (const other of ["Members", "Teams", "Roles", "Workspace", "Audit log"].filter((name) => name !== label)) {
+      expect(within(sidebar()).queryByRole("link", { name: other })).toBeNull();
+    }
+    const topBar = document.querySelector<HTMLElement>(".shell-top-bar")!;
+    expect(within(topBar).getByRole("link", { name: "Management" }).getAttribute("href")).toBe(path);
+
+    await openLauncher();
+    const links = launcherLinks();
+    const adminLinks = links.filter((href) => href?.startsWith("/admin/"));
+    expect(adminLinks).toEqual([path]);
+  });
+
   it("hides Management for a custom role with none of the admin permissions", async () => {
-    brain({ members: members("Auditor", ""), workspace: northwind });
+    brain({ members: members("Reader", ""), workspace: northwind });
     await home();
     await waitFor(() => {
-      expect(summary()).toBe("Auditor · Northwind");
+      expect(summary()).toBe("Reader · Northwind");
     });
     expect(management()).toBeNull();
   });

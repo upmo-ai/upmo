@@ -20,6 +20,8 @@ import { TeamsPage } from "../features/identity/teams";
 import { SecurityPage } from "../features/identity/security";
 import { TokensPage } from "../features/identity/tokens";
 import { AdminSettingsLayout } from "../features/settings/settings";
+import { AuditLogPage } from "../features/settings/audit-log";
+import { WorkspaceSettingsPage } from "../features/settings/workspace-settings";
 import { ConnectorsPage } from "../features/connectors/connectors";
 import { EditConnectorPage, NewConnectorPage } from "../features/connectors/connector-form";
 import { AgentsPage } from "../features/agents/agents";
@@ -372,7 +374,7 @@ const editRouteRoute = createRoute({
 const adminRoute = createRoute({
   getParentRoute: () => shellRoute,
   path: "/admin",
-  // Each admin page opens by its own permission: members:manage, teams:manage, roles:manage. On a live
+  // Each admin page opens by its own permission (ADMIN_PERMISSIONS). On a live
   // brain the person's role in GET /api/roles decides; a failed read or a missing row is sent Home
   // without the notice, where the shell shows the error and Retry.
   beforeLoad: async ({ context, location }) => {
@@ -429,6 +431,18 @@ const adminRolesRoute = createRoute({
   component: RolesPage,
 });
 
+const adminWorkspaceRoute = createRoute({
+  getParentRoute: () => adminRoute,
+  path: "workspace",
+  component: WorkspaceSettingsPage,
+});
+
+const adminAuditRoute = createRoute({
+  getParentRoute: () => adminRoute,
+  path: "audit",
+  component: AuditLogPage,
+});
+
 const routeTree = rootRoute.addChildren([
   signInRoute,
   linkRoute,
@@ -475,6 +489,8 @@ const routeTree = rootRoute.addChildren([
       adminMembersRoute,
       adminTeamsRoute,
       adminRolesRoute,
+      adminWorkspaceRoute,
+      adminAuditRoute,
     ]),
   ]),
 ]);
