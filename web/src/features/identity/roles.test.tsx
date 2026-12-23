@@ -218,6 +218,45 @@ describe("roles page", () => {
     });
   });
 
+  it("drops Members from Management right after the actor removes members:manage from their own role", async () => {
+    let leadPermissions = ["members:manage", "roles:manage", "task:view"];
+    const { fetcher } = live([]);
+    globalThis.fetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
+      const path = String(input);
+      const method = init?.method ?? "GET";
+      if (method === "PUT" && path.endsWith("/api/roles/role-lead")) {
+        leadPermissions = (JSON.parse(String(init?.body)) as { permissions: string[] }).permissions;
+        return new Response(null, { status: 204 });
+      }
+      if (path.endsWith("/api/roles")) {
+        return Response.json([{ id: "role-lead", name: "Lead", system: "", permissions: leadPermissions, members: 1 }]);
+      }
+      if (path.endsWith("/api/members")) {
+        return Response.json([
+          { id: "cy", name: "Cy", email: "cy@example.com", invited: false, teams: [], role: { id: "role-lead", name: "Lead", system: "" } },
+        ]);
+      }
+      return fetcher(input, init);
+    }) as typeof fetch;
+    renderAt("/admin/roles");
+    const nav = await screen.findByRole("navigation", { name: "Main" });
+    await within(nav).findByRole("link", { name: "Members" });
+
+    const row = (await within(screen.getByRole("table", { name: "Roles" })).findByText("Lead")).closest("tr")!;
+    fireEvent.click(within(row).getByRole("button", { name: "Edit" }));
+    const dialog = await screen.findByRole("dialog", { name: "Edit role" });
+    fireEvent.click(within(dialog).getByLabelText("members:manage"));
+    fireEvent.click(within(dialog).getByRole("button", { name: "Save role" }));
+
+    await waitFor(() => {
+      expect(leadPermissions).toEqual(["roles:manage", "task:view"]);
+    });
+    await waitFor(() => {
+      expect(within(nav).queryByRole("link", { name: "Members" })).toBeNull();
+    });
+    expect(within(nav).getByRole("link", { name: "Roles" })).toBeTruthy();
+  });
+
   it("UPM-498 shows the error and Retry when the brain cannot list roles, never the default roles", async () => {
     let reads = 0;
     let failing = true;

@@ -1,9 +1,10 @@
 import { Group, Stack, Text } from "@mantine/core";
-import { useQuery } from "@tanstack/react-query";
+import { useQuery, useQueryClient } from "@tanstack/react-query";
 import { useState } from "react";
 import { Badge, Button, Checkbox, ConfirmDialog, Input, PageHeader, Table } from "@upmo-ai/components";
 
 import { useApi } from "../../app/api";
+import { adminRolesQuery } from "../../app/shell";
 import { RowAction } from "../../ui/icons";
 import {
   ConfirmPassword,
@@ -241,6 +242,7 @@ export function RolesCard({
 
 export function RolesPage() {
   const live = useApi().live;
+  const queryClient = useQueryClient();
   const roles = useQuery({
     queryKey: ["live-roles"],
     queryFn: () => liveJSON<LiveRole[]>("/api/roles"),
@@ -307,7 +309,8 @@ export function RolesPage() {
         canManage={canManage}
         passkeys={passkeyCount}
         onChanged={async () => {
-          await roles.refetch();
+          // The shell and the /admin guard read the actor's permissions from the admin roles.
+          await Promise.all([roles.refetch(), queryClient.invalidateQueries({ queryKey: adminRolesQuery().queryKey })]);
         }}
         run={run}
       />
