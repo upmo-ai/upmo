@@ -81,6 +81,22 @@ func TestFeature_UPM533_UsageLimitsWorkspaceSpendOnlyForUsageView(t *testing.T) 
 	if keys["workspace_spent_micro_usd"] != float64(95000000) || keys["workspace_held_micro_usd"] != float64(2000000) {
 		t.Fatalf("viewer own JSON = %v, want workspace_spent_micro_usd 95000000 and workspace_held_micro_usd 2000000", keys)
 	}
+	if viewer.Rows == nil || len(*viewer.Rows) != 3 {
+		t.Fatalf("viewer rows = %v, want 3 rows", viewer.Rows)
+	}
+	rows := *viewer.Rows
+	if rows[0].Kind != "workspace" || rows[0].SubjectID != "" || rows[0].AmountMicroUSD == nil || *rows[0].AmountMicroUSD != 100000000 ||
+		rows[0].SpentMicroUSD != 95000000 || rows[0].HeldMicroUSD != 2000000 {
+		t.Fatalf("viewer rows[0] = %+v, want workspace limit 100000000 and spent/held 95000000/2000000", rows[0])
+	}
+	if rows[1].Kind != "person" || rows[1].SubjectID != wsSpendViewer || rows[1].AmountMicroUSD != nil ||
+		rows[1].SpentMicroUSD != 5000000 || rows[1].HeldMicroUSD != 0 {
+		t.Fatalf("viewer rows[1] = %+v, want person %s spent/held 5000000/0", rows[1], wsSpendViewer)
+	}
+	if rows[2].Kind != "person" || rows[2].SubjectID != wsSpendMember || rows[2].AmountMicroUSD != nil ||
+		rows[2].SpentMicroUSD != 90000000 || rows[2].HeldMicroUSD != 2000000 {
+		t.Fatalf("viewer rows[2] = %+v, want person %s spent/held 90000000/2000000", rows[2], wsSpendMember)
+	}
 
 	member, err := limits.GetUsageLimits(ctx, app.Caller{User: wsSpendMember}, period, false)
 	if err != nil {
@@ -88,6 +104,9 @@ func TestFeature_UPM533_UsageLimitsWorkspaceSpendOnlyForUsageView(t *testing.T) 
 	}
 	if member.Own.WorkspaceSpentMicroUSD != nil || member.Own.WorkspaceHeldMicroUSD != nil {
 		t.Fatalf("member workspace spent/held = %v/%v, want nil/nil", member.Own.WorkspaceSpentMicroUSD, member.Own.WorkspaceHeldMicroUSD)
+	}
+	if member.Rows != nil {
+		t.Fatalf("member rows = %v, want nil", member.Rows)
 	}
 	if member.Own.WorkspaceLimitMicroUSD == nil || *member.Own.WorkspaceLimitMicroUSD != 100000000 ||
 		member.Own.SpentMicroUSD != 90000000 || member.Own.HeldMicroUSD != 2000000 {
