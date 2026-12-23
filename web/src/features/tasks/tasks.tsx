@@ -1,7 +1,7 @@
 import { Group, Stack, Text, Title } from "@mantine/core";
-import { useQuery } from "@tanstack/react-query";
+import { useQuery, useQueryClient } from "@tanstack/react-query";
 import { Link, useParams } from "@tanstack/react-router";
-import { useState, type FormEvent, type ReactNode } from "react";
+import { useEffect, useState, type FormEvent, type ReactNode } from "react";
 import {
   Badge,
   BudgetCard,
@@ -48,7 +48,7 @@ import { preparingPollMs, streamingPollMs, workingPollMs } from "./preparing";
 import { PreparingBlock } from "./preparing-block";
 import { budgetProblem, messageMax, messageProblem, taskBudgetMax } from "./rules";
 import { taskPhase, taskStatus } from "./status";
-import { useTaskStream } from "./stream";
+import { evictTask, useTaskStream } from "./stream";
 import {
   failedResult,
   isTaskFilter,
@@ -189,7 +189,7 @@ export function TasksPage() {
                   <span className="task-tile-title">{task.title}</span>
                   <StatusBadge
                     className="task-tile-badge"
-                    status={taskStatus(task)}
+                    status={taskStatus(task, task.runner_owned === true && task.pause_reason != null)}
                     data-testid="task-status"
                   />
                 </div>
@@ -331,9 +331,23 @@ export function TaskPage() {
   // The hook sits before the query because the refetchInterval callback
   // already runs during the first render.
   const stream = useTaskStream(taskId);
+  const queryClient = useQueryClient();
+  // A 403 or 404 on this task: its cached data is dropped and not read again.
+  const [refused, setRefused] = useState<{ taskId: string; status: number }>();
+  const refusedStatus = refused?.taskId === taskId ? refused.status : undefined;
   const detail = useQuery({
     queryKey: taskQueryKey(taskId),
-    queryFn: () => api.getTask(taskId),
+    queryFn: async () => {
+      try {
+        return await api.getTask(taskId);
+      } catch (error) {
+        if (error instanceof BrainError && (error.status === 403 || error.status === 404)) {
+          setRefused({ taskId, status: error.status });
+        }
+        throw error;
+      }
+    },
+    enabled: stream !== "lost" && refusedStatus === undefined,
     refetchInterval: (query) => {
       const data = query.state.data ? [query.state.data] : undefined;
       if (stream === "streaming") return streamingPollMs(data, taskId);
@@ -362,13 +376,19 @@ export function TaskPage() {
     onError: (_error, body) => setTaskMessage((draft) => (draft === "" ? body : `${body}\n${draft}`)),
   });
 
+  useEffect(() => {
+    if (refusedStatus !== undefined) void evictTask(queryClient, taskId);
+  }, [refusedStatus, queryClient, taskId]);
+
   const task = detail.data;
   const pending = pendingFor(approvals.data, taskId);
 
+  const gone = stream === "lost" ? 403 : refusedStatus;
+  if (gone !== undefined) {
+    return <Text>{gone === 404 ? "This task is not in the workspace." : "You no longer have access to this task."}</Text>;
+  }
   if (!task && detail.isError) {
-    return detail.error instanceof BrainError && detail.error.status === 404 ? (
-      <Text>This task is not in the workspace.</Text>
-    ) : (
+    return (
       <Text role="alert" c="red">
         {detail.error.message || "Failed to load the task."}
       </Text>
@@ -566,6 +586,8 @@ export function TaskPage() {
                         </Text>
                       ) : null}
                     </div>
+                  ) : controls.note ? (
+                    <Text size="sm" c="dimmed">{controls.note}</Text>
                   ) : null}
                 </div>
               ) : (

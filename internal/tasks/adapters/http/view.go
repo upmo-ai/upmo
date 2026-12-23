@@ -21,20 +21,20 @@ type summaryJSON struct {
 	RunState       *string `json:"run_state"`
 	CanControl     bool    `json:"can_control"`
 	CanEdit        bool    `json:"can_edit"`
+	PauseReason    *string `json:"pause_reason"`
 }
 
 // taskViewJSON is one task in full.
 type taskViewJSON struct {
 	summaryJSON
-	PauseReason *string          `json:"pause_reason"`
-	Result      string           `json:"result"`
-	Detail      string           `json:"detail"`
-	Subtasks    []subtaskJSON    `json:"subtasks"`
-	Events      []eventJSON      `json:"events"`
-	Plan        *domain.TaskPlan `json:"plan"`
-	PlanDigest  string           `json:"plan_digest"`
-	Checks      []checkJSON      `json:"checks"`
-	Findings    []findingJSON    `json:"findings"`
+	Result     string           `json:"result"`
+	Detail     string           `json:"detail"`
+	Subtasks   []subtaskJSON    `json:"subtasks"`
+	Events     []eventJSON      `json:"events"`
+	Plan       *domain.TaskPlan `json:"plan"`
+	PlanDigest string           `json:"plan_digest"`
+	Checks     []checkJSON      `json:"checks"`
+	Findings   []findingJSON    `json:"findings"`
 }
 
 // checkJSON is the latest check of one planned criterion.
@@ -92,6 +92,11 @@ func summaryBody(task app.TaskSummary) summaryJSON {
 		v := string(task.RunState)
 		runState = &v
 	}
+	var pauseReason *string
+	if task.PauseReason != "" {
+		v := string(task.PauseReason)
+		pauseReason = &v
+	}
 	return summaryJSON{
 		ID:             task.ID,
 		Title:          task.Title,
@@ -105,18 +110,13 @@ func summaryBody(task app.TaskSummary) summaryJSON {
 		RunState:       runState,
 		CanControl:     task.CanControl,
 		CanEdit:        task.CanEdit,
+		PauseReason:    pauseReason,
 	}
 }
 
 func taskBody(task app.TaskView) taskViewJSON {
-	var pauseReason *string
-	if task.PauseReason != "" {
-		v := string(task.PauseReason)
-		pauseReason = &v
-	}
 	body := taskViewJSON{
 		summaryJSON: summaryBody(task.TaskSummary),
-		PauseReason: pauseReason,
 		Result:      task.Result,
 		Detail:      task.Detail,
 		Subtasks:    make([]subtaskJSON, 0, len(task.Subtasks)),

@@ -206,9 +206,14 @@ function clock(stamp: string): string {
 }
 
 const causeSentences: Readonly<Record<string, string>> = {
-  parent_canceled: "The parent task was canceled.",
-  parent_ended: "The parent task was ended.",
-  access: "The task owner lost access.",
+  parent_canceled: "The parent task was canceled. Start a new task if you still need this work.",
+  parent_ended: "The parent task was ended. Start a new task if you still need this work.",
+  canceled: "This task was canceled. Start a new task if you still need this work.",
+  access: "The task owner lost access. Ask the owner to restore access or start a new task.",
+  stalled: "The task stalled while checking progress. Review the timeline and start a new task with clearer steps.",
+  failing: "The task kept failing verification checks. Review the findings and start a new task.",
+  review_limit: "The task reached its review round limit. Review the findings and continue in a new task.",
+  unknown: "A check outcome could not be read. Review the timeline and try again in a new task.",
 };
 
 /** The brain sends the cause of a failed task as a code. Known codes read as a sentence; an unknown one is shown as sent. */
@@ -1033,7 +1038,14 @@ async function send(path: string, init?: WriteRequest): Promise<unknown> {
     if (response.ok) throw new Error("The brain sent no JSON.");
   }
   if (!response.ok) {
-    throw new BrainError(response.status, isRecord(body) && typeof body.error === "string" ? body.error : undefined);
+    const sent: Record<string, unknown> = isRecord(body) ? body : {};
+    // A refused task open can still name the Failed task it made.
+    throw new BrainError(
+      response.status,
+      typeof sent.error === "string" ? sent.error : undefined,
+      undefined,
+      typeof sent.id === "string" ? sent.id : undefined,
+    );
   }
   return body;
 }

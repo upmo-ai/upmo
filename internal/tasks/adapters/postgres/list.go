@@ -147,7 +147,8 @@ func (s Store) List(ctx context.Context, access app.Access) ([]app.TaskSummary, 
 		         LIMIT 1
 		       ), '') END,
 		       task.owner_user_id = $1::uuid,
-		       COALESCE(identity.may('edit', task.object_type, task.owner_user_id, task.visibility, task.visibility_team_id, task.id) IS TRUE, false)
+		       COALESCE(identity.may('edit', task.object_type, task.owner_user_id, task.visibility, task.visibility_team_id, task.id) IS TRUE, false),
+		       COALESCE(task.pause_reason, '')
 		FROM tasks.tasks AS task
 		ORDER BY task.updated_at DESC, task.id DESC`, access.UserID)
 	if err != nil {
@@ -158,12 +159,13 @@ func (s Store) List(ctx context.Context, access app.Access) ([]app.TaskSummary, 
 	out := []app.TaskSummary{}
 	for rows.Next() {
 		var task app.TaskSummary
-		var status, last, runState string
+		var status, last, runState, pauseReason string
 		if err := rows.Scan(&task.ID, &task.Title, &status, &task.BudgetMicroUSD, &task.SpentMicroUSD, &task.UpdatedAt, &last,
-			&task.RunnerOwned, &task.AgentID, &runState, &task.CanControl, &task.CanEdit); err != nil {
+			&task.RunnerOwned, &task.AgentID, &runState, &task.CanControl, &task.CanEdit, &pauseReason); err != nil {
 			return nil, fmt.Errorf("tasks: list: %w", err)
 		}
 		task.RunState = domain.RunState(runState)
+		task.PauseReason = domain.PauseReason(pauseReason)
 		if err := fill(&task, status, domain.Status(last)); err != nil {
 			return nil, err
 		}

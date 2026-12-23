@@ -298,6 +298,8 @@ export function ChatPage() {
   const nothingUsable = modelsKnown && routesKnown && models.length === 0 && routes.length === 0;
   // Send waits for the open thread, or with no chat open, for the list that says there is none.
   const threadLoaded = activeId !== undefined ? thread.isSuccess : chats.isSuccess;
+  // A new chat has no thread yet and is always the person's own.
+  const viewOnly = activeChat !== undefined && thread.data?.can_edit === false;
   const threadEmpty =
     activeId !== undefined && thread.isError ? (
       <StatusAlert tone="critical" actions={<RetryButton onClick={() => void thread.refetch()} />}>
@@ -505,7 +507,7 @@ export function ChatPage() {
   };
 
   const handleSendMessage = async () => {
-    if (!draftRef.current.trim() || thinking || send.isPending || create.isPending) return;
+    if (viewOnly || !draftRef.current.trim() || thinking || send.isPending || create.isPending) return;
     const limitErr = attachmentLimitError(attachmentsRef.current);
     if (limitErr) {
       setSendError(limitErr);
@@ -926,9 +928,9 @@ export function ChatPage() {
               value={draft}
               onChange={handleDraftChange}
               onSend={() => void handleSendMessage()}
-              disabled={!threadLoaded || create.isPending}
+              disabled={!threadLoaded || create.isPending || viewOnly}
               streaming={thinking || send.isPending || hold !== undefined}
-              hint={hold ? "Approve or deny first" : undefined}
+              hint={viewOnly ? "You have view-only access to this chat." : hold ? "Approve or deny first" : undefined}
               config={{
                 label: "Agent, route and model",
                 groups: [

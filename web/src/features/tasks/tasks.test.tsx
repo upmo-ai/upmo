@@ -545,6 +545,68 @@ describe("tasks", () => {
     expect(screen.queryByRole("textbox", { name: "Message this task" })).toBeNull();
   });
 
+  it("shows Paused in the list row of a runner task paused while working", async () => {
+    const stub = createStubApi();
+    const paused: Task = { ...await stub.getTask("aster-mail"), phase: "Working", runner_owned: true, pause_reason: "budget" };
+    renderAt("/tasks", {
+      ...stub,
+      listTasks: async () => [paused, { ...paused, id: "manual", title: "Manual task", runner_owned: false }],
+    });
+    const row = await screen.findByRole("link", { name: /Mail triage/ });
+    expect(within(row).getByTestId("task-status").textContent).toBe("Paused");
+    expect(within(screen.getByRole("link", { name: /Manual task/ })).getByTestId("task-status").textContent).toBe("Working");
+  });
+
+  it("hides the composer on a closed manual task and says it is closed", async () => {
+    const stub = createStubApi();
+    renderAt("/tasks/aster-mail", { ...stub, getTask: async (id) => ({ ...await stub.getTask(id), status: "Done" }) });
+    expect(await screen.findByText("This task is closed.")).toBeTruthy();
+    expect(screen.queryByRole("textbox", { name: "Message this task" })).toBeNull();
+    expect(screen.queryByText("You have view-only access to this task.")).toBeNull();
+  });
+
+  it("hides the composer on a manual task the person can only view", async () => {
+    const stub = createStubApi();
+    renderAt("/tasks/aster-mail", { ...stub, getTask: async (id) => ({ ...await stub.getTask(id), can_edit: false }) });
+    expect(await screen.findByText("You have view-only access to this task.")).toBeTruthy();
+    expect(screen.queryByRole("textbox", { name: "Message this task" })).toBeNull();
+  });
+
+  it("shows no composer note on a working runner task", async () => {
+    const stub = createStubApi();
+    renderAt("/tasks/aster-mail", {
+      ...stub,
+      getTask: async (id) => ({ ...await stub.getTask(id), runner_owned: true, can_edit: true }),
+    });
+    await screen.findByRole("heading", { name: "Mail triage", level: 1 });
+    expect(screen.queryByRole("textbox", { name: "Message this task" })).toBeNull();
+    expect(screen.queryByText("This task is closed.")).toBeNull();
+    expect(screen.queryByText("You have view-only access to this task.")).toBeNull();
+  });
+
+  it.each([
+    [403, "unauthorized", "You no longer have access to this task."],
+    [404, "no such task", "This task is not in the workspace."],
+  ] as const)("drops the shown task when a read answers %i", async (status, error, sentence) => {
+    const stub = createStubApi();
+    let refused = false;
+    renderAt("/tasks/aster-mail", {
+      ...stub,
+      getTask: async (id) => {
+        if (refused) throw new BrainError(status, error);
+        return stub.getTask(id);
+      },
+    });
+    const box = await screen.findByRole("textbox", { name: "Message this task" });
+    refused = true;
+    // The post reads the task again, and that read is refused.
+    fireEvent.change(box, { target: { value: "Skip the newsletters" } });
+    fireEvent.click(screen.getByRole("button", { name: "Send message" }));
+    expect(await screen.findByText(sentence)).toBeTruthy();
+    expect(screen.queryByRole("heading", { name: "Mail triage", level: 1 })).toBeNull();
+    expect(screen.queryByRole("textbox", { name: "Message this task" })).toBeNull();
+  });
+
   it("shows a queued runner task in the list row and detail", async () => {
     const stub = createStubApi();
     const queued: Task = { ...await stub.getTask("aster-mail"), runner_owned: true, run_state: "queued" };

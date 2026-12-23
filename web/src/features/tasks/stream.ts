@@ -1,8 +1,18 @@
 import { useCallback, useEffect, useState, useSyncExternalStore } from "react";
-import { useQueryClient } from "@tanstack/react-query";
+import { useQueryClient, type QueryClient } from "@tanstack/react-query";
 
-import { approvalsQueryKey, notificationsQueryKey, taskQueryKey, tasksQueryKey, useApi } from "../../app/api";
+import {
+  approvalsQueryKey,
+  artifactDiffQueryKey,
+  artifactTextQueryKey,
+  notificationsQueryKey,
+  taskArtifactsQueryKey,
+  taskQueryKey,
+  tasksQueryKey,
+  useApi,
+} from "../../app/api";
 import { toEvent } from "../../app/brain-api";
+import type { ArtifactRecord } from "../artifacts/types";
 import { phases, taskStatuses, type Phase, type Task, type TaskEvent, type TaskStatus } from "./types";
 
 /** A stream that says nothing for this long is treated as dead and polling takes over. */
@@ -14,7 +24,8 @@ export const STREAM_ERROR_LIMIT = 3;
 /** How long the page polls after a fallback before it tries the stream again. */
 export const STREAM_RETRY_MS = 60_000;
 
-export type StreamState = "streaming" | "polling";
+/** "lost" means the stream ended because the person lost access to the task. */
+export type StreamState = "streaming" | "polling" | "lost";
 
 /** The data of a `line` event: the detail response's event JSON, or null when bad. */
 export function parseLine(data: string): TaskEvent | null {
@@ -62,6 +73,32 @@ export function newestEventId(task: Task | undefined): string | undefined {
   return task?.events?.at(-1)?.id;
 }
 
+/** Whether an `end` event's data says the stream ended for lost access. */
+function endedForAccess(data: string): boolean {
+  try {
+    const value: unknown = JSON.parse(data);
+    return typeof value === "object" && value !== null && (value as Record<string, unknown>).reason === "access";
+  } catch {
+    return false;
+  }
+}
+
+/**
+ * Drops a task the person can no longer see: the task, its artifact list and
+ * the text and diff of each listed artifact. The ids are read before the list
+ * goes, and reads in flight are canceled first so they cannot put data back.
+ */
+export async function evictTask(queryClient: QueryClient, taskId: string) {
+  const artifacts = queryClient.getQueryData<ArtifactRecord[]>(taskArtifactsQueryKey(taskId)) ?? [];
+  const keys = [
+    taskQueryKey(taskId),
+    taskArtifactsQueryKey(taskId),
+    ...artifacts.flatMap(({ id }) => [artifactTextQueryKey(id), artifactDiffQueryKey(id)]),
+  ];
+  await Promise.all(keys.map((queryKey) => queryClient.cancelQueries({ queryKey, exact: true })));
+  for (const queryKey of keys) queryClient.removeQueries({ queryKey, exact: true });
+}
+
 /** The stream URL for a task: /api/tasks/{id}/stream, replaying after `after`. */
 export function streamUrl(taskId: string, after: string | undefined): string {
   const path = `/api/tasks/${encodeURIComponent(taskId)}/stream`;
@@ -74,7 +111,8 @@ export function streamUrl(taskId: string, after: string | undefined): string {
  * which is also the answer before the stream has opened. After a fallback the
  * stream is tried again once a minute of polling has passed. A status after
  * the first, or one that changes the task, and the end read the task, the
- * list, the approvals and the bell again.
+ * list, the approvals, the bell and the artifacts again. An end for lost
+ * access drops the task from the cache and answers "lost" instead.
  *
  * The hook is called before the page's detail query and reads the cache itself:
  * the stream opens only once the task has loaded (it resumes after the newest
@@ -85,6 +123,8 @@ export function useTaskStream(taskId: string): StreamState {
   const api = useApi();
   const queryClient = useQueryClient();
   const [state, setState] = useState<StreamState>("polling");
+  // The task whose stream ended for lost access, so another task starts fresh.
+  const [lostId, setLostId] = useState<string>();
   // Bumped when a fallback's retry falls due, so the effect opens a new stream.
   const [attempt, setAttempt] = useState(0);
   // The task page owns the detail query; this is only whether it has data.
@@ -109,9 +149,11 @@ export function useTaskStream(taskId: string): StreamState {
     // has is skipped. Not reset on a browser reconnect, which may have missed changes.
     let first = true;
     // A status or end may follow changes the stream does not carry (approvals,
-    // the bell, cost), so the task, the list, the approvals and the bell are read again.
+    // the bell, cost, files), so the task, the list, the approvals, the bell and
+    // the artifacts are read again.
     const readAll = () => {
       void queryClient.invalidateQueries({ queryKey: taskQueryKey(taskId) });
+      void queryClient.invalidateQueries({ queryKey: taskArtifactsQueryKey(taskId) });
       void queryClient.invalidateQueries({ queryKey: tasksQueryKey(), exact: true });
       void queryClient.invalidateQueries({ queryKey: approvalsQueryKey() });
       void queryClient.invalidateQueries({ queryKey: notificationsQueryKey() });
@@ -166,10 +208,16 @@ export function useTaskStream(taskId: string): StreamState {
       queryClient.setQueryData<Task>(taskQueryKey(taskId), (current) => withStatus(current, next));
       if (!wasFirst || changed) readAll();
     });
-    source.addEventListener("end", () => {
-      // Nothing follows: close before the browser reconnects, and read once
-      // more so the final state loads.
+    source.addEventListener("end", (event) => {
+      // Nothing follows: close before the browser reconnects.
       stop();
+      if (endedForAccess(event.data)) {
+        setLostId(taskId);
+        void evictTask(queryClient, taskId);
+        void queryClient.invalidateQueries({ queryKey: tasksQueryKey(), exact: true });
+        return;
+      }
+      // Read once more so the final state loads.
       setState("polling");
       readAll();
     });
@@ -186,5 +234,5 @@ export function useTaskStream(taskId: string): StreamState {
     };
   }, [api, loaded, queryClient, taskId, attempt]);
 
-  return state;
+  return lostId === taskId ? "lost" : state;
 }

@@ -336,6 +336,41 @@ func TestAnotherPersonSeesNothing(t *testing.T) {
 	}
 }
 
+func TestListAndViewCarryThePauseReason(t *testing.T) {
+	owner := up(t)
+	store := postgres.Store{Pool: pgtest.App(t, owner), Runner: pgtest.Runner(t, owner)}
+	task := createRunnerWorkingTask(t, owner, store, "Paused for money")
+	if _, err := owner.Exec(context.Background(), `UPDATE tasks.tasks SET paused = true WHERE id = $1::uuid`, task.ID); err != nil {
+		t.Fatal(err)
+	}
+	mux := http.NewServeMux()
+	tasks.Handler{
+		StepUp: func(*http.Request) bool { return true },
+		Book:   store, List: store, View: store,
+		Access: func(*http.Request) (app.Access, bool) { return ownerAccess, true },
+	}.Mount(mux, nil)
+	get := func(path string) []byte {
+		t.Helper()
+		rec := httptest.NewRecorder()
+		mux.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, path, nil))
+		if rec.Code != http.StatusOK {
+			t.Fatalf("%s = %d %s", path, rec.Code, rec.Body.String())
+		}
+		return rec.Body.Bytes()
+	}
+	var listed []map[string]any
+	if err := json.Unmarshal(get("/api/tasks"), &listed); err != nil || len(listed) != 1 {
+		t.Fatalf("list = %v %v", listed, err)
+	}
+	var viewed map[string]any
+	if err := json.Unmarshal(get("/api/tasks/"+task.ID), &viewed); err != nil {
+		t.Fatal(err)
+	}
+	if listed[0]["pause_reason"] != "budget" || viewed["pause_reason"] != "budget" || listed[0]["runner_owned"] != true || listed[0]["status"] != "Working" {
+		t.Fatalf("list %v view pause_reason %v", listed[0], viewed["pause_reason"])
+	}
+}
+
 func TestHTTPServesTheReadModel(t *testing.T) {
 	owner := up(t)
 	store := postgres.Store{Pool: pgtest.App(t, owner), Runner: pgtest.Runner(t, owner)}
@@ -471,7 +506,7 @@ func TestHTTPServesTheReadModel(t *testing.T) {
 	if err := json.Unmarshal(body, &items); err != nil || len(items) != 1 {
 		t.Fatalf("list = %s %v", body, err)
 	}
-	hasKeys(items[0], "id", "title", "status", "phase", "spent_micro_usd", "budget_micro_usd", "updated_at", "runner_owned", "agent_id", "run_state", "can_control", "can_edit")
+	hasKeys(items[0], "id", "title", "status", "phase", "spent_micro_usd", "budget_micro_usd", "updated_at", "runner_owned", "agent_id", "run_state", "can_control", "can_edit", "pause_reason")
 
 	code, body = do(others, http.MethodGet, path, "")
 	if code != http.StatusNotFound || strings.TrimSpace(string(body)) != `{"error":"no such task"}` {

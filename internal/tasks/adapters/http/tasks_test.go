@@ -82,6 +82,7 @@ func TestListReturnsTasks(t *testing.T) {
 	book := &fakeBook{listed: []app.TaskSummary{{
 		ID: taskID, Title: "File the receipts", State: domain.Verifying, Status: domain.ShownWorking, Phase: domain.Verifying,
 		SpentMicroUSD: 120_000, BudgetMicroUSD: 500_000, UpdatedAt: time.Date(2026, 11, 7, 9, 30, 0, 0, time.UTC),
+		RunnerOwned: true, PauseReason: domain.PauseBudget,
 	}}}
 	rec := call(t, book, http.MethodGet, "/api/tasks", "", true)
 	if rec.Code != http.StatusOK || book.lists != 1 {
@@ -94,7 +95,8 @@ func TestListReturnsTasks(t *testing.T) {
 	want := map[string]any{
 		"id": taskID, "title": "File the receipts", "status": "Working", "phase": "Verifying",
 		"spent_micro_usd": float64(120_000), "budget_micro_usd": float64(500_000), "updated_at": "2026-11-07T09:30:00Z",
-		"runner_owned": false, "agent_id": nil, "run_state": nil, "can_control": false, "can_edit": false,
+		"runner_owned": true, "agent_id": nil, "run_state": nil, "can_control": false, "can_edit": false,
+		"pause_reason": "budget",
 	}
 	if len(got) != 1 || !reflect.DeepEqual(got[0], want) {
 		t.Fatalf("tasks = %#v", got)

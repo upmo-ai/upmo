@@ -9,11 +9,17 @@ import { pickableAgents } from "../chat/picks";
 import { usdToMicro } from "../providers/models";
 import { budgetProblem, goalMax, goalProblem } from "./rules";
 
+const sandboxFailed = "the task sandbox could not start";
+
 function createProblem(error: Error) {
   if (error instanceof BrainError) {
     if (error.status === 400 && error.error === "agent not usable") {
       return "That agent cannot run tasks right now. Pick another.";
     }
+    if (error.status === 503 && error.error === "the task needs a sandbox and none is configured") {
+      return "This workspace has no sandbox configured for this task.";
+    }
+    if (error.status === 503 && error.error === sandboxFailed) return "The task sandbox could not start.";
     if (error.status === 503) return "The task runner is not available. Try again in a minute.";
     // withStepUp rethrows the original 403 when the person cancels the passkey prompt.
     if (error.status === 403 && error.error === "sign in again") {
@@ -41,6 +47,7 @@ function NewTaskForm({ onClose }: { onClose: () => void }) {
   const [budget, setBudget] = useState("2.00");
   const [touched, setTouched] = useState(false);
   const [failure, setFailure] = useState("");
+  const [failedTaskId, setFailedTaskId] = useState<string>();
   const openKey = useRef<{ input: string; key: string } | null>(null);
 
   const agentOptions = useQuery({
@@ -68,6 +75,7 @@ function NewTaskForm({ onClose }: { onClose: () => void }) {
       },
       onError: async (cause) => {
         setFailure(createProblem(cause));
+        setFailedTaskId(cause instanceof BrainError && cause.status === 503 && cause.error === sandboxFailed ? cause.taskId : undefined);
         // The brain may have made the task before it refused (a 503 leaves it Failed), so the list is stale.
         await queryClient.invalidateQueries({ queryKey: TASKS_KEY });
       },
@@ -149,6 +157,13 @@ function NewTaskForm({ onClose }: { onClose: () => void }) {
         {failure ? (
           <Text role="alert" c="red" size="sm">
             {failure}
+          </Text>
+        ) : null}
+        {failure && failedTaskId ? (
+          <Text size="sm">
+            <Link to="/tasks/$taskId" params={{ taskId: failedTaskId }} onClick={onClose}>
+              View failed task
+            </Link>
           </Text>
         ) : null}
         <Group gap="xs">

@@ -21,7 +21,7 @@ const runner: Task = {
 describe("taskControls", () => {
   it("lets the runner owner steer or fail and hides manual controls", () => {
     expect(taskControls(runner, false)).toEqual({
-      composer: false, fund: true, resume: true, end: true, fail: true,
+      composer: false, note: null, fund: true, resume: true, end: true, fail: true,
     });
   });
 
@@ -39,11 +39,26 @@ describe("taskControls", () => {
 
   it("keeps the composer and Fail on an open manual task, with no Pause", () => {
     expect(taskControls({ ...runner, runner_owned: false }, false)).toEqual({
-      composer: true, fund: false, resume: false, end: false, fail: true,
+      composer: true, note: null, fund: false, resume: false, end: false, fail: true,
     });
     expect(taskControls({ ...runner, runner_owned: false, status: "Needs approval" }, true)).toMatchObject({
       composer: true, fail: true,
     });
+  });
+
+  it("hides the composer on a closed or view-only manual task and says why", () => {
+    const manual: Task = { ...runner, runner_owned: false };
+    expect(taskControls({ ...manual, status: "Done" }, false)).toMatchObject({ composer: false, note: "This task is closed." });
+    expect(taskControls({ ...manual, status: "Failed", can_edit: false }, false)).toMatchObject({
+      composer: false, note: "This task is closed.",
+    });
+    expect(taskControls({ ...manual, can_edit: false }, false)).toMatchObject({
+      composer: false, note: "You have view-only access to this task.",
+    });
+    expect(taskControls({ ...manual, can_edit: undefined }, false)).toMatchObject({
+      composer: false, note: "You have view-only access to this task.",
+    });
+    expect(taskControls({ ...runner, status: "Done", can_edit: false }, false)).toMatchObject({ composer: false, note: null });
   });
 
   it.each(["Planning", "Working", "Verifying"] as const)("offers no Next phase control on a %s task", (phase) => {

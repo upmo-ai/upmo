@@ -8,8 +8,15 @@ export function taskControls(task: Task, hasPendingApproval: boolean) {
   const owner = !manual && task.can_control === true && editable;
   const canSteer = owner && working && (task.phase === "Planning" || task.phase === "Working" || task.phase === "Verifying");
 
+  // A runner task has no composer and says nothing about it.
+  const note = !manual ? null
+    : !open ? "This task is closed."
+    : !editable ? "You have view-only access to this task."
+    : null;
+
   return {
-    composer: manual,
+    composer: manual && open && editable,
+    note,
     fund: owner && open,
     resume: canSteer && task.pause_reason != null && !hasPendingApproval
       && task.spentMicroUsd !== undefined && task.budgetMicroUsd !== undefined
