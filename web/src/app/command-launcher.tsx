@@ -22,7 +22,7 @@ import {
   IconUserCheck,
   IconUsers,
 } from "@tabler/icons-react";
-import { useEffect, useMemo, useRef, useState, type ReactNode } from "react";
+import { useEffect, useId, useMemo, useRef, useState, type ReactNode } from "react";
 import { Dialog, Kbd, KbdGroup } from "@upmo-ai/components";
 
 interface PaletteItem {
@@ -44,7 +44,7 @@ const items: PaletteItem[] = [
   { to: "/settings/providers", label: "Providers", group: "Workspace", icon: IconServer, meta: "Go to" },
   { to: "/settings/models", label: "Models and routes", group: "Workspace", icon: IconRoute, meta: "Go to" },
   { to: "/connectors", label: "Connectors", group: "Workspace", icon: IconPlug, meta: "Go to" },
-  { to: "/personalisation", label: "Personalisation", group: "Workspace", icon: IconSettings, meta: "Go to" },
+  { to: "/personalization", label: "Personalization", group: "Workspace", icon: IconSettings, meta: "Go to" },
   { to: "/security", label: "Security", group: "Management", icon: IconShieldLock, meta: "Go to" },
   { to: "/tokens", label: "API tokens", group: "Management", icon: IconKey, meta: "Go to" },
   { to: "/admin/members", label: "Members", group: "Management", icon: IconUserCheck, meta: "Go to" },
@@ -76,6 +76,8 @@ export function CommandLauncher({ adminPaths }: { adminPaths: string[] }) {
   const [selectedIndex, setSelectedIndex] = useState(0);
   const inputRef = useRef<HTMLInputElement>(null);
   const navigate = useNavigate();
+  const listId = useId();
+  const optionId = (index: number) => `${listId}-${index}`;
 
   const filtered = useMemo(() => {
     // Each admin page shows only to a person whose role opens that page. Security and API tokens stay.
@@ -98,13 +100,20 @@ export function CommandLauncher({ adminPaths }: { adminPaths: string[] }) {
     return () => window.removeEventListener("keydown", onKeyDown);
   }, [toggle]);
 
+  const move = (step: number) => {
+    if (filtered.length === 0) return;
+    const next = (selectedIndex + step + filtered.length) % filtered.length;
+    setSelectedIndex(next);
+    document.getElementById(optionId(next))?.scrollIntoView({ block: "nearest" });
+  };
+
   const handleKeyDown = (e: React.KeyboardEvent) => {
     if (e.key === "ArrowDown") {
       e.preventDefault();
-      setSelectedIndex((prev) => (filtered.length > 0 ? (prev + 1) % filtered.length : 0));
+      move(1);
     } else if (e.key === "ArrowUp") {
       e.preventDefault();
-      setSelectedIndex((prev) => (filtered.length > 0 ? (prev - 1 + filtered.length) % filtered.length : 0));
+      move(-1);
     } else if (e.key === "Enter") {
       e.preventDefault();
       const target = filtered[selectedIndex];
@@ -159,14 +168,18 @@ export function CommandLauncher({ adminPaths }: { adminPaths: string[] }) {
               }}
               onKeyDown={handleKeyDown}
               autoFocus
+              role="combobox"
               aria-label="Search or jump to"
+              aria-expanded="true"
+              aria-controls={listId}
+              aria-activedescendant={filtered.length > 0 ? optionId(selectedIndex) : undefined}
             />
             {/* Local key cap: the design-system Kbd is not clickable. */}
             <kbd className="u-kbd" onClick={close} style={{ cursor: "pointer" }}>
               Esc
             </kbd>
           </div>
-          <div className="u-cmd-list">
+          <div className="u-cmd-list" id={listId} role="listbox" aria-label="Pages">
             {filtered.length === 0 ? (
               <div className="u-cmd-item" style={{ color: "var(--ink-muted)", cursor: "default" }}>
                 No match found for &ldquo;{query}&rdquo;.
@@ -176,21 +189,22 @@ export function CommandLauncher({ adminPaths }: { adminPaths: string[] }) {
                 const isSelected = index === selectedIndex;
                 const Icon = item.icon;
                 return (
-                  <Link
-                    key={`${item.to}:${item.label}`}
-                    to={item.to}
-                    className="u-cmd-item"
-                    data-active={isSelected ? "true" : undefined}
-                    aria-selected={isSelected}
-                    onClick={close}
-                    onMouseMove={() => setSelectedIndex(index)}
-                  >
-                    <Icon size={18} stroke={1.75} className="u-icon" aria-hidden="true" />
-                    <span>{highlightMatch(item.label, query)}</span>
-                    <span className="u-cmd-meta" aria-hidden="true">
-                      {item.meta}
-                    </span>
-                  </Link>
+                  <div key={`${item.to}:${item.label}`} id={optionId(index)} role="option" aria-selected={isSelected}>
+                    <Link
+                      to={item.to}
+                      className="u-cmd-item"
+                      data-active={isSelected ? "true" : undefined}
+                      tabIndex={-1}
+                      onClick={close}
+                      onMouseMove={() => setSelectedIndex(index)}
+                    >
+                      <Icon size={18} stroke={1.75} className="u-icon" aria-hidden="true" />
+                      <span>{highlightMatch(item.label, query)}</span>
+                      <span className="u-cmd-meta" aria-hidden="true">
+                        {item.meta}
+                      </span>
+                    </Link>
+                  </div>
                 );
               })
             )}

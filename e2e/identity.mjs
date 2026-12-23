@@ -91,7 +91,7 @@ async function avatarFlow(page) {
     throw new Error(`clearing avatar before flow answered ${clear.status()}`);
   }
 
-  await openAccountItem(page, "Personalisation");
+  await openAccountItem(page, "Personalization");
   const card = page.getByTestId("profile-avatar-card");
   await card.waitFor();
   await card.getByRole("button", { name: "Upload photo" }).waitFor();
@@ -134,7 +134,7 @@ async function avatarFlow(page) {
     throw new Error(`chat avatar src ${JSON.stringify(chatImg.src)} !== ${JSON.stringify(preview.src)}`);
   }
 
-  await openAccountItem(page, "Personalisation");
+  await openAccountItem(page, "Personalization");
   await card.waitFor();
   await card.getByRole("button", { name: "Remove photo" }).click();
   await card.getByRole("button", { name: "Upload photo" }).waitFor();
@@ -396,7 +396,7 @@ try {
   await expectFits(page, "/settings/connectors", (current) =>
     current.getByRole("heading", { level: 1, name: "Connectors" }).waitFor(),
   );
-  await expectFits(page, "/personalisation", (current) =>
+  await expectFits(page, "/personalization", (current) =>
     current.getByTestId("profile-avatar-card").waitFor(),
   );
 

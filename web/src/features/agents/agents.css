@@ -1,0 +1,15 @@
+/* The agent form scrolls inside the dialog; its buttons stay in view below it. */
+.agent-form-body {
+  max-height: calc(100vh - 220px);
+  overflow-y: auto;
+  padding-right: var(--space-1);
+}
+
+.agent-form-footer {
+  position: sticky;
+  bottom: 0;
+  padding-top: var(--space-3);
+  border-top: 1px solid var(--border);
+  margin-top: var(--space-3);
+  background: var(--surface-100);
+}

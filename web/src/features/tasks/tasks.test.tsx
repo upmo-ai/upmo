@@ -3,7 +3,7 @@ import { act, cleanup, fireEvent, render, screen, waitFor, within } from "@testi
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
 import { App } from "../../App";
-import { BrainError, createStubApi, type ApiClient, type Task } from "../../app/api";
+import { BrainError, createStubApi, type ApiClient, type Approval, type Task } from "../../app/api";
 import { AppProviders } from "../../theme";
 import { ApprovalAnnouncer } from "./approval-card";
 import type { Subtask } from "./types";
@@ -1300,5 +1300,82 @@ describe("tasks", () => {
     };
     render(<ApprovalAnnouncer pending={[approval]} />, { wrapper: AppProviders });
     expect(screen.getByRole("status").textContent).toBe("");
+  });
+});
+
+describe("UPM-540 task detail polish", () => {
+  afterEach(() => {
+    cleanup();
+  });
+
+  /** The stub, with aster-done's detail replaced and one extra pending approval. */
+  function client(opts: { detail?: string; approval?: Partial<Approval> } = {}): ApiClient {
+    const base = createStubApi();
+    return {
+      ...base,
+      async getTask(id) {
+        const task = await base.getTask(id);
+        return id === "aster-done" && opts.detail !== undefined ? { ...task, detail: opts.detail } : task;
+      },
+      approvals: {
+        ...base.approvals,
+        async list() {
+          const items = await base.approvals.list();
+          if (!opts.approval) return items;
+          return [
+            {
+              id: "q-540",
+              taskId: "aster-mail",
+              title: "Question",
+              action: "Which currency should the invoices use?",
+              reason: "question",
+              state: "pending",
+              preview: "",
+              untrustedOrigin: false,
+              ...opts.approval,
+            },
+            ...items,
+          ];
+        },
+      },
+    };
+  }
+
+  it("opens a Done task on its Result tab, and an open task on Activity", async () => {
+    renderAt("/tasks/aster-done");
+    expect(await screen.findByRole("heading", { level: 1, name: "File the receipts" })).toBeTruthy();
+    expect(screen.getByRole("tab", { name: "Result" }).getAttribute("aria-selected")).toBe("true");
+    expect(screen.getByTestId("task-result").textContent).toBe("The receipts are filed.");
+    act(() => {
+      screen.getByRole("tab", { name: "Activity" }).click();
+    });
+    expect(screen.getByRole("tab", { name: "Activity" }).getAttribute("aria-selected")).toBe("true");
+    cleanup();
+
+    renderAt("/tasks/aster-mail");
+    await screen.findByRole("list", { name: "Subtasks" });
+    expect(screen.getByRole("tab", { name: "Activity" }).getAttribute("aria-selected")).toBe("true");
+  });
+
+  it("leaves out a detail that only repeats the status, and keeps any other detail", async () => {
+    renderAt("/tasks/aster-done", client({ detail: "done" }));
+    expect(await screen.findByRole("heading", { level: 1, name: "File the receipts" })).toBeTruthy();
+    expect(screen.queryByText("done")).toBeNull();
+    cleanup();
+
+    renderAt("/tasks/aster-done");
+    expect(await screen.findByText("File the receipts for Kodeeo Limited.")).toBeTruthy();
+  });
+
+  it("shows a question's preview without repeating the question", async () => {
+    const question = "Which currency should the invoices use?";
+    renderAt("/tasks/aster-mail", client({ approval: { preview: `${question}\nThe supplier quotes in EUR and USD.` } }));
+    const card = await screen.findByRole("group", { name: question });
+    expect(card.querySelector(".chat-hold-preview")?.textContent).toBe("The supplier quotes in EUR and USD.");
+    cleanup();
+
+    renderAt("/tasks/aster-mail", client({ approval: { preview: question } }));
+    const bare = await screen.findByRole("group", { name: question });
+    expect(bare.querySelector(".chat-hold-preview")).toBeNull();
   });
 });

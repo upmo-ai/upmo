@@ -1042,3 +1042,20 @@ function shellRead(path: string): Response | undefined {
   if (path.endsWith("/api/workspace")) return Response.json({ name: "Northwind" });
   return undefined;
 }
+
+describe("UPM-540 empty connectors", () => {
+  afterEach(() => {
+    cleanup();
+    vi.unstubAllGlobals();
+  });
+
+  it("offers one Add connector and does not repeat the subtitle in the empty card", async () => {
+    stubLiveFetch([]);
+    renderAt("/connectors", createBrainApi());
+    expect(await screen.findByRole("heading", { level: 3, name: "Connect your tools" })).toBeTruthy();
+    expect(screen.getAllByRole("link", { name: "Add connector" })).toHaveLength(1);
+    expect(
+      screen.getAllByText("GitHub, email, calendar and any MCP server. Agents use only the connectors you add."),
+    ).toHaveLength(1);
+  });
+});

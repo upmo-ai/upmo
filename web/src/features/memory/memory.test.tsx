@@ -18,7 +18,7 @@ function renderAt(path: string, client?: ApiClient) {
   );
 }
 
-describe("Personalisation page", () => {
+describe("Personalization page", () => {
   const calls: { method: string; url: string; body: string }[] = [];
   let page: { profile: string; facts: Row[] };
   let loadError: string | null;
@@ -84,9 +84,9 @@ describe("Personalisation page", () => {
     globalThis.fetch = original;
   });
 
-  it("shows the profile and sample facts under Personalisation", async () => {
-    renderAt("/personalisation");
-    expect(await screen.findByRole("heading", { level: 1, name: "Personalisation" })).toBeTruthy();
+  it("shows the profile and sample facts under Personalization", async () => {
+    renderAt("/personalization");
+    expect(await screen.findByRole("heading", { level: 1, name: "Personalization" })).toBeTruthy();
     expect(screen.getByRole("heading", { level: 2, name: "Profile" })).toBeTruthy();
     expect(screen.getByRole("heading", { level: 2, name: "Memory" })).toBeTruthy();
     expect(await screen.findByText(sampleProfile)).toBeTruthy();
@@ -102,8 +102,8 @@ describe("Personalisation page", () => {
   });
 
   it("adds, edits, and forgets a fact", async () => {
-    renderAt("/personalisation");
-    await screen.findByRole("heading", { level: 1, name: "Personalisation" });
+    renderAt("/personalization");
+    await screen.findByRole("heading", { level: 1, name: "Personalization" });
 
     await screen.findByText(sampleFacts[0]!.text);
     fireEvent.change(screen.getByLabelText("Add a fact"), { target: { value: "Prefers tables over prose." } });
@@ -144,7 +144,7 @@ describe("Personalisation page", () => {
   });
 
   it("lists facts in a table with a source and an accessible actions column", async () => {
-    renderAt("/personalisation");
+    renderAt("/personalization");
     await screen.findByText(sampleFacts[0]!.text);
     const table = screen.getByRole("table");
     expect(within(table).getByRole("columnheader", { name: "Fact" })).toBeTruthy();
@@ -158,7 +158,7 @@ describe("Personalisation page", () => {
   });
 
   it("UPM-196 names the facts table and the region that scrolls it", async () => {
-    renderAt("/personalisation");
+    renderAt("/personalization");
     await screen.findByText(sampleFacts[0]!.text);
     expect(screen.getByRole("table", { name: "Remembered facts" })).toBeTruthy();
     const region = screen.getByRole("region", { name: "Remembered facts" });
@@ -167,7 +167,7 @@ describe("Personalisation page", () => {
   });
 
   it("keeps the facts table at least 560px wide, scrolling the region instead of squeezing it", async () => {
-    renderAt("/personalisation");
+    renderAt("/personalization");
     await screen.findByText(sampleFacts[0]!.text);
     const region = screen.getByRole("region", { name: "Remembered facts" });
     // Mantine writes the minimum as a rem value: 560px is 35rem.
@@ -176,7 +176,7 @@ describe("Personalisation page", () => {
 
   it("shows the empty state outside a table when nothing is remembered", async () => {
     page = { ...page, facts: [] };
-    renderAt("/personalisation");
+    renderAt("/personalization");
     expect(await screen.findByRole("heading", { level: 3, name: "Nothing remembered yet" })).toBeTruthy();
     expect(
       screen.getByText("Upmo keeps facts you tell it and lessons from tasks. You can delete any of them."),
@@ -186,10 +186,10 @@ describe("Personalisation page", () => {
   });
 
   it("shows a critical alert when the page cannot load", async () => {
-    loadError = "Personalisation is unavailable";
-    renderAt("/personalisation");
+    loadError = "Personalization is unavailable";
+    renderAt("/personalization");
     const alert = await screen.findByRole("alert");
-    expect(alert.textContent).toContain("Personalisation is unavailable");
+    expect(alert.textContent).toContain("Personalization is unavailable");
     expect(alert.getAttribute("data-tone")).toBe("critical");
     expect(screen.queryByRole("table")).toBeNull();
     expect(screen.queryByRole("heading", { level: 3, name: "Nothing remembered yet" })).toBeNull();
@@ -202,7 +202,7 @@ describe("Personalisation page", () => {
 
   it("keeps a fact in edit mode with the error when saving fails", async () => {
     saveError = { status: 409, message: "That fact is already remembered" };
-    renderAt("/personalisation");
+    renderAt("/personalization");
     const text = sampleFacts[0]!.text;
     await screen.findByText(text);
     act(() => {
@@ -221,7 +221,7 @@ describe("Personalisation page", () => {
   });
 
   it("restores the row when an edit is canceled", async () => {
-    renderAt("/personalisation");
+    renderAt("/personalization");
     const text = sampleFacts[0]!.text;
     await screen.findByText(text);
     act(() => {
@@ -243,7 +243,7 @@ describe("Personalisation page", () => {
   });
 
   it("keeps the fact when forgetting is canceled", async () => {
-    renderAt("/personalisation");
+    renderAt("/personalization");
     const text = sampleFacts[0]!.text;
     await screen.findByText(text);
     act(() => {
@@ -259,7 +259,7 @@ describe("Personalisation page", () => {
   });
 
   it("saves an edited profile", async () => {
-    renderAt("/personalisation");
+    renderAt("/personalization");
     await screen.findByText(sampleProfile);
     act(() => {
       screen.getByRole("button", { name: "Edit profile" }).click();
@@ -275,7 +275,7 @@ describe("Personalisation page", () => {
   });
 
   it("UPM-415 uploads and removes a profile avatar and updates the shell avatar", async () => {
-    renderAt("/personalisation", createStubApi());
+    renderAt("/personalization", createStubApi());
     const card = await screen.findByTestId("profile-avatar-card");
     expect(within(card).getByRole("button", { name: "Upload photo" })).toBeTruthy();
     expect(within(card).queryByRole("button", { name: "Remove photo" })).toBeNull();
@@ -321,7 +321,7 @@ describe("Personalisation page", () => {
         },
       },
     };
-    renderAt("/personalisation", client);
+    renderAt("/personalization", client);
     const card = await screen.findByTestId("profile-avatar-card");
     const input = within(card).getByLabelText("Upload avatar") as HTMLInputElement;
 

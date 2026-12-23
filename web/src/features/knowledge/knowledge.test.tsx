@@ -415,8 +415,9 @@ describe("Knowledge page", () => {
     await screen.findByRole("heading", { level: 1, name: "Research" });
     await findRow(/Market scan/);
     expect(row(/Notes\.md/)).toBeTruthy();
-    expect(screen.getByRole("button", { name: "Rename" })).toBeTruthy();
-    expect(screen.getByRole("button", { name: "Delete folder" })).toBeTruthy();
+    // UPM-540: the folder's own actions follow the same right.
+    expect(screen.queryByRole("button", { name: "Rename" })).toBeNull();
+    expect(screen.queryByRole("button", { name: "Delete folder" })).toBeNull();
     expect(screen.queryByRole("heading", { name: "Add a source" })).toBeNull();
     for (const name of ["Retry Market scan", "Re-ingest Notes.md", "Delete Market scan", "Delete Notes.md"]) {
       expect(screen.queryByRole("button", { name })).toBeNull();
@@ -427,6 +428,35 @@ describe("Knowledge page", () => {
     await findRow(/Handbook\.pdf/);
     expect(screen.getByRole("heading", { name: "Add a source" })).toBeTruthy();
     expect(screen.getByRole("button", { name: "Re-ingest Handbook.pdf" })).toBeTruthy();
+    expect(screen.getByRole("button", { name: "Rename" })).toBeTruthy();
+    expect(screen.getByRole("button", { name: "Delete folder" })).toBeTruthy();
+  });
+
+  it("UPM-540 tells a viewer an empty folder has no sources yet, with no add hint", async () => {
+    const base = createStubApi({ knowledgeIngestMs: INGEST_MS });
+    const client: ApiClient = {
+      ...base,
+      knowledge: {
+        ...base.knowledge,
+        folders: {
+          ...base.knowledge.folders,
+          async list() {
+            return (await base.knowledge.folders.list()).map((folder) =>
+              folder.id === "folder-policies" ? { ...folder, can_edit: false } : folder,
+            );
+          },
+        },
+        sources: {
+          ...base.knowledge.sources,
+          async list(folderId) {
+            return folderId === "folder-policies" ? [] : base.knowledge.sources.list(folderId);
+          },
+        },
+      },
+    };
+    renderAt("/knowledge/folder-policies", client);
+    expect(await screen.findByRole("heading", { level: 3, name: "This folder has no sources yet." })).toBeTruthy();
+    expect(screen.queryByText(/Add a file, a web page or some Markdown above/)).toBeNull();
   });
 
   it("UPM-139 sends one re-ingest for a double click and disables the actions while it runs", async () => {

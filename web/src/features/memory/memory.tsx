@@ -75,7 +75,7 @@ async function send(path: string, method: string, body?: unknown): Promise<Respo
 async function read<T>(response: Response): Promise<T> {
   if (response.status === 204) return undefined as T;
   const payload = (await response.json()) as T & { error?: string };
-  if (!response.ok) throw new Error(payload.error || "Personalisation could not be saved");
+  if (!response.ok) throw new Error(payload.error || "Personalization could not be saved");
   return payload;
 }
 
@@ -91,7 +91,7 @@ function source(fact: Fact): string {
   return day === "" ? who : `${who} · ${day}`;
 }
 
-export function PersonalisationPage() {
+export function PersonalizationPage() {
   const api = useApi();
   const queryClient = useQueryClient();
   const session = useQuery({
@@ -139,7 +139,7 @@ export function PersonalisationPage() {
       })
       .catch((err: unknown) => {
         if (!live) return;
-        setMessage(err instanceof Error ? err.message : "Personalisation could not be loaded");
+        setMessage(err instanceof Error ? err.message : "Personalization could not be loaded");
         setLoadFailed(true);
         setLoaded(true);
       });
@@ -153,7 +153,7 @@ export function PersonalisationPage() {
     try {
       await work();
     } catch (err: unknown) {
-      setMessage(err instanceof Error ? err.message : "Personalisation could not be saved");
+      setMessage(err instanceof Error ? err.message : "Personalization could not be saved");
     }
   };
 
@@ -272,7 +272,7 @@ export function PersonalisationPage() {
   return (
     <Stack gap="lg" className="memory-page">
       <PageHeader
-        title="Personalisation"
+        title="Personalization"
         description="What Upmo remembers about you. Facts stay personal. Documents belong in Knowledge."
       />
       {message ? <StatusAlert tone="critical">{message}</StatusAlert> : null}

@@ -14,6 +14,14 @@ function approvalAction({ action, reason }: Approval) {
   return reason === "plan" ? `Approve the plan: ${action}` : action;
 }
 
+/** The preview without the question the card's title already shows. */
+function questionDetail(approval: Approval): string {
+  const title = approvalAction(approval).trim();
+  const preview = approval.preview.trim();
+  if (preview === title) return "";
+  return preview.startsWith(`${title}\n`) ? preview.slice(title.length).trim() : approval.preview;
+}
+
 /** The longest answer the brain takes, in runes (domain.ChatRunes). */
 const ANSWER_LIMIT = 4000;
 
@@ -93,6 +101,7 @@ function QuestionCard({ approval }: { approval: Approval }) {
   );
   const busy = send.isPending || decline.isPending;
   const trimmed = answer.trim();
+  const detail = questionDetail(approval);
 
   return (
     <div className="upmo-approval upmo-tone-attention" role="group" aria-labelledby={titleId}>
@@ -104,7 +113,7 @@ function QuestionCard({ approval }: { approval: Approval }) {
           {approvalAction(approval)}
         </div>
         <div className="upmo-approval__extra">
-          <div className="chat-hold-preview">{approval.preview}</div>
+          {detail ? <div className="chat-hold-preview">{detail}</div> : null}
           {approval.untrustedOrigin === true ? (
             <Text size="sm" className="chat-hold-warning">
               This came from content the task read. Check it before you answer.

@@ -14,11 +14,16 @@ import {
   conditionalPasskey,
   conditionalPending,
   isCanceled,
+  isUnsupported,
   PasskeyRejected,
   signInWithPasskey,
+  unsupportedSentence,
 } from "./passkeys";
 
 import "./sign-in.css";
+
+// The brain answers 403 {"error":"sso required"} when the workspace allows only single sign-on.
+const ssoSentence = "Single sign-on is required for this workspace.";
 
 function tryAgain(response: Response): string {
   if (response.status !== 429) return "Try again.";
@@ -81,7 +86,8 @@ export function SignInPage() {
         return;
       }
       if (!response.ok) {
-        setMessage(tryAgain(response));
+        const sso = response.status === 403 && /sso/i.test(await response.text());
+        setMessage(sso ? ssoSentence : tryAgain(response));
         rearmConditional();
         return;
       }
@@ -114,9 +120,13 @@ export function SignInPage() {
       setMessage(
         isCanceled(err)
           ? "The passkey prompt was canceled. Try again."
-          : err instanceof PasskeyRejected && err.status === 401
-            ? "That passkey was not accepted. Use another passkey or sign in with email."
-            : "Try again.",
+          : isUnsupported(err)
+            ? unsupportedSentence
+            : err instanceof PasskeyRejected && err.status === 403 && /sso/i.test(err.code ?? "")
+              ? ssoSentence
+              : err instanceof PasskeyRejected && err.status === 401
+                ? "That passkey was not accepted. Use another passkey or sign in with email."
+                : "Try again.",
       );
       rearmConditional();
     } finally {

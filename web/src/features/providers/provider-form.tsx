@@ -2,7 +2,7 @@ import { Card, Group, PasswordInput, Stack, Text, Textarea, Title } from "@manti
 import { IconArrowLeft, IconCpu, IconPlus, IconSearch } from "@tabler/icons-react";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { Link, useNavigate, useParams } from "@tanstack/react-router";
-import { useState } from "react";
+import { useEffect, useState } from "react";
 import {
   Badge,
   BrandMark,
@@ -34,6 +34,7 @@ import {
 } from "../../app/api";
 import { formatDate } from "../identity/format";
 import { formatRates, listedPrice, sourceLabel } from "./models";
+import { openRouterTestKey, savedOpenRouterTest } from "./openrouter-callback";
 import { baseUrlRequired, hostedBaseUrl, keyLine, keyRequired, providerProblem, showsKeyField } from "./rules";
 import { canManage, fetchCanShare, type ListedProvider } from "./sharing";
 import { pickerVendors, planOptions, type PickerVendor } from "./vendors";
@@ -119,7 +120,10 @@ function ProviderForm({ mode, vendors, existing }: ProviderFormProps) {
   const navigate = useNavigate();
 
   const first = vendors[0];
-  const [activeStep, setActiveStep] = useState<number>(mode === "edit" ? 1 : 0);
+  // A new OpenRouter account arrives from its callback with its key test already run.
+  // A failed test opens on the Test step, so the failure is in view.
+  const [openRouterTest] = useState(() => savedOpenRouterTest(existing?.id));
+  const [activeStep, setActiveStep] = useState<number>(mode === "edit" ? (openRouterTest?.ok === false ? 2 : 1) : 0);
   const [providerSearch, setProviderSearch] = useState<string>("");
 
   const [selectedProviderId, setSelectedProviderId] = useState<string>(existing?.provider ?? first?.id ?? "");
@@ -156,7 +160,10 @@ function ProviderForm({ mode, vendors, existing }: ProviderFormProps) {
   const sharedWithTeams = offerSharing && shareScope === "team";
 
   // Testing & Validation state
-  const [testResult, setTestResult] = useState<TestResult | null>(null);
+  const [testResult, setTestResult] = useState<TestResult | null>(openRouterTest);
+  useEffect(() => {
+    if (existing) sessionStorage.removeItem(openRouterTestKey(existing.id));
+  }, [existing]);
   const [isTesting, setIsTesting] = useState<boolean>(false);
   const [submitError, setSubmitError] = useState<string>("");
   const [openRouterError, setOpenRouterError] = useState<string>("");

@@ -35,9 +35,10 @@ const actions = {
   question: "Which currency should the October invoices use?",
 };
 
-// The full question the seeded question approval shows, and the warning for a
-// question that came from content the task read.
-const questionPreview = `${actions.question}\nThe supplier quotes in EUR and USD.`;
+// The seeded question's preview is the question, a newline, then this detail.
+// The card's title already shows the question, so the preview shows only the
+// detail (UPM-540). Then the warning for a question that came from content the task read.
+const questionPreview = "The supplier quotes in EUR and USD.";
 const questionWarning = "This came from content the task read. Check it before you answer.";
 
 function pageUrl(path) {

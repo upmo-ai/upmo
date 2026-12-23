@@ -39,7 +39,7 @@ const sidebarRoutes = [
 
 const userSettingsRoutes = [
   ["/security", "Security"],
-  ["/personalisation", "Personalisation"],
+  ["/personalization", "Personalization"],
   ["/tokens", "API tokens"],
 ] as const;
 
@@ -50,6 +50,7 @@ function renderAt(path: string, client?: ApiClient) {
       <App history={history} client={client} />
     </AppProviders>,
   );
+  return history;
 }
 
 // With another approval left, focus moves to its button instead of the body.
@@ -439,6 +440,37 @@ describe("app shell", () => {
     expect(within(dialog).getByRole("link", { name: "Tasks" }).getAttribute("href")).toBe("/tasks");
   });
 
+  it("UPM-540 moves through the launcher options by keyboard as a combobox", async () => {
+    const scroll = vi.spyOn(Element.prototype, "scrollIntoView");
+    renderAt("/");
+    await screen.findByRole("heading", { level: 1, name: "Home" });
+    await act(async () => {
+      window.dispatchEvent(new KeyboardEvent("keydown", { key: "k", metaKey: true, bubbles: true }));
+    });
+    const dialog = await screen.findByRole("dialog", { name: "Go to" });
+    const search = within(dialog).getByRole("combobox", { name: "Search or jump to" });
+    const list = within(dialog).getByRole("listbox");
+    expect(search.getAttribute("aria-expanded")).toBe("true");
+    expect(search.getAttribute("aria-controls")).toBe(list.id);
+    const options = within(list).getAllByRole("option");
+    expect(new Set(options.map((option) => option.id)).size).toBe(options.length);
+    expect(search.getAttribute("aria-activedescendant")).toBe(options[0].id);
+
+    fireEvent.keyDown(search, { key: "ArrowDown" });
+    expect(search.getAttribute("aria-activedescendant")).toBe(options[1].id);
+    expect(options[1].getAttribute("aria-selected")).toBe("true");
+    expect(options[0].getAttribute("aria-selected")).toBe("false");
+    expect(options[1].textContent).toContain("Chat");
+    expect(scroll).toHaveBeenLastCalledWith({ block: "nearest" });
+    expect(scroll.mock.contexts.at(-1)).toBe(options[1]);
+
+    fireEvent.keyDown(search, { key: "ArrowUp" });
+    fireEvent.keyDown(search, { key: "ArrowUp" });
+    expect(search.getAttribute("aria-activedescendant")).toBe(options.at(-1)?.id);
+    expect(scroll.mock.contexts.at(-1)).toBe(options.at(-1));
+    scroll.mockRestore();
+  });
+
   it("UPM-503 reaches Models and routes from the command launcher", async () => {
     renderAt("/");
     await screen.findByRole("heading", { level: 1, name: "Home" });
@@ -446,7 +478,7 @@ describe("app shell", () => {
       window.dispatchEvent(new KeyboardEvent("keydown", { key: "k", metaKey: true, bubbles: true }));
     });
     const dialog = await screen.findByRole("dialog", { name: "Go to" });
-    const search = within(dialog).getByRole("textbox", { name: "Search or jump to" });
+    const search = within(dialog).getByRole("combobox", { name: "Search or jump to" });
     fireEvent.change(search, { target: { value: "models" } });
     const links = within(dialog).getAllByRole("link");
     expect(links.map((link) => [link.textContent, link.getAttribute("href")])).toEqual([
@@ -462,6 +494,7 @@ describe("app shell", () => {
     expect(screen.getByText("A daily digest, a weekly review, a check every hour.")).toBeTruthy();
     expect(screen.queryByRole("link", { name: "Add automation" })).toBeNull();
     expect(screen.queryByRole("button", { name: "Add automation" })).toBeNull();
+    expect(screen.getByText("Not available yet")).toBeTruthy();
     const main = screen.getByRole("main");
     expect(within(main).queryAllByRole("link").filter((link) => link.getAttribute("href") === "/automations")).toEqual([]);
   });
@@ -1540,7 +1573,7 @@ describe("app shell", () => {
     expect(headings[0]?.textContent).toBe(title);
   });
 
-  it("opens user profile menu with Personalisation, Security, API tokens, and Log out", async () => {
+  it("opens user profile menu with Personalization, Security, API tokens, and Log out", async () => {
     renderAt("/");
     await screen.findByRole("heading", { level: 1, name: "Home" });
     const userCard = screen.getByRole("button", { name: /^User account:/ });
@@ -1550,7 +1583,7 @@ describe("app shell", () => {
     });
     const items = await screen.findAllByRole("menuitem");
     expect(items.map((i) => i.textContent?.trim())).toEqual([
-      "Personalisation",
+      "Personalization",
       "Security",
       "API tokens",
       "Log out",
@@ -1782,13 +1815,12 @@ describe("app shell", () => {
     renderAt("/providers/new");
     expect(await screen.findByRole("heading", { level: 1, name: "Connect a provider" })).toBeTruthy();
 
-    cleanup();
-    renderAt("/personalization");
-    expect(await screen.findByRole("heading", { level: 1, name: "Personalisation" })).toBeTruthy();
-
-    cleanup();
-    renderAt("/settings/personalization");
-    expect(await screen.findByRole("heading", { level: 1, name: "Personalisation" })).toBeTruthy();
+    for (const path of ["/personalisation", "/settings/personalization", "/settings/personalisation"]) {
+      cleanup();
+      const history = renderAt(path);
+      expect(await screen.findByRole("heading", { level: 1, name: "Personalization" })).toBeTruthy();
+      expect(history.location.pathname).toBe("/personalization");
+    }
 
     cleanup();
     renderAt("/settings/tokens");

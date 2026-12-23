@@ -404,11 +404,11 @@ function ShellFooter({ user, workspace, onLogout }: { user: ShellUser; workspace
         <Menu.Divider />
         <Menu.Item
           component={Link}
-          to="/personalisation"
+          to="/personalization"
           leftSection={<IconSparkles size={16} stroke={1.75} aria-hidden="true" />}
           onClick={closeDrawer}
         >
-          Personalisation
+          Personalization
         </Menu.Item>
         <Menu.Item
           component={Link}

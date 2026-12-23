@@ -22,7 +22,7 @@ const browser = await chromium.launch({
 });
 
 async function forgetLeftovers(page) {
-  await page.goto(new URL("/personalisation", url).href, { waitUntil: "domcontentloaded", timeout: 30_000 });
+  await page.goto(new URL("/personalization", url).href, { waitUntil: "domcontentloaded", timeout: 30_000 });
   await page.getByRole("heading", { level: 2, name: "Memory" }).waitFor();
   // The facts load after the page renders; count only once they have.
   await page
@@ -54,8 +54,8 @@ try {
   page = await context.newPage();
   await signInWithPassword(page, url);
 
-  await page.goto(new URL("/personalisation", url).href, { waitUntil: "domcontentloaded", timeout: 30_000 });
-  await page.getByRole("heading", { level: 1, name: "Personalisation" }).waitFor();
+  await page.goto(new URL("/personalization", url).href, { waitUntil: "domcontentloaded", timeout: 30_000 });
+  await page.getByRole("heading", { level: 1, name: "Personalization" }).waitFor();
   await page.getByRole("heading", { level: 2, name: "Memory" }).waitFor();
 
   // Add: the new fact shows up as a row with the user as its source.

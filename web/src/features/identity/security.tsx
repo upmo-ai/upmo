@@ -13,7 +13,15 @@ import {
   useWrite,
   type Passkey,
 } from "../../app/api";
-import { addPasskey, confirmWithPasskey, removePasskey, renamePasskey, StepUpRefused } from "../../app/passkeys";
+import {
+  addPasskey,
+  confirmWithPasskey,
+  isUnsupported,
+  removePasskey,
+  renamePasskey,
+  StepUpRefused,
+  unsupportedSentence,
+} from "../../app/passkeys";
 import { beginSignOut, clearSignInReturn, endSignOut } from "../knowledge/clip";
 import { formatDate } from "./format";
 import { canRemovePasskey, canRemovePassword, lastPasskeyReason, lastPasswordReason } from "./rules";
@@ -167,7 +175,9 @@ export function SecurityPage() {
             ? "The passkey prompt was canceled. Try again."
             : err instanceof StepUpRefused
               ? err.message
-              : "Try again.",
+              : isUnsupported(err)
+                ? unsupportedSentence
+                : "Try again.",
         );
       },
     },

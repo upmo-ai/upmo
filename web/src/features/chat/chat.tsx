@@ -795,7 +795,7 @@ export function ChatPage() {
               )}
             </div>
             {activeChat ? (
-              <Button variant="subtle" size="xs" onClick={() => setSharingId(activeChat.id)}>
+              <Button variant="subtle" size="xs" className="chat-share-btn" onClick={() => setSharingId(activeChat.id)}>
                 Share
               </Button>
             ) : null}
@@ -854,7 +854,7 @@ export function ChatPage() {
               }
               if (line.role === "user" && (line.author_name || (line.attachments && line.attachments.length > 0))) {
                 return (
-                  <ChatMessage key={line.id} role="user" tokens={line.tokens} cost={formatCost(line.cost_usd)}>
+                  <ChatMessage key={line.id} role="user">
                     <div className="chat-user-with-attachments">
                       {line.author_name ? (
                         <div className="chat-user-author">
@@ -872,21 +872,22 @@ export function ChatPage() {
                           ))}
                         </div>
                       ) : null}
-                      {lineActions(line)}
                     </div>
                   </ChatMessage>
                 );
               }
+              // A user line has no model run behind it: no tokens, cost or Retry.
+              const reply = line.role !== "user";
               return (
                 <Fragment key={line.id}>
                   <ChatMessage
                     role={line.role}
                     content={line.body}
                     model={line.model ?? undefined}
-                    tokens={line.tokens}
-                    cost={formatCost(line.cost_usd)}
+                    tokens={reply ? line.tokens : undefined}
+                    cost={reply ? formatCost(line.cost_usd) : undefined}
                   />
-                  {lineActions(line)}
+                  {reply ? lineActions(line) : null}
                 </Fragment>
               );
             })}
