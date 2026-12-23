@@ -114,6 +114,8 @@ describe("Chat page", () => {
 
   it("sends on clicking Send and clears the draft", async () => {
     renderChat();
+    // Send waits for the open thread to load.
+    await screen.findByRole("button", { name: "Copy reply" });
     const box = await type("Click to send");
 
     fireEvent.click(screen.getByRole("button", { name: "Send" }));
@@ -1562,5 +1564,106 @@ describe("UPM-319 stop, retry and branch", () => {
     );
     expect(await screen.findByRole("heading", { level: 2, name: "Branched chat" })).toBeTruthy();
     expect(screen.getByText("branched turn")).toBeTruthy();
+  });
+});
+
+describe("UPM-531 chat reads that fail", () => {
+  beforeEach(() => {
+    localStorage.clear();
+  });
+
+  afterEach(() => {
+    cleanup();
+  });
+
+  const emptyText = "Write a message to start this chat.";
+
+  async function sendDisabled() {
+    await type("Hello");
+    return screen.getByRole("button", { name: "Send" }).getAttribute("aria-disabled") === "true";
+  }
+
+  it("shows the chat loading, not the empty thread, and blocks Send", async () => {
+    const base = quick();
+    const get = () => new Promise<Chat>(() => {});
+    renderChat("/chat", { ...base, chats: { ...base.chats, get } });
+    expect(await screen.findByRole("heading", { level: 2, name: "Roadmap priorities" })).toBeTruthy();
+    expect(within(messageLog()).getByText("Loading chat")).toBeTruthy();
+    expect(screen.queryByText(emptyText)).toBeNull();
+    expect(await sendDisabled()).toBe(true);
+  });
+
+  it("says a chat that is not found could not be loaded, blocks Send, and Retry loads it", async () => {
+    const base = quick();
+    let failing = true;
+    const get: ApiClient["chats"]["get"] = async (id) => {
+      if (failing) throw new BrainError(404, "not found");
+      return base.chats.get(id);
+    };
+    renderChat("/chat", { ...base, chats: { ...base.chats, get } });
+    const alert = await within(await screen.findByRole("log", { name: "Messages" })).findByRole("alert");
+    expect(alert.textContent).toBe("This chat could not be loaded.Retry");
+    expect(screen.queryByText(emptyText)).toBeNull();
+    expect(await sendDisabled()).toBe(true);
+
+    failing = false;
+    fireEvent.click(within(alert).getByRole("button", { name: "Retry" }));
+    await waitFor(() => expect(within(messageLog()).queryByRole("alert")).toBeNull());
+    expect(
+      within(messageLog()).getByText("Summarize the launch notes and highlight anything that needs a decision."),
+    ).toBeTruthy();
+    expect(screen.getByRole("button", { name: "Send" }).getAttribute("aria-disabled")).toBeNull();
+  });
+
+  it("says chat is not available when the list fails, blocks Send, and Retry recovers", async () => {
+    const base = quick();
+    let failing = true;
+    const list: ApiClient["chats"]["list"] = async (query) => {
+      if (failing) throw new BrainError(403, "forbidden");
+      return base.chats.list(query);
+    };
+    renderChat("/chat", { ...base, chats: { ...base.chats, list } });
+    const alert = await within(await screen.findByRole("log", { name: "Messages" })).findByRole("alert");
+    expect(alert.textContent).toBe("Chat is not available right now.Retry");
+    expect(screen.queryByText(emptyText)).toBeNull();
+    expect(await sendDisabled()).toBe(true);
+
+    failing = false;
+    fireEvent.click(within(alert).getByRole("button", { name: "Retry" }));
+    expect(await screen.findByRole("heading", { level: 2, name: "Roadmap priorities" })).toBeTruthy();
+    await waitFor(() => expect(within(messageLog()).queryByRole("alert")).toBeNull());
+  });
+
+  it("leaves no null in the shared lists when they fail, so Models still opens", async () => {
+    const base = quick();
+    let routeCalls = 0;
+    const down = async (): Promise<never> => {
+      throw new BrainError(500, "internal");
+    };
+    const routes = async (): Promise<never> => {
+      routeCalls += 1;
+      return down();
+    };
+    const history = renderChat("/chat", {
+      ...base,
+      gateway: { ...base.gateway, routes },
+      agents: { ...base.agents, list: down },
+      providers: { ...base.providers, list: down },
+    });
+    await waitFor(() => expect(routeCalls).toBeGreaterThan(0));
+    act(() => {
+      history.push("/settings/models");
+    });
+    expect(await screen.findByText("Routes could not be loaded.", undefined, { timeout: 3000 })).toBeTruthy();
+    expect(screen.getByText("Models could not be loaded.")).toBeTruthy();
+  });
+
+  it("sends a signed-out person to log in when the routes read says unauthorized", async () => {
+    const base = quick();
+    const routes = async (): Promise<never> => {
+      throw new BrainError(401, "unauthorized");
+    };
+    renderChat("/chat", { ...base, gateway: { ...base.gateway, routes } });
+    expect(await screen.findByRole("button", { name: /^Log in$/ })).toBeTruthy();
   });
 });

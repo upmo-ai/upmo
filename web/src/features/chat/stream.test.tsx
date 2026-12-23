@@ -240,11 +240,11 @@ function brain(
       return Response.json({ error: "down" }, { status: options.listsFail });
     }
     if (path === "/api/gateway/routes" && method === "GET") {
-      if (options.routesRefused) return Response.json({ error: "unauthorized" }, { status: 401 });
+      if (options.routesRefused) return Response.json({ error: "forbidden" }, { status: 403 });
       return Response.json(sampleRoutes.map(({ scope: _scope, ...route }) => route));
     }
     if ((path === "/api/agents" || path === "/api/providers") && method === "GET") {
-      if (options.listsRefused) return Response.json({ error: "unauthorized" }, { status: 401 });
+      if (options.listsRefused) return Response.json({ error: "forbidden" }, { status: 403 });
       return Response.json(path === "/api/agents" ? (options.agents ?? []) : (options.accounts ?? []));
     }
     if (path === "/api/chats" && method === "GET") {

@@ -927,18 +927,19 @@ describe("connectors", () => {
     );
     renderAt("/connectors", createBrainApi());
 
-    expect(await screen.findByText("Failed to load connectors.")).toBeTruthy();
+    expect(await screen.findByText("Failed to load connectors.", undefined, { timeout: 3000 })).toBeTruthy();
     expect(screen.queryByTestId("connector-card-github")).toBeNull();
     expect(screen.queryByTestId("connector-card-slack")).toBeNull();
     expect(screen.queryByTestId("connector-card-google-drive")).toBeNull();
     expect(screen.queryByText("Connect your tools")).toBeNull();
-    expect(reads).toBe(1);
+    // The first read and two retries on a 500.
+    expect(reads).toBe(3);
 
     failing = false;
     fireEvent.click(screen.getByRole("button", { name: "Retry" }));
     expect(await screen.findByTestId("connector-card-notion")).toBeTruthy();
     expect(screen.queryByText("Failed to load connectors.")).toBeNull();
-    expect(reads).toBe(2);
+    expect(reads).toBe(4);
   });
 
   it("UPM-498 shows the error and Retry when the connector form cannot read grants, never the stub wizard", async () => {
@@ -959,17 +960,18 @@ describe("connectors", () => {
     );
     renderAt("/connectors/github/edit", createBrainApi());
 
-    expect(await screen.findByText("Failed to load connectors.")).toBeTruthy();
+    expect(await screen.findByText("Failed to load connectors.", undefined, { timeout: 3000 })).toBeTruthy();
     expect(screen.queryByText("Permissions & Scope")).toBeNull();
     expect(screen.queryByText("Authentication")).toBeNull();
     expect(screen.queryByText("Connector not found")).toBeNull();
-    expect(reads).toBe(1);
+    // The first read and two retries on a 500.
+    expect(reads).toBe(3);
 
     failing = false;
     fireEvent.click(screen.getByRole("button", { name: "Retry" }));
     expect(await screen.findByRole("heading", { level: 1, name: "Edit GitHub permissions" })).toBeTruthy();
     expect(screen.queryByText("Failed to load connectors.")).toBeNull();
-    expect(reads).toBe(2);
+    expect(reads).toBe(4);
   });
 });
 

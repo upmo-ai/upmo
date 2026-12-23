@@ -846,18 +846,22 @@ describe("tasks", () => {
     expect(createTask).not.toHaveBeenCalled();
   });
 
-  it("UPM-534 says the agents could not be loaded and blocks New task", async () => {
+  it("UPM-534 UPM-531 says the agents could not be loaded, blocks New task, and Retry loads them", async () => {
     const stub = createStubApi();
     const createTask = vi.fn<ApiClient["createTask"]>(stub.createTask);
+    let failing = true;
     renderAt("/tasks", {
       ...stub,
       createTask,
       defaultAgentId: async () => {
-        throw new BrainError(503, "workspace unavailable");
+        if (failing) throw new BrainError(503, "workspace unavailable");
+        return stub.defaultAgentId();
       },
     });
     const dialog = await openNewTask();
-    expect((await dialog.findByRole("alert")).textContent).toBe("Agents could not be loaded. Close and try again.");
+    expect((await dialog.findByRole("alert", undefined, { timeout: 3000 })).textContent).toBe(
+      "Agents could not be loaded.",
+    );
     expect(dialog.queryByRole("link", { name: "Add an agent" })).toBeNull();
     expect(dialog.queryByLabelText("Agent")).toBeNull();
     fireEvent.change(dialog.getByLabelText(/Goal/), { target: { value: "File the receipts" } });
@@ -865,6 +869,12 @@ describe("tasks", () => {
     expect(submit.disabled).toBe(true);
     fireEvent.submit(submit.form!);
     expect(createTask).not.toHaveBeenCalled();
+
+    failing = false;
+    fireEvent.click(dialog.getByRole("button", { name: "Retry" }));
+    expect(await dialog.findByLabelText("Agent")).toBeTruthy();
+    expect(dialog.queryByRole("alert")).toBeNull();
+    expect(submit.disabled).toBe(false);
   });
 
   it("links Add an agent to the agents page and closes the dialog", async () => {

@@ -46,7 +46,6 @@ function NewTaskForm({ onClose }: { onClose: () => void }) {
   const agentOptions = useQuery({
     queryKey: [...agentsQueryKey(), "new-task"],
     gcTime: 0,
-    retry: false,
     queryFn: async () => {
       const [agents, defaultId] = await Promise.all([api.agents.list(), api.defaultAgentId()]);
       return { agents: pickableAgents(agents), defaultId };
@@ -110,7 +109,12 @@ function NewTaskForm({ onClose }: { onClose: () => void }) {
           onBlur={() => setTouched(true)}
         />
         {agentOptions.isError ? (
-          <Text role="alert" c="red" size="sm">Agents could not be loaded. Close and try again.</Text>
+          <Group gap="xs">
+            <Text role="alert" c="red" size="sm">Agents could not be loaded.</Text>
+            <Button type="button" variant="default" size="xs" onClick={() => void agentOptions.refetch()}>
+              Retry
+            </Button>
+          </Group>
         ) : agentOptions.isPending ? (
           <Text size="sm" c="dimmed">Checking for agents…</Text>
         ) : agent ? (

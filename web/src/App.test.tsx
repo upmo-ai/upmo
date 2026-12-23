@@ -3,7 +3,8 @@ import { upmoTheme } from "@upmo-ai/theme";
 import { act, cleanup, render, screen, within } from "@testing-library/react";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
 
-import { App } from "./App";
+import { App, shouldRetryQuery } from "./App";
+import { BrainError } from "./app/api";
 import { AppProviders, themeStorageKey } from "./theme";
 
 function SchemeValue() {
@@ -179,5 +180,25 @@ describe("App", () => {
     renderApp();
     const themeSwitch = await screen.findByTestId("theme-switch");
     expect((within(themeSwitch).getByRole("radio", { name: "System" }) as HTMLInputElement).checked).toBe(true);
+  });
+});
+
+describe("UPM-531 query retries", () => {
+  it.each([
+    ["a network error", new TypeError("Failed to fetch")],
+    ["a 500", new BrainError(500, "internal")],
+    ["a 503", new BrainError(503, "unavailable")],
+    ["a network error the client wrapped", new BrainError(0, "unavailable")],
+  ])("retries %s twice, then stops", (_name, error) => {
+    expect([0, 1, 2].map((count) => shouldRetryQuery(count, error))).toEqual([true, true, false]);
+  });
+
+  it.each([400, 401, 403, 404, 409, 429])("never retries a %i", (status) => {
+    expect(shouldRetryQuery(0, new BrainError(status, "refused"))).toBe(false);
+  });
+
+  it("never retries an aborted read", () => {
+    expect(shouldRetryQuery(0, new DOMException("The read was stopped.", "AbortError"))).toBe(false);
+    expect(shouldRetryQuery(0, Object.assign(new Error("stopped"), { name: "AbortError" }))).toBe(false);
   });
 });
