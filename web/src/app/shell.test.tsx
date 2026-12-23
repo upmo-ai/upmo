@@ -1838,9 +1838,12 @@ describe("the live shell", () => {
   }
 
   /** A brain for ada, signed in with a passkey so no offer shows. `answers` can be changed while the test runs. */
-  function brain(answers: { members: Answer; workspace: Answer }) {
-    const fetcher = vi.fn<typeof fetch>(async (input) => {
+  function brain(answers: { members: Answer; workspace: Answer; logout?: Answer }) {
+    const fetcher = vi.fn<typeof fetch>(async (input, init) => {
       const path = String(input);
+      if (path === "/api/session" && init?.method === "DELETE") {
+        return answers.logout ? answers.logout() : new Response(null, { status: 204 });
+      }
       if (path === "/api/session") {
         return Response.json({ user_id: "ada", sign_in_method: "passkey", signed_in_at: "2026-12-20T09:00:00Z", has_password: false });
       }
@@ -2068,5 +2071,27 @@ describe("the live shell", () => {
     });
     expect(screen.queryByText("Failed to load workspace.")).toBeNull();
     expect(management()).not.toBeNull();
+  });
+
+  it("UPM-535 a failed logout hides the app and says so, and Retry logs out", async () => {
+    const answers = brain({ members: members("Owner", "owner"), workspace: northwind, logout: failed });
+    await home();
+    act(() => {
+      screen.getByRole("button", { name: /^User account:/ }).click();
+    });
+    const logoutItem = await screen.findByRole("menuitem", { name: "Log out" });
+    act(() => {
+      logoutItem.click();
+    });
+    expect(await screen.findByText("Could not confirm logout")).toBeTruthy();
+    expect(screen.queryByRole("navigation", { name: "Main" })).toBeNull();
+    expect(screen.queryByRole("heading", { level: 1, name: "Home" })).toBeNull();
+
+    answers.logout = () => new Response(null, { status: 204 });
+    fireEvent.click(screen.getByRole("button", { name: "Retry" }));
+    expect(await screen.findByRole("button", { name: /^Log in$/ })).toBeTruthy();
+    expect(screen.queryByText("Could not confirm logout")).toBeNull();
+    const deletes = vi.mocked(fetch).mock.calls.filter(([path, init]) => path === "/api/session" && init?.method === "DELETE");
+    expect(deletes).toHaveLength(2);
   });
 });

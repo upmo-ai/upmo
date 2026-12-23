@@ -19,6 +19,21 @@ import "./knowledge.css";
 /** sessionStorage key. Its only allowed value is "/clip"; the URL never carries a return path. */
 export const CLIP_RETURN_KEY = "upmo.clip.return";
 
+/** sessionStorage key for any other page sign-in comes back to: a safe path and query, never a fragment. */
+const RETURN_KEY = "upmo.return";
+
+const signedOutPages = new Set(["/login", "/login/link", "/terms", "/privacy"]);
+
+/** The path itself when it is a same-site page that needs a session, else null. */
+function safeReturn(path: string): string | null {
+  // eslint-disable-next-line no-control-regex -- control characters are what this refuses.
+  if (path.length > 512 || !path.startsWith("/") || path.startsWith("//") || /[\\#\u0000-\u001f\u007f]/.test(path)) {
+    return null;
+  }
+  const pathname = path.split("?")[0]!.replace(/\/+$/, "") || "/";
+  return signedOutPages.has(pathname) ? null : path;
+}
+
 /** Remembers that sign-in should come back to /clip. */
 export function rememberClipReturn(): void {
   try {
@@ -28,12 +43,30 @@ export function rememberClipReturn(): void {
   }
 }
 
-/** Where sign-in goes next: /clip only when the flag holds exactly that, else Home. Clears the flag. */
-export function takeSignInReturn(): "/clip" | "/" {
+/** Remembers the page (pathname + search) sign-in should come back to; an unsafe path is not kept. */
+export function rememberSignInReturn(path: string): void {
+  const safe = safeReturn(path);
+  if (safe === null) return;
+  if (safe === "/clip") {
+    rememberClipReturn();
+    return;
+  }
+  try {
+    sessionStorage.setItem(RETURN_KEY, safe);
+  } catch {
+    // Without storage the person lands on Home after sign-in.
+  }
+}
+
+/** Where sign-in goes next: /clip when its flag holds exactly that, else a safe remembered page, else Home. Clears both. */
+export function takeSignInReturn(): string {
   try {
     const flag = sessionStorage.getItem(CLIP_RETURN_KEY);
+    const stored = sessionStorage.getItem(RETURN_KEY);
     sessionStorage.removeItem(CLIP_RETURN_KEY);
-    return flag === "/clip" ? "/clip" : "/";
+    sessionStorage.removeItem(RETURN_KEY);
+    if (flag === "/clip") return "/clip";
+    return (stored === null ? null : safeReturn(stored)) ?? "/";
   } catch {
     return "/";
   }

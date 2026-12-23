@@ -291,6 +291,113 @@ describe("security on the brain, when a read fails", () => {
   });
 });
 
+describe("security on the brain, ending sessions", () => {
+  type Answer = () => Response;
+  const sessions = [
+    { id: "s-this", user_agent: "Firefox", signed_in_at: "2026-12-20T09:00:00Z", current: true },
+    { id: "s-phone", user_agent: "Phone", signed_in_at: "2026-12-21T09:00:00Z", current: false },
+  ];
+
+  // A brain for ada with two sessions. ends answers DELETE /api/sessions/{id}, all answers DELETE /api/sessions.
+  function stubSessions(answers: { ends?: Answer; all?: Answer }) {
+    const fetcher = vi.fn<typeof fetch>(async (input, init) => {
+      const path = String(input);
+      const method = init?.method ?? "GET";
+      if (path === "/api/passkeys" && method === "GET") {
+        return Response.json([{ id: "pk-1", name: "Desk key", added: "2026-12-01T10:00:00Z", last_used: null }]);
+      }
+      if (path === "/api/sessions" && method === "DELETE") return (answers.all ?? (() => new Response(null, { status: 204 })))();
+      if (path === "/api/sessions") return Response.json(sessions);
+      if (path.startsWith("/api/sessions/") && method === "DELETE") {
+        return (answers.ends ?? (() => new Response(null, { status: 204 })))();
+      }
+      if (path === "/api/session") {
+        return Response.json({ user_id: "ada", has_password: true, sign_in_method: "passkey", passkey_count: 1 });
+      }
+      return shellRead(path) ?? new Response(null, { status: 404 });
+    });
+    vi.stubGlobal("fetch", fetcher);
+    return fetcher;
+  }
+
+  function renderSecurity() {
+    const history = createMemoryHistory({ initialEntries: ["/security"] });
+    render(
+      <AppProviders>
+        <App history={history} client={createBrainApi()} />
+      </AppProviders>,
+    );
+    return history;
+  }
+
+  function deletes(fetcher: ReturnType<typeof stubSessions>) {
+    return fetcher.mock.calls
+      .filter(([, init]) => init?.method === "DELETE")
+      .map(([path]) => String(path));
+  }
+
+  async function sessionRow(name: string) {
+    const list = await screen.findByRole("list", { name: "Sessions" });
+    return within(list).getByText(name).closest("li")!;
+  }
+
+  beforeEach(() => {
+    localStorage.clear();
+  });
+
+  afterEach(() => {
+    cleanup();
+    vi.unstubAllGlobals();
+  });
+
+  it("UPM-535 shows an error and keeps the list when a session cannot be logged out", async () => {
+    const fetcher = stubSessions({ ends: () => Response.json({ error: "sessions" }, { status: 500 }) });
+    const history = renderSecurity();
+    fireEvent.click(within(await sessionRow("Phone")).getByRole("button", { name: "Log out" }));
+    expect((await screen.findByRole("alert")).textContent).toBe("Could not log out that session. Try again.");
+    expect(screen.getByRole("heading", { level: 2, name: "Where you're logged in" })).toBeTruthy();
+    expect(screen.getByRole("list", { name: "Sessions" })).toBeTruthy();
+    expect(history.location.pathname).toBe("/security");
+    expect(deletes(fetcher)).toEqual(["/api/sessions/s-phone"]);
+  });
+
+  it.each([
+    ["the current session ends", "This session", () => new Response(null, { status: 204 })],
+    ["the brain answers 401", "Phone", () => Response.json({ error: "unauthorized" }, { status: 401 })],
+  ] as const)("UPM-535 goes to /login when %s", async (_name, row, answer) => {
+    stubSessions({ ends: answer });
+    const history = renderSecurity();
+    fireEvent.click(within(await sessionRow(row)).getByRole("button", { name: "Log out" }));
+    expect(await screen.findByRole("button", { name: /^Log in$/ })).toBeTruthy();
+    expect(history.location.pathname).toBe("/login");
+  });
+
+  it("UPM-535 Log out everywhere asks first, then ends every session and goes to /login", async () => {
+    const fetcher = stubSessions({});
+    const history = renderSecurity();
+    await screen.findByRole("list", { name: "Sessions" });
+    fireEvent.click(screen.getByRole("button", { name: "Log out everywhere" }));
+    const dialog = await screen.findByRole("dialog", { name: "Log out everywhere?" });
+    expect(deletes(fetcher)).toEqual([]);
+    fireEvent.click(within(dialog).getByRole("button", { name: "Log out everywhere" }));
+    expect(await screen.findByRole("button", { name: /^Log in$/ })).toBeTruthy();
+    expect(history.location.pathname).toBe("/login");
+    expect(deletes(fetcher)).toEqual(["/api/sessions"]);
+  });
+
+  it("UPM-535 Log out everywhere shows an error when the brain refuses", async () => {
+    stubSessions({ all: () => Response.json({ error: "session" }, { status: 500 }) });
+    const history = renderSecurity();
+    await screen.findByRole("list", { name: "Sessions" });
+    fireEvent.click(screen.getByRole("button", { name: "Log out everywhere" }));
+    const dialog = await screen.findByRole("dialog", { name: "Log out everywhere?" });
+    fireEvent.click(within(dialog).getByRole("button", { name: "Log out everywhere" }));
+    expect((await screen.findByRole("alert")).textContent).toBe("Could not log out everywhere. Try again.");
+    expect(screen.getByRole("list", { name: "Sessions" })).toBeTruthy();
+    expect(history.location.pathname).toBe("/security");
+  });
+});
+
 /** The reads every live shell makes: ada as Owner, and the workspace name. */
 function shellRead(path: string): Response | undefined {
   if (path.endsWith("/api/members")) {
