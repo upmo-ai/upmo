@@ -174,6 +174,40 @@ describe("live tokens", () => {
     expect(posted).not.toContain("task:delete");
   });
 
+  it("offers artifact scopes and excludes delete and manage", async () => {
+    globalThis.fetch = (async (input: RequestInfo | URL) => {
+      const url = String(input);
+      if (url.endsWith("/api/tokens")) return Response.json([]);
+      if (url.endsWith("/api/session")) return Response.json({ user_id: "ada" });
+      if (url.endsWith("/api/members")) {
+        return Response.json([{ id: "ada", name: "Ada Lovelace", email: "ada@example.com", invited: false, teams: [], role: { id: "role-owner", name: "Owner", system: "owner" } }]);
+      }
+      if (url.endsWith("/api/roles")) {
+        return Response.json([
+          {
+            id: "role-owner",
+            permissions: ["artifact:view", "artifact:edit", "artifact:delete", "task:view", "task:delete", "members:manage"],
+          },
+        ]);
+      }
+      return shellRead(String(input)) ?? new Response("missing", { status: 404 });
+    }) as typeof fetch;
+
+    renderAt("/tokens", createBrainApi());
+    expect(await screen.findByText("No API tokens yet.")).toBeTruthy();
+    act(() => {
+      screen.getByRole("button", { name: "Create token" }).click();
+    });
+    const dialog = await screen.findByRole("dialog");
+    await within(dialog).findByRole("checkbox", { name: "Task view" });
+    expect(within(dialog).getByRole("group", { name: "Artifact" })).toBeTruthy();
+    expect(within(dialog).getByRole("checkbox", { name: "Artifact view" })).toBeTruthy();
+    expect(within(dialog).getByRole("checkbox", { name: "Artifact edit" })).toBeTruthy();
+    expect(within(dialog).queryByRole("checkbox", { name: "Artifact delete" })).toBeNull();
+    expect(within(dialog).queryByRole("checkbox", { name: "Task delete" })).toBeNull();
+    expect(within(dialog).queryByText("members:manage")).toBeNull();
+  });
+
   it("UPM-498 shows the error and Retry when the brain cannot list tokens, never a sample token", async () => {
     let reads = 0;
     let failing = true;

@@ -56,6 +56,32 @@ export function canManageMembers(role: WorkspaceRole): boolean {
   return role === "owner" || role === "admin";
 }
 
+/** Each admin page and the permission that opens it, in the order /admin tries them. */
+export const ADMIN_PERMISSIONS = [
+  { to: "/admin/members", permission: "members:manage" },
+  { to: "/admin/teams", permission: "teams:manage" },
+  { to: "/admin/roles", permission: "roles:manage" },
+] as const;
+
+export type AdminPath = (typeof ADMIN_PERMISSIONS)[number]["to"];
+
+/** The sample has no role permissions: owner and admin hold all three admin permissions, the rest none. */
+export function sampleAdminPermissions(role: WorkspaceRole): string[] {
+  return canManageMembers(role) ? ADMIN_PERMISSIONS.map((item) => item.permission) : [];
+}
+
+export function adminPathsFor(held: readonly string[]): AdminPath[] {
+  return ADMIN_PERMISSIONS.filter((item) => held.includes(item.permission)).map((item) => item.to);
+}
+
+export function firstAdminPath(held: readonly string[]): AdminPath | null {
+  return adminPathsFor(held)[0] ?? null;
+}
+
+export function canAccessAdminPath(held: readonly string[], path: string): boolean {
+  return (adminPathsFor(held) as string[]).includes(path);
+}
+
 /** The last owner stays, and only an owner may change an owner. */
 export function canChangeOwnerRole(actor: WorkspaceRole, ownerCount: number): boolean {
   return actor === "owner" && ownerCount > 1;

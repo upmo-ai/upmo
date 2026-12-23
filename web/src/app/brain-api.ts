@@ -351,6 +351,7 @@ export function toMember(value: unknown): Member {
     teams: teams as string[],
   };
   if (typeof role.name === "string" && role.name.trim() !== "") member.roleName = role.name;
+  if (typeof role.id === "string" && role.id !== "") member.roleId = role.id;
   if (source.avatar_url === null || typeof source.avatar_url === "string") {
     member.avatarUrl = source.avatar_url;
   }

@@ -2,6 +2,8 @@ import { describe, expect, it } from "vitest";
 
 import {
   actionsForRole,
+  adminPathsFor,
+  canAccessAdminPath,
   canChangeOwnerRole,
   canEditSharing,
   canManageMembers,
@@ -10,10 +12,12 @@ import {
   canRemovePassword,
   canRemoveShare,
   canSetMemberRole,
+  firstAdminPath,
   grantableShareLevels,
   inviteRoles,
   isAllowedScope,
   ownerLockReason,
+  sampleAdminPermissions,
   scopeObjects,
   sharedTeamOf,
   showPasskeyOffer,
@@ -28,6 +32,7 @@ const forbidden = [
   "folder:delete",
   "automation:delete",
   "agent:delete",
+  "artifact:delete",
   "members:manage",
   "teams:manage",
   "roles:manage",
@@ -177,5 +182,37 @@ describe("scopes a role may grant", () => {
       expect(granted.has(scope)).toBe(false);
       expect(isAllowedScope("owner", scope)).toBe(false);
     }
+  });
+});
+
+describe("admin pages a person may open", () => {
+  it("opens each admin page by its own permission, in the order Members, Teams, Roles", () => {
+    expect(adminPathsFor(["roles:manage", "teams:manage", "members:manage"])).toEqual([
+      "/admin/members",
+      "/admin/teams",
+      "/admin/roles",
+    ]);
+    expect(adminPathsFor(["teams:manage", "task:view"])).toEqual(["/admin/teams"]);
+    expect(adminPathsFor(["task:view", "settings:manage"])).toEqual([]);
+  });
+
+  it("starts at the first admin page the person may open, or none", () => {
+    expect(firstAdminPath(["roles:manage", "teams:manage"])).toBe("/admin/teams");
+    expect(firstAdminPath(["roles:manage"])).toBe("/admin/roles");
+    expect(firstAdminPath(["task:view"])).toBeNull();
+  });
+
+  it("gives the sample owner and admin all three admin permissions and the rest none", () => {
+    expect(sampleAdminPermissions("owner")).toEqual(["members:manage", "teams:manage", "roles:manage"]);
+    expect(sampleAdminPermissions("admin")).toEqual(["members:manage", "teams:manage", "roles:manage"]);
+    expect(sampleAdminPermissions("member")).toEqual([]);
+    expect(sampleAdminPermissions("viewer")).toEqual([]);
+  });
+
+  it("lets a person open only the admin pages their permissions name", () => {
+    expect(canAccessAdminPath(["roles:manage"], "/admin/roles")).toBe(true);
+    expect(canAccessAdminPath(["roles:manage"], "/admin/members")).toBe(false);
+    expect(canAccessAdminPath(["teams:manage"], "/admin/teams")).toBe(true);
+    expect(canAccessAdminPath(["members:manage", "teams:manage", "roles:manage"], "/admin/other")).toBe(false);
   });
 });

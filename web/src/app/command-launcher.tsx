@@ -66,7 +66,7 @@ function highlightMatch(text: string, query: string): ReactNode {
   );
 }
 
-export function CommandLauncher({ management }: { management: boolean }) {
+export function CommandLauncher({ adminPaths }: { adminPaths: string[] }) {
   const [opened, { open, close, toggle }] = useDisclosure(false);
   const [query, setQuery] = useState("");
   const [selectedIndex, setSelectedIndex] = useState(0);
@@ -74,14 +74,14 @@ export function CommandLauncher({ management }: { management: boolean }) {
   const navigate = useNavigate();
 
   const filtered = useMemo(() => {
-    // Members, Teams and Roles are Admin Settings: owner and admin only. Security and API tokens stay.
-    const shown = management ? items : items.filter((item) => !item.to.startsWith("/admin/"));
+    // Members, Teams and Roles each show only to a person whose role opens that page. Security and API tokens stay.
+    const shown = items.filter((item) => !item.to.startsWith("/admin/") || adminPaths.includes(item.to));
     if (!query.trim()) return shown;
     const q = query.toLowerCase().trim();
     return shown.filter(
       (item) => item.label.toLowerCase().includes(q) || item.group.toLowerCase().includes(q),
     );
-  }, [query, management]);
+  }, [query, adminPaths]);
 
   useEffect(() => {
     const onKeyDown = (event: KeyboardEvent) => {

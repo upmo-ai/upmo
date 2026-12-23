@@ -350,6 +350,7 @@ describe("toMember", () => {
       email: "ada@example.com",
       role: "owner",
       roleName: "Owner",
+      roleId: sent.role.id,
       teams: ["Finance"],
     });
     expect(toMember({ ...sent, teams: [] }).teams).toEqual([]);
@@ -362,6 +363,7 @@ describe("toMember", () => {
     expect(toMember({ ...sent, role: { ...sent.role, name: "Auditor", system: "" } }).roleName).toBe("Auditor");
     expect(toMember({ ...sent, role: { ...sent.role, system: "billing" } }).role).toBe("member");
     expect(toMember({ ...sent, role: { id: sent.role.id, system: "owner" } }).roleName).toBeUndefined();
+    expect(toMember({ ...sent, role: { ...sent.role, name: "Auditor", system: "" } }).roleId).toBe(sent.role.id);
   });
 
   it("refuses a member with no team list", () => {

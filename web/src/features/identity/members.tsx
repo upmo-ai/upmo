@@ -56,6 +56,7 @@ function StubMembers() {
   const [role, setRole] = useState<InviteRole>("member");
   const [error, setError] = useState("");
   const [removeId, setRemoveId] = useState<string | null>(null);
+  const [pendingRole, setPendingRole] = useState<{ member: Member; role: InviteRole } | null>(null);
 
   const viewAs = useWrite((next: ViewRole) => api.me.viewAs(next), [MEMBERS_KEY, SESSION_KEY]);
   const invite = useWrite(
@@ -170,7 +171,7 @@ function StubMembers() {
                   manage={manage}
                   actorRole={actor.role}
                   ownerCount={owners}
-                  onRole={(next) => setMemberRole.mutate({ id: member.id, role: next })}
+                  onRole={(next) => setPendingRole({ member, role: next })}
                   onRemove={() => setRemoveId(member.id)}
                 />
               ))}
@@ -187,6 +188,21 @@ function StubMembers() {
         busy={remove.isPending}
         onClose={() => setRemoveId(null)}
         onConfirm={() => remove.mutate()}
+      />
+      <ConfirmDialog
+        opened={pendingRole !== null}
+        title={pendingRole ? `Change ${pendingRole.member.name}'s role?` : "Change this role?"}
+        body={
+          pendingRole
+            ? `${pendingRole.member.name} will change from ${roleLabel[pendingRole.member.role]} to ${roleLabel[pendingRole.role]}.`
+            : ""
+        }
+        action="Change role"
+        onClose={() => setPendingRole(null)}
+        onConfirm={() => {
+          if (pendingRole) setMemberRole.mutate({ id: pendingRole.member.id, role: pendingRole.role });
+          setPendingRole(null);
+        }}
       />
     </Stack>
   );
@@ -323,6 +339,7 @@ function LiveMembers() {
   const [password, setPassword] = useState("");
   const [confirm, setConfirm] = useState<null | (() => Promise<void>)>(null);
   const [removeId, setRemoveId] = useState<string | null>(null);
+  const [pendingRole, setPendingRole] = useState<{ member: LiveMember; role: LiveRole } | null>(null);
 
   const list = members.data ?? [];
   const actor = list.find((member) => member.id === session.data?.user_id);
@@ -330,7 +347,8 @@ function LiveMembers() {
   const manage = held.includes("members:manage");
   const canTeams = held.includes("teams:manage");
   const teamChoices = teams.data ?? [];
-  const choices = (roles.data ?? []).filter((role) => role.system !== "owner" || actor?.role.system === "owner");
+  const choices = roleChoices(roles.data ?? [], actor);
+  const actorOwns = actor?.role.system === "owner";
   const passkeyCount = passkeys.data?.length ?? 0;
   const removing = list.find((member) => member.id === removeId) ?? null;
 
@@ -450,19 +468,16 @@ function LiveMembers() {
                 <Table.Td fw={500}>{member.name}</Table.Td>
                 <Table.Td>{member.email}</Table.Td>
                 <Table.Td>
-                  {manage && member.id !== actor?.id ? (
+                  {manage && member.id !== actor?.id && (actorOwns || member.role.system !== "owner") ? (
                     <Select
                       aria-label={`Role for ${member.name}`}
                       value={member.role.id}
                       size="xs"
                       allowDeselect={false}
-                      data={(roles.data ?? []).map((role) => ({ value: role.id, label: role.name }))}
+                      data={choices.map((role) => ({ value: role.id, label: role.name }))}
                       onChange={(nextRole) => {
-                        if (!nextRole) return;
-                        void run(async () => {
-                          await memberWrite(`/api/members/${member.id}/role`, "PUT", { role_id: nextRole }, passkeyCount);
-                          await members.refetch();
-                        });
+                        const role = choices.find((item) => item.id === nextRole);
+                        if (role) setPendingRole({ member, role });
                       }}
                     />
                   ) : (
@@ -559,6 +574,26 @@ function LiveMembers() {
         }}
       />
       <ConfirmDialog
+        opened={pendingRole !== null}
+        title={pendingRole ? `Change ${pendingRole.member.name}'s role?` : "Change this role?"}
+        body={
+          pendingRole
+            ? `${pendingRole.member.name} will change from ${pendingRole.member.role.name} to ${pendingRole.role.name}.`
+            : ""
+        }
+        action="Change role"
+        onClose={() => setPendingRole(null)}
+        onConfirm={() => {
+          const pending = pendingRole;
+          setPendingRole(null);
+          if (!pending) return;
+          void run(async () => {
+            await memberWrite(`/api/members/${pending.member.id}/role`, "PUT", { role_id: pending.role.id }, passkeyCount);
+            await members.refetch();
+          });
+        }}
+      />
+      <ConfirmDialog
         opened={confirm !== null}
         title="Confirm your password"
         body="Enter your password to continue."
@@ -612,9 +647,23 @@ export async function memberWrite(path: string, method: string, body: unknown, p
   return fresh(send);
 }
 
-export const roleObjects = ["task", "chat", "folder", "automation", "agent"] as const;
+export const roleObjects = ["task", "chat", "folder", "automation", "agent", "artifact"] as const;
 export const roleActions = ["create", "view", "edit", "share", "delete"] as const;
-export const roleInstall = ["members:manage", "teams:manage", "roles:manage", "settings:manage", "connectors:manage"] as const;
+// owners:manage is left out: no role may be granted it (the brain refuses it in a role set).
+export const roleInstall = [
+  "members:manage",
+  "teams:manage",
+  "roles:manage",
+  "settings:manage",
+  "connectors:manage",
+  "audit:view",
+  "usage:view",
+] as const;
+
+/** The roles a person may give: the Owner role only to an owner, as the brain allows. */
+export function roleChoices(roles: LiveRole[], actor: LiveMember | undefined): LiveRole[] {
+  return roles.filter((role) => role.system !== "owner" || actor?.role.system === "owner");
+}
 
 export function canManageRoles(roleId: string | undefined, roles: LiveRole[]): boolean {
   return roles.find((role) => role.id === roleId)?.permissions?.includes("roles:manage") ?? false;

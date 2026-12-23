@@ -13,8 +13,8 @@ import {
 import { Button } from "@upmo-ai/components";
 
 import { BrainError, sessionQueryKey, type ApiClient } from "./api";
-import { canManageMembers } from "../features/identity/rules";
-import { MembersPage } from "../features/identity/members";
+import { canAccessAdminPath, firstAdminPath, sampleAdminPermissions } from "../features/identity/rules";
+import { MembersPage, choicesFor } from "../features/identity/members";
 import { RolesPage } from "../features/identity/roles";
 import { TeamsPage } from "../features/identity/teams";
 import { SecurityPage } from "../features/identity/security";
@@ -39,7 +39,8 @@ import { validateUsageSearch } from "../features/usage/range";
 import { PrivacyPage, TermsPage } from "./legal";
 import { LinkPage } from "./link";
 import { SignInPage } from "./sign-in";
-import { Shell, membersQuery, signedInRow } from "./shell";
+import { showRedirectNotice } from "./redirect-notice";
+import { Shell, adminRolesQuery, membersQuery, signedInRow } from "./shell";
 import { AutomationsPage, ChatPage, HomePage } from "./pages";
 
 export interface RouterContext {
@@ -371,24 +372,36 @@ const editRouteRoute = createRoute({
 const adminRoute = createRoute({
   getParentRoute: () => shellRoute,
   path: "/admin",
-  // Admin Settings are for owner and admin. On a live brain the members row decides; a failed
-  // read or a missing row is sent Home too, where the shell shows the error and Retry.
-  beforeLoad: async ({ context }) => {
+  // Each admin page opens by its own permission: members:manage, teams:manage, roles:manage. On a live
+  // brain the person's role in GET /api/roles decides; a failed read or a missing row is sent Home
+  // without the notice, where the shell shows the error and Retry.
+  beforeLoad: async ({ context, location }) => {
     const { api, queryClient } = context;
     const session = await queryClient.ensureQueryData({
       queryKey: sessionQueryKey(),
       queryFn: () => api.session.get(),
     });
-    if (!api.live) {
-      if (!canManageMembers(session.view)) throw redirect({ to: "/" });
+    let held = sampleAdminPermissions(session.view);
+    if (api.live) {
+      // A cached list from before a failed read does not count.
+      const read = <T,>(query: { queryKey: readonly unknown[]; queryFn: () => Promise<T> }) =>
+        queryClient.getQueryState(query.queryKey)?.status === "error"
+          ? Promise.resolve(undefined)
+          : queryClient.ensureQueryData(query).catch(() => undefined);
+      const [members, roles] = await Promise.all([read(membersQuery(api)), read(adminRolesQuery())]);
+      const row = signedInRow(members, session.memberId);
+      if (row === null || roles === undefined) throw redirect({ to: "/" });
+      held = choicesFor(row.roleId, roles);
+    }
+    const path = location.pathname.replace(/\/$/, "");
+    if (path === "/admin") {
+      const first = firstAdminPath(held);
+      if (first) throw redirect({ to: first });
+    } else if (canAccessAdminPath(held, path)) {
       return;
     }
-    const query = membersQuery(api);
-    // A cached list from before a failed read does not count.
-    const failed = queryClient.getQueryState(query.queryKey)?.status === "error";
-    const members = failed ? undefined : await queryClient.ensureQueryData(query).catch(() => undefined);
-    const row = signedInRow(members, session.memberId);
-    if (row === null || !canManageMembers(row.role)) throw redirect({ to: "/" });
+    showRedirectNotice(queryClient);
+    throw redirect({ to: "/" });
   },
   component: AdminSettingsLayout,
 });
@@ -396,9 +409,6 @@ const adminRoute = createRoute({
 const adminIndexRoute = createRoute({
   getParentRoute: () => adminRoute,
   path: "/",
-  beforeLoad: () => {
-    throw redirect({ to: "/admin/members" });
-  },
 });
 
 const adminMembersRoute = createRoute({

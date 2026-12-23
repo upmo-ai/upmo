@@ -62,6 +62,7 @@ function signedInBrain(answers: { folders?: Answer; clip?: Answer; signIn?: () =
           },
         ]);
       }
+      if (url === "/api/roles") return Response.json([{ id: "role-owner", name: "Owner", system: "owner", permissions: [] }]);
       if (url === "/api/workspace") return Response.json({ name: "Northwind" });
       if (url === "/api/knowledge/folders") return answers.folders ? answers.folders() : Response.json(folderRows);
       if (method === "POST" && /^\/api\/knowledge\/folders\/[^/]+\/sources\/clip$/.test(url)) {
