@@ -1,14 +1,36 @@
-import { BrainError, type AgentInput, type AgentProfile, type ProviderAccount } from "../../app/api";
+import { BrainError, type AgentInput, type AgentProfile, type PlanApproval, type ProviderAccount } from "../../app/api";
 import { StepUpRefused } from "../../app/passkeys";
 
 export const nameMax = 60;
 export const descriptionMax = 300;
 export const overlayMax = 4000;
+/** The most items the brain takes in each agent list. */
+export const arrayMax = 64;
 
 const routeName = /^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$/;
+const uuid = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 
-/** What the form holds for an agent: the input, with the model as one picked value. */
-export type AgentDraft = AgentInput;
+const listKeys = ["tool_classes", "connector_ids", "knowledge_folder_ids"] as const;
+const plainKeys = [
+  "name",
+  "description",
+  "prompt_overlay",
+  "route",
+  "model_provider",
+  "model_id",
+  "enabled",
+  "visibility",
+  "team_ids",
+] as const;
+
+/** What the form holds for an agent: the input with every field set, and the check criteria as typed JSON. */
+export type AgentDraft = Omit<AgentInput, "plan_approval" | (typeof listKeys)[number] | "check_criteria"> & {
+  plan_approval: PlanApproval;
+  tool_classes: string[];
+  connector_ids: string[];
+  knowledge_folder_ids: string[];
+  check_criteria: string;
+};
 
 export type ShareAsk = "private" | "team" | "everyone";
 
@@ -23,6 +45,11 @@ export function emptyDraft(): AgentDraft {
     enabled: true,
     visibility: "private",
     team_ids: [],
+    plan_approval: "risky",
+    tool_classes: [],
+    connector_ids: [],
+    knowledge_folder_ids: [],
+    check_criteria: "[]",
   };
 }
 
@@ -37,6 +64,11 @@ export function draftOf(agent: AgentProfile): AgentDraft {
     enabled: agent.enabled,
     visibility: agent.visibility,
     team_ids: [...agent.team_ids],
+    plan_approval: agent.plan_approval ?? "risky",
+    tool_classes: [...(agent.tool_classes ?? [])],
+    connector_ids: [...(agent.connector_ids ?? [])],
+    knowledge_folder_ids: [...(agent.knowledge_folder_ids ?? [])],
+    check_criteria: JSON.stringify(agent.check_criteria ?? [], null, 2),
   };
 }
 
@@ -87,25 +119,57 @@ export function routeProblem(route: string): string | null {
   return trimmed === "" || routeName.test(trimmed) ? null : "The route is not a valid route name.";
 }
 
+export function checkCriteriaProblem(text: string): string | null {
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(text);
+  } catch {
+    return "The check criteria are not valid JSON.";
+  }
+  if (!Array.isArray(parsed)) return "The check criteria must be a JSON array.";
+  return parsed.length > arrayMax ? `The check criteria can have at most ${arrayMax} items.` : null;
+}
+
+export function listProblem(ids: readonly string[], what: string): string | null {
+  return ids.length > arrayMax ? `Pick at most ${arrayMax} ${what}.` : null;
+}
+
+/** The brain takes only folder UUIDs; the sample folders have plain names, so the check is for the brain only. */
+export function foldersProblem(ids: readonly string[], requireUuid: boolean): string | null {
+  return (
+    listProblem(ids, "knowledge folders") ??
+    (requireUuid && ids.some((id) => !uuid.test(id)) ? "A knowledge folder is not a valid folder id." : null)
+  );
+}
+
 /** The first problem with a draft, or null when it can be saved. */
-export function draftProblem(draft: AgentDraft): string | null {
+export function draftProblem(draft: AgentDraft, requireUuid = false): string | null {
   return (
     nameProblem(draft.name) ??
     descriptionProblem(draft.description) ??
     overlayProblem(draft.prompt_overlay) ??
-    routeProblem(draft.route)
+    routeProblem(draft.route) ??
+    listProblem(draft.tool_classes, "tool classes") ??
+    listProblem(draft.connector_ids, "connectors") ??
+    foldersProblem(draft.knowledge_folder_ids, requireUuid) ??
+    checkCriteriaProblem(draft.check_criteria)
   );
 }
 
-/** The draft as the brain takes it: every text trimmed. */
-export function trimmedDraft(draft: AgentDraft): AgentDraft {
-  const out: AgentDraft = {
-    ...draft,
+/** The draft as the brain takes it: every text trimmed, the check criteria parsed, and defaults left for the brain. */
+export function trimmedDraft(draft: AgentDraft): AgentInput {
+  const { check_criteria, ...rest } = draft;
+  const out: AgentInput = {
+    ...rest,
     name: draft.name.trim(),
     description: draft.description.trim(),
     prompt_overlay: draft.prompt_overlay.trim(),
     route: draft.route.trim(),
   };
+  if (out.plan_approval === "risky") delete out.plan_approval;
+  for (const key of listKeys) if (out[key]?.length === 0) delete out[key];
+  const criteria = JSON.parse(check_criteria) as unknown[];
+  if (criteria.length > 0) out.check_criteria = criteria;
   if (out.visibility === "private") {
     delete out.visibility;
     delete out.team_ids;
@@ -120,7 +184,7 @@ export function changesOf(agent: AgentProfile, draft: AgentDraft): Partial<Agent
   const next = trimmedDraft(draft);
   const before = draftOf(agent);
   const out: Partial<AgentInput> = {};
-  for (const key of Object.keys(before) as (keyof AgentInput)[]) {
+  for (const key of plainKeys) {
     const a = before[key];
     const b = next[key];
     if (key === "team_ids" && Array.isArray(a) && Array.isArray(b)) {
@@ -129,6 +193,13 @@ export function changesOf(agent: AgentProfile, draft: AgentDraft): Partial<Agent
     }
     if (a !== b) Object.assign(out, { [key]: b });
   }
+  // Compared in full, not as trimmedDraft sends them: going back to a default is a change.
+  if (draft.plan_approval !== before.plan_approval) out.plan_approval = draft.plan_approval;
+  for (const key of listKeys) {
+    if ([...draft[key]].sort().join("\n") !== [...before[key]].sort().join("\n")) out[key] = [...draft[key]];
+  }
+  const criteria = JSON.parse(draft.check_criteria) as unknown[];
+  if (JSON.stringify(criteria) !== JSON.stringify(agent.check_criteria ?? [])) out.check_criteria = criteria;
   return out;
 }
 

@@ -5,6 +5,7 @@ import { StepUpRefused } from "../../app/passkeys";
 import {
   agentProblem,
   changesOf,
+  checkCriteriaProblem,
   savePatch,
   choiceOf,
   choiceValue,
@@ -93,6 +94,56 @@ describe("agent rules", () => {
       model_provider: "",
       model_id: "",
     });
+  });
+
+  it("UPM-543 sends only the name when the lists come back in another order", () => {
+    const saved: AgentProfile = {
+      ...agent,
+      plan_approval: "always",
+      tool_classes: ["shell", "web"],
+      connector_ids: ["github", "slack"],
+      knowledge_folder_ids: ["00000000-0000-0000-0000-000000000001", "00000000-0000-0000-0000-000000000002"],
+      check_criteria: [{ rule: "vat" }],
+    };
+    const draft = {
+      ...draftOf(saved),
+      name: "Writer 2",
+      tool_classes: ["web", "shell"],
+      connector_ids: ["slack", "github"],
+      knowledge_folder_ids: ["00000000-0000-0000-0000-000000000002", "00000000-0000-0000-0000-000000000001"],
+      check_criteria: '[ { "rule": "vat" } ]',
+    };
+    expect(changesOf(saved, draft)).toEqual({ name: "Writer 2" });
+    expect(changesOf(saved, { ...draftOf(saved), plan_approval: "risky", tool_classes: [], check_criteria: "[]" })).toEqual({
+      plan_approval: "risky",
+      tool_classes: [],
+      check_criteria: [],
+    });
+  });
+
+  it("UPM-543 takes check criteria only as a JSON array of at most 64 items", () => {
+    expect(checkCriteriaProblem("{bad")).toBe("The check criteria are not valid JSON.");
+    expect(checkCriteriaProblem("{}")).toBe("The check criteria must be a JSON array.");
+    expect(checkCriteriaProblem(JSON.stringify(Array.from({ length: 65 }, () => ({}))))).toBe(
+      "The check criteria can have at most 64 items.",
+    );
+    expect(checkCriteriaProblem("[]")).toBeNull();
+    expect(checkCriteriaProblem('[{"rule":"vat"}]')).toBeNull();
+  });
+
+  it("UPM-543 caps each list at 64 and wants folder UUIDs only from the brain", () => {
+    const named = { ...emptyDraft(), name: "a" };
+    const many = Array.from({ length: 65 }, (_, i) => `x${i}`);
+    expect(draftProblem({ ...named, tool_classes: many })).toBe("Pick at most 64 tool classes.");
+    expect(draftProblem({ ...named, connector_ids: many })).toBe("Pick at most 64 connectors.");
+    expect(draftProblem({ ...named, knowledge_folder_ids: many })).toBe("Pick at most 64 knowledge folders.");
+    expect(draftProblem({ ...named, check_criteria: "{}" })).toBe("The check criteria must be a JSON array.");
+    expect(draftProblem({ ...named, tool_classes: many.slice(0, 64) })).toBeNull();
+    expect(draftProblem({ ...named, knowledge_folder_ids: ["folder-product"] }, true)).toBe(
+      "A knowledge folder is not a valid folder id.",
+    );
+    expect(draftProblem({ ...named, knowledge_folder_ids: ["folder-product"] }, false)).toBeNull();
+    expect(draftProblem({ ...named, knowledge_folder_ids: ["00000000-0000-0000-0000-000000000099"] }, true)).toBeNull();
   });
 
   it("lists each provider and model once from the accounts", () => {

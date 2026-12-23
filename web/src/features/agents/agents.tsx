@@ -7,24 +7,32 @@ import { Badge, Button, ConfirmDialog, Dialog, Input, Select, StatusAlert, Switc
 import {
   AGENTS_KEY,
   agentsQueryKey,
+  connectorsQueryKey,
   gatewayRoutesQueryKey,
+  knowledgeFoldersQueryKey,
   PROVIDERS_KEY,
   providersQueryKey,
   teamsQueryKey,
   useApi,
   useWrite,
+  type AgentInput,
   type AgentProfile,
+  type PlanApproval,
 } from "../../app/api";
 import { chatRoutes } from "../chat/picks";
+import { KNOWN_CONNECTORS, liveGrants } from "../connectors/connectors";
 import { fetchCanShare, sharedNote } from "../providers/sharing";
 import {
   agentProblem,
+  checkCriteriaProblem,
   choiceOf,
   choiceValue,
   descriptionProblem,
   draftOf,
   draftProblem,
   emptyDraft,
+  foldersProblem,
+  listProblem,
   modelChoices,
   nameMax,
   nameProblem,
@@ -78,7 +86,7 @@ export function AgentsPage() {
         <Stack gap={4}>
           <Title order={1}>Agents</Title>
           <Text c="dimmed" size="sm">
-            An agent is a saved profile you pick when you chat: instructions, and optionally a route and a model.
+            An agent is a saved profile you pick for chat and tasks: instructions, route, model, tools, and checks.
           </Text>
         </Stack>
         <Group gap="sm" wrap="wrap">
@@ -115,7 +123,7 @@ export function AgentsPage() {
             </ThemeIcon>
             <Title order={3}>Add an agent</Title>
             <Text c="dimmed" size="sm" maw={360} ta="center">
-              Give a way of working a name, then pick it in the chat composer.
+              Give a way of working a name, then pick it when you start a chat or a task.
             </Text>
             <Button mt="xs" leftSection={<IconPlus size={16} aria-hidden="true" />} onClick={() => setEditing("new")}>
               New agent
@@ -230,6 +238,46 @@ function AgentCard({
   );
 }
 
+type Option = { value: string; label: string };
+
+const toolClasses = ["shell", "file", "connector", "knowledge", "web"];
+
+const planOptions: { value: PlanApproval; label: string }[] = [
+  { value: "always", label: "Always" },
+  { value: "risky", label: "When risky" },
+  { value: "never", label: "Never" },
+];
+
+/** The options, then each saved id none of them offers, so opening the form never drops it. */
+function withSaved(options: Option[], saved: readonly string[] = []): Option[] {
+  const extra = saved.filter((id) => !options.some((option) => option.value === id));
+  return [...options, ...extra.map((id) => ({ value: id, label: id }))];
+}
+
+function IdChecks(props: {
+  label: string;
+  options: Option[];
+  value: string[];
+  onChange: (value: string[]) => void;
+  note?: string;
+  error?: string | null;
+}) {
+  return (
+    <Checkbox.Group label={props.label} value={props.value} onChange={props.onChange} error={props.error ?? undefined}>
+      <Stack gap={4} mt={4}>
+        {props.options.map((option) => (
+          <Checkbox key={option.value} value={option.value} label={option.label} />
+        ))}
+        {props.note ? (
+          <Text size="xs" c="dimmed">
+            {props.note}
+          </Text>
+        ) : null}
+      </Stack>
+    </Checkbox.Group>
+  );
+}
+
 function AgentDialog({ agent, onClose }: { agent?: AgentProfile; onClose: () => void }) {
   const api = useApi();
   const initialShare: ShareAsk =
@@ -278,7 +326,30 @@ function AgentDialog({ agent, onClose }: { agent?: AgentProfile; onClose: () => 
     });
   }
 
-  const payload = (): AgentDraft => {
+  // The connectors the person has granted. The brain serves grants only, so the live client
+  // reads them as the Connectors page does; api.connectors is the sample's.
+  const connectorsQuery = useQuery({
+    queryKey: api.live ? ["agent-connector-grants"] : connectorsQueryKey(),
+    queryFn: () => (api.live ? liveGrants() : api.connectors.list()),
+  });
+  const connectorOptions = withSaved(
+    [...new Set((connectorsQuery.data ?? []).map((grant) => grant.connector))].map((id) => ({
+      value: id,
+      label: KNOWN_CONNECTORS.find((known) => known.id === id)?.name ?? id,
+    })),
+    agent?.connector_ids,
+  );
+  const foldersQuery = useQuery({ queryKey: knowledgeFoldersQueryKey(), queryFn: () => api.knowledge.folders.list() });
+  const folderOptions = withSaved(
+    (foldersQuery.data ?? []).map((folder) => ({ value: folder.id, label: folder.name })),
+    agent?.knowledge_folder_ids,
+  );
+  const toolOptions = withSaved(
+    toolClasses.map((name) => ({ value: name, label: name })),
+    agent?.tool_classes,
+  );
+
+  const payload = (): AgentInput => {
     const base = trimmedDraft(draft);
     if (!offerSharing || shareScope === "private") return base;
     base.visibility = shareScope;
@@ -307,7 +378,7 @@ function AgentDialog({ agent, onClose }: { agent?: AgentProfile; onClose: () => 
     setFailure("");
   };
 
-  const problem = draftProblem(draft);
+  const problem = draftProblem(draft, api.live);
   const submit = (event: FormEvent) => {
     event.preventDefault();
     setTouched(true);
@@ -381,6 +452,57 @@ function AgentDialog({ agent, onClose }: { agent?: AgentProfile; onClose: () => 
               const choice = value ? choiceOf(value) : null;
               set({ model_provider: choice?.provider ?? "", model_id: choice?.model ?? "" });
             }}
+          />
+          <Select
+            label="Plan approval"
+            description="When a task on this agent waits for a person to approve its plan."
+            allowDeselect={false}
+            data={planOptions}
+            value={draft.plan_approval}
+            onChange={(value) => set({ plan_approval: (value ?? "risky") as PlanApproval })}
+          />
+          <IdChecks
+            label="Tool classes"
+            options={toolOptions}
+            value={draft.tool_classes}
+            onChange={(tool_classes) => set({ tool_classes })}
+            error={listProblem(draft.tool_classes, "tool classes")}
+          />
+          <IdChecks
+            label="Connectors"
+            options={connectorOptions}
+            value={draft.connector_ids}
+            onChange={(connector_ids) => set({ connector_ids })}
+            note={
+              connectorsQuery.isError
+                ? "Connectors could not be loaded."
+                : connectorsQuery.data?.length === 0
+                  ? "No connectors granted."
+                  : undefined
+            }
+            error={listProblem(draft.connector_ids, "connectors")}
+          />
+          <IdChecks
+            label="Knowledge folders"
+            options={folderOptions}
+            value={draft.knowledge_folder_ids}
+            onChange={(knowledge_folder_ids) => set({ knowledge_folder_ids })}
+            note={
+              foldersQuery.isError
+                ? "Knowledge folders could not be loaded."
+                : foldersQuery.data?.length === 0
+                  ? "No knowledge folders available."
+                  : undefined
+            }
+            error={foldersProblem(draft.knowledge_folder_ids, api.live)}
+          />
+          <Textarea
+            label="Check criteria"
+            description="A JSON array. Each item is one check a task result must pass."
+            minRows={3}
+            value={draft.check_criteria}
+            error={checkCriteriaProblem(draft.check_criteria) ?? undefined}
+            onChange={(event) => set({ check_criteria: event.currentTarget.value })}
           />
           <Switch
             label="Available to pick"
