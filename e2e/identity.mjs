@@ -1,6 +1,6 @@
 import { createRequire } from "node:module";
 import { deflateSync } from "node:zlib";
-import { addSavedPasskey, openAccountItem, storagePath } from "./session.mjs";
+import { addSavedPasskey, openAccountItem, stepUpWithPasskey, storagePath } from "./session.mjs";
 
 // The official image ships browsers, not the npm package. e2e/run.sh installs
 // playwright@1.61.1 here. NODE_PATH does not apply to ESM imports.
@@ -169,7 +169,8 @@ async function expectFits(page, path, ready) {
 // Both are made through the live API with the signed-in session, and both are
 // idempotent: a rerun finds them where the last run left them.
 async function shareSetup(page) {
-  const read = async (path) => (await page.request.get(pageUrl(path))).json();
+  await stepUpWithPasskey(page);
+  const read =async (path) => (await page.request.get(pageUrl(path))).json();
 
   const members = await read("/api/members");
   const ada = members.find((person) => person.email === "ada@example.com");

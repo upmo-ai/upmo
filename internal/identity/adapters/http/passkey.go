@@ -253,7 +253,7 @@ func (h Passkeys) list(w http.ResponseWriter, r *http.Request) {
 }
 
 func (h Passkeys) addOptions(w http.ResponseWriter, r *http.Request) {
-	session, ok := h.fresh(w, r)
+	session, ok := h.stepUp(w, r)
 	if !ok {
 		return
 	}
@@ -270,7 +270,7 @@ func (h Passkeys) addOptions(w http.ResponseWriter, r *http.Request) {
 }
 
 func (h Passkeys) addFinish(w http.ResponseWriter, r *http.Request) {
-	session, ok := h.fresh(w, r)
+	session, ok := h.stepUp(w, r)
 	if !ok {
 		return
 	}
@@ -307,7 +307,7 @@ func (h Passkeys) rename(w http.ResponseWriter, r *http.Request) {
 }
 
 func (h Passkeys) remove(w http.ResponseWriter, r *http.Request) {
-	session, ok := h.fresh(w, r)
+	session, ok := h.stepUp(w, r)
 	if !ok {
 		return
 	}
@@ -342,18 +342,6 @@ func (h Passkeys) session(w http.ResponseWriter, r *http.Request) (app.Session, 
 		return app.Session{}, false
 	}
 	markActor(r, session)
-	return session, true
-}
-
-func (h Passkeys) fresh(w http.ResponseWriter, r *http.Request) (app.Session, bool) {
-	session, ok := h.session(w, r)
-	if !ok {
-		return app.Session{}, false
-	}
-	if !h.Pass.Fresh(session) {
-		writeRaw(w, http.StatusForbidden, signInAgain)
-		return app.Session{}, false
-	}
 	return session, true
 }
 

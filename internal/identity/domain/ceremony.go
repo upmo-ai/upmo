@@ -14,7 +14,7 @@ const (
 	RecoverLifetime = 15 * time.Minute
 	// InviteLifetime is how long an invite link lasts.
 	InviteLifetime = 7 * 24 * time.Hour
-	// StepUpWindow is how recently a person must have signed in to change a passkey.
+	// StepUpWindow is how recently a person must have signed in to make a sensitive change.
 	StepUpWindow = 10 * time.Minute
 	// ThrottleBurst is the number of unauthenticated identity requests an address may send at once.
 	ThrottleBurst = 10

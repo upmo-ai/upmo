@@ -35,7 +35,7 @@ func TestRolesIntegration(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	ownerCookie := finishLink(t, mux, soft, link)
+	ownerCookie := steppedLink(t, mux, soft, link)
 
 	var memberRole, ownerRole string
 	if err := pool.QueryRow(ctx, `SELECT id::text FROM identity.roles WHERE key = 'member'`).Scan(&memberRole); err != nil {
@@ -117,7 +117,7 @@ func TestRolesIntegration(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	bobCookie := finishLink(t, mux, bobSoft, bob.Token)
+	bobCookie := steppedLink(t, mux, bobSoft, bob.Token)
 	narrow := call(mux, http.MethodPost, "/api/roles", ownerCookie, jsonBody(t, map[string]any{
 		"name": "Narrow", "permissions": []string{"roles:manage"},
 	}))
@@ -150,7 +150,7 @@ func TestRolesIntegration(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	caraCookie := finishLink(t, mux, caraSoft, cara.Token)
+	caraCookie := steppedLink(t, mux, caraSoft, cara.Token)
 	beyond := call(mux, http.MethodPut, "/api/roles/"+role.ID, caraCookie, jsonBody(t, map[string]any{
 		"name": "Clerk", "permissions": []string{"roles:manage", "task:view", "task:delete"},
 	}))
@@ -252,7 +252,7 @@ func TestRoleDeleteRefusedWhenShared(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	ownerCookie := finishLink(t, mux, soft, link)
+	ownerCookie := steppedLink(t, mux, soft, link)
 
 	created := call(mux, http.MethodPost, "/api/roles", ownerCookie, jsonBody(t, map[string]any{
 		"name": "Shared grantee", "permissions": []string{"task:view"},

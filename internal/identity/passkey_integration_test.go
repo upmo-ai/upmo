@@ -645,11 +645,28 @@ func limited(mux http.Handler, remote, header, value string) *httptest.ResponseR
 
 func finishLink(t *testing.T, mux http.Handler, soft *webauthn.Soft, token string) string {
 	t.Helper()
+	session, _ := linkSession(t, mux, soft, token)
+	return session
+}
+
+// steppedLink is finishLink then a passkey step-up, so the link session may
+// make a sensitive change.
+func steppedLink(t *testing.T, mux http.Handler, soft *webauthn.Soft, token string) string {
+	t.Helper()
+	session, handle := linkSession(t, mux, soft, token)
+	passkeyStepUp(t, mux, soft, session, handle)
+	return session
+}
+
+// linkSession redeems the link with a new passkey and returns the session and the user handle.
+func linkSession(t *testing.T, mux http.Handler, soft *webauthn.Soft, token string) (string, []byte) {
+	t.Helper()
 	rec := callJSON(mux, http.MethodPost, "/api/passkeys/link/options", "", map[string]string{"token": token})
 	if rec.Code != http.StatusOK {
 		t.Fatalf("link options %d %s", rec.Code, rec.Body.String())
 	}
-	body, err := soft.Register("localhost", "http://localhost:5173", publicChallenge(t, rec.Body.Bytes()), userHandle(t, rec.Body.Bytes()))
+	handle := userHandle(t, rec.Body.Bytes())
+	body, err := soft.Register("localhost", "http://localhost:5173", publicChallenge(t, rec.Body.Bytes()), handle)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -657,7 +674,7 @@ func finishLink(t *testing.T, mux http.Handler, soft *webauthn.Soft, token strin
 	if finish.Code != http.StatusNoContent {
 		t.Fatalf("link finish %d %s", finish.Code, finish.Body.String())
 	}
-	return cookie(t, finish, httpapi.CookieName)
+	return cookie(t, finish, httpapi.CookieName), handle
 }
 
 func spend(t *testing.T, mux http.Handler, token string) *httptest.ResponseRecorder {
