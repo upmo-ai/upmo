@@ -22,6 +22,7 @@ import {
   evictTask,
   newestEventId,
   parseLine,
+  parseLive,
   parseStatus,
   streamUrl,
   withEvent,
@@ -259,6 +260,14 @@ describe("stream rules", () => {
     expect(parseStatus('{"status":"Paused","phase":"Planning"}')).toBeNull();
     expect(parseStatus('{"status":"Working","phase":"Done"}')).toBeNull();
     expect(parseStatus("[]")).toBeNull();
+  });
+
+  it("UPM-235 parses a live event's text and ignores one that is not", () => {
+    expect(parseLive('{"text":"Reading the file"}')).toBe("Reading the file");
+    expect(parseLive('{"text":""}')).toBe("");
+    expect(parseLive('{"text":7}')).toBeNull();
+    expect(parseLive("null")).toBeNull();
+    expect(parseLive("not json")).toBeNull();
   });
 
   it("appends an event once: a duplicate id leaves the task as it is", () => {
@@ -910,6 +919,83 @@ describe("task stream", () => {
       },
       { timeout: 4_000, interval: 100 },
     );
+  });
+
+  it("UPM-235 10.a shows only the newest live text under Agent, reads nothing, and the saved turn replaces it", async () => {
+    const { fetcher, calls, tasks } = brain();
+    vi.stubGlobal("fetch", fetcher);
+    vi.stubGlobal("EventSource", FakeEventSource);
+    const source = await openWorkTask();
+    await act(async () => {});
+    const agent = () => screen.queryByTestId("task-agent");
+    expect(agent()).toBeNull();
+    const before = readCounts(calls);
+
+    act(() => {
+      source.emit("live", '{"text":"Reading"}');
+      source.emit("live", '{"text":"Reading the file"}');
+    });
+    expect(agent()?.textContent).toBe("Reading the file");
+    expect(agent()?.getAttribute("aria-busy")).toBe("true");
+    expect(screen.getByRole("heading", { level: 2, name: "Agent" })).toBeTruthy();
+    expect(screen.queryByText("Reading")).toBeNull();
+    await act(async () => {});
+    expect(delta(calls, before)).toEqual({ detail: 0, list: 0, approvals: 0, notes: 0 });
+
+    // An empty text clears it: with no saved turn there is no Agent block.
+    act(() => {
+      source.emit("live", '{"text":""}');
+    });
+    expect(agent()).toBeNull();
+    expect(screen.queryByRole("heading", { level: 2, name: "Agent" })).toBeNull();
+
+    act(() => {
+      source.emit("live", '{"text":"Reading the file"}');
+    });
+    expect(agent()?.textContent).toBe("Reading the file");
+    const turn = { id: "ev-102", time: "2026-11-08T09:00:08Z", phase: "Working", type: "turn", message: "I read the file." };
+    tasks[1].events.push(turn);
+    act(() => {
+      source.emit("line", lineJson(turn));
+    });
+    await waitFor(() => {
+      expect(agent()?.textContent).toBe("I read the file.");
+    });
+    expect(agent()?.getAttribute("aria-busy")).toBeNull();
+    expect(screen.queryByText("Reading the file")).toBeNull();
+  });
+
+  it("UPM-235 drops the live text when the stream ends", async () => {
+    const { fetcher } = brain();
+    vi.stubGlobal("fetch", fetcher);
+    vi.stubGlobal("EventSource", FakeEventSource);
+    const source = await openWorkTask();
+
+    act(() => {
+      source.emit("live", '{"text":"Reading"}');
+    });
+    expect(screen.getByTestId("task-agent").textContent).toBe("Reading");
+    act(() => {
+      source.emit("end", '{"reason":"finished"}');
+    });
+    expect(screen.queryByTestId("task-agent")).toBeNull();
+  });
+
+  it("UPM-235 drops the live text when polling takes over", async () => {
+    const { fetcher } = brain();
+    vi.stubGlobal("fetch", fetcher);
+    vi.stubGlobal("EventSource", FakeEventSource);
+    const source = await openStreaming();
+
+    act(() => {
+      source.emit("live", '{"text":"Reading"}');
+    });
+    expect(screen.getByTestId("task-agent").textContent).toBe("Reading");
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(STREAM_SILENCE_MS + 1_000);
+    });
+    expect(source.closed).toBe(1);
+    expect(screen.queryByTestId("task-agent")).toBeNull();
   });
 
   it("never streams while the stub brain is used", async () => {

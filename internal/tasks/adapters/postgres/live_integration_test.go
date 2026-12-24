@@ -260,6 +260,44 @@ func TestLiveTextFailureKeepsTurn(t *testing.T) {
 	}
 }
 
+// A live write that blocks ends at its 2 s timeout: the turn still commits,
+// delayed by that one bounded write at most.
+func TestLiveTextBlockedWriteKeepsTurn(t *testing.T) {
+	ctx := context.Background()
+	owner, store, task, run, _ := setupRunnerTask(t, 1_000_000, domain.Planning)
+	// The writer's upsert waits on this blank row's lock. The claim-end
+	// trigger touches only a row with text, so the commit does not wait on it.
+	if _, err := owner.Exec(ctx, `INSERT INTO tasks.live_turns (task_id) VALUES ($1::uuid)`, task.ID); err != nil {
+		t.Fatal(err)
+	}
+	lock, err := owner.Begin(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = lock.Rollback(ctx) }()
+	if _, err := lock.Exec(ctx, `SELECT 1 FROM tasks.live_turns WHERE task_id = $1::uuid FOR UPDATE`, task.ID); err != nil {
+		t.Fatal(err)
+	}
+
+	start := time.Now()
+	if err := liveWorker(t, store, `{"delta":"Reading the file"}`, livePlanReply).RunTaskTurn(ctx, taskJob(task, run, 1, time.Now())); err != nil {
+		t.Fatalf("RunTaskTurn = %v", err)
+	}
+	// The lock is still held here, so only the write's own timeout let the turn go on.
+	if took := time.Since(start); took < 2*time.Second || took >= 5*time.Second {
+		t.Fatalf("turn took %s, want one 2 s write timeout and not much more", took)
+	}
+	if got := taskInt(t, owner, `SELECT count(*) FROM tasks.turns WHERE task_id = $1::uuid AND role = 'assistant' AND body = 'Reading the file'`, task.ID); got != 1 {
+		t.Fatalf("assistant turn rows = %d, want 1", got)
+	}
+	if err := lock.Rollback(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if _, body, _ := liveRow(t, owner, task.ID); body != "" {
+		t.Fatalf("live body = %q, want the blocked write never stored", body)
+	}
+}
+
 func TestTurnTextEntries(t *testing.T) {
 	ctx := context.Background()
 	for _, tc := range []struct {
