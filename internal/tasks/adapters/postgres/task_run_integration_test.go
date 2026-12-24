@@ -65,6 +65,10 @@ func TestTaskRunPlanningWorkingVerifying(t *testing.T) {
 	if _, err := listener.Exec(ctx, `LISTEN "platform.river_insert"`); err != nil {
 		t.Fatal(err)
 	}
+	// Other queues share the channel, so the test proves the loop below skips them.
+	if _, err := owner.Exec(ctx, `SELECT pg_notify('platform.river_insert', '{"queue":"default"}')`); err != nil {
+		t.Fatal(err)
+	}
 	var callCount atomic.Int32
 	var requests = make(chan map[string]any, 3)
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -130,16 +134,19 @@ func TestTaskRunPlanningWorkingVerifying(t *testing.T) {
 		t.Fatal(err)
 	}
 	waitForTaskStatus(t, owner, task.ID, domain.Done)
-	for i := 0; i < 2; i++ {
-		notifyCtx, cancel := context.WithTimeout(ctx, 2*time.Second)
+	notifyCtx, cancel := context.WithTimeout(ctx, 2*time.Second)
+	defer cancel()
+	for got := 0; got < 2; {
 		notification, err := listener.Conn().WaitForNotification(notifyCtx)
-		cancel()
 		var payload map[string]string
 		if err == nil {
 			err = json.Unmarshal([]byte(notification.Payload), &payload)
 		}
-		if err != nil || payload["queue"] != taskapp.RunQueue {
-			t.Fatalf("river insert notification %d = %#v, err=%v", i+1, notification, err)
+		if err != nil {
+			t.Fatalf("river insert notifications for %s = %d of 2, last %#v, err=%v", taskapp.RunQueue, got, notification, err)
+		}
+		if payload["queue"] == taskapp.RunQueue {
+			got++
 		}
 	}
 	if got := callCount.Load(); got != 3 {
