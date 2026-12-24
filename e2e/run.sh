@@ -26,4 +26,5 @@ node /src/e2e/knowledge.mjs
 node /src/e2e/clip.mjs
 node /src/e2e/artifacts.mjs
 node /src/e2e/hold.mjs
+node /src/e2e/password.mjs
 exec node /src/e2e/identity.mjs

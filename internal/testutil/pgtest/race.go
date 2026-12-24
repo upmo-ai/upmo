@@ -1,9 +1,23 @@
 package pgtest
 
 import (
+	"context"
 	"fmt"
 	"testing"
+
+	"github.com/jackc/pgx/v5/pgxpool"
 )
+
+// BlockedBy reports whether a backend in this database waits on a lock that
+// pid holds.
+func BlockedBy(ctx context.Context, pool *pgxpool.Pool, pid int32) (bool, error) {
+	var blocked bool
+	err := pool.QueryRow(ctx, `
+		SELECT EXISTS (
+			SELECT 1 FROM pg_stat_activity
+			WHERE datname = current_database() AND $1 = ANY(pg_blocking_pids(pid)))`, pid).Scan(&blocked)
+	return blocked, err
+}
 
 // lockOrders are the two orders of a race between a finishing child and its
 // parent: the child locks its row first, or End locks the parent first.

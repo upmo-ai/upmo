@@ -1,7 +1,7 @@
 import { describe, expect, it } from "vitest";
 
 import { BrainError, type AgentProfile, type ProviderAccount } from "../../app/api";
-import { StepUpRefused } from "../../app/passkeys";
+import { StepUpCanceled, StepUpRefused } from "../../app/passkeys";
 import {
   agentProblem,
   changesOf,
@@ -226,5 +226,9 @@ describe("agent rules", () => {
 
   it("says the passkey was not accepted when the step-up before a write is refused", () => {
     expect(agentProblem(new StepUpRefused())).toBe("That passkey was not accepted. Use a passkey saved for this account.");
+  });
+
+  it("UPM-532 8.j says nothing was changed when the step-up before a write is canceled", () => {
+    expect(agentProblem(new StepUpCanceled())).toBe("Nothing was changed.");
   });
 });

@@ -4,6 +4,7 @@ import { useState } from "react";
 import { Badge, Button, Checkbox, ConfirmDialog, Input, PageHeader, Select, Table } from "@upmo-ai/components";
 
 import {
+  BrainError,
   MEMBERS_KEY,
   SESSION_KEY,
   meQueryKey,
@@ -15,7 +16,7 @@ import {
   type ViewRole,
   type WorkspaceRole,
 } from "../../app/api";
-import { fresh } from "../../app/passkeys";
+import { withStepUp } from "../../app/passkeys";
 import { RowAction } from "../../ui/icons";
 import {
   canManageMembers,
@@ -303,13 +304,6 @@ export type LiveMember = {
   role: LiveRole;
 };
 
-export class ConfirmPassword extends Error {
-  constructor() {
-    super("Confirm your password to continue.");
-    this.name = "ConfirmPassword";
-  }
-}
-
 function LiveMembers() {
   const members = useQuery({
     queryKey: ["live-members"],
@@ -327,17 +321,11 @@ function LiveMembers() {
     queryKey: ["live-member-session"],
     queryFn: () => liveObject<{ user_id: string; has_password: boolean }>("/api/session"),
   });
-  const passkeys = useQuery({
-    queryKey: ["live-member-passkeys"],
-    queryFn: () => liveJSON<{ id: string }[]>("/api/passkeys"),
-  });
   const [email, setEmail] = useState("");
   const [name, setName] = useState("");
   const [roleId, setRoleId] = useState("");
   const [link, setLink] = useState("");
   const [error, setError] = useState("");
-  const [password, setPassword] = useState("");
-  const [confirm, setConfirm] = useState<null | (() => Promise<void>)>(null);
   const [removeId, setRemoveId] = useState<string | null>(null);
   const [pendingRole, setPendingRole] = useState<{ member: LiveMember; role: LiveRole } | null>(null);
 
@@ -349,7 +337,6 @@ function LiveMembers() {
   const teamChoices = teams.data ?? [];
   const choices = roleChoices(roles.data ?? [], actor);
   const actorOwns = actor?.role.system === "owner";
-  const passkeyCount = passkeys.data?.length ?? 0;
   const removing = list.find((member) => member.id === removeId) ?? null;
 
   async function run(action: () => Promise<void>) {
@@ -357,29 +344,8 @@ function LiveMembers() {
       await action();
       setError("");
     } catch (cause) {
-      if (cause instanceof ConfirmPassword) {
-        setConfirm(() => action);
-        return;
-      }
       setError(cause instanceof Error ? cause.message : "Try again.");
     }
-  }
-
-  async function confirmPassword() {
-    const response = await fetch("/api/session/verify/password", {
-      method: "POST",
-      credentials: "include",
-      headers: { "content-type": "application/json" },
-      body: JSON.stringify({ password }),
-    });
-    if (!response.ok) {
-      setError("Email or password is wrong.");
-      return;
-    }
-    const action = confirm;
-    setConfirm(null);
-    setPassword("");
-    if (action) await run(action);
   }
 
   return (
@@ -417,15 +383,14 @@ function LiveMembers() {
         <form
           onSubmit={(event) => {
             event.preventDefault();
+            setLink("");
             void run(async () => {
               const body = await memberWrite(
                 "/api/members",
                 "POST",
                 { email, name, role_id: roleId },
-                passkeyCount,
               );
-              const token = typeof body === "object" && body && "token" in body ? String(body.token) : "";
-              setLink(`${window.location.origin}/login/link#${token}`);
+              setLink(signInLink(body));
               setEmail("");
               setName("");
               await members.refetch();
@@ -500,9 +465,9 @@ function LiveMembers() {
                             const on = event.currentTarget.checked;
                             void run(async () => {
                               if (on) {
-                                await memberWrite(`/api/teams/${team.id}/members`, "POST", { user_id: member.id }, passkeyCount);
+                                await memberWrite(`/api/teams/${team.id}/members`, "POST", { user_id: member.id });
                               } else {
-                                await memberWrite(`/api/teams/${team.id}/members/${member.id}`, "DELETE", null, passkeyCount);
+                                await memberWrite(`/api/teams/${team.id}/members/${member.id}`, "DELETE", null);
                               }
                               await members.refetch();
                             });
@@ -531,10 +496,9 @@ function LiveMembers() {
                             const path = member.invited
                               ? `/api/members/${member.id}/invite-link`
                               : `/api/members/${member.id}/reset-link`;
+                            setLink("");
                             void run(async () => {
-                              const body = await memberWrite(path, "POST", null, passkeyCount);
-                              const token = typeof body === "object" && body && "token" in body ? String(body.token) : "";
-                              setLink(`${window.location.origin}/login/link#${token}`);
+                              setLink(signInLink(await memberWrite(path, "POST", null)));
                             });
                           }}
                         >
@@ -568,7 +532,7 @@ function LiveMembers() {
           setRemoveId(null);
           if (!id) return;
           void run(async () => {
-            await memberWrite(`/api/members/${id}`, "DELETE", null, passkeyCount);
+            await memberWrite(`/api/members/${id}`, "DELETE", null);
             await members.refetch();
           });
         }}
@@ -588,31 +552,20 @@ function LiveMembers() {
           setPendingRole(null);
           if (!pending) return;
           void run(async () => {
-            await memberWrite(`/api/members/${pending.member.id}/role`, "PUT", { role_id: pending.role.id }, passkeyCount);
+            await memberWrite(`/api/members/${pending.member.id}/role`, "PUT", { role_id: pending.role.id });
             await members.refetch();
           });
         }}
       />
-      <ConfirmDialog
-        opened={confirm !== null}
-        title="Confirm your password"
-        body="Enter your password to continue."
-        action="Confirm password"
-        confirmDisabled={!password}
-        onClose={() => setConfirm(null)}
-        onConfirm={() => {
-          void confirmPassword();
-        }}
-      >
-        <Input
-          label="Password"
-          type="password"
-          value={password}
-          onChange={(event) => setPassword(event.currentTarget.value)}
-        />
-      </ConfirmDialog>
     </Stack>
   );
+}
+
+/** The sign-in link for a minted token. A body without a token is an error, so no empty link is ever shown. */
+function signInLink(body: unknown): string {
+  const token = typeof body === "object" && body && "token" in body ? body.token : undefined;
+  if (typeof token !== "string" || token === "") throw new Error("No link came back. Try again.");
+  return `${window.location.origin}/login/link#${token}`;
 }
 
 export async function liveJSON<T>(path: string): Promise<T> {
@@ -627,8 +580,9 @@ export async function liveObject<T extends object>(path: string): Promise<T> {
   return (await response.json()) as T;
 }
 
-export async function memberWrite(path: string, method: string, body: unknown, passkeys: number): Promise<unknown> {
-  const send = async () => {
+/** Sends one admin write. On a stale session it steps up, with a passkey or with the password dialog, and sends it once more. */
+export async function memberWrite(path: string, method: string, body: unknown): Promise<unknown> {
+  return withStepUp(async () => {
     const response = await fetch(path, {
       method,
       credentials: "include",
@@ -637,14 +591,11 @@ export async function memberWrite(path: string, method: string, body: unknown, p
     });
     const payload = await readPayload(response);
     if (response.status === 403 && payload.error === "sign in again") {
-      if (passkeys === 0) throw new ConfirmPassword();
-      throw { status: 403, error: "sign in again" };
+      throw new BrainError(403, "sign in again");
     }
     if (!response.ok) throw new Error(payload.error || "Try again.");
     return payload.value;
-  };
-  if (passkeys === 0) return send();
-  return fresh(send);
+  });
 }
 
 export const roleObjects = ["task", "chat", "folder", "automation", "agent", "artifact"] as const;

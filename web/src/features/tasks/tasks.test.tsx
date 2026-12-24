@@ -4,6 +4,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
 import { App } from "../../App";
 import { BrainError, createStubApi, type ApiClient, type Approval, type Task } from "../../app/api";
+import { StepUpCanceled } from "../../app/passkeys";
 import { AppProviders } from "../../theme";
 import { ApprovalAnnouncer } from "./approval-card";
 import type { Subtask } from "./types";
@@ -519,6 +520,23 @@ describe("tasks", () => {
     expect(alert.textContent).toBe("A budget above 2.00 USD needs your passkey. The task was not created.");
     expect(createTask).toHaveBeenCalledTimes(1);
     expect(screen.getByRole("dialog", { name: "New task" })).toBeTruthy();
+  });
+
+  it("UPM-532 8.i says nothing was changed and keeps the goal when the step-up is canceled", async () => {
+    const stub = createStubApi();
+    const createTask = vi.fn<ApiClient["createTask"]>(async () => {
+      throw new StepUpCanceled();
+    });
+    renderAt("/tasks", { ...stub, createTask });
+    const dialog = await openNewTask();
+    expect(await dialog.findByLabelText("Agent")).toBeTruthy();
+    fireEvent.change(dialog.getByLabelText(/Goal/), { target: { value: "Fix the build" } });
+    fireEvent.change(dialog.getByLabelText(/Budget/), { target: { value: "5.00" } });
+    fireEvent.click(dialog.getByRole("button", { name: "Create task" }));
+    expect((await dialog.findByRole("alert")).textContent).toBe("Nothing was changed.");
+    expect(createTask).toHaveBeenCalledTimes(1);
+    expect(screen.getByRole("dialog", { name: "New task" })).toBeTruthy();
+    expect((dialog.getByLabelText(/Goal/) as HTMLTextAreaElement).value).toBe("Fix the build");
   });
 
   it("hides manual and owner controls on a runner task shared with an editor", async () => {

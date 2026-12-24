@@ -21,7 +21,7 @@ function createProblem(error: Error) {
     }
     if (error.status === 503 && error.error === sandboxFailed) return "The task sandbox could not start.";
     if (error.status === 503) return "The task runner is not available. Try again in a minute.";
-    // withStepUp rethrows the original 403 when the person cancels the passkey prompt.
+    // withStepUp passes on a 403 after the confirmed retry.
     if (error.status === 403 && error.error === "sign in again") {
       return "A budget above 2.00 USD needs your passkey. The task was not created.";
     }

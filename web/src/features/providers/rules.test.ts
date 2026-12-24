@@ -1,7 +1,7 @@
 import { describe, expect, it } from "vitest";
 
 import { BrainError } from "../../app/api";
-import { StepUpRefused } from "../../app/passkeys";
+import { StepUpCanceled, StepUpRefused } from "../../app/passkeys";
 import {
   adapterKey,
   adapterLabel,
@@ -115,6 +115,10 @@ describe("providerProblem", () => {
     expect(providerProblem(new StepUpRefused())).toBe(
       "That passkey was not accepted. Use a passkey saved for this account.",
     );
+  });
+
+  it("UPM-532 8.j says nothing was changed when the step-up before a save is canceled", () => {
+    expect(providerProblem(new StepUpCanceled())).toBe("Nothing was changed.");
   });
 
   it("words a 503 as saving keys being turned off, whatever the brain said", () => {

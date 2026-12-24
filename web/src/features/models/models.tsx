@@ -24,7 +24,7 @@ import {
   type ChatDefaultChoice,
   type GatewayRoute,
 } from "../../app/api";
-import { StepUpRefused } from "../../app/passkeys";
+import { StepUpCanceled, StepUpRefused } from "../../app/passkeys";
 import { ShellIcon } from "../../ui/icons";
 import { AUTOMATIC, chatValue, defaultRoutes, modelRows, modelValue, roleLine, routeValue, type ModelRow } from "./rules";
 
@@ -120,7 +120,7 @@ function RoutesTable({ routes }: { routes: GatewayRoute[] }) {
     },
     onError: (error: Error) =>
       setRemoveProblem(
-        error instanceof StepUpRefused
+        error instanceof StepUpCanceled || error instanceof StepUpRefused
           ? error.message
           : error instanceof BrainError && error.error
             ? error.error
@@ -304,6 +304,7 @@ function ModelsTable({
 
 /** Why a save or clear was refused, in the words the brain sent when it sent some. */
 function saveProblem(error: Error): string {
+  if (error instanceof StepUpCanceled) return error.message;
   if (error instanceof StepUpRefused) return error.message;
   if (error instanceof BrainError && error.error) return error.error;
   return "Could not save your chat default.";

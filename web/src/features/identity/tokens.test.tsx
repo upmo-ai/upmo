@@ -208,6 +208,44 @@ describe("live tokens", () => {
     expect(within(dialog).queryByText("members:manage")).toBeNull();
   });
 
+  it("UPM-532 8.g says nothing was changed when the step-up before a create is canceled", async () => {
+    let posts = 0;
+    globalThis.fetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
+      const url = String(input);
+      const method = init?.method ?? "GET";
+      if (url === "/api/tokens" && method === "POST") {
+        posts += 1;
+        return Response.json({ error: "sign in again" }, { status: 403 });
+      }
+      if (url === "/api/passkeys/step-up/options") return Response.json({ error: "use password" }, { status: 409 });
+      if (url === "/api/tokens") return Response.json([]);
+      if (url === "/api/session") return Response.json({ user_id: "ada" });
+      if (url === "/api/roles") return Response.json([{ id: "role-owner", permissions: ["task:view"] }]);
+      return shellRead(url) ?? new Response("missing", { status: 404 });
+    }) as typeof fetch;
+
+    renderAt("/tokens", createBrainApi());
+    expect(await screen.findByText("No API tokens yet.")).toBeTruthy();
+    act(() => {
+      screen.getByRole("button", { name: "Create token" }).click();
+    });
+    const dialog = await screen.findByRole("dialog", { name: "Create token" });
+    fireEvent.change(within(dialog).getByLabelText("Name"), { target: { value: "Nightly" } });
+    act(() => {
+      within(dialog).getByRole("checkbox", { name: "Task view" }).click();
+    });
+    act(() => {
+      within(dialog).getByRole("button", { name: "Create token" }).click();
+    });
+    const password = await screen.findByRole("dialog", { name: "Confirm your password" });
+    fireEvent.click(within(password).getByRole("button", { name: "Cancel" }));
+
+    expect(await within(dialog).findByText("Nothing was changed.")).toBeTruthy();
+    expect(within(dialog).queryByTestId("token-secret")).toBeNull();
+    expect((within(dialog).getByLabelText("Name") as HTMLInputElement).value).toBe("Nightly");
+    expect(posts).toBe(1);
+  });
+
   it("UPM-498 shows the error and Retry when the brain cannot list tokens, never a sample token", async () => {
     let reads = 0;
     let failing = true;

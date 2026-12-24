@@ -1,5 +1,7 @@
 // Browser half of the passkey ceremonies. The server keeps the challenge.
 
+import { BrainError } from "./api";
+
 interface JSONCredential extends Credential {
   toJSON(): unknown;
 }
@@ -127,7 +129,7 @@ async function runConditional(controller: AbortController, current: () => boolea
 }
 
 export async function addPasskey(): Promise<void> {
-  await fresh(async () => {
+  await withStepUp(async () => {
     const options = await postJSON<PublicKeyOptions>("/api/passkeys/options", {});
     const credential = await navigator.credentials.create({ publicKey: creationOptions(options) });
     if (!credential) {
@@ -153,7 +155,7 @@ export async function renamePasskey(id: string, name: string): Promise<void> {
 }
 
 export async function removePasskey(id: string): Promise<void> {
-  await fresh(async () => {
+  await withStepUp(async () => {
     const response = await fetch(`/api/passkeys/${id}`, { method: "DELETE", credentials: "include" });
     if (!response.ok) {
       throw await parseError(response);
@@ -173,23 +175,61 @@ export async function endThisSession(): Promise<void> {
   }
 }
 
-export async function confirmWithPasskey(): Promise<void> {
-  await stepUp();
+// The person canceled the step-up: the change was not made and nothing was retried.
+export class StepUpCanceled extends Error {
+  constructor() {
+    super("Nothing was changed.");
+    this.name = "StepUpCanceled";
+  }
 }
 
-async function stepUp(): Promise<void> {
-  const options = await postJSON<PublicKeyOptions>("/api/passkeys/step-up/options", {});
+type PasswordPrompt = () => Promise<void>;
+
+// The one password dialog, which the shell mounts. It resolves once the
+// password is confirmed and rejects any other way the step-up can end.
+let passwordPrompt: PasswordPrompt | null = null;
+
+/** The shell's password dialog registers itself here for as long as it is mounted. */
+export function setPasswordPrompt(prompt: PasswordPrompt | null): void {
+  passwordPrompt = prompt;
+}
+
+// The step-up that is running. Changes that go stale meanwhile join it, so the
+// server keeps one challenge and the person answers one prompt or one dialog.
+let steppingUp: Promise<void> | null = null;
+
+function stepUp(): Promise<void> {
+  steppingUp ??= runStepUp().finally(() => {
+    steppingUp = null;
+  });
+  return steppingUp;
+}
+
+async function runStepUp(): Promise<void> {
+  let options: PublicKeyOptions;
+  try {
+    options = await postJSON<PublicKeyOptions>("/api/passkeys/step-up/options", {});
+  } catch (err) {
+    // The server decides: with no passkey to prompt for, it names the password.
+    if (err instanceof PasskeyRejected && err.status === 409 && err.code === "use password") {
+      if (!passwordPrompt) throw new Error("Try again.", { cause: err });
+      await passwordPrompt();
+      return;
+    }
+    if (err instanceof PasskeyRejected && err.status === 401) throw new BrainError(401, "unauthorized");
+    throw err;
+  }
   let credential: Credential | null = null;
   try {
     credential = await navigator.credentials.get({ publicKey: requestOptions(options) });
   } catch (err) {
     if (err instanceof DOMException && (err.name === "NotAllowedError" || err.name === "AbortError")) {
-      throw new Error("canceled", { cause: err });
+      throw new StepUpCanceled();
     }
     throw err;
   }
   if (!credential) {
-    throw new Error("canceled");
+    throw new StepUpCanceled();
   }
   try {
     await postRaw("/api/passkeys/step-up/finish", credentialJSON(credential));
@@ -296,27 +336,11 @@ export function isUnsupported(err: unknown): boolean {
 
 export const unsupportedSentence = "This browser does not support passkeys.";
 
-export async function fresh<T>(action: () => Promise<T>): Promise<T | undefined> {
-  try {
-    return await action();
-  } catch (err) {
-    if (!isStale(err)) {
-      throw err;
-    }
-    try {
-      await stepUp();
-    } catch (stepUpErr) {
-      if (isCanceled(stepUpErr)) {
-        return undefined;
-      }
-      throw stepUpErr;
-    }
-    return await action();
-  }
-}
-
-// Runs a gated change. On a 403 "sign in again" it asks for the passkey once and
-// retries. A canceled prompt throws the original error, so the page shows it.
+/**
+ * Runs a gated change. On a 403 "sign in again" it steps up once and runs the
+ * change once more. A second refusal is the change's own error. A step-up the
+ * person canceled rejects with StepUpCanceled, and the change is not run again.
+ */
 export async function withStepUp<T>(action: () => Promise<T>): Promise<T> {
   try {
     return await action();
@@ -324,16 +348,9 @@ export async function withStepUp<T>(action: () => Promise<T>): Promise<T> {
     if (!isStale(err)) {
       throw err;
     }
-    try {
-      await stepUp();
-    } catch (stepUpErr) {
-      if (isCanceled(stepUpErr)) {
-        throw err;
-      }
-      throw stepUpErr;
-    }
-    return await action();
   }
+  await stepUp();
+  return action();
 }
 
 async function parseError(response: Response): Promise<PasskeyRejected> {

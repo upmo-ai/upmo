@@ -12,6 +12,9 @@ import (
 // ErrWrong is the one answer for a failed password sign-in.
 var ErrWrong = errors.New("identity: email or password is wrong")
 
+// ErrUsePasskey refuses a password step-up for an account that has a passkey.
+var ErrUsePasskey = errors.New("identity: use passkey")
+
 // ErrLimited is a password guess over a throttle bucket.
 var ErrLimited = errors.New("identity: slow down")
 

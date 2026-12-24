@@ -14,7 +14,7 @@ import {
   useWrite,
   type ApiToken,
 } from "../../app/api";
-import { fresh } from "../../app/passkeys";
+import { withStepUp } from "../../app/passkeys";
 import { formatDate } from "./format";
 import { actionsForRole, scopeActions, scopeObjects } from "./rules";
 import type { ScopeAction, ScopeObject } from "./types";
@@ -460,9 +460,7 @@ function LiveCreate({
       onCreated(created.secret ?? "");
       await client.invalidateQueries({ queryKey: ["tokens-live-list"] });
     },
-    onError: (cause: Error) => {
-      if (cause.message !== "canceled") setError(cause.message);
-    },
+    onError: (cause: Error) => setError(cause.message),
   });
   if (!opened) return null;
   return (
@@ -562,7 +560,5 @@ async function tokenWrite(path: string, method: string, body: unknown): Promise<
     if (!response.ok && response.status !== 204) throw new Error(payload.error || "Try again.");
     return payload;
   };
-  const result = await fresh(send);
-  if (result === undefined) throw new Error("canceled");
-  return result;
+  return withStepUp(send);
 }

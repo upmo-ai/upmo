@@ -151,11 +151,8 @@ func lockPair(ctx context.Context, pool *pgxpool.Pool, a, b, n int, locked chan<
 func waitBlockedBy(ctx context.Context, t *testing.T, pool *pgxpool.Pool, pid int32) {
 	t.Helper()
 	for {
-		var blocked bool
-		if err := pool.QueryRow(ctx, `
-			SELECT EXISTS (
-				SELECT 1 FROM pg_stat_activity
-				WHERE datname = current_database() AND $1 = ANY(pg_blocking_pids(pid)))`, pid).Scan(&blocked); err != nil {
+		blocked, err := BlockedBy(ctx, pool, pid)
+		if err != nil {
 			t.Fatalf("wait for a backend blocked by pid %d: %v", pid, err)
 		}
 		if blocked {

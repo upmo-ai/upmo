@@ -23,6 +23,7 @@ const (
 	invalidLink = `{"error":"invalid link"}` + "\n"
 	signInAgain = `{"error":"sign in again"}` + "\n"
 	lastPasskey = `{"error":"the last way to sign in cannot be removed"}` + "\n"
+	usePassword = `{"error":"use password"}` + "\n"
 	slowDown    = `{"error":"slow down"}` + "\n"
 	ssoRequired = `{"error":"sso required"}` + "\n"
 )
@@ -193,6 +194,14 @@ func (h Passkeys) stepUpOptions(w http.ResponseWriter, r *http.Request) {
 	cookie, options, err := h.Pass.BeginStepUp(r.Context(), session.UserID)
 	if refuseSignedOut(w, err) {
 		return
+	}
+	// With no passkey to prompt for, a person who has a password confirms with that instead.
+	if errors.Is(err, app.ErrNoPasskey) {
+		hasPassword, passwordErr := h.Password.HasPassword(r.Context(), session.UserID)
+		if passwordErr == nil && hasPassword {
+			writeRaw(w, http.StatusConflict, usePassword)
+			return
+		}
 	}
 	if err != nil {
 		writeRaw(w, http.StatusBadRequest, unauthorized)

@@ -54,7 +54,9 @@ const withoutRows = {
 type Answer = (init?: RequestInit) => Response | Promise<Response>;
 
 /** A live brain for ada as Owner with settings:manage. Answers can change while a test runs; `log` records each call. */
-function brain(overrides: Partial<Record<"agents" | "limits" | "passkeys" | "putWorkspace" | "putLimit" | "verify", Answer>> = {}) {
+function brain(
+  overrides: Partial<Record<"agents" | "limits" | "passkeys" | "putWorkspace" | "putLimit" | "verify" | "options", Answer>> = {},
+) {
   const state = { workspace: { ...stored }, log: [] as string[], bodies: {} as Record<string, unknown[]>, ...overrides };
   vi.stubGlobal(
     "fetch",
@@ -89,7 +91,7 @@ function brain(overrides: Partial<Record<"agents" | "limits" | "passkeys" | "put
       if (path === "/api/usage/limits") return state.limits ? state.limits() : Response.json(withRows);
       if (path === "/api/passkeys") return state.passkeys ? state.passkeys() : Response.json([{ id: "passkey" }]);
       if (path === "/api/session/verify/password") return state.verify ? state.verify(init) : Response.json({});
-      if (path === "/api/passkeys/step-up/options") return Response.json({ publicKey: {} });
+      if (path === "/api/passkeys/step-up/options") return state.options ? state.options() : Response.json({ publicKey: {} });
       if (path === "/api/tasks" || path === "/api/approvals" || path === "/api/providers" || path.startsWith("/api/notifications")) {
         return Response.json([]);
       }
@@ -230,8 +232,9 @@ describe("workspace settings on a live brain", () => {
 
   it("handles password step-up on workspace save", async () => {
     let puts = 0;
+    // The server finds no passkey, so it asks for the password. The dialog is the shell's.
     const state = brain({
-      passkeys: () => Response.json([]),
+      options: () => Response.json({ error: "use password" }, { status: 409 }),
       putWorkspace: (init) => {
         puts += 1;
         if (puts === 1) return Response.json({ error: "sign in again" }, { status: 403 });
@@ -241,13 +244,15 @@ describe("workspace settings on a live brain", () => {
     renderAt("/admin/workspace");
     await loaded();
     await waitFor(() => {
-      expect(state.log).toContain("GET /api/passkeys");
       expect((screen.getByRole("button", { name: "Save workspace" }) as HTMLButtonElement).disabled).toBe(false);
     });
     type("Name", "Acme Labs");
     fireEvent.click(screen.getByRole("button", { name: "Save workspace" }));
 
     const dialog = await screen.findByRole("dialog", { name: "Confirm your password" });
+    // The shell's one dialog: the page has none of its own.
+    expect(screen.getAllByRole("dialog", { name: "Confirm your password" })).toHaveLength(1);
+    expect(within(dialog).getByLabelText("Password").getAttribute("autocomplete")).toBe("current-password");
     fireEvent.change(within(dialog).getByLabelText("Password"), { target: { value: "correct horse" } });
     fireEvent.click(within(dialog).getByRole("button", { name: "Confirm password" }));
 
@@ -255,6 +260,43 @@ describe("workspace settings on a live brain", () => {
     expect(state.bodies["POST /api/session/verify/password"]).toEqual([{ password: "correct horse" }]);
     expect(state.bodies["PUT /api/workspace"]).toHaveLength(2);
     expect((state.bodies["PUT /api/workspace"]![1] as { name: string }).name).toBe("Acme Labs");
+  });
+
+  it("UPM-532 6.a two stale saves share one password dialog and each is sent again once", async () => {
+    const tries: Record<string, number> = {};
+    const staleFirst = (name: string) => (init?: RequestInit) => {
+      tries[name] = (tries[name] ?? 0) + 1;
+      if (tries[name] === 1) return Response.json({ error: "sign in again" }, { status: 403 });
+      return Response.json(JSON.parse(String(init?.body)));
+    };
+    const state = brain({
+      options: () => Response.json({ error: "use password" }, { status: 409 }),
+      putWorkspace: staleFirst("workspace"),
+      putLimit: staleFirst("limit"),
+    });
+    renderAt("/admin/workspace");
+    await loaded();
+    await waitFor(() => {
+      expect((screen.getByRole("button", { name: "Save workspace" }) as HTMLButtonElement).disabled).toBe(false);
+      expect(input("Workspace limit").value).toBe("200");
+    });
+    fireEvent.click(screen.getByRole("button", { name: "Save workspace limit" }));
+    fireEvent.click(screen.getByRole("button", { name: "Save workspace" }));
+
+    const dialog = await screen.findByRole("dialog", { name: "Confirm your password" });
+    await waitFor(() => {
+      expect(state.bodies["PUT /api/workspace"]).toHaveLength(1);
+      expect(state.bodies["PUT /api/usage/limits"]).toHaveLength(1);
+    });
+    expect(screen.getAllByRole("dialog", { name: "Confirm your password" })).toHaveLength(1);
+    fireEvent.change(within(dialog).getByLabelText("Password"), { target: { value: "correct horse" } });
+    fireEvent.click(within(dialog).getByRole("button", { name: "Confirm password" }));
+
+    expect(await screen.findByText("Workspace saved.")).toBeTruthy();
+    await waitFor(() => expect(state.bodies["PUT /api/usage/limits"]).toHaveLength(2));
+    expect(state.bodies["PUT /api/workspace"]).toHaveLength(2);
+    expect(state.log.filter((line) => line === "POST /api/passkeys/step-up/options")).toHaveLength(1);
+    expect(state.bodies["POST /api/session/verify/password"]).toEqual([{ password: "correct horse" }]);
   });
 
   it("keeps typed values and shows no success when the passkey step-up is canceled", async () => {
@@ -269,7 +311,6 @@ describe("workspace settings on a live brain", () => {
     renderAt("/admin/workspace");
     await loaded();
     await waitFor(() => {
-      expect(state.log).toContain("GET /api/passkeys");
       expect((screen.getByRole("button", { name: "Save workspace" }) as HTMLButtonElement).disabled).toBe(false);
     });
     type("Name", "Acme Labs");
@@ -282,7 +323,7 @@ describe("workspace settings on a live brain", () => {
     const put = state.log.indexOf("PUT /api/workspace");
     expect(state.log.slice(put)).not.toContain("GET /api/workspace");
     expect(screen.queryByText("Workspace saved.")).toBeNull();
-    expect(screen.queryByRole("alert")).toBeNull();
+    expect(screen.getByRole("alert").textContent).toBe("Nothing was changed.");
     expect(input("Name").value).toBe("Acme Labs");
     expect(state.bodies["PUT /api/workspace"]).toHaveLength(1);
   });

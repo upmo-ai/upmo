@@ -558,6 +558,133 @@ describe("security on the brain, ending sessions", () => {
   });
 });
 
+describe("UPM-532 security on the brain, when the step-up is canceled", () => {
+  type Answer = (init?: RequestInit) => Response | Promise<Response>;
+
+  /**
+   * ada on a stale session. With `passkey` she holds Desk key and the step-up
+   * prompts for it; without, she has only a password and the server names it.
+   */
+  function stubStale(answers: { passkey: boolean; putPassword?: Answer; get?: () => Promise<unknown>; create?: () => Promise<unknown> }) {
+    vi.stubGlobal("PublicKeyCredential", {
+      parseRequestOptionsFromJSON: (value: unknown) => value,
+      parseCreationOptionsFromJSON: (value: unknown) => value,
+    });
+    const { platform, userAgent } = navigator;
+    const refuse = async () => Promise.reject(new DOMException("dismissed", "NotAllowedError"));
+    vi.stubGlobal("navigator", { platform, userAgent, credentials: { get: answers.get ?? refuse, create: answers.create ?? refuse } });
+    const calls: { method: string; path: string; body: unknown }[] = [];
+    vi.stubGlobal(
+      "fetch",
+      vi.fn<typeof fetch>(async (input, init) => {
+        const path = String(input);
+        const method = init?.method ?? "GET";
+        if (method !== "GET") calls.push({ method, path, body: typeof init?.body === "string" ? JSON.parse(init.body) : null });
+        if (path === "/api/passkeys" && method === "GET") {
+          return Response.json(answers.passkey ? [{ id: "pk-1", name: "Desk key", added: "2026-12-01T10:00:00Z", last_used: null }] : []);
+        }
+        if (path === "/api/sessions") return Response.json([]);
+        if (path === "/api/session") return Response.json({ user_id: "ada", has_password: true, sign_in_method: "password" });
+        if (path === "/api/passkeys/step-up/options") {
+          return answers.passkey ? Response.json({ publicKey: {} }) : Response.json({ error: "use password" }, { status: 409 });
+        }
+        if (path === "/api/session/verify/password") return new Response(null, { status: 204 });
+        if (path === "/api/password" && method === "PUT" && answers.putPassword) return answers.putPassword(init);
+        if (path === "/api/passkeys/options" && answers.create) return Response.json({ publicKey: {} });
+        if (path === "/api/password" || path === "/api/passkeys/pk-1" || path === "/api/passkeys/options") {
+          return Response.json({ error: "sign in again" }, { status: 403 });
+        }
+        return shellRead(path) ?? new Response(null, { status: 404 });
+      }),
+    );
+    return calls;
+  }
+
+  async function changePassword() {
+    fireEvent.click(await screen.findByRole("button", { name: "Change password" }));
+    const change = await screen.findByRole("dialog", { name: "Replace your current password?" });
+    fireEvent.change(within(change).getByLabelText("New password"), { target: { value: "a much longer password" } });
+    fireEvent.click(within(change).getByRole("button", { name: "Change password" }));
+    return { change, password: await screen.findByRole("dialog", { name: "Confirm your password" }) };
+  }
+
+  // The Passkeys section: the shell may show its own passkey offer and status lines.
+  const passkeySection = () => screen.getByRole("list", { name: "Passkeys" }).parentElement!;
+  const addPasskeyButton = () => within(passkeySection()).getByRole("button", { name: "Add passkey" });
+  const notice = async () => (await within(passkeySection()).findByRole("status")).textContent;
+
+  beforeEach(() => {
+    localStorage.clear();
+  });
+
+  afterEach(() => {
+    cleanup();
+    vi.unstubAllGlobals();
+  });
+
+  it("UPM-532 8.e a canceled password dialog keeps the change dialog and its draft", async () => {
+    const calls = stubStale({ passkey: false });
+    renderLive();
+    const { password } = await changePassword();
+    fireEvent.click(within(password).getByRole("button", { name: "Cancel" }));
+
+    expect(await notice()).toBe("Nothing was changed.");
+    await waitFor(() => expect(screen.queryByRole("dialog", { name: "Confirm your password" })).toBeNull());
+    const change = screen.getByRole("dialog", { name: "Replace your current password?" });
+    expect((within(change).getByLabelText("New password") as HTMLInputElement).value).toBe("a much longer password");
+    expect(screen.queryByRole("dialog", { name: "Confirm it is you" })).toBeNull();
+    expect(calls.filter((call) => call.path === "/api/password")).toHaveLength(1);
+  });
+
+  it("UPM-532 8.e a confirmed password sends the change again once and closes the dialogs", async () => {
+    let puts = 0;
+    const calls = stubStale({
+      passkey: false,
+      putPassword: () => (puts++ === 0 ? Response.json({ error: "sign in again" }, { status: 403 }) : new Response(null, { status: 204 })),
+    });
+    renderLive();
+    const { password } = await changePassword();
+    fireEvent.change(within(password).getByLabelText("Password"), { target: { value: "correct horse" } });
+    fireEvent.click(within(password).getByRole("button", { name: "Confirm password" }));
+
+    await waitFor(() => expect(screen.queryByRole("dialog")).toBeNull());
+    expect(calls.filter((call) => call.path === "/api/password")).toEqual([
+      { method: "PUT", path: "/api/password", body: { password: "a much longer password" } },
+      { method: "PUT", path: "/api/password", body: { password: "a much longer password" } },
+    ]);
+    expect(calls.filter((call) => call.path === "/api/session/verify/password")).toHaveLength(1);
+  });
+
+  it("UPM-532 8.f a canceled passkey prompt keeps the remove dialog open and the shell says nothing changed", async () => {
+    const calls = stubStale({ passkey: true });
+    renderLive();
+    const item = (await screen.findByText("Desk key")).closest("li")!;
+    fireEvent.click(within(item).getByRole("button", { name: "Remove" }));
+    const dialog = await screen.findByRole("dialog", { name: "Remove the Desk key passkey?" });
+    fireEvent.click(within(dialog).getByRole("button", { name: "Remove passkey" }));
+
+    await waitFor(() => expect(screen.getByRole("alert").textContent).toContain("Nothing was changed."));
+    expect(screen.getByRole("dialog", { name: "Remove the Desk key passkey?" })).toBeTruthy();
+    expect(calls.filter((call) => call.path === "/api/passkeys/pk-1")).toHaveLength(1);
+  });
+
+  it("UPM-532 8.f a canceled step-up before adding a passkey says nothing changed", async () => {
+    stubStale({ passkey: true });
+    renderLive();
+    await screen.findByText("Desk key");
+    fireEvent.click(addPasskeyButton());
+    expect(await notice()).toBe("Nothing was changed.");
+  });
+
+  it("UPM-532 8.f a canceled creation prompt still says the passkey prompt was canceled", async () => {
+    stubStale({ passkey: true, create: async () => Promise.reject(new DOMException("dismissed", "NotAllowedError")) });
+    renderLive();
+    await screen.findByText("Desk key");
+    fireEvent.click(addPasskeyButton());
+    expect(await notice()).toBe("The passkey prompt was canceled. Try again.");
+  });
+});
+
 /** The reads every live shell makes: ada as Owner, the roles, and the workspace name. */
 function shellRead(path: string): Response | undefined {
   if (path.endsWith("/api/members")) {

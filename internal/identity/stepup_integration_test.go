@@ -6,20 +6,25 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"io"
 	"log/slog"
 	"net/http"
 	"net/http/httptest"
+	"sync"
 	"testing"
 	"time"
 
+	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgxpool"
 
 	"github.com/upmo-ai/upmo/internal/identity"
 	httpapi "github.com/upmo-ai/upmo/internal/identity/adapters/http"
+	"github.com/upmo-ai/upmo/internal/identity/adapters/postgres"
 	"github.com/upmo-ai/upmo/internal/identity/adapters/webauthn"
 	"github.com/upmo-ai/upmo/internal/identity/app"
 	"github.com/upmo-ai/upmo/internal/identity/domain"
+	"github.com/upmo-ai/upmo/internal/testutil/pgtest"
 	"github.com/upmo-ai/upmo/internal/testutil/sealer"
 )
 
@@ -27,6 +32,7 @@ const (
 	stepUpPassword = "correct horse battery"
 	grantBody      = `{"resource_scope":"these","resource_ids":["upmo-ai/upmo"],"changes":"allow"}`
 	signInAgain    = "{\"error\":\"sign in again\"}\n"
+	usePasskeyBody = "{\"error\":\"use passkey\"}\n"
 )
 
 // stepUpRig is the identity routes on a pinned clock, with Ada signed in
@@ -218,15 +224,19 @@ func TestStepUpPasswordVerify(t *testing.T) {
 	}
 	verify, _ := json.Marshal(map[string]string{"password": stepUpPassword})
 
-	// One passkey: a password verify moves signed_in_at but is not a step-up.
-	r.at(t, r.ada, "passkey", r.when(-24, 11))
-	if rec := call(r.mux, http.MethodPost, "/api/session/verify/password", r.cookie, verify); rec.Code != http.StatusNoContent {
-		t.Fatalf("verify = %d %s", rec.Code, rec.Body.String())
+	// One passkey: the right password and a wrong one get the same refusal, and the session stays as it was.
+	stale := r.when(-24, 11)
+	r.at(t, r.ada, "passkey", stale)
+	wrong, _ := json.Marshal(map[string]string{"password": "wrong horse battery"})
+	for name, body := range map[string][]byte{"right": verify, "wrong": wrong} {
+		if rec := call(r.mux, http.MethodPost, "/api/session/verify/password", r.cookie, body); rec.Code != http.StatusForbidden || rec.Body.String() != usePasskeyBody {
+			t.Fatalf("verify with the %s password = %d %q, want 403 %q", name, rec.Code, rec.Body.String(), usePasskeyBody)
+		}
 	}
-	if method, signed := r.signedIn(t, r.ada); method != "password" || !signed.Equal(*r.clock) {
-		t.Fatalf("session after verify = %s %s", method, signed)
+	if method, signed := r.signedIn(t, r.ada); method != "passkey" || !signed.Equal(stale) {
+		t.Fatalf("session after a refused verify = %s %s, want passkey %s", method, signed, stale)
 	}
-	refused(t, "PUT after password verify", call(r.mux, http.MethodPut, "/api/connector-grants/github", r.cookie, []byte(grantBody)))
+	refused(t, "PUT after a refused verify", call(r.mux, http.MethodPut, "/api/connector-grants/github", r.cookie, []byte(grantBody)))
 	if got := r.grant(t, r.ada); got != "" {
 		t.Fatalf("grant = %q, want none", got)
 	}
@@ -261,6 +271,115 @@ func TestStepUpPasswordVerify(t *testing.T) {
 	}
 	if got := r.grant(t, bob); got != "allow" {
 		t.Fatalf("bob changes = %q, want allow", got)
+	}
+}
+
+// A password never refreshes the session of an account that has a passkey.
+func TestRefreshRefusesPasswordOnPasskeyAccount(t *testing.T) {
+	r := newStepUpRig(t)
+	sessions := r.passkeys.Sessions.Store.(postgres.Sessions)
+	stale := r.when(-24, 11)
+	r.at(t, r.ada, "passkey", stale)
+
+	if err := sessions.Refresh(r.ctx, sessionOf(t, r, r.ada), "password", *r.clock); !errors.Is(err, app.ErrUsePasskey) {
+		t.Fatalf("password refresh on a passkey account = %v, want %v", err, app.ErrUsePasskey)
+	}
+	if method, signed := r.signedIn(t, r.ada); method != "passkey" || !signed.Equal(stale) {
+		t.Fatalf("session after a refused password refresh = %s %s, want passkey %s", method, signed, stale)
+	}
+
+	if err := sessions.Refresh(r.ctx, sessionOf(t, r, r.ada), "passkey", *r.clock); err != nil {
+		t.Fatalf("passkey refresh = %v", err)
+	}
+	if method, signed := r.signedIn(t, r.ada); method != "passkey" || !signed.Equal(*r.clock) {
+		t.Fatalf("session after a passkey refresh = %s %s, want passkey %s", method, signed, *r.clock)
+	}
+}
+
+// A passkey added while a password refresh runs is seen by that refresh: it
+// waits on the person's row, the one every passkey insert holds, then refuses.
+func TestRefreshPasswordRacesPasskeyAdd(t *testing.T) {
+	r := newStepUpRig(t)
+	bob := r.seedPerson(t, "bob@example.com", "Bob")
+	_, bobSession, err := r.passkeys.Sessions.Start(r.ctx, bob, "password", "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	stale := r.when(-24, 11)
+	r.at(t, bob, "password", stale)
+
+	// One transaction holds Bob's row the way ChangeCredentials does while it adds a passkey.
+	rowLocked := make(chan int32)
+	letAddCommit := make(chan struct{})
+	releaseAdd := sync.OnceFunc(func() { close(letAddCommit) })
+	t.Cleanup(releaseAdd)
+	added := make(chan error, 1)
+	go func() {
+		added <- pgx.BeginFunc(r.ctx, r.pool, func(tx pgx.Tx) error {
+			if _, err := tx.Exec(r.ctx, `SELECT true FROM identity.users WHERE id = $1 AND disabled_at IS NULL FOR NO KEY UPDATE`, bob); err != nil {
+				return err
+			}
+			if _, err := tx.Exec(r.ctx, `
+				INSERT INTO identity.passkeys (
+				  user_id, credential_id, public_key, sign_count, aaguid, transports,
+				  backup_eligible, backup_state, attestation, name, created_at)
+				VALUES ($1, $2, $2, 0, '00000000-0000-0000-0000-000000000000', '{}', false, false, 'none', 'Spare', now())`,
+				bob, []byte("bob-racing-passkey")); err != nil {
+				return err
+			}
+			var pid int32
+			if err := tx.QueryRow(r.ctx, `SELECT pg_backend_pid()`).Scan(&pid); err != nil {
+				return err
+			}
+			rowLocked <- pid
+			select {
+			case <-letAddCommit:
+				return nil
+			case <-r.ctx.Done():
+				return r.ctx.Err()
+			}
+		})
+	}()
+	var addPID int32
+	select {
+	case addPID = <-rowLocked:
+	case err := <-added:
+		t.Fatalf("the passkey add ended before it held the row: %v", err)
+	}
+
+	sessions := r.passkeys.Sessions.Store.(postgres.Sessions)
+	refreshed := make(chan error, 1)
+	go func() {
+		refreshed <- sessions.Refresh(r.ctx, bobSession.ID, "password", *r.clock)
+	}()
+
+	// The refresh must wait on that row. It may not run beside the add.
+	for deadline := time.Now().Add(10 * time.Second); ; time.Sleep(10 * time.Millisecond) {
+		select {
+		case err := <-refreshed:
+			t.Fatalf("the password refresh did not wait for the passkey add: %v", err)
+		default:
+		}
+		blocked, err := pgtest.BlockedBy(r.ctx, r.pool, addPID)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if blocked {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatal("the password refresh never waited on the passkey add")
+		}
+	}
+	releaseAdd()
+	if err := <-added; err != nil {
+		t.Fatal(err)
+	}
+	if err := <-refreshed; !errors.Is(err, app.ErrUsePasskey) {
+		t.Fatalf("refresh beside a passkey add = %v, want %v", err, app.ErrUsePasskey)
+	}
+	if method, signed := r.signedIn(t, bob); method != "password" || !signed.Equal(stale) {
+		t.Fatalf("session after the raced refresh = %s %s, want password %s", method, signed, stale)
 	}
 }
 

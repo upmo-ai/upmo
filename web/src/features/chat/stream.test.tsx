@@ -1334,7 +1334,7 @@ describe("chat composer picks", () => {
       expect(get).toHaveBeenCalledTimes(1);
     });
 
-    it("a canceled passkey prompt shows Approval needs your passkey and sends one approve", async () => {
+    it("UPM-532 8.h a canceled passkey prompt shows Nothing was changed and sends one approve", async () => {
       const { fetcher, calls, chats } = brain({
         decide: () => Response.json({ error: "sign in again" }, { status: 403 }),
       });
@@ -1346,7 +1346,7 @@ describe("chat composer picks", () => {
       const source = await openStream();
       const card = await holdArrives(source, chats, wireHold(holdA));
       fireEvent.click(within(card).getByRole("button", { name: "Approve" }));
-      expect(await screen.findByText("Approval needs your passkey.")).toBeTruthy();
+      expect(await screen.findByText("Nothing was changed.")).toBeTruthy();
       await pause(300);
       expect(holdPosts(calls)).toEqual([{ method: "POST", path: holdPath(holdA, "approve"), body: undefined }]);
       expect(within(log()).getByRole("group", { name: holdAction })).toBeTruthy();

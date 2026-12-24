@@ -134,8 +134,9 @@ func TestBrainOpensNoEmail(t *testing.T) {
 	if rec := postPassword(t, mux, http.MethodPut, "/api/password", adaCookie, map[string]string{"password": password}); rec.Code != http.StatusNoContent {
 		t.Fatalf("password set = %d %s", rec.Code, rec.Body.String())
 	}
-	if rec := postPassword(t, mux, http.MethodPost, "/api/session/verify/password", adaCookie, map[string]string{"password": password}); rec.Code != http.StatusNoContent {
-		t.Fatalf("step-up verify = %d %s", rec.Code, rec.Body.String())
+	// The account has a passkey, so a password never steps it up.
+	if rec := postPassword(t, mux, http.MethodPost, "/api/session/verify/password", adaCookie, map[string]string{"password": password}); rec.Code != http.StatusForbidden || rec.Body.String() != usePasskeyBody {
+		t.Fatalf("step-up verify = %d %q, want 403 %q", rec.Code, rec.Body.String(), usePasskeyBody)
 	}
 
 	// Invite and reset mail go to the person managed, never the actor.
@@ -194,15 +195,12 @@ func TestBrainOpensNoEmail(t *testing.T) {
 	if email, _, err := store.Profile(k.ctx, ada, session.TokenHash); !errors.Is(err, keys.ErrUnavailable) || !errors.Is(err, identity.ErrBusy) || email != "" {
 		t.Errorf("profile with the worker stopped = %q %v, want keys: worker unavailable", email, err)
 	}
-	for _, path := range []string{"/api/password", "/api/session/verify/password"} {
-		method := http.MethodPost
-		if path == "/api/password" {
-			method = http.MethodPut
-		}
-		rec := postPassword(t, mux, method, path, adaCookie, map[string]string{"password": password})
-		if rec.Code != http.StatusServiceUnavailable || rec.Body.String() != "{\"error\":\"try again\"}\n" {
-			t.Errorf("%s %s with the worker stopped = %d %q, want 503 try again", method, path, rec.Code, rec.Body.String())
-		}
+	if rec := postPassword(t, mux, http.MethodPut, "/api/password", adaCookie, map[string]string{"password": password}); rec.Code != http.StatusServiceUnavailable || rec.Body.String() != "{\"error\":\"try again\"}\n" {
+		t.Errorf("PUT /api/password with the worker stopped = %d %q, want 503 try again", rec.Code, rec.Body.String())
+	}
+	// The account has a passkey, so the verify is refused before it would call the worker.
+	if rec := postPassword(t, mux, http.MethodPost, "/api/session/verify/password", adaCookie, map[string]string{"password": password}); rec.Code != http.StatusForbidden || rec.Body.String() != usePasskeyBody {
+		t.Errorf("verify with the worker stopped = %d %q, want 403 %q", rec.Code, rec.Body.String(), usePasskeyBody)
 	}
 	// A link replaced for someone managed is still returned for copying;
 	// no mail goes to any address.

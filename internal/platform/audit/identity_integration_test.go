@@ -611,6 +611,12 @@ func TestStepUpSealsTheEvent(t *testing.T) {
 	if rec := k.sessionCall(http.MethodPut, "/api/password", cookie, map[string]string{"password": password}); rec.Code != http.StatusNoContent {
 		t.Fatalf("password set = %d %s", rec.Code, rec.Body.String())
 	}
+	// A password only steps up an account with no passkey, so the link passkey goes first.
+	for _, id := range passkeyIDs(t, k, cookie) {
+		if rec := k.sessionCall(http.MethodDelete, "/api/passkeys/"+id, cookie, nil); rec.Code != http.StatusOK {
+			t.Fatalf("link passkey remove = %d %s", rec.Code, rec.Body.String())
+		}
+	}
 
 	if rec := k.sessionCall(http.MethodPost, "/api/session/verify/password", cookie, map[string]string{"password": password}); rec.Code != http.StatusNoContent {
 		t.Fatalf("verify = %d %s", rec.Code, rec.Body.String())
@@ -637,12 +643,26 @@ func TestStepUpSealsTheEvent(t *testing.T) {
 		t.Fatalf("event = %s %q target %s", row.Outcome, row.Reason, row.TargetID)
 	}
 
-	// A passkey step-up refreshes the session too.
+	// With a passkey on the account again, the password is refused and the denial names why.
 	soft, err := webauthn.NewSoft()
 	if err != nil {
 		t.Fatal(err)
 	}
 	k.addPasskey(t, cookie, soft)
+	const useRefused = "{\"error\":\"use passkey\"}\n"
+	rec = k.sessionCall(http.MethodPost, "/api/session/verify/password", cookie, map[string]string{"password": password})
+	if rec.Code != http.StatusForbidden || rec.Body.String() != useRefused {
+		t.Fatalf("verify with a passkey = %d %q, want 403 %q", rec.Code, rec.Body.String(), useRefused)
+	}
+	row, _ = lastEvent(t, k.owner)
+	if row.Action != audit.AuthStepUp || row.Outcome != audit.Denied || row.Reason != "passkey_required" {
+		t.Fatalf("event = %s %s %q, want auth.step_up denied passkey_required", row.Action, row.Outcome, row.Reason)
+	}
+	if row.TargetType != "user" || row.TargetID != userID {
+		t.Fatalf("target = %s %s, want the person %s", row.TargetType, row.TargetID, userID)
+	}
+
+	// A passkey step-up refreshes the session too.
 	rec = k.sessionCall(http.MethodPost, "/api/passkeys/step-up/options", cookie, nil)
 	if rec.Code != http.StatusOK {
 		t.Fatalf("step-up options = %d %s", rec.Code, rec.Body.String())

@@ -20,10 +20,10 @@ var (
 	ErrLastPasskey = domain.ErrLastPasskey
 	// ErrChallenge is a missing, used or expired challenge.
 	ErrChallenge = errors.New("identity: challenge")
+	// ErrNoPasskey is a step-up asked for an account that has no passkey.
+	ErrNoPasskey = errors.New("identity: no passkey")
 	// ErrExists refuses a second bootstrap.
 	ErrExists = errors.New("identity: someone already exists")
-
-	errNoPasskey = errors.New("identity: no passkey")
 )
 
 // Ceremonies is the WebAuthn relying party.
@@ -362,7 +362,7 @@ func (p Passkeys) BeginStepUp(ctx context.Context, user domain.UserID) (cookie s
 	}
 	// An empty allow list would let any passkey through, so no passkey is no ceremony.
 	if len(rows) == 0 {
-		return "", nil, errNoPasskey
+		return "", nil, ErrNoPasskey
 	}
 	allow := make([][]byte, 0, len(rows))
 	for _, row := range rows {

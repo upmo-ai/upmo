@@ -25,10 +25,20 @@ try {
   // A password session on a passkey account: grant writes need the step-up prompt.
   const stepUps = [];
   const connectionTests = [];
+  // A passkey account keeps the passkey path: no password dialog and no password verify.
+  let passwordVerifies = 0;
+  const passwordDialog = page.getByRole("dialog", { name: "Confirm your password" });
+  const keptPasskeyPath = async (step) => {
+    if (passwordVerifies !== 0 || (await passwordDialog.count()) !== 0) {
+      throw new Error(`${step} asked for the password: ${passwordVerifies} verify request(s), want 0, and no dialog`);
+    }
+  };
   page.on("request", (request) => {
-    if (new URL(request.url()).pathname.startsWith("/api/connectors/test")) {
+    const path = new URL(request.url()).pathname;
+    if (path.startsWith("/api/connectors/test")) {
       connectionTests.push(`${request.method()} ${request.url()}`);
     }
+    if (request.method() === "POST" && path === "/api/session/verify/password") passwordVerifies += 1;
   });
   page.on("response", (response) => {
     if (response.request().method() === "POST" && new URL(response.url()).pathname === "/api/passkeys/step-up/finish") {
@@ -64,6 +74,7 @@ try {
   if (stepUps.length !== 1 || stepUps[0] !== 204) {
     throw new Error(`Connect tool ran the step-up prompt ${stepUps.length} time(s) (${stepUps.join(", ")}), want once with 204`);
   }
+  await keptPasskeyPath("Connect tool");
   const description = page.getByText("Repositories, issues and pull requests", { exact: true });
   await description.waitFor();
   await page.getByText("Loading rules").waitFor({ state: "detached", timeout: 20000 });
@@ -89,6 +100,7 @@ try {
   if (stepUps.length !== 1) {
     throw new Error(`Disconnect ran the step-up prompt again: ${stepUps.length} step-ups, want 1`);
   }
+  await keptPasskeyPath("Disconnect");
 
   console.log("connectors check passed");
 } finally {
