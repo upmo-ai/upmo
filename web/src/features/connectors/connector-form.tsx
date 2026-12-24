@@ -24,7 +24,7 @@ import {
   type TestResult,
 } from "../../app/api";
 import { withStepUp } from "../../app/passkeys";
-import { grantError, KNOWN_CONNECTORS, liveGrants } from "./connectors";
+import { EnforcementNotice, grantError, KNOWN_CONNECTORS, liveGrants } from "./connectors";
 
 interface ConnectorFormPageProps {
   mode: "create" | "edit";
@@ -33,12 +33,20 @@ interface ConnectorFormPageProps {
 interface ConnectorFormProps {
   mode: "create" | "edit";
   existing?: ConnectorGrant;
+  /** The saved grants. In create mode an added connector opens in edit mode instead. */
+  grants: ConnectorGrant[];
   live: boolean;
 }
 
+// The brain refuses a create over a saved grant (409) and an edit of a missing one (412).
+const refusedSave: Record<number, string> = {
+  409: "This connector is already added. Open it from Connectors to change its permissions.",
+  412: "This connector is no longer added. Add it again from Connectors.",
+};
+
 type StepKey = "tool" | "auth" | "permissions" | "review";
 
-export function ConnectorForm({ mode, existing, live }: ConnectorFormProps) {
+export function ConnectorForm({ mode, existing, grants, live }: ConnectorFormProps) {
   const api = useApi();
   const queryClient = useQueryClient();
   const navigate = useNavigate();
@@ -54,7 +62,11 @@ export function ConnectorForm({ mode, existing, live }: ConnectorFormProps) {
   );
   const goNext = (from: StepKey) => setActiveStep(stepKeys.indexOf(from) + 1);
   const goBack = (from: StepKey) => setActiveStep(stepKeys.indexOf(from) - 1);
-  const [selectedTool, setSelectedTool] = useState<string>(existing?.connector ?? "github");
+  const added = new Set(grants.map((grant) => grant.connector));
+  // Until a tile is picked, GitHub is the default unless it is added. Derived from the
+  // grants, so a refreshed list never leaves an added tool picked or GitHub unpicked.
+  const [pickedTool, setPickedTool] = useState<string>();
+  const selectedTool = existing?.connector ?? pickedTool ?? (added.has("github") ? "" : "github");
   const [toolSearch, setToolSearch] = useState<string>("");
 
   const filteredTools = KNOWN_CONNECTORS.filter((tool) => {
@@ -65,7 +77,7 @@ export function ConnectorForm({ mode, existing, live }: ConnectorFormProps) {
       tool.description.toLowerCase().includes(q) ||
       tool.id.toLowerCase().includes(q)
     );
-  });
+  }).map((tool) => (added.has(tool.id) ? { ...tool, adapter: "Added" } : tool));
 
   // Credentials
   const [authToken, setAuthToken] = useState<string>("");
@@ -101,7 +113,11 @@ export function ConnectorForm({ mode, existing, live }: ConnectorFormProps) {
 
   const handleSelectTool = (id: string) => {
     if (mode === "edit") return;
-    setSelectedTool(id);
+    if (added.has(id)) {
+      void navigate({ to: "/connectors/$connectorId/edit", params: { connectorId: id } });
+      return;
+    }
+    setPickedTool(id);
     setAuthToken("");
     setServerEndpoint(id === "mcp" ? "http://localhost:8000/sse" : "");
     setTestResult(null);
@@ -152,14 +168,18 @@ export function ConnectorForm({ mode, existing, live }: ConnectorFormProps) {
           const res = await fetch(`/api/connector-grants/${targetConnector}`, {
             method: "PUT",
             credentials: "include",
-            headers: { "Content-Type": "application/json" },
+            // If-Match: * edits only a saved grant; without it the brain only creates.
+            headers: {
+              "Content-Type": "application/json",
+              ...(mode === "edit" ? { "If-Match": "*" } : {}),
+            },
             body: JSON.stringify({
               resource_scope: payload.resource_scope,
               resource_ids: payload.resource_ids,
               changes: payload.changes,
             }),
           });
-          if (!res.ok) throw await grantError(res, "Failed to save connector");
+          if (!res.ok) throw await grantError(res, refusedSave[res.status] ?? "Failed to save connector");
         });
         return payload;
       }
@@ -689,9 +709,12 @@ export function ConnectorForm({ mode, existing, live }: ConnectorFormProps) {
       </Card>
 
       {live ? (
-        <Text size="sm" c="dimmed">
-          Upmo does not test the connection. Agents get these permissions when you save.
-        </Text>
+        <>
+          <EnforcementNotice />
+          <Text size="sm" c="dimmed">
+            Upmo does not test the connection.
+          </Text>
+        </>
       ) : (
         <Card withBorder radius="lg" padding="lg">
           <Stack gap="md">
@@ -859,6 +882,7 @@ export function ConnectorFormPage({ mode }: ConnectorFormPageProps) {
       key={existing?.connector ?? "create"}
       mode={mode}
       existing={existing}
+      grants={grants}
       live={live}
     />
   );

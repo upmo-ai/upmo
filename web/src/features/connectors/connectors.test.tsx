@@ -26,12 +26,27 @@ interface FetchCall {
   url: string;
   method: string;
   body?: string;
+  headers?: Record<string, string>;
+}
+
+const NOTICE = "Not enforced yet. Agents do not use connectors yet, so these permissions are saved but not applied.";
+const SUBTITLE = "GitHub, email, calendar and any MCP server. Choose what agents may do with each connector.";
+
+// A picker tile's accessible description: its adapter label, then its description (BrandTileGrid).
+function tileDescription(name: string): string {
+  const ids = screen.getByRole("button", { name }).getAttribute("aria-describedby") ?? "";
+  return ids
+    .split(" ")
+    .filter(Boolean)
+    .map((id) => document.getElementById(id)?.textContent ?? "")
+    .join(" ");
 }
 
 // A live brain: GET /api/session answers a signed-in person, GET
 // /api/connector-grants answers an array and a PUT saves the grant. Every
-// request is recorded. `probe` holds the grants answer back until the test lets it go.
-function stubLiveFetch(grants: unknown[] = [], probe?: Promise<void>) {
+// request is recorded with its headers. `probe` holds the grants answer back
+// until the test lets it go. `putAnswer` replaces the PUT answer.
+function stubLiveFetch(grants: unknown[] = [], probe?: Promise<void>, putAnswer?: () => Response) {
   const calls: FetchCall[] = [];
   vi.stubGlobal(
     "fetch",
@@ -39,13 +54,15 @@ function stubLiveFetch(grants: unknown[] = [], probe?: Promise<void>) {
       const url = String(input);
       const method = init?.method ?? "GET";
       const body = typeof init?.body === "string" ? init.body : undefined;
-      calls.push({ url, method, body });
+      const headers = init?.headers ? Object.fromEntries(new Headers(init.headers)) : undefined;
+      calls.push({ url, method, body, headers });
       if (url === "/api/session") return Response.json({ user_id: "ada", sign_in_method: "passkey", passkey_count: 1 });
       if (url === "/api/connector-grants" && method === "GET") {
         if (probe) await probe;
         return Response.json(grants);
       }
       if (url === "/api/connector-grants/github" && method === "PUT") {
+        if (putAnswer) return putAnswer();
         return Response.json({ connector: "github", scope: "own", ...JSON.parse(body ?? "{}") });
       }
       return shellRead(String(input)) ?? new Response(null, { status: 404 });
@@ -67,13 +84,13 @@ describe("connectors", () => {
   it("renders connector page with initial cards", async () => {
     renderAt("/connectors");
 
-    expect(
-      await screen.findByText("GitHub, email, calendar and any MCP server. Agents use only the connectors you add."),
-    ).toBeTruthy();
+    expect(await screen.findByText(SUBTITLE)).toBeTruthy();
     expect(screen.getByRole("heading", { level: 1, name: "Connectors" })).toBeTruthy();
 
     expect(await screen.findByTestId("connector-card-github")).toBeTruthy();
     expect(screen.getByTestId("connector-card-slack")).toBeTruthy();
+    // The stub is a demo of the finished product: no enforcement notice.
+    expect(screen.queryByText(NOTICE)).toBeNull();
   });
 
   it("can add a new connector via multi-step wizard with connection test gate", async () => {
@@ -196,7 +213,9 @@ describe("connectors", () => {
     });
 
     const confirm = await screen.findByRole("dialog");
-    expect(within(confirm).getByText(/Agents will lose access to Slack immediately/)).toBeTruthy();
+    expect(
+      within(confirm).getByText("This deletes your saved permissions for Slack. Agents cannot use Slack without them."),
+    ).toBeTruthy();
 
     act(() => {
       within(confirm).getByRole("button", { name: "Disconnect connector" }).click();
@@ -262,6 +281,7 @@ describe("connectors", () => {
     });
 
     expect(await screen.findByText("Ready to test")).toBeTruthy();
+    expect(screen.queryByText(NOTICE)).toBeNull();
     expect(screen.getByRole("button", { name: "Connect tool" }).getAttribute("disabled")).not.toBeNull();
     expect(screen.getByText("You must run a passing connection test before connecting this tool.")).toBeTruthy();
 
@@ -286,15 +306,19 @@ describe("connectors", () => {
   });
 
   it("shows the error and keeps Connect disabled when the connection test fails", async () => {
-    // The stub (no brain) is the only place a connection test runs.
+    // The stub (no brain) is the only place a connection test runs. GitHub is
+    // already added in the stub, so the test picks Notion.
     renderAt("/connectors/new");
 
     expect(await screen.findByRole("heading", { level: 1, name: "Connect a tool" })).toBeTruthy();
     act(() => {
+      screen.getByRole("button", { name: "Notion" }).click();
+    });
+    act(() => {
       screen.getByRole("button", { name: "Continue" }).click();
     });
-    expect(await screen.findByText(/GitHub Authentication/)).toBeTruthy();
-    fireEvent.change(screen.getByPlaceholderText("ghp_..."), { target: { value: "invalid-token" } });
+    expect(await screen.findByText(/Notion Authentication/)).toBeTruthy();
+    fireEvent.change(screen.getByPlaceholderText("secret_..."), { target: { value: "invalid-token" } });
     act(() => {
       screen.getByRole("button", { name: "Continue" }).click();
     });
@@ -733,6 +757,13 @@ describe("connectors", () => {
     });
     expect(await screen.findByText("Permissions & Scope")).toBeTruthy();
     expect(screen.queryByText("Connector not found")).toBeNull();
+
+    // The picker reads the same refreshed grants and marks GitHub as added.
+    act(() => {
+      history.push("/connectors/new");
+    });
+    expect(await screen.findByText("Select Tool")).toBeTruthy();
+    expect(tileDescription("GitHub")).toBe("Added Repositories, issues and pull requests");
   });
 
   it("UPM-497 connects a tool on a live brain with no credentials and no connection test", async () => {
@@ -751,6 +782,9 @@ describe("connectors", () => {
     expect(screen.getByText("Check and save", { exact: true })).toBeTruthy();
     expect(screen.queryByText("Authentication")).toBeNull();
     expect(screen.queryByText("Validation")).toBeNull();
+    // Nothing is added yet, so GitHub is not marked and stays the default pick.
+    expect(tileDescription("GitHub")).toBe("Repositories, issues and pull requests");
+    expect(screen.getByRole("button", { name: "GitHub" }).getAttribute("aria-pressed")).toBe("true");
 
     act(() => {
       screen.getByRole("button", { name: "Continue" }).click();
@@ -764,9 +798,9 @@ describe("connectors", () => {
     });
 
     expect(await screen.findByText("Review Permissions")).toBeTruthy();
-    expect(
-      screen.getByText("Upmo does not test the connection. Agents get these permissions when you save."),
-    ).toBeTruthy();
+    expect(screen.getAllByText(NOTICE)).toHaveLength(1);
+    expect(screen.getByText("Upmo does not test the connection.")).toBeTruthy();
+    expect(document.body.textContent).not.toContain("Agents get these permissions when you save.");
     expect(document.body.textContent).not.toContain("Test connection");
     expect(document.body.textContent).not.toContain("Connection verified");
     expect(document.body.textContent).not.toContain("Connection Verification");
@@ -781,11 +815,13 @@ describe("connectors", () => {
       expect(history.location.pathname).toBe("/connectors");
     });
     const puts = calls.filter((call) => call.method === "PUT");
+    // A create sends no If-Match, so the brain refuses it over a saved grant.
     expect(puts).toEqual([
       {
         url: "/api/connector-grants/github",
         method: "PUT",
         body: JSON.stringify({ resource_scope: "all", resource_ids: [], changes: "ask" }),
+        headers: { "content-type": "application/json" },
       },
     ]);
     expect(calls.some((call) => call.url.includes("/api/connectors/test"))).toBe(false);
@@ -831,6 +867,7 @@ describe("connectors", () => {
       screen.getByRole("button", { name: "Continue" }).click();
     });
     expect(await screen.findByText("Review Permissions")).toBeTruthy();
+    expect(screen.getAllByText(NOTICE)).toHaveLength(1);
     const save = screen.getByRole("button", { name: "Save permissions" });
     expect(save.getAttribute("disabled")).toBeNull();
     expect(document.body.textContent).not.toContain("Test connection");
@@ -850,11 +887,13 @@ describe("connectors", () => {
     await waitFor(() => {
       expect(history.location.pathname).toBe("/connectors");
     });
+    // An edit sends If-Match: *, so the brain refuses it once the grant is gone.
     expect(calls.filter((call) => call.method === "PUT")).toEqual([
       {
         url: "/api/connector-grants/github",
         method: "PUT",
         body: JSON.stringify({ resource_scope: "these", resource_ids: ["o/r"], changes: "allow" }),
+        headers: { "content-type": "application/json", "if-match": "*" },
       },
     ]);
     expect(calls.some((call) => call.url.includes("/api/connectors/test"))).toBe(false);
@@ -894,6 +933,116 @@ describe("connectors", () => {
     expect(await screen.findByText("Review", { exact: true })).toBeTruthy();
     expect(screen.getByRole("heading", { level: 1, name: "Connect a tool" })).toBeTruthy();
     expect(screen.queryByText("Authentication")).toBeNull();
+  });
+
+  it("UPM-530 shows the enforcement notice on the live list", async () => {
+    stubLiveFetch([{ connector: "github", resource_scope: "all", resource_ids: [], changes: "ask" }]);
+    renderAt("/connectors", createBrainApi());
+
+    expect(await screen.findByTestId("connector-card-github")).toBeTruthy();
+    expect(screen.getAllByText(NOTICE)).toHaveLength(1);
+  });
+
+  it("UPM-530 opens an added connector from the picker in edit mode with its saved permissions", async () => {
+    const calls = stubLiveFetch([
+      { connector: "github", resource_scope: "these", resource_ids: ["o/r"], changes: "allow" },
+    ]);
+    const history = renderAt("/connectors/new", createBrainApi());
+
+    expect(await screen.findByText("Select Tool")).toBeTruthy();
+    expect(tileDescription("GitHub")).toBe("Added Repositories, issues and pull requests");
+    expect(tileDescription("Notion")).toBe("Pages, databases and workspaces");
+    // The first pick is never an added tool, so nothing is selected and Continue waits.
+    expect(document.querySelectorAll('.upmo-brandtile[aria-pressed="true"]')).toHaveLength(0);
+    expect(screen.getByRole("button", { name: "Continue" }).getAttribute("disabled")).not.toBeNull();
+
+    act(() => {
+      screen.getByRole("button", { name: "GitHub" }).click();
+    });
+    expect(await screen.findByRole("heading", { level: 1, name: "Edit GitHub permissions" })).toBeTruthy();
+    expect(history.location.pathname).toBe("/connectors/github/edit");
+    expect((screen.getByRole("radio", { name: "Allow" }) as HTMLInputElement).checked).toBe(true);
+    expect((screen.getByLabelText(/Resource IDs/) as HTMLInputElement).value).toBe("o/r");
+    expect(calls.filter((call) => call.method === "PUT")).toEqual([]);
+
+    act(() => {
+      screen.getByRole("button", { name: "Continue" }).click();
+    });
+    expect(await screen.findByText("Review Permissions")).toBeTruthy();
+    act(() => {
+      screen.getByRole("button", { name: "Save permissions" }).click();
+    });
+    await waitFor(() => {
+      expect(history.location.pathname).toBe("/connectors");
+    });
+    expect(calls.filter((call) => call.method === "PUT")).toEqual([
+      {
+        url: "/api/connector-grants/github",
+        method: "PUT",
+        body: JSON.stringify({ resource_scope: "these", resource_ids: ["o/r"], changes: "allow" }),
+        headers: { "content-type": "application/json", "if-match": "*" },
+      },
+    ]);
+  });
+
+  it("UPM-530 explains a create refused because the connector is already added", async () => {
+    // A stale picker: the list said nothing was added, but the brain has a GitHub grant.
+    stubLiveFetch([], undefined, () => Response.json({ error: "connector already added" }, { status: 409 }));
+    const history = renderAt("/connectors/new", createBrainApi());
+
+    expect(await screen.findByText("Review", { exact: true })).toBeTruthy();
+    for (let step = 0; step < 2; step += 1) {
+      act(() => {
+        screen.getByRole("button", { name: "Continue" }).click();
+      });
+    }
+    act(() => {
+      screen.getByRole("button", { name: "Connect tool" }).click();
+    });
+
+    // The wizard's own Error alert; the shell repeats the message in its own alert.
+    expect((await screen.findByRole("alert", { name: "Error" })).textContent).toContain(
+      "This connector is already added. Open it from Connectors to change its permissions.",
+    );
+    expect(history.location.pathname).toBe("/connectors/new");
+  });
+
+  it("UPM-530 explains an edit refused because the connector was disconnected", async () => {
+    // A stale edit: the grant was disconnected in another tab.
+    stubLiveFetch(
+      [{ connector: "github", resource_scope: "all", resource_ids: [], changes: "ask" }],
+      undefined,
+      () => Response.json({ error: "connector not added" }, { status: 412 }),
+    );
+    const history = renderAt("/connectors/github/edit", createBrainApi());
+
+    expect(await screen.findByRole("heading", { level: 1, name: "Edit GitHub permissions" })).toBeTruthy();
+    act(() => {
+      screen.getByRole("button", { name: "Continue" }).click();
+    });
+    act(() => {
+      screen.getByRole("button", { name: "Save permissions" }).click();
+    });
+
+    // The wizard's own Error alert; the shell repeats the message in its own alert.
+    expect((await screen.findByRole("alert", { name: "Error" })).textContent).toContain(
+      "This connector is no longer added. Add it again from Connectors.",
+    );
+    expect(history.location.pathname).toBe("/connectors/github/edit");
+  });
+
+  it("UPM-530 opens a global connector from the picker read only", async () => {
+    const history = renderAt("/connectors/new");
+
+    expect(await screen.findByText("Select Tool")).toBeTruthy();
+    expect(tileDescription("Google Drive")).toBe("Added Docs, sheets, and workspace storage");
+    act(() => {
+      screen.getByRole("button", { name: "Google Drive" }).click();
+    });
+
+    expect(await screen.findByRole("heading", { level: 1, name: "Global connector" })).toBeTruthy();
+    expect(history.location.pathname).toBe("/connectors/google-drive/edit");
+    expect(screen.queryByRole("button", { name: "Save permissions" })).toBeNull();
   });
 
   it("UPM-103 links each rule control to its description", async () => {
@@ -1054,8 +1203,10 @@ describe("UPM-540 empty connectors", () => {
     renderAt("/connectors", createBrainApi());
     expect(await screen.findByRole("heading", { level: 3, name: "Connect your tools" })).toBeTruthy();
     expect(screen.getAllByRole("link", { name: "Add connector" })).toHaveLength(1);
+    expect(screen.getAllByText(SUBTITLE)).toHaveLength(1);
+    expect(screen.getAllByText(NOTICE)).toHaveLength(1);
     expect(
-      screen.getAllByText("GitHub, email, calendar and any MCP server. Agents use only the connectors you add."),
+      screen.getAllByText("Nothing is connected yet. Add your first connector to choose what agents may do with it."),
     ).toHaveLength(1);
   });
 });
