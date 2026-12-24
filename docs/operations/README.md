@@ -49,6 +49,19 @@ Restore refuses an archive whose key id is not in the keyring.
 
 Restore writes the volumes to `UPMO_ARTIFACTS_DIR` and `UPMO_KNOWLEDGE_DIR`, or to their defaults. It creates a directory if it is missing.
 
+## Upgrade pgvector
+
+Compose runs Postgres with pgvector 1.0.0. A database made on an older image keeps working on the new image. Its extension stays at the old version until you update it. The update is optional for 1.0.0.
+
+To update the extension:
+
+1. Back up first. See [Back up](#back-up).
+2. Connect with `psql` as the database owner.
+3. Run `ALTER EXTENSION vector UPDATE;`.
+4. Run `SELECT extversion FROM pg_extension WHERE extname = 'vector';`. It returns `1.0.0`.
+
+After the update, do not go back to an older image.
+
 ## Rotate keys
 
 After you change `UPMO_MASTER_KEY`, run `upmo keys reseal`. It seals every sealed row again under the current key. It works in batches. You can stop it and run it again.
