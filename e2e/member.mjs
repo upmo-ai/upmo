@@ -1,3 +1,5 @@
+import { stepUpWithPasskey } from "./session.mjs";
+
 /**
  * A person with the member role, signed in in their own browser context.
  *
@@ -16,6 +18,7 @@ export async function memberPage(browser, page, email, name) {
   if (!memberRole) throw new Error("no member role to invite with");
 
   let token;
+  await stepUpWithPasskey(page);
   const invited = await page.request.post(at("/api/members"), {
     data: { email, name, role_id: memberRole.id },
   });

@@ -14,7 +14,7 @@ import (
 var (
 	// ErrInvalidLink is the one answer for an unknown, used, expired or disabled link.
 	ErrInvalidLink = errors.New("identity: invalid link")
-	// ErrStale is a passkey change without a fresh sign-in.
+	// ErrStale is a sensitive change without a passkey step-up.
 	ErrStale = errors.New("identity: sign in again")
 	// ErrLastPasskey refuses removal of the only way to sign in.
 	ErrLastPasskey = domain.ErrLastPasskey
@@ -204,7 +204,8 @@ func (p Passkeys) FinishLink(ctx context.Context, cookie, token string, body []b
 // RedeemSSOLink redeems an 'sso' or 'sso_stepup' one-time link without a
 // passkey ceremony. For 'sso_stepup', when activeCookie identifies a live
 // session belonging to the link's user, that session's signed_in_at is
-// refreshed (and sign_in_method set to 'sso') so Fresh() step-up succeeds.
+// refreshed (and sign_in_method set to 'sso') so step-up succeeds for an
+// account with no passkey.
 // Otherwise a new 'sso' session is created and its cookie token is returned.
 func (p Passkeys) RedeemSSOLink(ctx context.Context, token, activeCookie, agent string) (newCookie string, refreshed bool, err error) {
 	raw, err := domain.ParseLinkToken(token)
@@ -288,7 +289,7 @@ func checkSSOSignIn(ctx context.Context, store interface {
 }
 
 // BeginAdd starts another passkey for the person behind the session
-// tokenHash. The caller has already checked the sign-in is fresh.
+// tokenHash. The caller has already checked step-up.
 func (p Passkeys) BeginAdd(ctx context.Context, user domain.UserID, tokenHash []byte) (cookie string, options []byte, err error) {
 	account, err := p.account(ctx, user)
 	if err != nil {
@@ -412,19 +413,33 @@ func (p Passkeys) FinishStepUp(ctx context.Context, user domain.UserID, sessionI
 	return p.Sessions.Refresh(ctx, sessionID, "passkey", p.now())
 }
 
-// Fresh reports whether the session may change a passkey.
-func (p Passkeys) Fresh(session Session) bool {
-	return domain.Fresh(session.SignedIn, p.now())
-}
-
 // StepUp reports whether the session may make a sensitive change. A failed
 // passkey lookup refuses.
 func (p Passkeys) StepUp(ctx context.Context, session Session) (bool, error) {
-	rows, err := p.Store.ListPasskeys(ctx, session.UserID)
+	return stepUp(ctx, p.Store, session, p.now())
+}
+
+// passkeyLister reads a person's passkeys, for the step-up rule.
+type passkeyLister interface {
+	ListPasskeys(ctx context.Context, user domain.UserID) ([]PasskeyRecord, error)
+}
+
+// stepUp is the one step-up rule every sensitive change runs.
+func stepUp(ctx context.Context, store passkeyLister, session Session, now time.Time) (bool, error) {
+	rows, err := store.ListPasskeys(ctx, session.UserID)
 	if err != nil {
 		return false, err
 	}
-	return domain.StepUp(session.SignedIn, p.now(), session.Method, len(rows) > 0), nil
+	return domain.StepUp(session.SignedIn, now, session.Method, len(rows) > 0), nil
+}
+
+// requireStepUp is ErrStale unless the session may make a sensitive change.
+// A failed passkey lookup refuses.
+func requireStepUp(ctx context.Context, store passkeyLister, session Session, now time.Time) error {
+	if ok, err := stepUp(ctx, store, session, now); err != nil || !ok {
+		return ErrStale
+	}
+	return nil
 }
 
 // IssueLink creates a one-time link and returns its URL text, without the public prefix.

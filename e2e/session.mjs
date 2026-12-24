@@ -43,6 +43,31 @@ export async function addSavedPasskey(page) {
   await client.send("WebAuthn.addCredential", { authenticatorId, credential });
 }
 
+// Steps the page's session up with the saved passkey, as the web's step-up
+// prompt does, for gated calls made with page.request. The page must be signed
+// in and on the app origin.
+export async function stepUpWithPasskey(page) {
+  await addSavedPasskey(page);
+  const finished = await page.evaluate(async () => {
+    const post = (path, body) =>
+      fetch(path, {
+        method: "POST",
+        credentials: "include",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify(body),
+      });
+    const options = await post("/api/passkeys/step-up/options", {});
+    if (options.status !== 200) return `options ${options.status}`;
+    const { publicKey } = await options.json();
+    const credential = await navigator.credentials.get({
+      publicKey: PublicKeyCredential.parseRequestOptionsFromJSON(publicKey),
+    });
+    const finish = await post("/api/passkeys/step-up/finish", credential.toJSON());
+    return finish.status === 204 ? "" : `finish ${finish.status}`;
+  });
+  if (finished) throw new Error(`passkey step-up answered ${finished}`);
+}
+
 // Signs in with the password, then adds the saved passkey for step-up.
 export async function signInWithPassword(page, url) {
   await passwordSignIn(page, url);

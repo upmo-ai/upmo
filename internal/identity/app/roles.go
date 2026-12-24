@@ -11,6 +11,7 @@ import (
 // RoleStore is the role rows and the member assignment. The write methods
 // prove the actor's session; the definer functions refuse a hash without one.
 type RoleStore interface {
+	passkeyLister
 	RoleByID(ctx context.Context, id domain.RoleID) (domain.MemberRole, error)
 	CreateRole(ctx context.Context, actorTokenHash []byte, name string, permissions []string) (domain.RoleID, error)
 	ChangeRole(ctx context.Context, actorTokenHash []byte, id domain.RoleID, name string, permissions []string) error
@@ -35,7 +36,7 @@ func (r Roles) now() time.Time {
 
 // Create stores a custom role from permissions the actor holds.
 func (r Roles) Create(ctx context.Context, session Session, name string, names []string) (domain.RoleID, error) {
-	if err := r.fresh(session); err != nil {
+	if err := requireStepUp(ctx, r.Store, session, r.now()); err != nil {
 		return domain.RoleID{}, r.refuse("role create refused", session, err)
 	}
 	actor, err := r.actor(ctx, session.UserID)
@@ -58,7 +59,7 @@ func (r Roles) Create(ctx context.Context, session Session, name string, names [
 
 // Change updates a custom role. Added permissions must be ones the actor holds.
 func (r Roles) Change(ctx context.Context, session Session, id domain.RoleID, name string, names []string) error {
-	if err := r.fresh(session); err != nil {
+	if err := requireStepUp(ctx, r.Store, session, r.now()); err != nil {
 		return r.refuse("role change refused", session, err)
 	}
 	actor, err := r.actor(ctx, session.UserID)
@@ -90,7 +91,7 @@ func (r Roles) Change(ctx context.Context, session Session, id domain.RoleID, na
 
 // Duplicate copies a role into a new custom role, without owner-only permissions.
 func (r Roles) Duplicate(ctx context.Context, session Session, id domain.RoleID, name string) (domain.RoleID, error) {
-	if err := r.fresh(session); err != nil {
+	if err := requireStepUp(ctx, r.Store, session, r.now()); err != nil {
 		return domain.RoleID{}, r.refuse("role duplicate refused", session, err)
 	}
 	actor, err := r.actor(ctx, session.UserID)
@@ -117,7 +118,7 @@ func (r Roles) Duplicate(ctx context.Context, session Session, id domain.RoleID,
 
 // Delete removes a custom role that nobody holds.
 func (r Roles) Delete(ctx context.Context, session Session, id domain.RoleID) error {
-	if err := r.fresh(session); err != nil {
+	if err := requireStepUp(ctx, r.Store, session, r.now()); err != nil {
 		return r.refuse("role delete refused", session, err)
 	}
 	actor, err := r.actor(ctx, session.UserID)
@@ -145,7 +146,7 @@ func (r Roles) Delete(ctx context.Context, session Session, id domain.RoleID) er
 
 // Set gives one member a role.
 func (r Roles) Set(ctx context.Context, session Session, member domain.UserID, role domain.RoleID) error {
-	if err := r.fresh(session); err != nil {
+	if err := requireStepUp(ctx, r.Store, session, r.now()); err != nil {
 		return r.refuse("member role refused", session, err)
 	}
 	if session.UserID == member {
@@ -179,13 +180,6 @@ func (r Roles) actor(ctx context.Context, id domain.UserID) (domain.Subject, err
 	return domain.Subject{
 		Kind: domain.KindUser, UserID: id, RoleID: roleID, Joined: true, Permissions: permissions,
 	}, nil
-}
-
-func (r Roles) fresh(session Session) error {
-	if !domain.Fresh(session.SignedIn, r.now()) {
-		return ErrStale
-	}
-	return nil
 }
 
 // refuse keeps the call sites uniform. The audit middleware seals a refused

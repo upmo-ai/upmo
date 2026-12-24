@@ -38,7 +38,7 @@ func TestPersonalTokens(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	cookie := finishLink(t, mux, soft, token)
+	cookie := steppedLink(t, mux, soft, token)
 
 	denied := call(mux, http.MethodPost, "/api/tokens", cookie, []byte(`{"name":"ci","scope":["task:delete"],"days":30}`))
 	if denied.Code != http.StatusBadRequest || !strings.Contains(denied.Body.String(), "a token cannot hold that permission") {

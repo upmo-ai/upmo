@@ -89,7 +89,9 @@ func (k *kit) sessionCall(method, path, session string, payload any) *httptest.R
 }
 
 // signInOwner bootstraps the first owner and signs them in through the audited
-// link route. TestLinkSignInSealsTheEvent asserts that event.
+// link route. TestLinkSignInSealsTheEvent asserts that event. The session is
+// then marked a passkey sign-in (passkeySessions), so the step-up routes pass
+// without the step-up's own event.
 func (k *kit) signInOwner(t *testing.T, email string) string {
 	t.Helper()
 	token, err := k.passkeys.Bootstrap(context.Background(), email, "Ada")
@@ -100,7 +102,9 @@ func (k *kit) signInOwner(t *testing.T, email string) string {
 	if err != nil {
 		t.Fatal(err)
 	}
-	return k.finishLink(t, soft, token)
+	session := k.finishLink(t, soft, token)
+	k.passkeySessions(t)
+	return session
 }
 
 func (k *kit) finishLink(t *testing.T, soft *webauthn.Soft, token string) string {
@@ -374,6 +378,44 @@ func TestLinkSignInSealsTheEvent(t *testing.T) {
 		t.Fatal("the sign-in event carries no request id")
 	}
 	freeOf(t, rowDump(t, k.owner, position), "ada@example.com", "ada", "Ada")
+}
+
+// A link session on a passkey account is refused a sensitive change, and the
+// refusal seals one denied event with no reason; add options seal none.
+func TestRefusedStepUpSealsDenied(t *testing.T) {
+	k := newKit(t)
+	token, err := k.passkeys.Bootstrap(context.Background(), "ada@example.com", "Ada")
+	if err != nil {
+		t.Fatal(err)
+	}
+	soft, err := webauthn.NewSoft()
+	if err != nil {
+		t.Fatal(err)
+	}
+	cookie := k.finishLink(t, soft, token)
+	userID, _ := lookupPerson(t, k.owner, "ada@example.com")
+
+	for _, tc := range []struct {
+		method, path string
+		payload      any
+		action       audit.Action
+	}{
+		{http.MethodPost, "/api/members", map[string]string{"email": "lee@example.com", "name": "Lee", "role_id": roleIDOf(t, k.owner, "member")}, audit.MemberInvite},
+		{http.MethodPut, "/api/password", map[string]string{"password": "correct horse battery"}, audit.PasswordSet},
+	} {
+		if rec := k.sessionCall(tc.method, tc.path, cookie, tc.payload); rec.Code != http.StatusForbidden {
+			t.Fatalf("%s %s = %d %s, want 403", tc.method, tc.path, rec.Code, rec.Body.String())
+		}
+		row, _ := lastEvent(t, k.owner)
+		if row.Action != tc.action || row.Outcome != audit.Denied || row.Reason != "" || row.ActorID != userID {
+			t.Fatalf("event = %s %s %q %s, want %s denied \"\" %s", row.Action, row.Outcome, row.Reason, row.ActorID, tc.action, userID)
+		}
+	}
+	_, position := lastEvent(t, k.owner)
+	if rec := k.sessionCall(http.MethodPost, "/api/passkeys/options", cookie, nil); rec.Code != http.StatusForbidden {
+		t.Fatalf("add options = %d %s, want 403", rec.Code, rec.Body.String())
+	}
+	noNewEvent(t, k.owner, position)
 }
 
 func TestPasswordSignInSealsAndAnnotates(t *testing.T) {

@@ -1,5 +1,5 @@
 import { createRequire } from "node:module";
-import { signInWithPassword, storagePath } from "./session.mjs";
+import { signInWithPassword, stepUpWithPasskey, storagePath } from "./session.mjs";
 
 // The official image ships browsers, not the npm package. e2e/run.sh installs
 // playwright@1.61.1 here. NODE_PATH does not apply to ESM imports.
@@ -117,6 +117,7 @@ async function sendChatReply(page) {
 // The member is invited once, then signs in with a passkey made from a fresh
 // link. Both are idempotent: a rerun finds the person and issues a new link.
 async function memberLink(page) {
+  await stepUpWithPasskey(page);
   const members = await readJSON(page, "/api/members");
   let member = members.find((person) => person.email === memberEmail);
   if (!member) {
