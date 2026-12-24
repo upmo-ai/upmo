@@ -49,6 +49,7 @@ import {
 import {
   noticeKinds,
   type Approval,
+  type ApprovalCall,
   type ApprovalState,
   type AppNotification,
   type NotificationKind,
@@ -283,6 +284,7 @@ export function toTask(value: unknown): Task {
     agent_id: "agent_id" in source ? textOrNull(source, "agent_id") : null,
     run_state: runState,
     pause_reason: pauseReason,
+    waiting_reason: "waiting_reason" in source ? textOrNull(source, "waiting_reason") : null,
   };
   // No budget is no figure: a task without a limit has nothing to show against.
   if (limit > 0) {
@@ -320,6 +322,19 @@ export function toApproval(value: unknown): Approval {
     state: stateOf(source),
     preview: source.preview === undefined ? "" : text(source, "preview"),
     untrustedOrigin: source.untrusted_origin === undefined ? false : flag(source, "untrusted_origin"),
+    calls: source.calls === undefined ? [] : list(source.calls, "calls").map(toApprovalCall),
+  };
+}
+
+function toApprovalCall(value: unknown): ApprovalCall {
+  const source = record(value, "call");
+  return {
+    callId: text(source, "call_id"),
+    toolName: text(source, "tool_name"),
+    op: text(source, "op"),
+    action: text(source, "action"),
+    preview: text(source, "preview"),
+    untrustedOrigin: flag(source, "untrusted_origin"),
   };
 }
 

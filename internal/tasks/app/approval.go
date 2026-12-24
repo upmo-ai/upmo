@@ -15,6 +15,7 @@ var ErrNoApproval = errors.New("tasks: no such approval")
 // Approval is one stored approval as the person who decides it sees it. Title
 // is the goal of its task. Preview is the full question of a question
 // approval, and UntrustedOrigin marks one asked after reading untrusted content.
+// Calls are the held tool calls that run once it is approved, never nil.
 type Approval struct {
 	ID              string
 	TaskID          string
@@ -24,6 +25,13 @@ type Approval struct {
 	State           domain.ApprovalState
 	Preview         string
 	UntrustedOrigin bool
+	Calls           []ApprovalCall
+}
+
+// ApprovalCall is one held tool call as its decider sees it: no raw arguments.
+type ApprovalCall struct {
+	CallID, ToolName, Op, Action, Preview string
+	UntrustedOrigin                       bool
 }
 
 // ApprovalBook stores approvals. Request pauses a task and stores a pending

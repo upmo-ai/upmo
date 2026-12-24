@@ -40,6 +40,8 @@ type TaskView struct {
 	PlanDigest string
 	Checks     []domain.Check
 	Findings   []domain.ReviewFinding
+	// WaitingReason is the reason of the pending approval, empty when none waits.
+	WaitingReason string
 }
 
 // SubtaskView is a direct child of a task.

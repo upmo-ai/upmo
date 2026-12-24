@@ -805,6 +805,28 @@ describe("task stream", () => {
     expect(screen.getByRole("button", { name: "Notifications, 1 unread" }).textContent).toBe("1");
   });
 
+  it("UPM-238 7.e drops the viewer card once the refetched task waits no more", async () => {
+    const { fetcher, tasks } = brain();
+    const work: Stored & { can_control?: boolean; waiting_reason?: string | null } = tasks[1];
+    work.status = "Needs approval";
+    work.phase = "Planning";
+    work.can_control = false;
+    work.waiting_reason = "plan";
+    vi.stubGlobal("fetch", fetcher);
+    vi.stubGlobal("EventSource", FakeEventSource);
+    const source = await openStreaming();
+    expect(screen.getByRole("group", { name: "Waiting for the task owner" })).toBeTruthy();
+
+    // The brain has the decision committed before it broadcasts the status.
+    work.status = "Working";
+    work.waiting_reason = null;
+    act(() => {
+      source.emit("status", '{"status":"Working","phase":"Planning"}');
+    });
+    await settle();
+    expect(screen.queryByRole("group", { name: "Waiting for the task owner" })).toBeNull();
+  });
+
   it("keeps a status that lands while a task read is in flight", async () => {
     const base = brain();
     // The next task read is held in flight so a status can land before it settles.

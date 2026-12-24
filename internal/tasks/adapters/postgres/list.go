@@ -78,11 +78,13 @@ func viewTaskTx(ctx context.Context, tx pgx.Tx, viewerUserID, taskID string) (ap
 		       ), '') END,
 		       task.owner_user_id = $2::uuid,
 		       COALESCE(identity.may('edit', task.object_type, task.owner_user_id, task.visibility, task.visibility_team_id, task.id) IS TRUE, false),
-		       COALESCE(task.pause_reason, ''), task.plan, task.plan_digest
+		       COALESCE(task.pause_reason, ''), task.plan, task.plan_digest,
+		       COALESCE(tasks.waiting_reason(task.id), '')
 		FROM tasks.tasks AS task
 		WHERE task.id = $1::uuid`, taskID, viewerUserID).Scan(
 		&view.ID, &view.Title, &status, &view.BudgetMicroUSD, &view.SpentMicroUSD, &view.UpdatedAt, &view.Detail, &raw,
-		&view.RunnerOwned, &view.AgentID, &runState, &view.CanControl, &view.CanEdit, &pauseReason, &planRaw, &view.PlanDigest)
+		&view.RunnerOwned, &view.AgentID, &runState, &view.CanControl, &view.CanEdit, &pauseReason, &planRaw, &view.PlanDigest,
+		&view.WaitingReason)
 	if errors.Is(err, pgx.ErrNoRows) {
 		return app.TaskView{}, app.ErrGone
 	}

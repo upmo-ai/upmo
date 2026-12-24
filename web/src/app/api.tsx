@@ -1398,6 +1398,7 @@ const approvalFixtures: Approval[] = [
     state: "pending",
     preview: "",
     untrustedOrigin: false,
+    calls: [],
   },
 ];
 

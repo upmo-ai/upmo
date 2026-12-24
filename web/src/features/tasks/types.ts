@@ -135,6 +135,8 @@ export interface Task {
   pause_reason?: "budget" | "limit" | "ended" | null;
   can_control?: boolean;
   can_edit?: boolean;
+  /** Why the task waits for its owner, sent to every viewer; null when nothing waits. */
+  waiting_reason?: string | null;
 }
 
 export const pendingResult = "The final result shows up here when the task is done.";

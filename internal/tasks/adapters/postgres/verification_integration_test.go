@@ -748,9 +748,10 @@ func TestApprovalReasonRoutingSharedViewerSelectAndEditorDecide(t *testing.T) {
 		UserID: otherUser, Allow: "task:view,task:edit",
 		SharedView: "{" + planTask.ID + "}", SharedEdit: "{" + planTask.ID + "}",
 	}
+	// UPM-238: a viewer who neither owns nor edits the task reads no approval row.
 	var seen int
 	if err := asAccess(t, appPool, viewer, `
-		SELECT count(*) FROM tasks.approvals WHERE id = $1::uuid`, approval.ID).Scan(&seen); err != nil || seen != 1 {
+		SELECT count(*) FROM tasks.approvals WHERE id = $1::uuid`, approval.ID).Scan(&seen); err != nil || seen != 0 {
 		t.Fatalf("viewer select = %d %v", seen, err)
 	}
 	if _, err := store.DecideWithInput(ctx, viewer, approval.ID, domain.Deny, "Split step 1"); !errors.Is(err, app.ErrNoApproval) {

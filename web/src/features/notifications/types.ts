@@ -27,4 +27,16 @@ export interface Approval {
   preview: string;
   /** True when the approval came from content the task read. */
   untrustedOrigin: boolean;
+  /** The held tool calls that run once it is approved; [] for a question. */
+  calls: ApprovalCall[];
+}
+
+/** One held tool call as its owner sees it: the brain never sends the raw arguments. */
+export interface ApprovalCall {
+  callId: string;
+  toolName: string;
+  op: string;
+  action: string;
+  preview: string;
+  untrustedOrigin: boolean;
 }
