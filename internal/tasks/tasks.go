@@ -58,6 +58,7 @@ type (
 	Task           = app.Task
 	TaskSummary    = app.TaskSummary
 	Template       = domain.Template
+	PlanApproval   = domain.PlanApproval
 	Input          = domain.Input
 	EditorSigner   = app.EditorSigner
 	EditorTokens   = app.EditorTokens

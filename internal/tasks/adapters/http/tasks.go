@@ -90,9 +90,9 @@ type Handler struct {
 	// TaskWorkerRegistered reports whether the task_run worker is registered in
 	// this process. Nil or false refuses auto_run with 503.
 	TaskWorkerRegistered func() bool
-	// AgentUsable checks whether the caller may use agentID. Nil refuses
-	// auto_run with 503.
-	AgentUsable func(ctx context.Context, userID, agentID string) (bool, error)
+	// AgentUsable checks whether the caller may use agentID and returns the
+	// agent's plan approval preference. Nil refuses auto_run with 503.
+	AgentUsable func(ctx context.Context, userID, agentID string) (domain.PlanApproval, bool, error)
 }
 
 // Mount registers the task routes. guard runs first.

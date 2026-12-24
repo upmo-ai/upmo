@@ -50,7 +50,7 @@ func TestTaskRunPlanningWorkingVerifying(t *testing.T) {
 		t.Fatal(err)
 	}
 	agentID := "018f3b2c-7a10-7c4a-8e11-aaaaaaaaaa03"
-	if _, err := owner.Exec(ctx, `UPDATE tasks.tasks SET runner_owned=true, agent_id=$2::uuid, plan_approval='never', flow='light', budget=10000000 WHERE id=$1::uuid`, task.ID, agentID); err != nil {
+	if _, err := owner.Exec(ctx, `UPDATE tasks.tasks SET runner_owned=true, agent_id=$2::uuid, plan_approval='never', flow='light' WHERE id=$1::uuid`, task.ID, agentID); err != nil {
 		t.Fatal(err)
 	}
 	run, err := taskapp.Admit(ctx, store, ownerAccess, task.ID, "")

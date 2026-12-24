@@ -232,7 +232,11 @@ func TestPlanCommandCriterionNeedsShell(t *testing.T) {
 			if got := taskText(t, r.owner, `SELECT plan->'units'->0->'criteria'->1->>'kind' || ':' || (plan->'units'->0->'criteria'->1->>'source') FROM tasks.tasks WHERE id=$1::uuid`, r.task.ID); got != "command:model" {
 				t.Fatalf("saved u1c2 = %q, want command:model", got)
 			}
-			wantStatus(t, r, domain.Working)
+			// A shell agent's plan always waits for a person, whatever the preference.
+			wantStatus(t, r, domain.NeedsApproval)
+			if got := planApprovals(t, r); got != "1:1" {
+				t.Fatalf("pending plan approvals:all approvals = %s, want 1:1", got)
+			}
 		})
 	}
 }

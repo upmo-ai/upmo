@@ -151,7 +151,6 @@ func TestAutoRunInsertShapePolicy(t *testing.T) {
 		{name: "claim_token set", mutate: func(r *shapeRow) { r.claimToken = &someUUID }},
 		{name: "lease_until set", mutate: func(r *shapeRow) { r.leaseUntil = &someTime }},
 		{name: "flow light", mutate: func(r *shapeRow) { r.flow = "light" }},
-		{name: "plan_approval never", mutate: func(r *shapeRow) { r.planApproval = "never" }},
 		{name: "plan set", mutate: func(r *shapeRow) { r.plan = &somePlan }},
 		{name: "plan_digest set", mutate: func(r *shapeRow) { r.planDigest = someDigest }},
 		{name: "passes true", mutate: func(r *shapeRow) { r.passes = true }},
@@ -175,6 +174,28 @@ func TestAutoRunInsertShapePolicy(t *testing.T) {
 			})
 		})
 	}
+
+	// The agent's preference is the task's: any value the check allows inserts.
+	for _, pref := range []string{"always", "never"} {
+		t.Run("plan_approval "+pref, func(t *testing.T) {
+			row := base()
+			row.planApproval = pref
+			asRole(t, owner, "upmo_app", ownerAccess, false, func(tx pgx.Tx) {
+				if _, err := execInsert(tx, row); err != nil {
+					t.Fatalf("insert with plan_approval %s = %v, want allowed", pref, err)
+				}
+			})
+		})
+	}
+	t.Run("plan_approval sometimes", func(t *testing.T) {
+		row := base()
+		row.planApproval = "sometimes"
+		asRole(t, owner, "upmo_app", ownerAccess, false, func(tx pgx.Tx) {
+			if _, err := execInsert(tx, row); sqlState(err) != "23514" {
+				t.Fatalf("insert with plan_approval sometimes = %v (code %s), want 23514", err, sqlState(err))
+			}
+		})
+	})
 
 	// Valid runner_owned row with open event + 1 run commits cleanly.
 	var createdID string
@@ -360,13 +381,13 @@ func (f *failingLookupOpener) OpenAuto(ctx context.Context, access app.Access, i
 	return f.inner.OpenAuto(ctx, access, in)
 }
 
-func allowAgents(ids ...string) func(context.Context, string, string) (bool, error) {
+func allowAgents(ids ...string) func(context.Context, string, string) (domain.PlanApproval, bool, error) {
 	allowed := make(map[string]bool, len(ids))
 	for _, id := range ids {
 		allowed[id] = true
 	}
-	return func(_ context.Context, _, agentID string) (bool, error) {
-		return allowed[agentID], nil
+	return func(_ context.Context, _, agentID string) (domain.PlanApproval, bool, error) {
+		return domain.PlanApprovalRisky, allowed[agentID], nil
 	}
 }
 
@@ -385,7 +406,7 @@ func TestAutoRunOneTransactionAndConfirmedEnqueue(t *testing.T) {
 	}
 
 	agentID := "018f3b2c-7a10-7c4a-8e11-aaaaaaaaaa03"
-	newHTTPWith := func(enq jobs.Enqueuer, autoOpener app.AutoOpener, workerReady bool, usable func(context.Context, string, string) (bool, error)) http.Handler {
+	newHTTPWith := func(enq jobs.Enqueuer, autoOpener app.AutoOpener, workerReady bool, usable func(context.Context, string, string) (domain.PlanApproval, bool, error)) http.Handler {
 		store := postgres.Store{Pool: appPool, Runner: pgtest.Runner(t, owner), Enqueuer: enq, RunnerReady: func() bool { return true }}
 		if autoOpener == nil {
 			autoOpener = store
@@ -405,7 +426,7 @@ func TestAutoRunOneTransactionAndConfirmedEnqueue(t *testing.T) {
 		}.Mount(mux, nil)
 		return audit.Middleware(audit.Routes(), mux, appPool, "brain", nil, slog.New(slog.NewTextHandler(io.Discard, nil)))(mux)
 	}
-	newHTTP := func(enq jobs.Enqueuer, workerReady bool, usable func(context.Context, string, string) (bool, error)) http.Handler {
+	newHTTP := func(enq jobs.Enqueuer, workerReady bool, usable func(context.Context, string, string) (domain.PlanApproval, bool, error)) http.Handler {
 		return newHTTPWith(enq, nil, workerReady, usable)
 	}
 
@@ -491,8 +512,8 @@ func TestAutoRunOneTransactionAndConfirmedEnqueue(t *testing.T) {
 
 	// 6. Agent-check error -> 503 and zero writes.
 	agentErrKey := uuid.NewString()
-	hAgentErr := newHTTP(riverClient, true, func(context.Context, string, string) (bool, error) {
-		return false, errors.New("agent store unavailable")
+	hAgentErr := newHTTP(riverClient, true, func(context.Context, string, string) (domain.PlanApproval, bool, error) {
+		return "", false, errors.New("agent store unavailable")
 	})
 	req6 := httptest.NewRequest(http.MethodPost, "/api/tasks", strings.NewReader(`{"goal":"Agent check error","auto_run":true,"agent_id":"`+agentID+`"}`))
 	req6.Header.Set("Idempotency-Key", agentErrKey)
@@ -642,7 +663,7 @@ func TestAutoRunIdempotenceReplay(t *testing.T) {
 	}
 }
 
-func newAutoRunTestHTTP(t *testing.T, owner, appPool *pgxpool.Pool, enq jobs.Enqueuer, usable func(context.Context, string, string) (bool, error), caller *app.Access) http.Handler {
+func newAutoRunTestHTTP(t *testing.T, owner, appPool *pgxpool.Pool, enq jobs.Enqueuer, usable func(context.Context, string, string) (domain.PlanApproval, bool, error), caller *app.Access) http.Handler {
 	t.Helper()
 	store := postgres.Store{Pool: appPool, Runner: pgtest.Runner(t, owner), Enqueuer: enq, RunnerReady: func() bool { return true }}
 	mux := http.NewServeMux()
@@ -684,8 +705,8 @@ func TestAutoRunIdempotenceAndSlotConcurrency(t *testing.T) {
 	const agentA = "018f3b2c-7a10-7c4a-8e11-aaaaaaaaaa11"
 	const agentB = "018f3b2c-7a10-7c4a-8e11-aaaaaaaaaa12"
 	allowedAgents := map[string]bool{agentA: true, agentB: true}
-	served := newAutoRunTestHTTP(t, owner, appPool, riverClient, func(_ context.Context, _, id string) (bool, error) {
-		return allowedAgents[id], nil
+	served := newAutoRunTestHTTP(t, owner, appPool, riverClient, func(_ context.Context, _, id string) (domain.PlanApproval, bool, error) {
+		return domain.PlanApprovalRisky, allowedAgents[id], nil
 	}, nil)
 
 	key1 := uuid.NewString()
@@ -1085,7 +1106,7 @@ func openAutoTaskInNeedsApproval(t *testing.T, owner, appPool *pgxpool.Pool, enq
 	if err := owner.QueryRow(ctx, `SELECT id::text FROM tasks.runs WHERE task_id = $1::uuid`, taskID).Scan(&runID); err != nil {
 		t.Fatal(err)
 	}
-	reply := `{"done":{"model":"fake","input_tokens":10,"output_tokens":2,"cost_micro_usd":100,"tool_calls":[{"id":"plan-1","name":"submit_plan","arguments":{"units":[{"unit":1,"title":"Plan","criteria":[{"criterion":1,"text":"Check input","kind":"rule"},{"criterion":2,"text":"Verify output","kind":"rule"}]}]}}]}}`
+	reply := `{"done":{"model":"fake","input_tokens":10,"output_tokens":2,"cost_micro_usd":100,"tool_calls":[{"id":"plan-1","name":"submit_plan","arguments":{"has_impact":true,"units":[{"unit":1,"title":"Plan","criteria":[{"criterion":1,"text":"Check input","kind":"rule"},{"criterion":2,"text":"Verify output","kind":"rule"}]}]}}]}}`
 	worker, closeServer := taskRunnerForReply(t, store, reply)
 	defer closeServer()
 	if err := worker.RunTaskTurn(ctx, taskJob(app.Task{ID: taskID, Status: domain.Planning, Goal: goal}, app.Run{ID: runID, TaskID: taskID, State: domain.RunAdmitted}, 1, time.Now())); err != nil {
@@ -1688,8 +1709,8 @@ func TestAutoGateRefusalsRealStore(t *testing.T) {
 		{"worker not registered", app.AutoGate{Registered: func() bool { return false }, AgentUsable: usable}, app.ErrRunnerUnavailable},
 		{"nil registered", app.AutoGate{AgentUsable: usable}, app.ErrRunnerUnavailable},
 		{"nil agent check", app.AutoGate{Registered: ready}, app.ErrRunnerUnavailable},
-		{"agent check error", app.AutoGate{Registered: ready, AgentUsable: func(context.Context, string, string) (bool, error) {
-			return false, errors.New("agent store unavailable")
+		{"agent check error", app.AutoGate{Registered: ready, AgentUsable: func(context.Context, string, string) (domain.PlanApproval, bool, error) {
+			return "", false, errors.New("agent store unavailable")
 		}}, app.ErrRunnerUnavailable},
 		{"agent not usable", app.AutoGate{Registered: ready, AgentUsable: allowAgents()}, app.ErrAgentUnusable},
 	}

@@ -251,6 +251,9 @@ type TaskTurnStore struct {
 	// CanRun reports that the task can run exists and command checks: the
 	// worker sets it from the agent's shell class and a Ready sandboxd.
 	CanRun bool
+	// Impact reports that the agent has the shell or file class, read from the
+	// agent and not from sandboxd, so a plan from it always asks a person.
+	Impact bool
 	// CoreChecks and CoreReplaced are the core checks the worker ran before
 	// a verify turn; the settle path merges them, never from the messages.
 	CoreChecks   []domain.Check

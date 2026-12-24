@@ -1702,26 +1702,26 @@ func (s chatKnowledgeLookup) SearchKnowledge(ctx context.Context, chatAccess cha
 	return out, nil
 }
 
-// agentUsable reports whether the person may run the agent: the one check
-// of HTTP auto_run and chat start_task.
-func agentUsable(members identity.MemberService, store agents.Store) func(ctx context.Context, userID, agentID string) (bool, error) {
-	return func(ctx context.Context, userID, agentID string) (bool, error) {
+// agentUsable reports whether the person may run the agent and the agent's
+// plan approval preference: the one check of HTTP auto_run and chat start_task.
+func agentUsable(members identity.MemberService, store agents.Store) func(ctx context.Context, userID, agentID string) (tasks.PlanApproval, bool, error) {
+	return func(ctx context.Context, userID, agentID string) (tasks.PlanApproval, bool, error) {
 		person, err := identity.ParseUserID(userID)
 		if err != nil {
-			return false, err
+			return "", false, err
 		}
 		who, ok, err := agentAccess(ctx, members, person)
 		if err != nil || !ok {
-			return false, err
+			return "", false, err
 		}
-		_, _, err = store.AgentForUse(ctx, who, agentID)
+		agent, _, err := store.AgentForUse(ctx, who, agentID)
 		if errors.Is(err, agents.ErrAgentNotFound) {
-			return false, nil
+			return "", false, nil
 		}
 		if err != nil {
-			return false, err
+			return "", false, err
 		}
-		return true, nil
+		return tasks.PlanApproval(agent.PlanApproval), true, nil
 	}
 }
 

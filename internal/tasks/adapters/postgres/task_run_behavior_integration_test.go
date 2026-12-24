@@ -971,6 +971,14 @@ func TestWakeAndFundRequeueCompletedSeqOne(t *testing.T) {
 				defer cancel()
 				_ = riverClient.Stop(stop)
 			})
+			if mode == "reserve" {
+				// Fund raised the budget above $2, so the plan waits for its owner.
+				waitForTaskStatus(t, owner, task.ID, domain.NeedsApproval)
+				approvalID := taskText(t, owner, `SELECT id::text FROM tasks.approvals WHERE task_id=$1::uuid AND state='pending' AND reason='plan'`, task.ID)
+				if _, err := store.Decide(ctx, ownerAccess, approvalID, domain.Approve); err != nil {
+					t.Fatal(err)
+				}
+			}
 			waitForTaskStatus(t, owner, task.ID, domain.Done)
 			wantCalls := int32(3)
 			if mode == "limit_reached" {
@@ -979,8 +987,9 @@ func TestWakeAndFundRequeueCompletedSeqOne(t *testing.T) {
 			if calls.Load() != wantCalls {
 				t.Fatalf("gateway calls=%d, want %d", calls.Load(), wantCalls)
 			}
-			if got := taskInt(t, owner, `SELECT count(*) FROM platform.river_job WHERE kind='task_run' AND args->>'task_id'=$1 AND args->>'seq'='1'`, task.ID); got != 2 {
-				t.Fatalf("seq 1 River rows=%d, want completed original plus retried row", got)
+			var seqOne int64
+			if err := owner.QueryRow(ctx, `SELECT count(*) FROM platform.river_job WHERE kind='task_run' AND args->>'task_id'=$1 AND args->>'run_id'=$2 AND args->>'seq'='1'`, task.ID, run.ID).Scan(&seqOne); err != nil || seqOne != 2 {
+				t.Fatalf("seq 1 River rows of the first run=%d %v, want completed original plus retried row", seqOne, err)
 			}
 		})
 	}

@@ -285,6 +285,9 @@ func (e *startTaskEnv) toolMessage(t *testing.T, replyID string) (string, bool) 
 
 func TestStartTaskHoldApproveOpensOneTask(t *testing.T) {
 	e := newStartTaskEnv(t, "Summarize the mail")
+	if _, err := e.owner.Exec(e.ctx, `UPDATE agents.agents SET plan_approval = 'never' WHERE id = $1::uuid`, e.agentA); err != nil {
+		t.Fatal(err)
+	}
 	chatID, holdID, replyID, holdSeq := e.say(t)
 
 	// The hold shows the fixed action and preview, and the run's agent is stored and stamped.
@@ -330,16 +333,19 @@ func TestStartTaskHoldApproveOpensOneTask(t *testing.T) {
 	if got := e.text(t, `SELECT count(*)::text FROM tasks.tasks`); got != "1" {
 		t.Fatalf("tasks = %s, want 1", got)
 	}
-	var taskID, taskOwner, taskAgent, visibility, openKey string
+	var taskID, taskOwner, taskAgent, visibility, openKey, planApproval string
 	var budget int64
 	var runnerOwned bool
-	if err := e.owner.QueryRow(e.ctx, `SELECT id::text, owner_user_id::text, agent_id::text, budget, runner_owned, visibility, open_key::text FROM tasks.tasks`).
-		Scan(&taskID, &taskOwner, &taskAgent, &budget, &runnerOwned, &visibility, &openKey); err != nil {
+	if err := e.owner.QueryRow(e.ctx, `SELECT id::text, owner_user_id::text, agent_id::text, budget, runner_owned, visibility, open_key::text, plan_approval FROM tasks.tasks`).
+		Scan(&taskID, &taskOwner, &taskAgent, &budget, &runnerOwned, &visibility, &openKey, &planApproval); err != nil {
 		t.Fatal(err)
 	}
 	wantKey := agentloop.DeriveIdempotencyKey(replyID, "t"+strconv.Itoa(holdSeq)+":c1")
 	if taskOwner != startTaskAuthor || taskAgent != e.agentA || budget != 2_000_000 || !runnerOwned || visibility != "private" || openKey != wantKey {
 		t.Fatalf("task = owner %s agent %s budget %d runner_owned %v visibility %s open_key %s, want key %s", taskOwner, taskAgent, budget, runnerOwned, visibility, openKey, wantKey)
+	}
+	if planApproval != "never" {
+		t.Fatalf("task plan_approval = %s, want the agent's never", planApproval)
 	}
 	if got := e.text(t, `SELECT to_status FROM tasks.task_events WHERE task_id = $1::uuid ORDER BY seq LIMIT 1`, taskID); got != "Planning" {
 		t.Fatalf("first task event = %s, want Planning", got)
