@@ -218,7 +218,7 @@ func (p Passkeys) RedeemLink(ctx context.Context, user domain.UserID, linkHash [
 				WHERE id = $1 AND joined_at IS NULL`, user, now); err != nil {
 				return err
 			}
-			_, err = tx.Exec(ctx, `DELETE FROM identity.sessions WHERE user_id = $1`, user)
+			_, err := tx.Exec(ctx, `DELETE FROM identity.sessions WHERE user_id = $1`, user)
 			return err
 		},
 	)

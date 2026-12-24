@@ -160,8 +160,10 @@ func (disabledPass) AddPasskey(context.Context, domain.UserID, string, []byte, d
 func (disabledPass) RedeemLink(context.Context, domain.UserID, []byte, domain.Credential, string, time.Time) error {
 	return nil
 }
-func (disabledPass) TouchPasskey(context.Context, []byte, []byte, uint32, time.Time) error { return nil }
-func (disabledPass) Join(context.Context, domain.UserID, time.Time) error                  { return nil }
+func (disabledPass) TouchPasskey(context.Context, []byte, []byte, uint32, time.Time) error {
+	return nil
+}
+func (disabledPass) Join(context.Context, domain.UserID, time.Time) error { return nil }
 func (disabledPass) Take(context.Context, string, time.Time, float64, float64) (bool, time.Duration, error) {
 	return true, 0, nil
 }

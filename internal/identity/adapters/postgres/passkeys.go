@@ -33,7 +33,7 @@ func (p Passkeys) enqueueSweep(ctx context.Context, tx pgx.Tx, userID string) er
 }
 
 func (p Passkeys) SweepChallenges(ctx context.Context, now time.Time) error {
-	_, err := p.Pool.Exec(ctx, `DELETE FROM identity.webauthn_challenges WHERE expires_at <= $1 - interval '1 minute'`, now)
+	_, err := p.Pool.Exec(ctx, `DELETE FROM identity.webauthn_challenges WHERE expires_at <= $1::timestamptz - interval '1 minute'`, now)
 	return err
 }
 

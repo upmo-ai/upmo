@@ -419,7 +419,7 @@ func TestThrottleSweepAndRetry(t *testing.T) {
 	if _, err := ownerPool.Exec(ctx, `
 		INSERT INTO identity.throttle (key, tokens, updated_at, full_at)
 		VALUES ('stale', 0, $1, $2), ('fresh', 3, $3, $4)`,
-		now.Add(-time.Hour), now.Add(-time.Minute), now.Add(-time.Second), now.Add(time.Minute)); err != nil {
+		now.Add(-time.Hour), now.Add(-time.Minute), now.Add(-time.Second), now.Add(2*time.Minute)); err != nil {
 		t.Fatal(err)
 	}
 	store := postgres.Passkeys{Pool: pool}

@@ -547,6 +547,23 @@ func TestThrottleTakeConcurrent(t *testing.T) {
 	}
 }
 
+// A take stamped before the last one counts as no time passed, so two brains
+// with slightly different clocks never charge a bucket twice.
+func TestThrottleTakeIgnoresAClockGoingBack(t *testing.T) {
+	owner, pool, ctx := upBoth(t)
+	store := postgres.Passkeys{Pool: pool}
+	at := time.Date(2026, 12, 1, 12, 0, 0, 0, time.UTC)
+	for _, now := range []time.Time{at, at.Add(-30 * time.Second)} {
+		if ok, _, err := store.Take(ctx, "198.51.100.50", now, domain.ThrottleBurst, domain.ThrottlePerSecond); err != nil || !ok {
+			t.Fatalf("take %v %v", ok, err)
+		}
+	}
+	var tokens float64
+	if err := owner.QueryRow(ctx, `SELECT tokens FROM identity.throttle WHERE key = '198.51.100.50'`).Scan(&tokens); err != nil || tokens != 8 {
+		t.Fatalf("tokens = %v %v, want 8", tokens, err)
+	}
+}
+
 // throttle_take refuses limits that are not above zero.
 func TestThrottleTakeRefusesBadLimits(t *testing.T) {
 	pool, ctx := up(t)

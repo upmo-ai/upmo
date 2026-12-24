@@ -940,22 +940,22 @@ BEGIN
     p_at + pg_catalog.make_interval(secs => 1 / p_per_second)
   )
   ON CONFLICT (key) DO UPDATE
-  SET tokens = LEAST(p_burst, throttle.tokens + pg_catalog.date_part('epoch', p_at - throttle.updated_at) * p_per_second) - 1,
+  SET tokens = LEAST(p_burst, throttle.tokens + GREATEST(pg_catalog.date_part('epoch', p_at - throttle.updated_at), 0) * p_per_second) - 1,
       updated_at = p_at,
       full_at = p_at + pg_catalog.make_interval(secs => (
-        p_burst - (LEAST(p_burst, throttle.tokens + pg_catalog.date_part('epoch', p_at - throttle.updated_at) * p_per_second) - 1)
+        p_burst - (LEAST(p_burst, throttle.tokens + GREATEST(pg_catalog.date_part('epoch', p_at - throttle.updated_at), 0) * p_per_second) - 1)
       ) / p_per_second)
   RETURNING throttle.tokens >= 0, throttle.tokens;
 
-  WITH full AS (
+  WITH refilled AS (
     SELECT throttle.key
     FROM identity.throttle AS throttle
     WHERE throttle.full_at <= p_at
     FOR UPDATE SKIP LOCKED
   )
   DELETE FROM identity.throttle AS throttle
-  USING full
-  WHERE throttle.key = full.key;
+  USING refilled
+  WHERE throttle.key = refilled.key;
 END;
 $$;
 -- +goose StatementEnd
