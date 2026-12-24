@@ -297,6 +297,16 @@ CREATE TABLE identity.connector_grants (
   )
 );
 
+-- Each person reads and writes only their own grants. With no upmo.user_id
+-- no row is visible and no insert passes.
+ALTER TABLE identity.connector_grants ENABLE ROW LEVEL SECURITY;
+ALTER TABLE identity.connector_grants FORCE ROW LEVEL SECURITY;
+
+CREATE POLICY connector_grants_owner ON identity.connector_grants
+  FOR ALL
+  USING (user_id = NULLIF(current_setting('upmo.user_id', true), '')::uuid)
+  WITH CHECK (user_id = NULLIF(current_setting('upmo.user_id', true), '')::uuid);
+
 CREATE TABLE identity.workspace (
   id bool PRIMARY KEY DEFAULT true CHECK (id),
   name text NOT NULL DEFAULT 'Workspace',
@@ -379,9 +389,11 @@ GRANT UPDATE (password_hash, webauthn_handle, joined_at, passkey_offered_at) ON 
 GRANT SELECT ON identity.teams TO upmo_app;
 GRANT SELECT, INSERT, UPDATE, DELETE ON
   identity.passkeys,
-  identity.throttle,
-  identity.connector_grants
+  identity.throttle
 TO upmo_app;
+-- An edit changes the values only, never whose grant or which connector.
+GRANT SELECT, INSERT, DELETE ON identity.connector_grants TO upmo_app;
+GRANT UPDATE (resource_scope, resource_ids, changes) ON identity.connector_grants TO upmo_app;
 -- upmo_app only reads shares and team members. It writes them only through
 -- a definer that checks the actor's session.
 GRANT SELECT ON identity.team_members, identity.shares TO upmo_app;
@@ -2338,6 +2350,7 @@ REVOKE ALL ON ALL FUNCTIONS IN SCHEMA identity FROM upmo_app;
 REVOKE USAGE ON SCHEMA identity FROM upmo_app;
 DROP TABLE IF EXISTS identity.provision_nonces;
 DROP TABLE IF EXISTS identity.workspace;
+DROP POLICY IF EXISTS connector_grants_owner ON identity.connector_grants;
 DROP TABLE IF EXISTS identity.connector_grants;
 DROP TABLE IF EXISTS identity.api_tokens;
 DROP TABLE IF EXISTS identity.throttle;

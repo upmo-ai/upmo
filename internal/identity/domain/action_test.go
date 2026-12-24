@@ -3,7 +3,7 @@ package domain
 import "testing"
 
 func TestDecideActionEmptyRulesMatchConnectorDecide(t *testing.T) {
-	allAsk := DefaultConnectorGrant("github")
+	allAsk := ConnectorGrant{Connector: "github", Scope: ScopeAll, Changes: ChangesAsk}
 	theseAllow, err := ParseConnectorGrant("github", "these", []string{"a", "b"}, "allow")
 	if err != nil {
 		t.Fatal(err)
@@ -33,7 +33,7 @@ func TestDecideActionEmptyRulesMatchConnectorDecide(t *testing.T) {
 }
 
 func TestDecideActionDeleteAlwaysAsks(t *testing.T) {
-	grant := DefaultConnectorGrant("github")
+	grant := ConnectorGrant{Connector: "github", Scope: ScopeAll, Changes: ChangesAsk}
 	for _, policy := range []ChangePolicy{ChangesAllow, ChangesBlock} {
 		got := DecideAction(grant, ActionRules{Delete: policy}, ConnectorDelete, "a")
 		if got != ConnectorAsk {
@@ -43,7 +43,7 @@ func TestDecideActionDeleteAlwaysAsks(t *testing.T) {
 }
 
 func TestDecideActionReadAsk(t *testing.T) {
-	grant := DefaultConnectorGrant("github")
+	grant := ConnectorGrant{Connector: "github", Scope: ScopeAll, Changes: ChangesAsk}
 	got := DecideAction(grant, ActionRules{Read: ChangesAsk}, ConnectorRead, "a")
 	if got != ConnectorAsk {
 		t.Fatalf("read ask = %s, want ask", got)
@@ -51,9 +51,9 @@ func TestDecideActionReadAsk(t *testing.T) {
 }
 
 func TestDecideActionChangeAllowOverridesGrantAsk(t *testing.T) {
-	grant := DefaultConnectorGrant("github")
+	grant := ConnectorGrant{Connector: "github", Scope: ScopeAll, Changes: ChangesAsk}
 	if grant.Changes != ChangesAsk {
-		t.Fatalf("default changes = %s, want ask", grant.Changes)
+		t.Fatalf("all ask changes = %s, want ask", grant.Changes)
 	}
 	got := DecideAction(grant, ActionRules{Change: ChangesAllow}, ConnectorChange, "a")
 	if got != ConnectorAllow {

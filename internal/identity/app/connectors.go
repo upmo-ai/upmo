@@ -2,6 +2,7 @@ package app
 
 import (
 	"context"
+	"errors"
 	"log/slog"
 	"time"
 
@@ -12,7 +13,10 @@ import (
 // ConnectorGrantStore is the per-user connector grant table.
 type ConnectorGrantStore interface {
 	ListConnectorGrants(ctx context.Context, user domain.UserID) ([]domain.ConnectorGrant, error)
-	SaveConnectorGrant(ctx context.Context, user domain.UserID, grant domain.ConnectorGrant) error
+	// CreateConnectorGrant adds a grant, or returns domain.ErrGrantExists.
+	CreateConnectorGrant(ctx context.Context, user domain.UserID, grant domain.ConnectorGrant) error
+	// EditConnectorGrant changes a saved grant, or returns domain.ErrGrantMissing.
+	EditConnectorGrant(ctx context.Context, user domain.UserID, grant domain.ConnectorGrant) error
 	DeleteConnectorGrant(ctx context.Context, user domain.UserID, connector string) error
 	LoadConnectorGrant(ctx context.Context, user domain.UserID, connector string) (domain.ConnectorGrant, bool, error)
 }
@@ -23,24 +27,29 @@ type ConnectorGrants struct {
 	Log   *slog.Logger
 }
 
-// List returns saved grants. Missing connectors stay at the default.
+// List returns saved grants. A connector with no grant is blocked.
 func (g ConnectorGrants) List(ctx context.Context, user domain.UserID) ([]domain.ConnectorGrant, error) {
 	return g.Store.ListConnectorGrants(ctx, user)
 }
 
-// Put upserts one grant for the signed-in person.
-func (g ConnectorGrants) Put(ctx context.Context, user domain.UserID, connector, scope string, resources []string, changes string) (domain.ConnectorGrant, error) {
+// Put saves one grant for the signed-in person. A create never overwrites a
+// saved grant, and an edit never adds a missing one.
+func (g ConnectorGrants) Put(ctx context.Context, user domain.UserID, connector, scope string, resources []string, changes string, edit bool) (domain.ConnectorGrant, error) {
 	grant, err := domain.ParseConnectorGrant(connector, scope, resources, changes)
 	if err != nil {
 		return domain.ConnectorGrant{}, err
 	}
-	if err := g.Store.SaveConnectorGrant(ctx, user, grant); err != nil {
+	save := g.Store.CreateConnectorGrant
+	if edit {
+		save = g.Store.EditConnectorGrant
+	}
+	if err := save(ctx, user, grant); err != nil {
 		return domain.ConnectorGrant{}, err
 	}
 	return grant, nil
 }
 
-// Remove deletes a saved grant so the default applies again.
+// Remove deletes a saved grant, so the connector is blocked again.
 func (g ConnectorGrants) Remove(ctx context.Context, user domain.UserID, connector string) error {
 	name, err := domain.ParseConnector(connector)
 	if err != nil {
@@ -49,18 +58,24 @@ func (g ConnectorGrants) Remove(ctx context.Context, user domain.UserID, connect
 	return g.Store.DeleteConnectorGrant(ctx, user, name)
 }
 
-// Decide loads the saved grant, or the default, and returns allow, ask or block.
+var errNoGrantStore = errors.New("identity: no connector grant store")
+
+// Decide loads the saved grant and returns allow, ask or block. A missing
+// grant blocks, and so does any error.
 func (g ConnectorGrants) Decide(ctx context.Context, user domain.UserID, connector string, action domain.ConnectorAction, resource string) (domain.ConnectorVerdict, error) {
+	if g.Store == nil {
+		return domain.ConnectorBlock, errNoGrantStore
+	}
 	name, err := domain.ParseConnector(connector)
 	if err != nil {
-		return "", err
+		return domain.ConnectorBlock, err
 	}
 	grant, ok, err := g.Store.LoadConnectorGrant(ctx, user, name)
 	if err != nil {
-		return "", err
+		return domain.ConnectorBlock, err
 	}
 	if !ok {
-		grant = domain.DefaultConnectorGrant(name)
+		return domain.ConnectorBlock, nil
 	}
 	return domain.ConnectorDecide(grant, action, resource), nil
 }

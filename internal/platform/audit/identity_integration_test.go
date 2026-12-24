@@ -1106,6 +1106,59 @@ func TestConnectorGrantActionsSealEvents(t *testing.T) {
 	}
 }
 
+// editGrant is an If-Match: * PUT of one connector grant.
+func (k *kit) editGrant(path, session string, payload any) *httptest.ResponseRecorder {
+	raw, err := json.Marshal(payload)
+	if err != nil {
+		panic(err)
+	}
+	req := httptest.NewRequest(http.MethodPut, path, bytes.NewReader(raw))
+	req.RemoteAddr = "198.51.100.9:1000"
+	req.AddCookie(&http.Cookie{Name: httpapi.CookieName, Value: session})
+	req.Header.Set("If-Match", "*")
+	rec := httptest.NewRecorder()
+	k.served.ServeHTTP(rec, req)
+	return rec
+}
+
+func TestConnectorGrantRefusalsAndRepeatsSealNothing(t *testing.T) {
+	k := newKit(t)
+	cookie := k.signInOwner(t, "ada@example.com")
+	k.passkeySessions(t)
+	allow := map[string]any{"resource_scope": "these", "resource_ids": []string{"upmo-ai/upmo"}, "changes": "allow"}
+
+	if rec := k.sessionCall(http.MethodPut, "/api/connector-grants/github", cookie, allow); rec.Code != http.StatusOK {
+		t.Fatalf("create = %d %s", rec.Code, rec.Body.String())
+	}
+	_, position := lastEvent(t, k.owner)
+
+	if rec := k.sessionCall(http.MethodPut, "/api/connector-grants/github", cookie, map[string]any{"resource_scope": "all", "resource_ids": []string{}, "changes": "ask"}); rec.Code != http.StatusConflict {
+		t.Fatalf("second create = %d %s, want 409", rec.Code, rec.Body.String())
+	}
+	noNewEvent(t, k.owner, position)
+
+	if rec := k.editGrant("/api/connector-grants/slack", cookie, allow); rec.Code != http.StatusPreconditionFailed {
+		t.Fatalf("edit of a missing grant = %d %s, want 412", rec.Code, rec.Body.String())
+	}
+	noNewEvent(t, k.owner, position)
+
+	if rec := k.editGrant("/api/connector-grants/github", cookie, allow); rec.Code != http.StatusOK {
+		t.Fatalf("edit with equal values = %d %s", rec.Code, rec.Body.String())
+	}
+	noNewEvent(t, k.owner, position)
+
+	if rec := k.editGrant("/api/connector-grants/github", cookie, map[string]any{"resource_scope": "all", "resource_ids": []string{}, "changes": "block"}); rec.Code != http.StatusOK {
+		t.Fatalf("changed edit = %d %s", rec.Code, rec.Body.String())
+	}
+	row, _ := lastEvent(t, k.owner)
+	if row.Action != audit.ConnectorGrantSet || row.Outcome != audit.Success || row.TargetID != "github" {
+		t.Fatalf("event = %s %s target %s", row.Action, row.Outcome, row.TargetID)
+	}
+	if policy := row.Changes.Values["changes"].To; policy != "block" {
+		t.Fatalf("changes = %v, want block", policy)
+	}
+}
+
 func TestTeamActionsSealEvents(t *testing.T) {
 	k := newKit(t)
 	cookie := k.signInOwner(t, "ada@example.com")

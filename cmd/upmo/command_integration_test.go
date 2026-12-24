@@ -438,10 +438,10 @@ func TestMigrateCommandAppliesAllSchemasAndAgents(t *testing.T) {
 			Update: []string{"last_used_at"},
 		},
 		"identity.connector_grants": {
-			Table:  []string{"DELETE", "INSERT", "SELECT", "UPDATE"},
+			Table:  []string{"DELETE", "INSERT", "SELECT"},
 			Select: []string{"changes", "connector", "resource_ids", "resource_scope", "user_id"},
 			Insert: []string{"changes", "connector", "resource_ids", "resource_scope", "user_id"},
-			Update: []string{"changes", "connector", "resource_ids", "resource_scope", "user_id"},
+			Update: []string{"changes", "resource_ids", "resource_scope"},
 		},
 		"identity.goose_db_version": {},
 		"identity.passkeys": {
