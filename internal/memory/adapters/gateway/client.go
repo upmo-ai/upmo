@@ -23,7 +23,7 @@ const (
 	pathEmbed = "/upmo.gateway.v1.Gateway/Embed"
 )
 
-// Client calls the propose and embed routes for one install.
+// Client proposes on one route and embeds with the workspace embedding model.
 type Client struct {
 	base         string
 	http         *http.Client
@@ -39,7 +39,7 @@ type Call struct {
 
 // Open builds a client. baseURL is the install setting and serviceKey the
 // gateway key (UPMO_GATEWAY_KEY).
-// proposeRoute is the chat route for memory work. embedRoute is the embed route.
+// proposeRoute is the chat route for memory work.
 // development and caFile (UPMO_TLS_CA_FILE) decide the TLS the gateway must offer.
 func Open(baseURL, serviceKey, proposeRoute string, development bool, caFile string) (Client, error) {
 	parsed, err := url.Parse(baseURL)

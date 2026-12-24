@@ -3,9 +3,13 @@
 package postgres_test
 
 import (
+	"bytes"
 	"context"
+	"encoding/base64"
 	"errors"
 	"fmt"
+	"net/http"
+	"net/http/httptest"
 	"strings"
 	"testing"
 
@@ -14,11 +18,13 @@ import (
 
 	"github.com/upmo-ai/upmo/internal/identity"
 	"github.com/upmo-ai/upmo/internal/knowledge"
+	knowledgehttp "github.com/upmo-ai/upmo/internal/knowledge/adapters/http"
 	"github.com/upmo-ai/upmo/internal/knowledge/adapters/postgres"
 	"github.com/upmo-ai/upmo/internal/knowledge/app"
 	"github.com/upmo-ai/upmo/internal/knowledge/domain"
 	"github.com/upmo-ai/upmo/internal/platform/audit"
 	"github.com/upmo-ai/upmo/internal/platform/migrate"
+	"github.com/upmo-ai/upmo/internal/platform/svcsig"
 	"github.com/upmo-ai/upmo/internal/testutil/pgtest"
 )
 
@@ -277,6 +283,84 @@ func TestVectorNeedsAWorkspaceModel(t *testing.T) {
 	}
 	if got := countChunks(t, owner); got != [2]int{1, 0} {
 		t.Fatalf("chunks, vectors = %v, want [1 0]", got)
+	}
+}
+
+// UPM-338 5.d: with no workspace model a source added over HTTP is ready and
+// has no vector.
+func TestIngestWithoutWorkspaceModel(t *testing.T) {
+	owner := up(t)
+	pgtest.SetEmbeddingModel(t, owner, "", "")
+	secret := svcsig.KeyPrefix + svcsig.AudienceGateway + "_" + base64.RawStdEncoding.EncodeToString(bytes.Repeat([]byte{1}, 32))
+	embeds := 0
+	gatewaySrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		embeds++
+		http.Error(w, "No embedding model is set.", http.StatusConflict)
+	}))
+	t.Cleanup(gatewaySrv.Close)
+	client, err := knowledge.OpenEmbedder(gatewaySrv.URL, secret, true, "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	store := postgres.Store{Pool: pgtest.App(t, owner)}
+	folder, err := app.CreateFolder(context.Background(), store, ownerAccess, "Tea")
+	if err != nil {
+		t.Fatal(err)
+	}
+	mux := http.NewServeMux()
+	knowledgehttp.Handler{
+		Store:    store,
+		EmbedFor: func(userID string) app.Embedder { return client.For(userID) },
+		Access:   func(*http.Request) (app.Access, bool) { return ownerAccess, true },
+	}.Mount(mux, nil)
+	rec := httptest.NewRecorder()
+	mux.ServeHTTP(rec, httptest.NewRequest(http.MethodPost, "/api/knowledge/folders/"+folder+"/sources",
+		strings.NewReader(`{"title":"Notes","body":"Ada prefers oolong tea."}`)))
+	if rec.Code != http.StatusCreated || embeds != 1 {
+		t.Fatalf("add source = %d %q, embed calls = %d, want 201 and 1", rec.Code, rec.Body.String(), embeds)
+	}
+	var status string
+	if err := owner.QueryRow(context.Background(), `SELECT status FROM knowledge.sources`).Scan(&status); err != nil || status != "ready" {
+		t.Fatalf("status = %q %v, want ready", status, err)
+	}
+	if got := countChunks(t, owner); got != [2]int{1, 0} {
+		t.Fatalf("chunks, vectors = %v, want [1 0]", got)
+	}
+}
+
+type batchEmbed struct {
+	recordingEmbed
+	batches []int
+}
+
+func (b *batchEmbed) Embed(ctx context.Context, texts []string) (string, [][]float32, error) {
+	b.batches = append(b.batches, len(texts))
+	return b.recordingEmbed.Embed(ctx, texts)
+}
+
+// UPM-338 5.e: a source of 65 chunks is embedded in calls of 64 and 1.
+func TestIngestEmbedsInBatches(t *testing.T) {
+	owner := up(t)
+	store := postgres.Store{Pool: pgtest.App(t, owner)}
+	ctx := context.Background()
+	folder, err := app.CreateFolder(ctx, store, ownerAccess, "Tea")
+	if err != nil {
+		t.Fatal(err)
+	}
+	var body strings.Builder
+	for i := range 65 {
+		fmt.Fprintf(&body, "# Section %d\n\n%s\n\n", i, domainNumbered(300))
+	}
+	embed := &batchEmbed{recordingEmbed: recordingEmbed{model: "model-a"}}
+	got, err := app.Ingest(ctx, store, ownerAccess, nil, embed, app.Draft{FolderID: folder, Title: "Long", Body: body.String()})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got.Chunks != 65 || fmt.Sprint(embed.batches) != "[64 1]" {
+		t.Fatalf("chunks = %d, batches = %v, want 65 and [64 1]", got.Chunks, embed.batches)
+	}
+	if stored := countChunks(t, owner); stored != [2]int{65, 65} {
+		t.Fatalf("chunks, vectors = %v, want [65 65]", stored)
 	}
 }
 

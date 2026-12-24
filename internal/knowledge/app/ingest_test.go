@@ -72,41 +72,6 @@ func TestIngestEmbedsPrefixAndBodyNotTheTitle(t *testing.T) {
 	}
 }
 
-// UPM-338 5.d: a missing workspace model still saves chunks for full-text search.
-func TestIngestWithoutWorkspaceModel(t *testing.T) {
-	store := &ingestStore{}
-	_, err := Ingest(context.Background(), store, allowAll, nil, &scriptEmbed{err: ErrNoEmbeddingModel}, Draft{
-		FolderID: folderID, Title: "Notes", Body: "Ada prefers oolong tea",
-	})
-	if err != nil || len(store.saved) != 1 || store.saved[0].Vector != nil {
-		t.Fatalf("err=%v saved=%+v, want one chunk without a vector", err, store.saved)
-	}
-}
-
-type batchEmbed struct{ batches []int }
-
-func (b *batchEmbed) Embed(_ context.Context, texts []string) (string, [][]float32, error) {
-	b.batches = append(b.batches, len(texts))
-	vectors := make([][]float32, len(texts))
-	for i := range vectors {
-		vectors[i] = hot(i)
-	}
-	return "model-a", vectors, nil
-}
-
-// UPM-338 5.e: embed requests are capped at 64 texts.
-func TestPrepareEmbedsInBatches(t *testing.T) {
-	pieces := make([]Piece, 65)
-	for i := range pieces {
-		pieces[i].Body = "Ada prefers tea"
-	}
-	embed := &batchEmbed{}
-	got, err := prepare(context.Background(), nil, embed, pieces)
-	if err != nil || len(got) != 65 || len(embed.batches) != 2 || embed.batches[0] != 64 || embed.batches[1] != 1 {
-		t.Fatalf("err=%v chunks=%d batches=%v, want 65 [64 1]", err, len(got), embed.batches)
-	}
-}
-
 func TestIngestQuarantinesThePrefixWhenTheSummarizerFails(t *testing.T) {
 	store := &ingestStore{}
 	sum := &scriptPrefix{err: errors.New("summarizer failed"), text: "should not store"}

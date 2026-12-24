@@ -83,7 +83,6 @@ func oneHot(i int) []float32 {
 type memStore struct {
 	done       bool
 	model      string
-	noModel    bool
 	active     [][32]byte
 	forgotten  [][32]byte
 	added      []Fact
@@ -107,25 +106,10 @@ func (m *memStore) InTx(_ context.Context, _ string, fn func(Tx) error) error {
 func (m *memStore) Already(context.Context, Key) (bool, error) { return m.done, nil }
 
 func (m *memStore) EmbeddingModel(context.Context) (string, error) {
-	if m.noModel {
-		return "", nil
-	}
 	if m.model == "" {
 		return "model-a", nil
 	}
 	return m.model, nil
-}
-
-// UPM-338 5.f: a missing workspace model does not propose or record an extract.
-func TestExtractWaitsForAWorkspaceModel(t *testing.T) {
-	store := &memStore{noModel: true}
-	propose := &scriptPropose{bodies: []string{`[{"claim":"Ada prefers tea","changes_behavior":true}]`}}
-	if _, err := Extract(t.Context(), store, propose, &scriptEmbed{}, testSource("Ada prefers tea.")); err != nil {
-		t.Fatal(err)
-	}
-	if propose.calls != 0 || len(store.added) != 0 || store.records != 0 {
-		t.Fatalf("proposals=%d facts=%d records=%d, want 0 0 0", propose.calls, len(store.added), store.records)
-	}
 }
 
 func (m *memStore) Record(context.Context, Key, time.Time) error {

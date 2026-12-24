@@ -12,7 +12,7 @@ import (
 )
 
 // SeedEmbeddingModel fills the empty workspace setting from the first usable
-// public embed route hop. A concurrent worker can win the conditional update;
+// house hop of the route Store.ByName would pick. A concurrent worker can win the conditional update;
 // only that worker records the matching audit event.
 func SeedEmbeddingModel(ctx context.Context, owner *pgxpool.Pool, route string, embeds func(adapter, baseURL string) bool) (bool, error) {
 	tx, err := owner.Begin(ctx)
@@ -21,11 +21,17 @@ func SeedEmbeddingModel(ctx context.Context, owner *pgxpool.Pool, route string, 
 	}
 	defer func() { _ = tx.Rollback(ctx) }()
 	rows, err := tx.Query(ctx, `
+		WITH r AS (
+			SELECT id, capability FROM gateway.routes
+			WHERE name = $1 AND (installed OR visibility <> 'private')
+			ORDER BY installed DESC, (visibility <> 'private') DESC, id
+			LIMIT 1
+		)
 		SELECT a.id::text, a.adapter, a.base_url, l.model
-		FROM gateway.routes AS r
+		FROM r
 		JOIN gateway.route_links AS l ON l.route_id = r.id
 		JOIN gateway.provider_accounts AS a ON a.id = l.provider_account_id
-		WHERE r.name = $1 AND r.visibility <> 'private' AND r.capability = 'embed'
+		WHERE r.capability = 'embed'
 		  AND a.house AND a.enabled
 		  AND NOT EXISTS (
 			SELECT 1 FROM gateway.provider_models AS pm
@@ -47,6 +53,8 @@ func SeedEmbeddingModel(ctx context.Context, owner *pgxpool.Pool, route string, 
 			break
 		}
 	}
+	// The update below runs on the same connection.
+	rows.Close()
 	if err := rows.Err(); err != nil {
 		return false, err
 	}

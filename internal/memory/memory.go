@@ -74,7 +74,7 @@ func AddFact(ctx context.Context, editor Editor, userID, claim string, at time.T
 func NewFacts(pool *pgxpool.Pool) Facts { return postgres.Facts{Pool: pool} }
 
 // OpenGateway returns a gateway client that proposes on proposeRoute and
-// embeds on embedRoute, signed with serviceKey. development and caFile
+// embeds with the workspace embedding model, signed with serviceKey. development and caFile
 // (UPMO_TLS_CA_FILE) decide the TLS the gateway must offer.
 func OpenGateway(baseURL, serviceKey, proposeRoute string, development bool, caFile string) (GatewayClient, error) {
 	return gateway.Open(baseURL, serviceKey, proposeRoute, development, caFile)

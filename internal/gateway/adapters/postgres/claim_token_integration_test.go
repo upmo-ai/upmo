@@ -21,6 +21,7 @@ import (
 	"github.com/upmo-ai/upmo/internal/gateway/domain"
 	knowledgegateway "github.com/upmo-ai/upmo/internal/knowledge/adapters/gateway"
 	memorygateway "github.com/upmo-ai/upmo/internal/memory/adapters/gateway"
+	"github.com/upmo-ai/upmo/internal/testutil/pgtest"
 )
 
 const claimRefusal = "Use a valid claim token for a task source.\n"
@@ -109,6 +110,7 @@ func TestClaimTokenBodyKey(t *testing.T) {
 	}
 
 	// The chat, memory, scout and knowledge clients omit the key and keep working.
+	pgtest.SetEmbeddingModel(t, w.pool, pinHouse, "m1")
 	srv := httptest.NewServer(mux)
 	t.Cleanup(srv.Close)
 	serviceKey := "upmo_svc_gateway_" + base64.RawStdEncoding.EncodeToString(bytes.Repeat([]byte{1}, 32))

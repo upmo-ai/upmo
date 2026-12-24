@@ -82,8 +82,8 @@ func OpenSidecar(baseURL, markitdownKey string, development bool, caFile string)
 	return convert.OpenSidecar(baseURL, markitdownKey, development, caFile)
 }
 
-// OpenEmbedder returns a gateway embed client on embedRoute, signed with the
-// gateway key. development and caFile (UPMO_TLS_CA_FILE) decide the TLS the
+// OpenEmbedder returns a client that embeds with the workspace embedding model,
+// signed with the gateway key. development and caFile (UPMO_TLS_CA_FILE) decide the TLS the
 // gateway must offer.
 func OpenEmbedder(baseURL, serviceKey string, development bool, caFile string) (EmbedClient, error) {
 	return gateway.Open(baseURL, serviceKey, development, caFile)

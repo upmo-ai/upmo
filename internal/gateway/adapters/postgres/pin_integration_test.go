@@ -253,15 +253,16 @@ func newPinWorld(t *testing.T, fail map[string]domain.FailureClass) pinWorld {
 		pool:    pool,
 		adapter: adapter,
 		disp: app.Dispatch{
-			Routes:  store,
-			Pins:    store,
-			Ledger:  store,
-			Limits:  store,
-			Secrets: pinSecrets(pinKeys),
-			Caps:    func(string) ([]string, bool) { return []string{"tools"}, true },
-			Chat:    map[string]app.Chatter{domain.AdapterFake: adapter},
-			Stream:  map[string]app.StreamChatter{domain.AdapterFake: adapter},
-			Embed:   map[string]app.Embedder{domain.AdapterFake: adapter},
+			Routes:    store,
+			Pins:      store,
+			Workspace: store,
+			Ledger:    store,
+			Limits:    store,
+			Secrets:   pinSecrets(pinKeys),
+			Caps:      func(string) ([]string, bool) { return []string{"tools"}, true },
+			Chat:      map[string]app.Chatter{domain.AdapterFake: adapter},
+			Stream:    map[string]app.StreamChatter{domain.AdapterFake: adapter},
+			Embed:     map[string]app.Embedder{domain.AdapterFake: adapter},
 		},
 	}
 }
@@ -616,6 +617,7 @@ func seedFakeVendorRate(t *testing.T, w *pinWorld, rateUSDPerMTok float64) {
 func TestFeature_UPM353_EachSourceWritesItsSourceAndPayer(t *testing.T) {
 	w := newPinWorld(t, nil)
 	seedFakeVendorRate(t, &w, 75.0)
+	pgtest.SetEmbeddingModel(t, w.pool, pinHouse, "m1")
 	mux := http.NewServeMux()
 	httpapi.Handler{Dispatch: w.disp}.Mount(mux)
 	srv := httptest.NewServer(mux)

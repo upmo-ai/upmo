@@ -34,6 +34,7 @@ const (
 // behind it.
 type wsWorld struct {
 	owner   *pgxpool.Pool
+	gw      *pgxpool.Pool
 	mux     *http.ServeMux
 	adapter *pinAdapter
 }
@@ -76,7 +77,7 @@ func newWSWorld(t *testing.T) wsWorld {
 		Secrets:   gateway.DispatchKeys{Pool: gw, Env: secretchain.EnvSecrets{}},
 		Embed:     map[string]app.Embedder{domain.AdapterFake: adapter},
 	}}.Mount(mux)
-	return wsWorld{owner: owner, mux: mux, adapter: adapter}
+	return wsWorld{owner: owner, gw: gw, mux: mux, adapter: adapter}
 }
 
 func (w wsWorld) embed(t *testing.T, body string) (int, string, map[string]any) {
@@ -157,6 +158,23 @@ func TestEmbedUsesWorkspaceModel(t *testing.T) {
 		if got[i] != want[i] {
 			t.Fatalf("ledger = %+v, want %+v", got, want)
 		}
+	}
+}
+
+// UPM-338 3.a through the real mount: the gateway process wires the
+// workspace model into its own dispatch.
+func TestMountedEmbedUsesWorkspaceModel(t *testing.T) {
+	w := newWSWorld(t)
+	pgtest.SetEmbeddingModel(t, w.owner, wsHouse, "m1")
+	w.mux = http.NewServeMux()
+	gateway.Mount(w.mux, w.gw, gateway.DispatchKeys{Pool: w.gw, Env: secretchain.EnvSecrets{}}, nil)
+	status, body, out := w.embed(t, `{"inputs":["Ada prefers tea"],"user_id":"`+wsPerson+`","source":"knowledge"}`)
+	if status != http.StatusOK || out["model"] != "m1" || vectorCount(out) != 1 {
+		t.Fatalf("mounted embed = %d %q model=%v vectors=%d, want 200 m1 1", status, body, out["model"], vectorCount(out))
+	}
+	want := wsLedgerRow{"workspace:embedding#0", wsHouse, wsPerson, "knowledge", "m1"}
+	if got := w.ledger(t); len(got) != 1 || got[0] != want {
+		t.Fatalf("ledger = %+v, want %+v", got, want)
 	}
 }
 

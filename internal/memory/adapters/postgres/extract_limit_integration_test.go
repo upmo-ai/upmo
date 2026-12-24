@@ -76,3 +76,34 @@ func TestExtractAllowsSourceOutsideLimitWindow(t *testing.T) {
 		t.Fatalf("report=%+v proposer calls=%d", rep, prop.calls)
 	}
 }
+
+// UPM-338 5.f: with no workspace model the job pays for no propose call and
+// records nothing, so the same source is read once a model is set.
+func TestExtractWaitsForAWorkspaceModel(t *testing.T) {
+	owner := up(t)
+	pgtest.SetEmbeddingModel(t, owner, "", "")
+	ctx := context.Background()
+	store := postgres.Facts{Pool: pgtest.App(t, owner)}
+	src := canned(5, "Ada prefers tea every morning")
+	prop := &scriptPropose{bodies: []string{`[{"claim":"Ada prefers tea","changes_behavior":true}]`}}
+	counts := func() (facts, extracts int) {
+		t.Helper()
+		if err := owner.QueryRow(ctx, `SELECT (SELECT count(*) FROM memory.facts), (SELECT count(*) FROM memory.extracts)`).Scan(&facts, &extracts); err != nil {
+			t.Fatal(err)
+		}
+		return facts, extracts
+	}
+	if _, err := app.Extract(ctx, store, prop, &scriptEmbed{model: "model-a"}, src); err != nil {
+		t.Fatal(err)
+	}
+	if facts, extracts := counts(); prop.calls != 0 || facts != 0 || extracts != 0 {
+		t.Fatalf("propose calls = %d, facts = %d, extracts = %d, want 0 0 0", prop.calls, facts, extracts)
+	}
+	pgtest.SetEmbeddingModel(t, owner, pgtest.EmbedAccount, "model-a")
+	if _, err := app.Extract(ctx, store, prop, &scriptEmbed{model: "model-a"}, src); err != nil {
+		t.Fatal(err)
+	}
+	if facts, extracts := counts(); prop.calls != 1 || facts != 1 || extracts != 1 {
+		t.Fatalf("with a model: propose calls = %d, facts = %d, extracts = %d, want 1 1 1", prop.calls, facts, extracts)
+	}
+}
