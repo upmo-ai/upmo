@@ -649,8 +649,11 @@ describe("member routes switch on the Models page", () => {
     is_owner: true,
   };
 
-  /** A stub whose switch read and sharing read answer as given; "pending" never answers and "failed" refuses. */
-  function clientWith(memberRoutes: boolean | "pending" | "failed", canShare: boolean | "pending" | "failed"): ApiClient {
+  /** A stub whose switch read and sharing read answer as given; "pending" never answers, "failed" refuses, "empty" answers 200 {}. */
+  function clientWith(
+    memberRoutes: boolean | "pending" | "failed",
+    canShare: boolean | "pending" | "failed" | "empty",
+  ): ApiClient {
     const stub = createStubApi();
     vi.stubGlobal(
       "fetch",
@@ -658,6 +661,7 @@ describe("member routes switch on the Models page", () => {
         if (String(input) !== "/api/providers/sharing") return new Response("{}", { status: 404 });
         if (canShare === "pending") return new Promise<Response>(() => {});
         if (canShare === "failed") return Response.json({ error: "gateway" }, { status: 500 });
+        if (canShare === "empty") return Response.json({});
         return Response.json({ can_share: canShare });
       }),
     );
@@ -703,6 +707,7 @@ describe("member routes switch on the Models page", () => {
     ["the switch failed to load", "failed", false],
     ["sharing still loading", false, "pending"],
     ["sharing failed to load", false, "failed"],
+    ["sharing answering 200 without can_share", false, "empty"],
   ] as const)("shows New route with %s", async (_, memberRoutes, canShare) => {
     renderAt("/settings/models", clientWith(memberRoutes, canShare));
     const table = await screen.findByRole("table", { name: "Routes" });

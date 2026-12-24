@@ -483,7 +483,7 @@ func (r Routes) Remove(ctx context.Context, who app.Caller, id string) error {
 	}
 	tag, err := tx.Exec(ctx, `DELETE FROM gateway.routes WHERE id = $1::uuid AND `+routeChangeable, id)
 	if err != nil {
-		return err
+		return mapRouteWrite(err)
 	}
 	// The switch can turn off after the links went: roll them back with the route.
 	if tag.RowsAffected() == 0 {
