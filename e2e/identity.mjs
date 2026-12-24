@@ -229,6 +229,22 @@ async function identityFlow(page) {
   await page.getByRole("heading", { level: 1, name: "Members" }).waitFor();
   await page.getByText("ada@example.com").waitFor();
 
+  await page.getByRole("link", { name: "Workspace", exact: true }).click();
+  await page.getByRole("heading", { level: 1, name: "Workspace" }).waitFor();
+  const clientDetails = page.getByRole("switch", { name: "Record IP address and user agent in audit events" });
+  await clientDetails.click();
+  await page.getByRole("button", { name: "Save workspace" }).click();
+  await page.getByText("Workspace saved.", { exact: true }).waitFor();
+  await page.reload({ waitUntil: "domcontentloaded" });
+  if (await clientDetails.isChecked()) throw new Error("audit client details switch stayed on after saving off");
+  await clientDetails.click();
+  await page.getByRole("button", { name: "Save workspace" }).click();
+  await page.getByText("Workspace saved.", { exact: true }).waitFor();
+  await page.reload({ waitUntil: "domcontentloaded" });
+  if (!(await clientDetails.isChecked())) throw new Error("audit client details switch stayed off after saving on");
+  await page.getByRole("link", { name: "Members", exact: true }).click();
+  await page.getByRole("heading", { level: 1, name: "Members" }).waitFor();
+
   const { ada } = await shareSetup(page);
   // The members list was read before the setup added people and a team, and the
   // app keeps what it read. Start from fresh data.
