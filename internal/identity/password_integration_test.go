@@ -62,7 +62,7 @@ func TestPasswordSignIn(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if _, err := pool.Exec(ctx, `
+	if _, err := ownerPool.Exec(ctx, `
 		INSERT INTO identity.passkeys (
 		  user_id, credential_id, public_key, sign_count, aaguid, transports,
 		  backup_eligible, backup_state, attestation, name, created_at)
@@ -181,7 +181,7 @@ func TestPasswordSignIn(t *testing.T) {
 		t.Fatalf("busy %d retry %q %s", busy.Code, busy.Header().Get("Retry-After"), busy.Body.String())
 	}
 
-	if _, err := pool.Exec(ctx, `DELETE FROM identity.passkeys WHERE user_id = $1`, user); err != nil {
+	if _, err := ownerPool.Exec(ctx, `DELETE FROM identity.passkeys WHERE user_id = $1`, user); err != nil {
 		t.Fatal(err)
 	}
 	removed := postPassword(t, mux, http.MethodDelete, "/api/password", passwordCookie, nil)
@@ -245,7 +245,7 @@ func TestPasswordAndPasskeyRemovalsCannotBothPass(t *testing.T) {
 		t.Fatal(err)
 	}
 	var passkey string
-	if err := pool.QueryRow(ctx, `
+	if err := ownerPool.QueryRow(ctx, `
 		INSERT INTO identity.passkeys (
 		  user_id, credential_id, public_key, sign_count, aaguid, transports,
 		  backup_eligible, backup_state, attestation, name, created_at)
@@ -254,12 +254,16 @@ func TestPasswordAndPasskeyRemovalsCannotBothPass(t *testing.T) {
 		t.Fatal(err)
 	}
 	store := postgres.Passkeys{Pool: pool}
+	_, actor, err := identity.Sessions(pool, domain.IdleTimeout, domain.MaxAge).Start(ctx, user, "passkey", "")
+	if err != nil {
+		t.Fatal(err)
+	}
 	errs := make(chan error, 2)
 	var wg sync.WaitGroup
 	wg.Add(2)
 	go func() {
 		defer wg.Done()
-		_, err := store.DeletePasskey(ctx, user, passkey)
+		_, err := store.RemovePasskey(ctx, user, actor.ID, passkey)
 		errs <- err
 	}()
 	go func() {
@@ -294,7 +298,7 @@ func TestPasswordStore(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if _, err := pool.Exec(ctx, `
+	if _, err := ownerPool.Exec(ctx, `
 		INSERT INTO identity.passkeys (
 		  user_id, credential_id, public_key, sign_count, aaguid, transports,
 		  backup_eligible, backup_state, attestation, name, created_at)
