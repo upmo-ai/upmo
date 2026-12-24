@@ -847,6 +847,29 @@ func TestBackupScansThePasswordKeyOfFiveFields(t *testing.T) {
 	if got := strings.Join(meta.KeyIDs, ","); got != "k1,k3" {
 		t.Fatalf("db/meta.json key_ids = %s, want k1,k3", got)
 	}
+	if len(meta.Tables) == 0 {
+		t.Fatal("db/meta.json has no tables")
+	}
+	for _, tbl := range meta.Tables {
+		if tbl.Name == "goose_checksums" {
+			t.Fatalf("db/meta.json carries %s.goose_checksums, want it excluded", tbl.Schema)
+		}
+	}
+}
+
+// wantIdentityChecksums checks that restore recorded one checksum per applied
+// identity migration, so the forward migrate sees matching files.
+func wantIdentityChecksums(t *testing.T, ctx context.Context, owner *pgxpool.Pool) {
+	t.Helper()
+	var sums, applied int
+	if err := owner.QueryRow(ctx, `SELECT
+		(SELECT count(*) FROM identity.goose_checksums),
+		(SELECT count(DISTINCT version_id) FROM identity.goose_db_version WHERE is_applied AND version_id > 0)`).Scan(&sums, &applied); err != nil {
+		t.Fatalf("identity checksums: %v", err)
+	}
+	if applied == 0 || sums != applied {
+		t.Fatalf("identity.goose_checksums rows = %d, want %d (applied versions)", sums, applied)
+	}
 }
 
 // Invariant 8 (4d1), the backup part: the key-id scan reads field 1 of a
@@ -1104,6 +1127,7 @@ func TestBackupRestoreWipesExistingTargetData(t *testing.T) {
 	if got, err := os.ReadFile(filepath.Join(dstArt, "kept.txt")); err != nil || string(got) != "kept" {
 		t.Fatalf("kept.txt = %q, err=%v", got, err)
 	}
+	wantIdentityChecksums(t, ctx, dstOwner)
 }
 
 func TestBackupRestoreModesPassphraseNoEncryptAndRequireEncrypted(t *testing.T) {
@@ -1582,6 +1606,7 @@ func TestRestoreOntoPopulatedDifferentHeadTargetStagingAndDrop(t *testing.T) {
 	if afterVersions[agents.Schema] < 1 {
 		t.Fatalf("expected agents schema after Case C restore, got %v", afterVersions)
 	}
+	wantIdentityChecksums(t, ctx, dstOwner)
 }
 
 func TestBackupRestoreRejectsNonBypassRLSRole(t *testing.T) {

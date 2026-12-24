@@ -140,6 +140,7 @@ GRANT SELECT, INSERT, UPDATE, DELETE ON ALL TABLES IN SCHEMA platform TO upmo_ap
 GRANT USAGE, SELECT ON ALL SEQUENCES IN SCHEMA platform TO upmo_app;
 ALTER DEFAULT PRIVILEGES IN SCHEMA platform GRANT USAGE, SELECT ON SEQUENCES TO upmo_app;
 REVOKE ALL ON platform.goose_db_version FROM upmo_app;
+REVOKE ALL ON platform.goose_checksums FROM upmo_app;
 REVOKE ALL ON platform.river_migration FROM upmo_app;
 `); err != nil {
 			return fmt.Errorf("backup: river grants: %w", err)
@@ -169,5 +170,5 @@ func migrateUpTo(ctx context.Context, pool *pgxpool.Pool, schema string, files f
 	if _, err := provider.UpTo(ctx, targetVersion); err != nil {
 		return fmt.Errorf("backup: migrate %s to %d: %w", schema, targetVersion, err)
 	}
-	return nil
+	return migrate.Record(ctx, pool, schema, files)
 }
