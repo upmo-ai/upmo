@@ -1,10 +1,12 @@
 #!/bin/sh
 # Start Postgres, the worker, gateway and brain for this checkout's e2e project, and print one
 # sign-in link. A second run recovers instead of bootstrapping again. In an
-# e2e project (upmo-e2e-*) every run also resets the e2e person and empties the
-# identity throttle with e2e/reset.sql, then seeds the tasks, gateway and chats
-# so it starts from the same state. The default
-# project is a dev database and is never reset or seeded.
+# e2e project (upmo-e2e-*) every run pins the embedded model catalog with
+# e2e/catalog.sql before the worker starts, so the worker never fetches
+# models.dev. It also resets the e2e person and empties the identity throttle
+# with e2e/reset.sql, then seeds the tasks, gateway and chats so it starts from
+# the same state. The default project is a dev database and is never pinned,
+# reset or seeded.
 set -eu
 
 cd "$(CDPATH= cd -- "$(dirname "$0")/.." && pwd)"
@@ -61,6 +63,13 @@ case $link in
   *)
     say "brain did not print a link"
     exit 1
+    ;;
+esac
+
+case $project in
+  upmo-e2e-*)
+    say "pinning the embedded model catalog"
+    dc exec -T postgres psql -U upmo -d upmo -q -v ON_ERROR_STOP=1 -f - <e2e/catalog.sql >&2
     ;;
 esac
 
