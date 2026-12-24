@@ -33,11 +33,6 @@ func New(sessions app.Service, passkeys app.Passkeys, passwords app.Passwords) I
 	}
 }
 
-// Fresh reports whether the session may change a credential.
-func (id Identity) Fresh(session app.Session) bool {
-	return id.Passkeys.Fresh(session)
-}
-
 // StepUp reports whether the session may make a sensitive change. It is
 // false when the passkeys could not be read.
 func (id Identity) StepUp(ctx context.Context, session app.Session) bool {

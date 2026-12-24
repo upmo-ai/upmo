@@ -1,5 +1,5 @@
 import { createRequire } from "node:module";
-import { openAccountItem, signInWithPassword } from "./session.mjs";
+import { openAccountItem, signInWithPassword, stepUpWithPasskey } from "./session.mjs";
 
 // The official image ships browsers, not the npm package. e2e/run.sh installs
 // playwright@1.61.1 and pg here. NODE_PATH does not apply to ESM imports.
@@ -61,6 +61,16 @@ try {
   const admin = await browser.newContext({ viewport: { width: 1280, height: 800 }, colorScheme: "light", reducedMotion: "reduce" });
   const ada = await admin.newPage();
   await signInWithPassword(ada, url);
+  // A password session on a passkey account invites nobody until a passkey step-up.
+  const adminRole = (await (await ada.request.get(at("/api/roles"))).json()).find((role) => role.system === "admin");
+  const refused = await ada.request.post(at("/api/members"), {
+    data: { email: patEmail, name: patName, role_id: adminRole?.id },
+  });
+  const refusedError = refused.status() === 403 ? (await refused.json()).error : "";
+  if (refusedError !== "sign in again") {
+    throw new Error(`a password session invite answered ${refused.status()} ${JSON.stringify(refusedError)}, want 403 sign in again`);
+  }
+  await stepUpWithPasskey(ada);
   const token = await patLink(ada.request);
   if (typeof token !== "string" || token === "") throw new Error("Pat's link has no token");
   await admin.close();
@@ -113,6 +123,16 @@ try {
   await page.getByRole("dialog").waitFor({ state: "hidden" });
   await passkeys.first().waitFor({ state: "detached" });
   await cdp.send("WebAuthn.removeVirtualAuthenticator", { authenticatorId });
+  // Pat's link session needs one passkey step-up to set the password; the
+  // removal right after rides on it.
+  const joined = {
+    password: statuses("PUT", "/api/password"),
+    finish: statuses("POST", "/api/passkeys/step-up/finish"),
+    remove: answers.filter((a) => a.method === "DELETE" && a.path.startsWith("/api/passkeys/")).map((a) => a.status),
+  };
+  if (JSON.stringify(joined) !== JSON.stringify({ password: [403, 204], finish: [204], remove: [200] })) {
+    throw new Error(`step 1: the link session answered ${JSON.stringify(joined)}`);
+  }
 
   // 2. A stale team create asks for the password once, in the shell's dialog, and is sent again.
   await ageSession(patId);

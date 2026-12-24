@@ -93,7 +93,7 @@ func TestPasswordFlowsThroughTheWorker(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	ada := finishLink(t, mux, soft, link)
+	ada := steppedLink(t, mux, soft, link)
 	adaID := userByEmail(t, pool, ctx, "ada@example.com")
 
 	// Set, then change: each is a new five-field value, and only the new
@@ -111,8 +111,21 @@ func TestPasswordFlowsThroughTheWorker(t *testing.T) {
 	if rec := signIn("ada@example.com", "correct horse battery"); rec.Code != http.StatusUnauthorized || rec.Body.String() != wrongPasswordBody {
 		t.Fatalf("old password = %d %q", rec.Code, rec.Body.String())
 	}
-	if rec := signIn("ada@example.com", "another horse battery"); rec.Code != http.StatusOK {
-		t.Fatalf("new password = %d %s", rec.Code, rec.Body.String())
+	adaPassword := signIn("ada@example.com", "another horse battery")
+	if adaPassword.Code != http.StatusOK {
+		t.Fatalf("new password = %d %s", adaPassword.Code, adaPassword.Body.String())
+	}
+	// A password session on a passkey account adds and removes no passkey,
+	// and a password is no step-up for it.
+	lostSession := cookie(t, adaPassword, httpapi.CookieName)
+	var oldPasskey string
+	if err := owner.QueryRow(ctx, `SELECT id::text FROM identity.passkeys WHERE user_id = $1`, adaID).Scan(&oldPasskey); err != nil {
+		t.Fatal(err)
+	}
+	refused(t, "add options on a password session", call(mux, http.MethodPost, "/api/passkeys/options", lostSession, nil))
+	refused(t, "remove on a password session", call(mux, http.MethodDelete, "/api/passkeys/"+oldPasskey, lostSession, nil))
+	if rec := postPassword(t, mux, http.MethodPost, "/api/session/verify/password", lostSession, map[string]string{"password": "another horse battery"}); rec.Code != http.StatusForbidden || rec.Body.String() != usePasskeyBody {
+		t.Fatalf("verify on a passkey account = %d %q, want 403 %q", rec.Code, rec.Body.String(), usePasskeyBody)
 	}
 
 	// Clear while the passkey remains: nothing is stored and the password no
@@ -141,8 +154,19 @@ func TestPasswordFlowsThroughTheWorker(t *testing.T) {
 		t.Fatal(err)
 	}
 	recovered := finishLink(t, mux, lost, token)
+	refused(t, "set on the recover link session", set(recovered, "recovered horse battery"))
+	passkeyStepUp(t, mux, lost, recovered, handleOf(t, ctx, pool))
 	if rec := set(recovered, "recovered horse battery"); rec.Code != http.StatusNoContent {
 		t.Fatalf("set after recover = %d %s", rec.Code, rec.Body.String())
+	}
+	if rec := call(mux, http.MethodDelete, "/api/passkeys/"+oldPasskey, recovered, nil); rec.Code != http.StatusOK {
+		t.Fatalf("remove the lost passkey = %d %s", rec.Code, rec.Body.String())
+	}
+	var left []struct {
+		ID string `json:"id"`
+	}
+	if rec := call(mux, http.MethodGet, "/api/passkeys", recovered, nil); rec.Code != http.StatusOK || json.Unmarshal(rec.Body.Bytes(), &left) != nil || len(left) != 1 {
+		t.Fatalf("passkeys after recover = %d %s, want exactly 1", rec.Code, rec.Body.String())
 	}
 	storedPassword(t, ctx, owner, adaID)
 	if rec := signIn("ada@example.com", "recovered horse battery"); rec.Code != http.StatusOK {
@@ -168,7 +192,7 @@ func TestPasswordFlowsThroughTheWorker(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	bob := finishLink(t, mux, bobSoft, invited.Token)
+	bob := steppedLink(t, mux, bobSoft, invited.Token)
 	if rec := set(bob, "tide copper leaflet"); rec.Code != http.StatusNoContent {
 		t.Fatalf("invited set = %d %s", rec.Code, rec.Body.String())
 	}
