@@ -22,7 +22,7 @@ var secretColumns = map[string][]string{
 	"sessions":            {"token_hash"},
 	"api_tokens":          {"token_hash"},
 	"sign_in_links":       {"token_hash"},
-	"webauthn_challenges": {"session", "token_hash"},
+	"webauthn_challenges": {"session", "spent_at", "token_hash"},
 }
 
 func TestAppCannotReadSecretColumns(t *testing.T) {

@@ -296,6 +296,81 @@ func TestPasskeyRemoveKeepsTheLastWay(t *testing.T) {
 	}
 }
 
+// Two direct removals wait on each other's person lock, so the second sees
+// that its passkey became the last way to sign in.
+func TestPasskeyRemoveLocksThePerson(t *testing.T) {
+	r := newPasskeyRig(t)
+	one, two := r.passkey(t, r.ada, []byte("ada-1")), r.passkey(t, r.ada, []byte("ada-2"))
+	err := holdAndRace(t, r,
+		func(tx pgx.Tx) error {
+			_, err := tx.Exec(r.ctx, `SELECT identity.passkey_remove($1, $2::uuid)`, r.adaSess, one)
+			return err
+		},
+		func() error {
+			_, err := r.app.Exec(r.ctx, `SELECT identity.passkey_remove($1, $2::uuid)`, r.adaSess, two)
+			return err
+		})
+	if pgCode(err) != "23514" {
+		t.Fatalf("second removal = %v, want SQLSTATE 23514", err)
+	}
+}
+
+// A session that ends while a change waits for the person lock changes nothing.
+func TestPasskeyDefinersRecheckTheSession(t *testing.T) {
+	for name, change := range map[string]func(*passkeyRig, []byte, string) error{
+		"add": func(r *passkeyRig, hash []byte, _ string) error {
+			_, err := r.app.Exec(r.ctx, addSQL, hash, []byte("ada-late"), 0, "Late", r.now)
+			return err
+		},
+		"rename": func(r *passkeyRig, hash []byte, id string) error {
+			_, err := r.app.Exec(r.ctx, `SELECT identity.passkey_rename($1, $2::uuid, 'Late')`, hash, id)
+			return err
+		},
+		"remove": func(r *passkeyRig, hash []byte, id string) error {
+			_, err := r.app.Exec(r.ctx, `SELECT identity.passkey_remove($1, $2::uuid)`, hash, id)
+			return err
+		},
+	} {
+		t.Run(name, func(t *testing.T) {
+			r := newPasskeyRig(t)
+			id := r.passkey(t, r.ada, []byte("ada-1"))
+			r.passkey(t, r.ada, []byte("ada-2"))
+			err := holdAndRace(t, r,
+				func(tx pgx.Tx) error {
+					if _, err := tx.Exec(r.ctx, `SELECT true FROM identity.users WHERE id = $1 FOR NO KEY UPDATE`, r.ada); err != nil {
+						return err
+					}
+					_, err := tx.Exec(r.ctx, `DELETE FROM identity.sessions WHERE user_id = $1`, r.ada)
+					return err
+				},
+				func() error { return change(r, r.adaSess, id) })
+			assertDenied(t, name+" by a session that ended", err)
+			if n := r.count(t, `SELECT count(*) FROM identity.passkeys WHERE user_id = $1 AND name = 'Passkey'`, r.ada); n != 2 {
+				t.Fatalf("unchanged passkeys = %d, want 2", n)
+			}
+			if n := r.count(t, `SELECT count(*) FROM identity.passkeys WHERE user_id = $1`, r.ada); n != 2 {
+				t.Fatalf("passkeys = %d, want 2", n)
+			}
+		})
+	}
+}
+
+// RedeemLink rolls everything back when the link belongs to someone else.
+func TestRedeemLinkRefusesAnotherPersonsLink(t *testing.T) {
+	r := newPasskeyRig(t)
+	link := r.link(t, r.bob, r.now.Add(time.Hour))
+	err := postgres.Passkeys{Pool: r.app}.RedeemLink(r.ctx, r.ada, link, domain.Credential{ID: []byte("stray"), PublicKey: []byte("stray"), Transports: []string{}, Attestation: "none"}, "Stray", r.now)
+	if !errors.Is(err, app.ErrInvalidLink) {
+		t.Fatalf("redeem of another person's link = %v, want ErrInvalidLink", err)
+	}
+	if n := r.count(t, `SELECT count(*) FROM identity.sign_in_links WHERE token_hash = $1 AND used_at IS NULL`, link); n != 1 {
+		t.Fatalf("Bob's live links = %d, want 1", n)
+	}
+	if n := r.count(t, `SELECT count(*) FROM identity.passkeys`); n != 0 {
+		t.Fatalf("passkeys = %d, want 0", n)
+	}
+}
+
 // passkey_redeem spends a live link and stores the passkey for the link's
 // person in one step. A dead link or a disabled person stores nothing.
 func TestPasskeyRedeemSpendsTheLink(t *testing.T) {
@@ -561,6 +636,31 @@ func TestThrottleTakeIgnoresAClockGoingBack(t *testing.T) {
 	var tokens float64
 	if err := owner.QueryRow(ctx, `SELECT tokens FROM identity.throttle WHERE key = '198.51.100.50'`).Scan(&tokens); err != nil || tokens != 8 {
 		t.Fatalf("tokens = %v %v, want 8", tokens, err)
+	}
+}
+
+// A bucket never holds more than its burst, however long it was idle.
+func TestThrottleTakeCapsAtTheBurst(t *testing.T) {
+	_, pool, ctx := upBoth(t)
+	store := postgres.Passkeys{Pool: pool}
+	at := time.Date(2026, 12, 1, 12, 0, 0, 0, time.UTC)
+	take := func(now time.Time) bool {
+		t.Helper()
+		ok, _, err := store.Take(ctx, "198.51.100.60", now, domain.ThrottleBurst, domain.ThrottlePerSecond)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return ok
+	}
+	take(at)
+	passed := 0
+	for range domain.ThrottleBurst + 1 {
+		if take(at.Add(time.Hour)) {
+			passed++
+		}
+	}
+	if passed != domain.ThrottleBurst {
+		t.Fatalf("takes passed after an idle hour = %d, want %d", passed, domain.ThrottleBurst)
 	}
 }
 

@@ -714,6 +714,12 @@ BEGIN
   IF NOT FOUND THEN
     RAISE EXCEPTION 'identity: invalid actor session' USING ERRCODE = '42501';
   END IF;
+  -- The session may have ended while this call waited for the lock.
+  PERFORM 1 FROM identity.sessions AS session
+  WHERE session.token_hash = actor_token_hash;
+  IF NOT FOUND THEN
+    RAISE EXCEPTION 'identity: invalid actor session' USING ERRCODE = '42501';
+  END IF;
 
   INSERT INTO identity.passkeys AS passkey (
     user_id, credential_id, public_key, sign_count, aaguid, transports,
@@ -752,6 +758,12 @@ BEGIN
   IF NOT FOUND THEN
     RAISE EXCEPTION 'identity: invalid actor session' USING ERRCODE = '42501';
   END IF;
+  -- The session may have ended while this call waited for the lock.
+  PERFORM 1 FROM identity.sessions AS session
+  WHERE session.token_hash = actor_token_hash;
+  IF NOT FOUND THEN
+    RAISE EXCEPTION 'identity: invalid actor session' USING ERRCODE = '42501';
+  END IF;
 
   UPDATE identity.passkeys AS passkey
   SET name = p_name
@@ -784,6 +796,12 @@ BEGIN
     AND person.disabled_at IS NULL
     AND person.joined_at IS NOT NULL
   FOR NO KEY UPDATE OF person;
+  IF NOT FOUND THEN
+    RAISE EXCEPTION 'identity: invalid actor session' USING ERRCODE = '42501';
+  END IF;
+  -- The session may have ended while this call waited for the lock.
+  PERFORM 1 FROM identity.sessions AS session
+  WHERE session.token_hash = actor_token_hash;
   IF NOT FOUND THEN
     RAISE EXCEPTION 'identity: invalid actor session' USING ERRCODE = '42501';
   END IF;
