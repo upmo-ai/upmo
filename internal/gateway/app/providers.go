@@ -62,12 +62,14 @@ func (InUseError) Error() string { return "gateway: provider in use by a route" 
 // Caller is the person a provider call is for. Allow is the permissions they
 // hold (settings:manage when they may share). Teams are the teams they are
 // on. The store writes user, allow and teams into the transaction that row
-// security reads.
+// security reads. The member switches say whether their own private accounts
+// and routes are on.
 type Caller struct {
 	User                   string
 	Allow                  string
 	Teams                  []string
 	MemberProvidersAllowed bool
+	MemberRoutesAllowed    bool
 }
 
 func (c Caller) hasAllow(perm string) bool {

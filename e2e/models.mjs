@@ -362,6 +362,29 @@ try {
     throw new Error(`the stored steps are ${JSON.stringify(keptSteps)}`);
   }
 
+  // The workspace turns member routes off: the member keeps the route but cannot add or delete one.
+  const {
+    rows: [{ allow_member_routes: routesBefore }],
+  } = await db.query("SELECT allow_member_routes FROM identity.workspace WHERE id");
+  try {
+    await db.query("UPDATE identity.workspace SET allow_member_routes = false WHERE id");
+    await member.goto(new URL("/settings/models", url).href, { waitUntil: "domcontentloaded", timeout: 30_000 });
+    await member.getByRole("heading", { level: 1, name: "Models and routes" }).waitFor();
+    await member
+      .getByRole("table", { name: "Routes" })
+      .getByText("Turned off by your workspace", { exact: true })
+      .waitFor();
+    if ((await member.getByRole("link", { name: "New route", exact: true }).count()) !== 0) {
+      throw new Error("the member is offered New route while member routes are off");
+    }
+    const refused = await member.request.delete(new URL(`/api/gateway/routes/${hiddenRouteId}`, url).href);
+    if (refused.status() !== 403) {
+      throw new Error(`deleting the member's route while member routes are off answered ${refused.status()}`);
+    }
+  } finally {
+    await db.query("UPDATE identity.workspace SET allow_member_routes = $1 WHERE id", [routesBefore]);
+  }
+
   await dropRoute(hiddenRouteId, member.request);
   hiddenRouteId = undefined;
 

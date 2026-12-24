@@ -201,6 +201,60 @@ describe("workspace settings on a live brain", () => {
     expect(Object.keys(state.bodies["PUT /api/workspace"]![1] as object)).not.toContain("updated_at");
   });
 
+  it("turns member routes on and saves the switch with every other field from the fresh read", async () => {
+    const state = brain();
+    renderAt("/admin/workspace");
+    await loaded();
+    const toggle = screen.getByRole("switch", { name: "Members can have their own routes" }) as HTMLInputElement;
+    expect(toggle.checked).toBe(false);
+
+    state.workspace = { ...state.workspace, time_zone: "Asia/Dhaka", updated_at: "2026-12-22T00:00:00Z" };
+    fireEvent.click(toggle);
+    expect(toggle.checked).toBe(true);
+    await waitFor(() => {
+      expect((screen.getByRole("button", { name: "Save workspace" }) as HTMLButtonElement).disabled).toBe(false);
+    });
+    fireEvent.click(screen.getByRole("button", { name: "Save workspace" }));
+
+    expect(await screen.findByText("Workspace saved.")).toBeTruthy();
+    expect(state.bodies["PUT /api/workspace"]).toEqual([
+      {
+        name: "Northwind",
+        logo_url: "https://northwind.example/logo.png",
+        time_zone: "Asia/Dhaka",
+        locale: "en-US",
+        default_route: "auto",
+        default_agent_id: null,
+        allow_member_providers: true,
+        allow_member_routes: true,
+        allow_member_connectors: true,
+        allow_member_agents: false,
+        sso_required: false,
+      },
+    ]);
+  });
+
+  it("a save that leaves the switch alone sends the fresh member routes value", async () => {
+    const state = brain();
+    renderAt("/admin/workspace");
+    await loaded();
+    expect((screen.getByRole("switch", { name: "Members can have their own routes" }) as HTMLInputElement).checked).toBe(false);
+
+    // Someone else turns member routes on after the page loaded.
+    state.workspace = { ...state.workspace, allow_member_routes: true, updated_at: "2026-12-22T00:00:00Z" };
+    type("Name", "Acme Labs");
+    await waitFor(() => {
+      expect((screen.getByRole("button", { name: "Save workspace" }) as HTMLButtonElement).disabled).toBe(false);
+    });
+    fireEvent.click(screen.getByRole("button", { name: "Save workspace" }));
+
+    expect(await screen.findByText("Workspace saved.")).toBeTruthy();
+    expect(state.bodies["PUT /api/workspace"]).toHaveLength(1);
+    const sent = state.bodies["PUT /api/workspace"]![0] as { name: string; allow_member_routes: boolean };
+    expect(sent.name).toBe("Acme Labs");
+    expect(sent.allow_member_routes).toBe(true);
+  });
+
   it("shows the agents error with Retry and disables Save workspace until the agents load", async () => {
     let up = false;
     brain({ agents: () => (up ? Response.json([helper]) : Response.json({ error: "unavailable" }, { status: 500 })) });

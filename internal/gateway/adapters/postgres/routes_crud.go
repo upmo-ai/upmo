@@ -36,7 +36,7 @@ const routeVisibleTo = `(r.installed
 	OR identity.may_use(r.owner_user_id, r.visibility, r.team_ids)
 	OR identity.may_manage(r.owner_user_id, r.visibility))`
 
-const routeChangeable = `(NOT installed AND identity.may_manage(owner_user_id, visibility))`
+const routeChangeable = `(NOT installed AND identity.may_manage_route(owner_user_id, visibility))`
 
 func scanListedRoute(row pgx.Row) (app.ListedRoute, error) {
 	var out app.ListedRoute
@@ -340,7 +340,7 @@ func (r Routes) Update(ctx context.Context, who app.Caller, id string, spec app.
 	}
 	if spec.HopsSet {
 		if _, err := tx.Exec(ctx, `DELETE FROM gateway.route_links WHERE route_id = $1::uuid`, id); err != nil {
-			return app.ListedRoute{}, err
+			return app.ListedRoute{}, mapRouteWrite(err)
 		}
 		if err := putRouteLinks(ctx, tx, id, hops); err != nil {
 			return app.ListedRoute{}, err
@@ -479,10 +479,15 @@ func (r Routes) Remove(ctx context.Context, who app.Caller, id string) error {
 		return err
 	}
 	if _, err := tx.Exec(ctx, `DELETE FROM gateway.route_links WHERE route_id = $1::uuid`, id); err != nil {
+		return mapRouteWrite(err)
+	}
+	tag, err := tx.Exec(ctx, `DELETE FROM gateway.routes WHERE id = $1::uuid AND `+routeChangeable, id)
+	if err != nil {
 		return err
 	}
-	if _, err := tx.Exec(ctx, `DELETE FROM gateway.routes WHERE id = $1::uuid AND `+routeChangeable, id); err != nil {
-		return err
+	// The switch can turn off after the links went: roll them back with the route.
+	if tag.RowsAffected() == 0 {
+		return app.ErrNotFound
 	}
 	if err := audit.Record(ctx, tx, audit.Event{
 		Action:   audit.RouteDelete,
@@ -671,7 +676,7 @@ func putRouteLinks(ctx context.Context, tx pgx.Tx, routeID string, hops []domain
 			VALUES ($1::uuid, $2, $3::uuid, $4, $5, $6, $7::text[], $8::uuid)`
 		}
 		if _, err := tx.Exec(ctx, sql, args...); err != nil {
-			return err
+			return mapRouteWrite(err)
 		}
 	}
 	return nil
@@ -729,8 +734,13 @@ func hopsEqual(a, b []app.ListedHop) bool {
 	return true
 }
 
+// mapRouteWrite turns a row security refusal (SQLSTATE 42501) into
+// app.ErrRouteForbidden and a name collision into app.ErrRouteDuplicate.
 func mapRouteWrite(err error) error {
 	var pgErr *pgconn.PgError
+	if errors.As(err, &pgErr) && pgErr.Code == "42501" {
+		return app.ErrRouteForbidden
+	}
 	if errors.As(err, &pgErr) && pgErr.Code == "23505" &&
 		(strings.Contains(pgErr.ConstraintName, "routes_private_name") || strings.Contains(pgErr.ConstraintName, "routes_shared_name")) {
 		return app.ErrRouteDuplicate

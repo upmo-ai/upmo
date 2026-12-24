@@ -97,7 +97,8 @@ func (s Store) ByName(ctx context.Context, name string) (domain.Route, error) {
 // ByNameFor loads one route by name for the calling principal. System workers
 // (who.User == "") only resolve installed or shared routes; user requests
 // resolve routes the user can use via identity.can_use, narrowed to who.TeamID
-// when set.
+// when set. A private route resolves only while the workspace lets the person
+// have one (identity.member_routes_allowed).
 func (s Store) ByNameFor(ctx context.Context, name string, who domain.Principal) (domain.Route, error) {
 	if who.User == "" {
 		return s.ByName(ctx, name)
@@ -143,7 +144,8 @@ func (s Store) ByNameFor(ctx context.Context, name string, who domain.Principal)
 		SELECT id::text, name, capability, decision
 		FROM gateway.routes
 		WHERE name = $1
-		  AND (installed OR identity.can_use($2::uuid, COALESCE($3::uuid[], '{}'), owner_user_id, visibility, team_ids))
+		  AND (installed OR (identity.can_use($2::uuid, COALESCE($3::uuid[], '{}'), owner_user_id, visibility, team_ids)
+		    AND (visibility <> 'private' OR identity.member_routes_allowed())))
 		ORDER BY installed DESC, (visibility <> 'private') DESC, id
 		LIMIT 1`, name, who.User, teams).Scan(&routeID, &r.Name, &cap, &decision)
 	if errors.Is(err, pgx.ErrNoRows) {
@@ -198,7 +200,8 @@ func (s Store) ByIDFor(ctx context.Context, id string, who domain.Principal) (do
 			EXISTS (SELECT 1 FROM gateway.route_links AS link WHERE link.route_id = r.id)
 		FROM gateway.routes AS r
 		WHERE id = $1::uuid
-		  AND (installed OR identity.can_use($2::uuid, COALESCE($3::uuid[], '{}'), owner_user_id, visibility, team_ids))`,
+		  AND (installed OR (identity.can_use($2::uuid, COALESCE($3::uuid[], '{}'), owner_user_id, visibility, team_ids)
+		    AND (visibility <> 'private' OR identity.member_routes_allowed())))`,
 		id, who.User, teams).Scan(&routeID, &r.Name, &cap, &decision, &hasLinks)
 	if errors.Is(err, pgx.ErrNoRows) {
 		return domain.Route{}, missing

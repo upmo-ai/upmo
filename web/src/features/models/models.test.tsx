@@ -1,6 +1,6 @@
 import { createMemoryHistory } from "@tanstack/react-router";
 import { act, cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
-import { afterEach, beforeEach, describe, expect, it } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
 import { App } from "../../App";
 import { BrainError, createStubApi, type ApiClient, type GatewayRoute, type ModelRole } from "../../app/api";
@@ -628,5 +628,88 @@ describe("UPM-483 Models settings", () => {
       fireEvent.click(link);
     });
     expect(await screen.findByRole("table", { name: "Routes" })).toBeTruthy();
+  });
+});
+
+describe("member routes switch on the Models page", () => {
+  const mine: GatewayRoute = {
+    id: "route-mine",
+    name: "mine",
+    scope: "own",
+    capability: "chat",
+    decision: "",
+    usable: false,
+    hops: [],
+    installed: false,
+    visibility: "private",
+    team_ids: [],
+    team_names: [],
+    can_manage: false,
+    can_use: false,
+    is_owner: true,
+  };
+
+  /** A stub whose switch read and sharing read answer as given; "pending" never answers and "failed" refuses. */
+  function clientWith(memberRoutes: boolean | "pending" | "failed", canShare: boolean | "pending" | "failed"): ApiClient {
+    const stub = createStubApi();
+    vi.stubGlobal(
+      "fetch",
+      vi.fn(async (input: RequestInfo | URL) => {
+        if (String(input) !== "/api/providers/sharing") return new Response("{}", { status: 404 });
+        if (canShare === "pending") return new Promise<Response>(() => {});
+        if (canShare === "failed") return Response.json({ error: "gateway" }, { status: 500 });
+        return Response.json({ can_share: canShare });
+      }),
+    );
+    return {
+      ...stub,
+      async workspace() {
+        if (memberRoutes === "pending") return new Promise(() => {});
+        if (memberRoutes === "failed") throw new BrainError(500, "workspace");
+        return { ...(await stub.workspace()), allow_member_routes: memberRoutes };
+      },
+      gateway: {
+        ...stub.gateway,
+        async routes() {
+          return [{ ...mine }];
+        },
+      },
+    };
+  }
+
+  beforeEach(() => {
+    localStorage.clear();
+  });
+
+  afterEach(() => {
+    cleanup();
+    vi.unstubAllGlobals();
+  });
+
+  it("hides New route and marks the person's own route off while the switch is off and they may not share", async () => {
+    renderAt("/settings/models", clientWith(false, false));
+    const table = await screen.findByRole("table", { name: "Routes" });
+    await waitFor(() => expect(within(table).getByText("Turned off by your workspace")).toBeTruthy());
+    expect(screen.queryByRole("link", { name: "New route" })).toBeNull();
+    expect(within(table).queryByText("Inactive")).toBeNull();
+    expect(within(table).queryByRole("link", { name: "Edit mine" })).toBeNull();
+    expect(within(table).queryByRole("button", { name: "Delete mine" })).toBeNull();
+  });
+
+  it.each([
+    ["off and may share", false, true],
+    ["on and may not share", true, false],
+    ["the switch still loading", "pending", false],
+    ["the switch failed to load", "failed", false],
+    ["sharing still loading", false, "pending"],
+    ["sharing failed to load", false, "failed"],
+  ] as const)("shows New route with %s", async (_, memberRoutes, canShare) => {
+    renderAt("/settings/models", clientWith(memberRoutes, canShare));
+    const table = await screen.findByRole("table", { name: "Routes" });
+    expect(await screen.findByRole("link", { name: "New route" })).toBeTruthy();
+    // Give both reads time to settle; the server decides, so the link stays.
+    await new Promise((resolve) => setTimeout(resolve, 50));
+    expect(screen.getByRole("link", { name: "New route" })).toBeTruthy();
+    expect(within(table).queryByText("Turned off by your workspace")).toBeNull();
   });
 });
