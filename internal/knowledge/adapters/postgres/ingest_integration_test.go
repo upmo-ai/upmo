@@ -222,25 +222,72 @@ func TestSearchRRFAddsDenseHitMissedByFTS(t *testing.T) {
 	}
 }
 
+// UPM-338 5.a: with the workspace model m1, a chunk with m1 is stored and
+// one with m2 is refused.
 func TestMixedEmbeddingModelIsRefused(t *testing.T) {
 	owner := up(t)
+	pgtest.SetEmbeddingModel(t, owner, pgtest.EmbedAccount, "m1")
 	store := postgres.Store{Pool: pgtest.App(t, owner)}
 	ctx := context.Background()
 	folder, err := app.CreateFolder(ctx, store, ownerAccess, "Tea")
 	if err != nil {
 		t.Fatal(err)
 	}
-	if _, err := app.Ingest(ctx, store, ownerAccess, nil, &recordingEmbed{model: "model-a"}, app.Draft{
+	if _, err := app.Ingest(ctx, store, ownerAccess, nil, &recordingEmbed{model: "m1"}, app.Draft{
 		FolderID: folder, Title: "A", Body: "Ada prefers oolong tea.",
 	}); err != nil {
 		t.Fatal(err)
 	}
-	_, err = app.Ingest(ctx, store, ownerAccess, nil, &recordingEmbed{model: "model-b"}, app.Draft{
+	_, err = app.Ingest(ctx, store, ownerAccess, nil, &recordingEmbed{model: "m2"}, app.Draft{
 		FolderID: folder, Title: "B", Body: "The kettle holds tea for the team.",
 	})
-	if err == nil {
-		t.Fatal("mixed embedding_model was accepted")
+	if err == nil || !strings.Contains(err.Error(), "mixed embedding_model") {
+		t.Fatalf("chunk with m2 = %v, want mixed embedding_model", err)
 	}
+	if got := countChunks(t, owner); got != [2]int{1, 1} {
+		t.Fatalf("chunks, vectors = %v, want [1 1]", got)
+	}
+	var pinTable bool
+	if err := owner.QueryRow(ctx, `SELECT to_regclass('knowledge.embed_models') IS NOT NULL`).Scan(&pinTable); err != nil || pinTable {
+		t.Fatalf("knowledge.embed_models exists = %t %v, want false", pinTable, err)
+	}
+}
+
+// UPM-338 5.c: with no workspace model, a vector is refused and a chunk
+// without one is stored.
+func TestVectorNeedsAWorkspaceModel(t *testing.T) {
+	owner := up(t)
+	pgtest.SetEmbeddingModel(t, owner, "", "")
+	store := postgres.Store{Pool: pgtest.App(t, owner)}
+	ctx := context.Background()
+	folder, err := app.CreateFolder(ctx, store, ownerAccess, "Tea")
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, err = app.Ingest(ctx, store, ownerAccess, nil, &recordingEmbed{model: "m1"}, app.Draft{
+		FolderID: folder, Title: "A", Body: "Ada prefers oolong tea.",
+	})
+	if err == nil || !strings.Contains(err.Error(), "mixed embedding_model") {
+		t.Fatalf("chunk with m1 and no workspace model = %v, want mixed embedding_model", err)
+	}
+	if _, err := app.Ingest(ctx, store, ownerAccess, nil, nil, app.Draft{
+		FolderID: folder, Title: "B", Body: "The kettle holds tea for the team.",
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if got := countChunks(t, owner); got != [2]int{1, 0} {
+		t.Fatalf("chunks, vectors = %v, want [1 0]", got)
+	}
+}
+
+// countChunks is every chunk and every chunk with a vector.
+func countChunks(t *testing.T, owner *pgxpool.Pool) [2]int {
+	t.Helper()
+	var got [2]int
+	if err := owner.QueryRow(context.Background(), `SELECT count(*), count(embedding) FROM knowledge.chunks`).Scan(&got[0], &got[1]); err != nil {
+		t.Fatal(err)
+	}
+	return got
 }
 
 func TestEmptySourceStoresNothing(t *testing.T) {
@@ -556,6 +603,8 @@ func up(t *testing.T) *pgxpool.Pool {
 	if err := migrate.Up(ctx, pool, knowledge.Schema, knowledge.Migrations()); err != nil {
 		t.Fatal(err)
 	}
+	// The embedders below answer with model-a, the workspace model.
+	pgtest.SetEmbeddingModel(t, pool, pgtest.EmbedAccount, "model-a")
 	return pool
 }
 

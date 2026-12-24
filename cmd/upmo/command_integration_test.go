@@ -505,18 +505,13 @@ func TestMigrateCommandAppliesAllSchemasAndAgents(t *testing.T) {
 		},
 		"identity.workspace": {
 			Table:  []string{"SELECT"},
-			Select: []string{"allow_member_agents", "allow_member_connectors", "allow_member_providers", "allow_member_routes", "default_agent_id", "default_route", "id", "locale", "logo_url", "name", "spend_ceiling_micro_usd", "sso_required", "time_zone", "updated_at"},
+			Select: []string{"allow_member_agents", "allow_member_connectors", "allow_member_providers", "allow_member_routes", "default_agent_id", "default_route", "embed_account_id", "embed_model", "id", "locale", "logo_url", "name", "spend_ceiling_micro_usd", "sso_required", "time_zone", "updated_at"},
 			Update: []string{"allow_member_agents", "allow_member_connectors", "allow_member_providers", "allow_member_routes", "default_agent_id", "default_route", "locale", "logo_url", "name", "sso_required", "time_zone", "updated_at"},
 		},
 		"knowledge.chunks": {
 			Table:  []string{"DELETE", "INSERT", "SELECT"},
 			Select: []string{"body", "body_tsv", "context_prefix", "embedding", "embedding_model", "folder_id", "heading_path", "language", "prefix_tsv", "revision", "seq", "source_id", "trust"},
 			Insert: []string{"body", "body_tsv", "context_prefix", "embedding", "embedding_model", "folder_id", "heading_path", "language", "prefix_tsv", "revision", "seq", "source_id", "trust"},
-		},
-		"knowledge.embed_models": {
-			Table:  []string{"INSERT", "SELECT"},
-			Select: []string{"model"},
-			Insert: []string{"model"},
 		},
 		"knowledge.folders": {
 			Table:  []string{"DELETE", "INSERT", "SELECT"},
@@ -531,11 +526,6 @@ func TestMigrateCommandAppliesAllSchemasAndAgents(t *testing.T) {
 			Select: []string{"blob_key", "body", "error", "folder_id", "id", "kind", "language", "provenance", "revision", "sha256", "source_ref", "status", "title", "updated_at"},
 			Insert: []string{"blob_key", "body", "error", "folder_id", "id", "kind", "language", "provenance", "revision", "sha256", "source_ref", "status", "title", "updated_at"},
 			Update: []string{"blob_key", "body", "error", "kind", "language", "provenance", "revision", "sha256", "source_ref", "status", "title", "updated_at"},
-		},
-		"memory.embed_models": {
-			Table:  []string{"DELETE", "INSERT", "SELECT"},
-			Select: []string{"model", "user_id"},
-			Insert: []string{"model", "user_id"},
 		},
 		"memory.extracts": {
 			Table:  []string{"INSERT", "SELECT"},

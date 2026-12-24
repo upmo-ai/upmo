@@ -33,7 +33,7 @@ func TestErasePersonRemovesOnlyTheirMemory(t *testing.T) {
 		t.Fatal(err)
 	}
 	if _, err := owner.Exec(ctx, insertEraseEmbedded,
-		otherPerson, bytes32(2), "Lee prefers coffee", axis(1), "model-b", eraseSourceOne); err != nil {
+		otherPerson, bytes32(2), "Lee prefers coffee", axis(1), "model-a", eraseSourceOne); err != nil {
 		t.Fatal(err)
 	}
 	if _, err := owner.Exec(ctx, `
@@ -50,34 +50,32 @@ func TestErasePersonRemovesOnlyTheirMemory(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	var profiles, facts, embeddings, pins, extracts int
+	var profiles, facts, embeddings, extracts int
 	if err := owner.QueryRow(ctx, `
 		SELECT
 		  (SELECT count(*) FROM memory.profiles WHERE user_id = $1),
 		  (SELECT count(*) FROM memory.facts WHERE user_id = $1),
 		  (SELECT count(*) FROM memory.facts WHERE user_id = $1 AND embedding IS NOT NULL),
-		  (SELECT count(*) FROM memory.embed_models WHERE user_id = $1),
 		  (SELECT count(*) FROM memory.extracts WHERE user_id = $1)`,
-		person).Scan(&profiles, &facts, &embeddings, &pins, &extracts); err != nil {
+		person).Scan(&profiles, &facts, &embeddings, &extracts); err != nil {
 		t.Fatal(err)
 	}
-	if profiles != 0 || facts != 0 || embeddings != 0 || pins != 0 || extracts != 0 {
-		t.Fatalf("erased person: profiles=%d facts=%d embeddings=%d pins=%d extracts=%d",
-			profiles, facts, embeddings, pins, extracts)
+	if profiles != 0 || facts != 0 || embeddings != 0 || extracts != 0 {
+		t.Fatalf("erased person: profiles=%d facts=%d embeddings=%d extracts=%d",
+			profiles, facts, embeddings, extracts)
 	}
 
 	var body, claim, model string
 	var embedded bool
 	if err := owner.QueryRow(ctx, `
-		SELECT profile.body, fact.claim, fact.embedding IS NOT NULL, pin.model
+		SELECT profile.body, fact.claim, fact.embedding IS NOT NULL, fact.embedding_model
 		FROM memory.profiles AS profile
 		JOIN memory.facts AS fact USING (user_id)
-		JOIN memory.embed_models AS pin USING (user_id)
 		WHERE profile.user_id = $1`,
 		otherPerson).Scan(&body, &claim, &embedded, &model); err != nil {
 		t.Fatal(err)
 	}
-	if body != "Lee profile" || claim != "Lee prefers coffee" || !embedded || model != "model-b" {
+	if body != "Lee profile" || claim != "Lee prefers coffee" || !embedded || model != "model-a" {
 		t.Fatalf("other person: body=%q claim=%q embedded=%v model=%q",
 			body, claim, embedded, model)
 	}
@@ -142,10 +140,9 @@ func TestEraseTaskKeepsOtherMemoryAndProfile(t *testing.T) {
 	var embedded, supersededByCleared bool
 	if err := owner.QueryRow(ctx, `
 		SELECT profile.body, fact.claim, fact.embedding IS NOT NULL,
-		       fact.superseded_by IS NULL, pin.model
+		       fact.superseded_by IS NULL, fact.embedding_model
 		FROM memory.profiles AS profile
 		JOIN memory.facts AS fact USING (user_id)
-		JOIN memory.embed_models AS pin USING (user_id)
 		WHERE profile.user_id = $1 AND fact.source_id = $2`,
 		person, eraseSourceTwo).Scan(&body, &claim, &embedded, &supersededByCleared, &model); err != nil {
 		t.Fatal(err)
@@ -160,18 +157,16 @@ func TestEraseTaskKeepsOtherMemoryAndProfile(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	var remainingFacts, remainingPins, remainingProfiles int
+	var remainingFacts, remainingProfiles int
 	if err := owner.QueryRow(ctx, `
 		SELECT
 		  (SELECT count(*) FROM memory.facts WHERE user_id = $1),
-		  (SELECT count(*) FROM memory.embed_models WHERE user_id = $1),
 		  (SELECT count(*) FROM memory.profiles WHERE user_id = $1)`,
-		person).Scan(&remainingFacts, &remainingPins, &remainingProfiles); err != nil {
+		person).Scan(&remainingFacts, &remainingProfiles); err != nil {
 		t.Fatal(err)
 	}
-	if remainingFacts != 0 || remainingPins != 0 || remainingProfiles != 1 {
-		t.Fatalf("second erase: facts=%d pins=%d profiles=%d",
-			remainingFacts, remainingPins, remainingProfiles)
+	if remainingFacts != 0 || remainingProfiles != 1 {
+		t.Fatalf("second erase: facts=%d profiles=%d", remainingFacts, remainingProfiles)
 	}
 }
 
@@ -216,7 +211,6 @@ func TestErase_UPM252_WorksForAnOwnerThatIsNeitherSuperuserNorBypassRLS(t *testi
 	for _, stmt := range []string{
 		`ALTER TABLE memory.profiles OWNER TO ` + role,
 		`ALTER TABLE memory.facts OWNER TO ` + role,
-		`ALTER TABLE memory.embed_models OWNER TO ` + role,
 		`ALTER TABLE memory.extracts OWNER TO ` + role,
 		`ALTER FUNCTION memory.erase(uuid, uuid) OWNER TO ` + role,
 		`GRANT USAGE ON SCHEMA memory TO ` + role,
@@ -229,14 +223,14 @@ func TestErase_UPM252_WorksForAnOwnerThatIsNeitherSuperuserNorBypassRLS(t *testi
 	if err := app.Erase(ctx, postgres.Facts{Pool: pgtest.App(t, owner)}, person, ""); err != nil {
 		t.Fatal(err)
 	}
-	var profiles, facts, pins int
+	var profiles, facts, extracts int
 	if err := owner.QueryRow(ctx, `
 		SELECT (SELECT count(*) FROM memory.profiles WHERE user_id = $1),
 		       (SELECT count(*) FROM memory.facts WHERE user_id = $1),
-		       (SELECT count(*) FROM memory.embed_models WHERE user_id = $1)`, person).Scan(&profiles, &facts, &pins); err != nil {
+		       (SELECT count(*) FROM memory.extracts WHERE user_id = $1)`, person).Scan(&profiles, &facts, &extracts); err != nil {
 		t.Fatal(err)
 	}
-	if profiles != 0 || facts != 0 || pins != 0 {
-		t.Fatalf("left: profiles=%d facts=%d pins=%d", profiles, facts, pins)
+	if profiles != 0 || facts != 0 || extracts != 0 {
+		t.Fatalf("left: profiles=%d facts=%d extracts=%d", profiles, facts, extracts)
 	}
 }
