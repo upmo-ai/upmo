@@ -57,7 +57,10 @@ func seedOnce(t *testing.T, owner *pgxpool.Pool, route string, want bool) {
 
 // UPM-338 6.a to 6.c and 6.e.
 func TestSeedEmbeddingModel(t *testing.T) {
-	const wsOff = "018f3b2c-7a10-7c4a-8e11-a00000000004"
+	const (
+		wsOff     = "018f3b2c-7a10-7c4a-8e11-a00000000004"
+		wsNoEmbed = "018f3b2c-7a10-7c4a-8e11-a00000000005"
+	)
 	exec := func(t *testing.T, owner *pgxpool.Pool, sql string, args ...any) {
 		t.Helper()
 		if _, err := owner.Exec(context.Background(), sql, args...); err != nil {
@@ -70,13 +73,18 @@ func TestSeedEmbeddingModel(t *testing.T) {
 		owner := newWSWorld(t).owner
 		exec(t, owner, `
 			INSERT INTO gateway.provider_accounts (id, name, adapter, credential_ref, plan_kind, house, visibility, enabled)
-			VALUES ($1::uuid, 'ws-off', 'fake', 'ws_off', 'local', true, 'everyone', false)`, wsOff)
+			VALUES ($1::uuid, 'ws-off', 'fake', 'ws_off', 'local', true, 'everyone', false),
+			       ($2::uuid, 'ws-no-embed', 'anthropic', 'ws_no_embed', 'metered', true, 'everyone', true)`, wsOff, wsNoEmbed)
 		exec(t, owner, `UPDATE gateway.provider_models SET retired = true WHERE account_id = $1::uuid`, wsOther)
 		seedRoute(t, owner, "r", "embed", "everyone", true,
-			seedHop{wsShared, "m1"}, seedHop{wsOff, "m1"}, seedHop{wsOther, "m-other"}, seedHop{wsHouse, "m1"})
+			seedHop{wsShared, "m1"}, seedHop{wsOff, "m1"}, seedHop{wsOther, "m-other"}, seedHop{wsNoEmbed, "m1"}, seedHop{wsHouse, "m1"})
 		seedOnce(t, owner, "r", true)
 		if setting, events := embedSetting(t, owner); setting != wsHouse+"/m1" || events != 1 {
 			t.Fatalf("setting = %s, events = %d, want %s/m1 and 1", setting, events, wsHouse)
+		}
+		var credential string
+		if err := owner.QueryRow(context.Background(), `SELECT credential_type FROM audit.pending WHERE action = 'embedding.update'`).Scan(&credential); err != nil || credential != "service" {
+			t.Fatalf("audit credential = %q %v, want service", credential, err)
 		}
 	})
 	t.Run("6.b keeps a setting", func(t *testing.T) {

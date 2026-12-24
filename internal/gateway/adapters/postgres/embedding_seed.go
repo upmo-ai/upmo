@@ -73,7 +73,7 @@ func SeedEmbeddingModel(ctx context.Context, owner *pgxpool.Pool, route string, 
 	if !changed {
 		return false, tx.Commit(ctx)
 	}
-	if err := audit.Record(ctx, tx, audit.Event{
+	if err := audit.Record(audit.WithRunner(ctx, audit.CredentialService), tx, audit.Event{
 		Action: audit.EmbeddingUpdate, Outcome: audit.Success, TargetID: "workspace",
 		Changes: audit.Changes{Values: map[string]audit.Change{
 			"account_id": {From: nil, To: account}, "model": {From: nil, To: model},

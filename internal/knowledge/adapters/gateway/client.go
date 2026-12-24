@@ -104,7 +104,7 @@ func (c Client) post(ctx context.Context, path string, body any, dest any) error
 		return fmt.Errorf("knowledge: gateway: %w", err)
 	}
 	defer func() { _ = res.Body.Close() }()
-	payload, err := io.ReadAll(io.LimitReader(res.Body, 1<<20))
+	payload, err := io.ReadAll(io.LimitReader(res.Body, 8<<20))
 	if err != nil {
 		return fmt.Errorf("knowledge: gateway: %w", err)
 	}

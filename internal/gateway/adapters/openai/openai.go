@@ -902,7 +902,8 @@ func (a Adapter) Embed(ctx context.Context, attempt app.Attempt, inputs []string
 		return nil, domain.Usage{}, classForErr(err), err
 	}
 	defer func() { _ = res.Body.Close() }()
-	raw, err := io.ReadAll(io.LimitReader(res.Body, 1<<20))
+	// 64 vectors of 1024 numbers printed at double precision take about 1.5 MB.
+	raw, err := io.ReadAll(io.LimitReader(res.Body, 8<<20))
 	if err != nil {
 		return nil, domain.Usage{}, domain.ClassTransient, err
 	}

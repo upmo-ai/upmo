@@ -253,12 +253,8 @@ func (v roleView) memory(role, name string, on bool, ok func(gateway.Provider, g
 		return row
 	}
 	row.Route = routeOf(r)
-	want := "chat"
-	if role == "memory_embed" {
-		want = "embed"
-	}
 	row.State = "no_usable_model"
-	if r.Capability == want && v.anyHop(r, ok) {
+	if r.Capability == "chat" && v.anyHop(r, ok) {
 		row.State = "ready"
 	}
 	return row

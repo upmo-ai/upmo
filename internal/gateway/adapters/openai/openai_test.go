@@ -94,6 +94,32 @@ func TestAdapterEmbedOrdersByIndex(t *testing.T) {
 	}
 }
 
+// UPM-338: a full batch of vectors printed at double precision is over 1 MiB.
+func TestEmbedReadsAFullBatch(t *testing.T) {
+	const number = "-0.012345678918063641"
+	vector := "[" + strings.TrimSuffix(strings.Repeat(number+",", domain.EmbedDim), ",") + "]"
+	var body strings.Builder
+	body.WriteString(`{"data":[`)
+	inputs := make([]string, domain.MaxEmbedInputs)
+	for i := range inputs {
+		inputs[i] = "text"
+		if i > 0 {
+			body.WriteString(",")
+		}
+		fmt.Fprintf(&body, `{"index":%d,"embedding":%s}`, i, vector)
+	}
+	body.WriteString(`]}`)
+	rt := roundTripFunc(func(*http.Request) (*http.Response, error) {
+		return &http.Response{StatusCode: http.StatusOK, Header: http.Header{}, Body: io.NopCloser(strings.NewReader(body.String()))}, nil
+	})
+	vectors, _, class, err := (Adapter{Client: &http.Client{Transport: rt}}).Embed(context.Background(), app.Attempt{
+		BaseURL: "https://api.openai.com", Model: "m1", Secret: "sk-test",
+	}, inputs)
+	if err != nil || class != domain.ClassOK || len(vectors) != domain.MaxEmbedInputs || len(vectors[63]) != domain.EmbedDim {
+		t.Fatalf("embed of %d bytes = %d vectors, class %s, %v, want 64 vectors", body.Len(), len(vectors), class, err)
+	}
+}
+
 func TestEmbedUnsupportedCapability(t *testing.T) {
 	var hits atomic.Int32
 	rt := roundTripFunc(func(*http.Request) (*http.Response, error) {
