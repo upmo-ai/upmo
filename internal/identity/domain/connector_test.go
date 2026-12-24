@@ -29,7 +29,7 @@ func TestParseConnectorGrant(t *testing.T) {
 }
 
 func TestConnectorDecide(t *testing.T) {
-	allAsk := DefaultConnectorGrant("github")
+	allAsk := ConnectorGrant{Connector: "github", Scope: ScopeAll, Changes: ChangesAsk}
 	theseAllow, err := ParseConnectorGrant("github", "these", []string{"a", "b"}, "allow")
 	if err != nil {
 		t.Fatal(err)

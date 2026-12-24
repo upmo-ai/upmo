@@ -47,6 +47,22 @@ try {
   });
   await signInWithPassword(page, url);
 
+  const notice = "Not enforced yet. Agents do not use connectors yet, so these permissions are saved but not applied.";
+  const githubTile = page.getByRole("button", { name: "GitHub", exact: true });
+  const added = githubTile.getByText("Added", { exact: true });
+  const grantPut = () =>
+    page.waitForResponse(
+      (response) => response.request().method() === "PUT" && new URL(response.url()).pathname === "/api/connector-grants/github" && response.ok(),
+    );
+
+  // The live list says the permissions are saved but not applied yet.
+  await page.goto(new URL("/connectors", url).href, { waitUntil: "domcontentloaded", timeout: 30_000 });
+  await page.getByRole("heading", { level: 1, name: "Connectors" }).waitFor();
+  await page.getByText(notice, { exact: true }).waitFor();
+  await page
+    .getByText("GitHub, email, calendar and any MCP server. Choose what agents may do with each connector.", { exact: true })
+    .waitFor();
+
   // Connect GitHub through the wizard. The live brain has no connection test and
   // takes no credentials, so the wizard is Tool, Permissions and Review. Against
   // the live brain the rules routes do not exist yet, so the page must say so
@@ -55,19 +71,25 @@ try {
   await page.getByRole("heading", { level: 1, name: "Connect a tool" }).waitFor();
   // The live stepper, not the stub wizard painted before the probe answers.
   await page.getByText("Review", { exact: true }).waitFor();
-  for (let step = 0; step < 2; step += 1) {
-    await page.getByRole("button", { name: "Continue" }).click();
+  if ((await added.count()) !== 0) {
+    throw new Error("GitHub tile says Added before GitHub was connected");
   }
-  await page.getByText("Upmo does not test the connection. Agents get these permissions when you save.").waitFor();
+  await page.getByRole("button", { name: "Continue" }).click();
+  await page.getByRole("radio", { name: "Allow", exact: true }).check();
+  await page.getByRole("button", { name: "Continue" }).click();
+  await page.getByText(notice, { exact: true }).waitFor();
+  await page.getByText("Upmo does not test the connection.", { exact: true }).waitFor();
   const testTexts = await page.getByText("Test connection").count();
   if (testTexts !== 0) {
     throw new Error(`live connector wizard shows "Test connection" ${testTexts} time(s), want 0`);
   }
-  const saved = page.waitForResponse(
-    (response) => response.request().method() === "PUT" && new URL(response.url()).pathname === "/api/connector-grants/github" && response.ok(),
-  );
+  const saved = grantPut();
   await page.getByRole("button", { name: "Connect tool" }).click();
-  await saved;
+  const created = await saved;
+  // A create sends no If-Match, so it can never overwrite a saved grant.
+  if (created.request().headers()["if-match"] !== undefined) {
+    throw new Error(`Connect tool sent If-Match ${created.request().headers()["if-match"]}, want none`);
+  }
   if (connectionTests.length !== 0) {
     throw new Error(`live connector wizard called the connection test: ${connectionTests.join(", ")}`);
   }
@@ -77,10 +99,12 @@ try {
   await keptPasskeyPath("Connect tool");
   const description = page.getByText("Repositories, issues and pull requests", { exact: true });
   await description.waitFor();
+  await page.getByTestId("connector-card-github").getByText("Allow", { exact: true }).waitFor();
   await page.getByText("Loading rules").waitFor({ state: "detached", timeout: 20000 });
 
   await page.setViewportSize({ width: 360, height: 800 });
   await page.getByRole("heading", { level: 1, name: "Connectors" }).waitFor();
+  await page.getByText(notice, { exact: true }).waitFor();
   await page.waitForTimeout(1000);
   const overflow = await page.evaluate(
     () => document.documentElement.scrollWidth - document.documentElement.clientWidth,
@@ -89,10 +113,38 @@ try {
     throw new Error(`connectors page scrolls sideways on a phone by ${overflow}px`);
   }
 
+  // Add connector again: GitHub is marked Added and opens its saved permissions in edit mode.
+  await page.setViewportSize({ width: 1280, height: 800 });
+  await page.getByRole("link", { name: "Add connector" }).click();
+  await added.waitFor();
+  await githubTile.click();
+  await page.waitForURL((current) => current.pathname === "/connectors/github/edit");
+  await page.getByRole("heading", { level: 1, name: "Edit GitHub permissions" }).waitFor();
+  if (!(await page.getByRole("radio", { name: "Allow", exact: true }).isChecked())) {
+    throw new Error("edit from the picker did not open the saved Allow, it shows the defaults");
+  }
+  await page.getByRole("radio", { name: "Block", exact: true }).check();
+  await page.getByRole("button", { name: "Continue" }).click();
+  await page.getByText(notice, { exact: true }).waitFor();
+  const edited = grantPut();
+  await page.getByRole("button", { name: "Save permissions" }).click();
+  const editResponse = await edited;
+  if (editResponse.request().headers()["if-match"] !== "*") {
+    throw new Error(`Save permissions sent If-Match ${editResponse.request().headers()["if-match"]}, want *`);
+  }
+  await page.getByTestId("connector-card-github").getByText("Block", { exact: true }).waitFor();
+  if (stepUps.length !== 1) {
+    throw new Error(`Save permissions ran the step-up prompt again: ${stepUps.length} step-ups, want 1`);
+  }
+  await keptPasskeyPath("Save permissions");
+
   // Leave the connector as it was found. Scope to the GitHub card: the wizard
   // connects GitHub, and the Disconnect step must always run against it.
-  await page.setViewportSize({ width: 1280, height: 800 });
   await page.getByTestId("connector-card-github").getByRole("button", { name: "Disconnect" }).click();
+  await page
+    .getByRole("dialog")
+    .getByText("This deletes your saved permissions for GitHub. Agents cannot use GitHub without them.", { exact: true })
+    .waitFor();
   await page.getByRole("dialog").getByRole("button", { name: "Disconnect connector" }).click();
   await page.getByRole("dialog").waitFor({ state: "hidden" });
   await page.getByTestId("connector-card-github").waitFor({ state: "detached" });
@@ -101,6 +153,20 @@ try {
     throw new Error(`Disconnect ran the step-up prompt again: ${stepUps.length} step-ups, want 1`);
   }
   await keptPasskeyPath("Disconnect");
+
+  // Re-add: GitHub is no longer marked and starts from the wizard defaults, All plus Ask.
+  await page.getByRole("link", { name: "Add connector" }).click();
+  await page.getByRole("heading", { level: 1, name: "Connect a tool" }).waitFor();
+  await added.waitFor({ state: "detached" });
+  await page.getByRole("button", { name: "Continue" }).click();
+  for (const name of ["All resources in this tool", "Ask first"]) {
+    if (!(await page.getByRole("radio", { name, exact: true }).isChecked())) {
+      throw new Error(`re-added GitHub does not start with "${name}" checked`);
+    }
+  }
+  await page.getByRole("button", { name: "Back" }).click();
+  await page.getByRole("link", { name: "Cancel" }).click();
+  await page.getByRole("heading", { level: 3, name: "Connect your tools" }).waitFor();
 
   console.log("connectors check passed");
 } finally {

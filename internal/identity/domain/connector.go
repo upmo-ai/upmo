@@ -19,6 +19,12 @@ var (
 	ErrResourceScope = errors.New("identity: choose all or only these")
 	// ErrChanges is an unknown change policy.
 	ErrChanges = errors.New("identity: choose allow, ask or block")
+	// ErrGrantExists is a create of a connector the person already added.
+	ErrGrantExists = errors.New("identity: connector already added")
+	// ErrGrantMissing is an edit of a connector the person has not added.
+	ErrGrantMissing = errors.New("identity: connector not added")
+	// ErrGrantRefused is a grant statement the database refused (42501).
+	ErrGrantRefused = errors.New("identity: connector grant refused")
 )
 
 // ResourceScope is which resources on a connector a run may touch.
@@ -62,11 +68,6 @@ type ConnectorGrant struct {
 	Scope     ResourceScope
 	Resources []string
 	Changes   ChangePolicy
-}
-
-// DefaultConnectorGrant is All plus Ask first. A missing row means this.
-func DefaultConnectorGrant(connector string) ConnectorGrant {
-	return ConnectorGrant{Connector: connector, Scope: ScopeAll, Changes: ChangesAsk}
 }
 
 // ParseConnector accepts a lowercase slug.

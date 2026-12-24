@@ -53,11 +53,6 @@ func NewRunTokens(current, previous string) (app.RunTokens, error) {
 	return app.NewRunTokens(current, previous)
 }
 
-// DefaultConnectorGrant is All plus Ask first.
-func DefaultConnectorGrant(connector string) ConnectorGrant {
-	return domain.DefaultConnectorGrant(connector)
-}
-
 // ConnectorDecide is the safety rule for one action on one resource.
 func ConnectorDecide(grant domain.ConnectorGrant, action domain.ConnectorAction, resource string) domain.ConnectorVerdict {
 	return domain.ConnectorDecide(grant, action, resource)

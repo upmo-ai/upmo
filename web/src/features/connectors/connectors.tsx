@@ -3,7 +3,7 @@ import { IconPlug, IconPlus, IconSearch } from "@tabler/icons-react";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { Link, useNavigate } from "@tanstack/react-router";
 import { useState } from "react";
-import { Button, ConfirmDialog, ConnectorCard, Input } from "@upmo-ai/components";
+import { Button, ConfirmDialog, ConnectorCard, Input, StatusAlert } from "@upmo-ai/components";
 
 import { BrainError, CONNECTORS_KEY, connectorsQueryKey, useApi, type ConnectorGrant } from "../../app/api";
 import { withStepUp } from "../../app/passkeys";
@@ -29,6 +29,18 @@ export async function liveGrants(): Promise<ConnectorGrant[]> {
   const body: unknown = await res.json().catch(() => null);
   if (!Array.isArray(body)) throw new Error("Failed to load connectors.");
   return body as ConnectorGrant[];
+}
+
+/**
+ * Live only: agents do not read connector grants yet, so a saved grant is not applied.
+ * The stub is a demo of the finished product, so it shows no notice.
+ */
+export function EnforcementNotice() {
+  return (
+    <StatusAlert tone="attention">
+      Not enforced yet. Agents do not use connectors yet, so these permissions are saved but not applied.
+    </StatusAlert>
+  );
 }
 
 export const KNOWN_CONNECTORS: KnownConnector[] = [
@@ -106,6 +118,7 @@ function ConnectorsView({ live }: { live: boolean }) {
   const toolMeta = (id: string) => {
     return KNOWN_CONNECTORS.find((t) => t.id === id) ?? { id, name: id, description: "External connector" };
   };
+  const disconnectName = disconnectTarget ? toolMeta(disconnectTarget.connector).name : "this tool";
 
   return (
     <Stack gap="lg" className="identity-page">
@@ -113,8 +126,9 @@ function ConnectorsView({ live }: { live: boolean }) {
         <Stack gap={4}>
           <Title order={1}>Connectors</Title>
           <Text c="dimmed" size="sm">
-            GitHub, email, calendar and any MCP server. Agents use only the connectors you add.
+            GitHub, email, calendar and any MCP server. Choose what agents may do with each connector.
           </Text>
+          {live ? <EnforcementNotice /> : null}
         </Stack>
         <Group gap="sm" wrap="wrap">
           {grants.length > 0 && (
@@ -161,7 +175,7 @@ function ConnectorsView({ live }: { live: boolean }) {
             </ThemeIcon>
             <Title order={3}>Connect your tools</Title>
             <Text c="dimmed" size="sm" maw={360} ta="center">
-              Nothing is connected yet. Add your first connector to let agents reach it.
+              Nothing is connected yet. Add your first connector to choose what agents may do with it.
             </Text>
             <Button
               mt="xs"
@@ -223,7 +237,7 @@ function ConnectorsView({ live }: { live: boolean }) {
       <ConfirmDialog
         opened={Boolean(disconnectTarget)}
         title={disconnectTarget ? `Disconnect ${toolMeta(disconnectTarget.connector).name}` : "Disconnect connector"}
-        body={`Agents will lose access to ${disconnectTarget ? toolMeta(disconnectTarget.connector).name : "this tool"} immediately.`}
+        body={`This deletes your saved permissions for ${disconnectName}. Agents cannot use ${disconnectName} without them.`}
         action="Disconnect connector"
         destructive
         busy={removeMutation.isPending}

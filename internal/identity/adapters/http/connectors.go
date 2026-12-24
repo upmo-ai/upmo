@@ -30,6 +30,10 @@ func (h ConnectorGrants) list(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	rows, err := h.Grants.List(r.Context(), session.UserID)
+	if errors.Is(err, domain.ErrGrantRefused) {
+		writeGrantError(w, err)
+		return
+	}
 	if err != nil {
 		http.Error(w, "connector grants", http.StatusInternalServerError)
 		return
@@ -64,7 +68,18 @@ func (h ConnectorGrants) put(w http.ResponseWriter, r *http.Request) {
 		writeRaw(w, http.StatusBadRequest, memberError("choose all or only these"))
 		return
 	}
-	grant, err := h.Grants.Put(r.Context(), session.UserID, r.PathValue("connector"), body.ResourceScope, body.ResourceIDs, body.Changes)
+	connector := r.PathValue("connector")
+	edit, ok := ifMatchStar(r)
+	if !ok {
+		// Bad input stays 400 whatever If-Match says.
+		if _, err := domain.ParseConnectorGrant(connector, body.ResourceScope, body.ResourceIDs, body.Changes); err != nil {
+			writeGrantError(w, err)
+			return
+		}
+		writeGrantError(w, domain.ErrGrantMissing)
+		return
+	}
+	grant, err := h.Grants.Put(r.Context(), session.UserID, connector, body.ResourceScope, body.ResourceIDs, body.Changes, edit)
 	if err != nil {
 		writeGrantError(w, err)
 		return
@@ -79,6 +94,21 @@ func (h ConnectorGrants) put(w http.ResponseWriter, r *http.Request) {
 		"resource_ids":   ids,
 		"changes":        string(grant.Changes),
 	})
+}
+
+// ifMatchStar reads the PUT mode: no If-Match is a create, exactly one
+// If-Match: * is an edit. Any other value is not ok: no ETags are issued, so
+// no tag can match.
+func ifMatchStar(r *http.Request) (edit, ok bool) {
+	values := r.Header.Values("If-Match")
+	switch {
+	case len(values) == 0:
+		return false, true
+	case len(values) == 1 && values[0] == "*":
+		return true, true
+	default:
+		return false, false
+	}
 }
 
 func (h ConnectorGrants) remove(w http.ResponseWriter, r *http.Request) {
@@ -121,6 +151,12 @@ func writeGrantError(w http.ResponseWriter, err error) {
 		writeRaw(w, http.StatusBadRequest, memberError("choose all or only these"))
 	case errors.Is(err, domain.ErrChanges):
 		writeRaw(w, http.StatusBadRequest, memberError("choose allow, ask or block"))
+	case errors.Is(err, domain.ErrGrantExists):
+		writeRaw(w, http.StatusConflict, memberError("connector already added"))
+	case errors.Is(err, domain.ErrGrantMissing):
+		writeRaw(w, http.StatusPreconditionFailed, memberError("connector not added"))
+	case errors.Is(err, domain.ErrGrantRefused):
+		writeRaw(w, http.StatusForbidden, memberError("connector grant refused"))
 	default:
 		http.Error(w, "connector grants", http.StatusInternalServerError)
 	}

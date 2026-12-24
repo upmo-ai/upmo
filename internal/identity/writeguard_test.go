@@ -20,9 +20,9 @@ func TestTightenWrite(t *testing.T) {
 	if got := identity.TightenWrite("block", armed); got != "block" {
 		t.Fatalf("block armed = %s", got)
 	}
-	verdict := identity.ConnectorDecide(identity.DefaultConnectorGrant("github"), identity.ConnectorChange, "repo")
+	verdict := identity.ConnectorDecide(identity.ConnectorGrant{Connector: "github", Scope: identity.ScopeAll, Changes: identity.ChangesAsk}, identity.ConnectorChange, "repo")
 	if verdict != "ask" {
-		t.Fatalf("default change = %s", verdict)
+		t.Fatalf("all ask change = %s", verdict)
 	}
 	if got := identity.TightenWrite(verdict, armed); got != "ask" {
 		t.Fatalf("ask armed = %s", got)

@@ -42,7 +42,7 @@ func TestDeriveVerbs(t *testing.T) {
 			if tool.Verb != c.wantVerb || tool.Action != c.action {
 				t.Fatalf("tool = %+v", tool)
 			}
-			got := identity.ConnectorDecide(identity.DefaultConnectorGrant("github"), tool.Action, "")
+			got := identity.ConnectorDecide(identity.ConnectorGrant{Connector: "github", Scope: identity.ScopeAll, Changes: identity.ChangesAsk}, tool.Action, "")
 			if got != c.verdict {
 				t.Fatalf("decide = %s, want %s", got, c.verdict)
 			}
