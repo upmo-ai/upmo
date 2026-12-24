@@ -746,11 +746,7 @@ func New(ctx context.Context, cfg Config, opts ...Option) (*App, error) {
 		return nil, err
 	}
 	if cfg.GatewayURL != "" && cfg.GatewayKey != "" {
-		embedRoute := cfg.EmbedRoute
-		if embedRoute == "" {
-			embedRoute = "memory-embed"
-		}
-		gw, err := memory.OpenGateway(cfg.GatewayURL, cfg.GatewayKey, "memory-extract", embedRoute, env == config.EnvDevelopment, cfg.TLSCAFile)
+		gw, err := memory.OpenGateway(cfg.GatewayURL, cfg.GatewayKey, "memory-extract", env == config.EnvDevelopment, cfg.TLSCAFile)
 		if err != nil {
 			cleanupPools()
 			return nil, fmt.Errorf("brain: memory gateway: %w", err)
@@ -1074,16 +1070,16 @@ func buildHandler(
 	})
 	modelRoles{
 		defaults: chatBook, providers: ideps.providers, routes: ideps.routes,
-		chatRoute: cfg.ChatRoute, embedRoute: cfg.EmbedRoute,
-		memoryOn: cfg.GatewayURL != "" && cfg.GatewayKey != "", log: log,
+		chatRoute: cfg.ChatRoute,
+		memoryOn:  cfg.GatewayURL != "" && cfg.GatewayKey != "", log: log,
 	}.mount(mux, func(next http.Handler) http.Handler {
 		return identity.RequireSession(sessions, next)
 	})
 
 	knowledgeBook := knowledge.NewStore(pool, work)
 	var knowledgeEmbedFor func(userID string) knowledge.Embedder
-	if cfg.GatewayURL != "" && cfg.GatewayKey != "" && cfg.EmbedRoute != "" {
-		embedClient, err := knowledge.OpenEmbedder(cfg.GatewayURL, cfg.GatewayKey, cfg.EmbedRoute, cfg.Env == string(config.EnvDevelopment), cfg.TLSCAFile)
+	if cfg.GatewayURL != "" && cfg.GatewayKey != "" {
+		embedClient, err := knowledge.OpenEmbedder(cfg.GatewayURL, cfg.GatewayKey, cfg.Env == string(config.EnvDevelopment), cfg.TLSCAFile)
 		if err != nil {
 			return nil, fmt.Errorf("brain: knowledge embedder: %w", err)
 		}

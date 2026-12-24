@@ -632,7 +632,7 @@ func TestFeature_UPM353_EachSourceWritesItsSourceAndPayer(t *testing.T) {
 	}, nil, nil); err != nil {
 		t.Fatal(err)
 	}
-	memory, err := memorygateway.Open(srv.URL, serviceKey, "pin-house", "pin-ledger-embed", true, "")
+	memory, err := memorygateway.Open(srv.URL, serviceKey, "pin-house", true, "")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -642,7 +642,7 @@ func TestFeature_UPM353_EachSourceWritesItsSourceAndPayer(t *testing.T) {
 	if _, err := memory.ForTask(pinAuthor).Propose(context.Background(), "task"); err != nil {
 		t.Fatal(err)
 	}
-	knowledge, err := knowledgegateway.Open(srv.URL, serviceKey, "pin-ledger-embed", true, "")
+	knowledge, err := knowledgegateway.Open(srv.URL, serviceKey, true, "")
 	if err != nil {
 		t.Fatal(err)
 	}

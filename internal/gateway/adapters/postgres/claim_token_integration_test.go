@@ -122,7 +122,7 @@ func TestClaimTokenBodyKey(t *testing.T) {
 	}, nil, nil); err != nil {
 		t.Fatalf("chat ChatStream = %v", err)
 	}
-	memory, err := memorygateway.Open(srv.URL, serviceKey, "pin-house", "pin-ledger-embed", true, "")
+	memory, err := memorygateway.Open(srv.URL, serviceKey, "pin-house", true, "")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -132,7 +132,7 @@ func TestClaimTokenBodyKey(t *testing.T) {
 	if _, err := memory.ForTask(pinAuthor).Propose(ctx, "scout"); err != nil {
 		t.Fatalf("scout Propose = %v", err)
 	}
-	knowledge, err := knowledgegateway.Open(srv.URL, serviceKey, "pin-ledger-embed", true, "")
+	knowledge, err := knowledgegateway.Open(srv.URL, serviceKey, true, "")
 	if err != nil {
 		t.Fatal(err)
 	}

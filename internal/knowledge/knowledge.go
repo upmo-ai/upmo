@@ -85,8 +85,8 @@ func OpenSidecar(baseURL, markitdownKey string, development bool, caFile string)
 // OpenEmbedder returns a gateway embed client on embedRoute, signed with the
 // gateway key. development and caFile (UPMO_TLS_CA_FILE) decide the TLS the
 // gateway must offer.
-func OpenEmbedder(baseURL, serviceKey, embedRoute string, development bool, caFile string) (EmbedClient, error) {
-	return gateway.Open(baseURL, serviceKey, embedRoute, development, caFile)
+func OpenEmbedder(baseURL, serviceKey string, development bool, caFile string) (EmbedClient, error) {
+	return gateway.Open(baseURL, serviceKey, development, caFile)
 }
 
 // ListFolders returns the folders access may see.

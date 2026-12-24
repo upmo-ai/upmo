@@ -28,7 +28,6 @@ type Client struct {
 	base         string
 	http         *http.Client
 	proposeRoute string
-	embedRoute   string
 }
 
 // Call is one person's propose and embed calls.
@@ -42,12 +41,12 @@ type Call struct {
 // gateway key (UPMO_GATEWAY_KEY).
 // proposeRoute is the chat route for memory work. embedRoute is the embed route.
 // development and caFile (UPMO_TLS_CA_FILE) decide the TLS the gateway must offer.
-func Open(baseURL, serviceKey, proposeRoute, embedRoute string, development bool, caFile string) (Client, error) {
+func Open(baseURL, serviceKey, proposeRoute string, development bool, caFile string) (Client, error) {
 	parsed, err := url.Parse(baseURL)
 	if err != nil || parsed.Host == "" || (parsed.Scheme != "http" && parsed.Scheme != "https") {
 		return Client{}, fmt.Errorf("memory: gateway url")
 	}
-	if proposeRoute == "" || embedRoute == "" {
+	if proposeRoute == "" {
 		return Client{}, fmt.Errorf("memory: gateway route")
 	}
 	derived, err := svcsig.ParseAudienceKey(serviceKey, svcsig.AudienceGateway)
@@ -66,7 +65,6 @@ func Open(baseURL, serviceKey, proposeRoute, embedRoute string, development bool
 		base:         strings.TrimRight(baseURL, "/"),
 		http:         &http.Client{Transport: transport, CheckRedirect: tlscheck.NoRedirect},
 		proposeRoute: proposeRoute,
-		embedRoute:   embedRoute,
 	}, nil
 }
 
@@ -107,7 +105,6 @@ func (c Call) Embed(ctx context.Context, texts []string) (string, [][]float32, e
 		Vectors [][]float64 `json:"vectors"`
 	}
 	if err := c.client.post(ctx, pathEmbed, map[string]any{
-		"route":   c.client.embedRoute,
 		"inputs":  texts,
 		"user_id": c.userID,
 		"source":  c.source,

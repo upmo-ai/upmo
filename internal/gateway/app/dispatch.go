@@ -1626,16 +1626,33 @@ func (d Dispatch) EmbedCall(ctx context.Context, routeName, credentialRef string
 		return "", nil, err
 	}
 	inputBytes := embedInputBytes(inputs)
-	route, err := d.routeByName(ctx, routeName, who)
-	if err != nil {
-		return "", nil, err
-	}
-	if route.Capability != domain.CapEmbed {
-		return "", nil, fmt.Errorf("gateway: route %q is %s", routeName, route.Capability)
-	}
-	links, err := route.LinksFor(credentialRef)
-	if err != nil {
-		return "", nil, err
+	workspace := routeName == ""
+	var links []domain.Link
+	if workspace {
+		if credentialRef != "" {
+			return "", nil, domain.ErrEmbedCredential
+		}
+		if d.Workspace == nil {
+			return "", nil, domain.ErrNoEmbeddingModel
+		}
+		link, err := d.Workspace.EmbeddingLink(ctx)
+		if err != nil {
+			return "", nil, err
+		}
+		links = []domain.Link{link}
+		routeName = domain.WorkspaceEmbedRoute
+	} else {
+		route, err := d.routeByName(ctx, routeName, who)
+		if err != nil {
+			return "", nil, err
+		}
+		if route.Capability != domain.CapEmbed {
+			return "", nil, fmt.Errorf("gateway: route %q is %s", routeName, route.Capability)
+		}
+		links, err = route.LinksFor(credentialRef)
+		if err != nil {
+			return "", nil, err
+		}
 	}
 	var last error
 	for _, link := range links {
@@ -1657,7 +1674,11 @@ func (d Dispatch) EmbedCall(ctx context.Context, routeName, credentialRef string
 		for {
 			// The key is read, and access re-checked, before every request.
 			started := time.Now()
-			key, kerr := d.Secrets.Read(ctx, keyRequest(link, credentialRef, who, false))
+			req := keyRequest(link, credentialRef, who, false)
+			if workspace {
+				req.Mode = KeyWorkspace
+			}
+			key, kerr := d.Secrets.Read(ctx, req)
 			if errors.Is(kerr, ErrKeyRefused) {
 				if werr := d.refused(ctx, routeName, link, who, inputBytes); werr != nil {
 					return "", nil, werr
