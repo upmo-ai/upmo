@@ -374,7 +374,7 @@ func TestE2EResetMakesTheOfferAvailable(t *testing.T) {
 			t.Fatalf("second offer %v %v", offer, err)
 		}
 	}
-	if _, err := pool.Exec(ctx, `INSERT INTO identity.throttle (key, tokens, updated_at) VALUES ('address:198.51.100.1', -3, now())`); err != nil {
+	if _, err := ownerPool.Exec(ctx, `INSERT INTO identity.throttle (key, tokens, updated_at, full_at) VALUES ('address:198.51.100.1', -3, now(), now() + interval '78 seconds')`); err != nil {
 		t.Fatal(err)
 	}
 
@@ -382,7 +382,7 @@ func TestE2EResetMakesTheOfferAvailable(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if _, err := pool.Exec(ctx, string(script)); err != nil {
+	if _, err := ownerPool.Exec(ctx, string(script)); err != nil {
 		t.Fatal(err)
 	}
 
@@ -401,7 +401,7 @@ func TestE2EResetMakesTheOfferAvailable(t *testing.T) {
 		}
 	}
 	var throttled int
-	if err := pool.QueryRow(ctx, `SELECT count(*) FROM identity.throttle`).Scan(&throttled); err != nil {
+	if err := ownerPool.QueryRow(ctx, `SELECT count(*) FROM identity.throttle`).Scan(&throttled); err != nil {
 		t.Fatal(err)
 	}
 	if throttled != 0 {
@@ -410,9 +410,12 @@ func TestE2EResetMakesTheOfferAvailable(t *testing.T) {
 }
 
 func TestThrottleSweepAndRetry(t *testing.T) {
-	pool, ctx := up(t)
+	ownerPool, pool, ctx := upBoth(t)
 	now := time.Date(2026, 10, 29, 12, 0, 0, 0, time.UTC)
-	if _, err := pool.Exec(ctx, `INSERT INTO identity.throttle (key, tokens, updated_at) VALUES ('stale', 0, $1), ('fresh', 3, $2)`, now.Add(-time.Hour), now.Add(-time.Second)); err != nil {
+	if _, err := ownerPool.Exec(ctx, `
+		INSERT INTO identity.throttle (key, tokens, updated_at, full_at)
+		VALUES ('stale', 0, $1, $2), ('fresh', 3, $3, $4)`,
+		now.Add(-time.Hour), now.Add(-time.Minute), now.Add(-time.Second), now.Add(time.Minute)); err != nil {
 		t.Fatal(err)
 	}
 	store := postgres.Passkeys{Pool: pool}
@@ -432,10 +435,10 @@ func TestThrottleSweepAndRetry(t *testing.T) {
 		t.Fatalf("after the wait %v %v", ok, err)
 	}
 	var stale, fresh int
-	if err := pool.QueryRow(ctx, `SELECT count(*) FROM identity.throttle WHERE key = 'stale'`).Scan(&stale); err != nil {
+	if err := ownerPool.QueryRow(ctx, `SELECT count(*) FROM identity.throttle WHERE key = 'stale'`).Scan(&stale); err != nil {
 		t.Fatal(err)
 	}
-	if err := pool.QueryRow(ctx, `SELECT count(*) FROM identity.throttle WHERE key = 'fresh'`).Scan(&fresh); err != nil {
+	if err := ownerPool.QueryRow(ctx, `SELECT count(*) FROM identity.throttle WHERE key = 'fresh'`).Scan(&fresh); err != nil {
 		t.Fatal(err)
 	}
 	if stale != 0 || fresh != 1 {

@@ -618,8 +618,13 @@ func TestPasskeyLifecycleSealsEvents(t *testing.T) {
 
 	// The fresh sign-in may remove the spare passkey.
 	fresh := cookieValue(t, finish, httpapi.CookieName)
-	if rec := k.sessionCall(http.MethodDelete, "/api/passkeys/"+ids[2], fresh, nil); rec.Code != http.StatusOK {
-		t.Fatalf("remove = %d %s", rec.Code, rec.Body.String())
+	var credential []byte
+	if err := k.owner.QueryRow(context.Background(), `SELECT credential_id FROM identity.passkeys WHERE id = $1::uuid`, ids[2]).Scan(&credential); err != nil {
+		t.Fatal(err)
+	}
+	rec = k.sessionCall(http.MethodDelete, "/api/passkeys/"+ids[2], fresh, nil)
+	if want := `{"credential_id":"` + base64.RawURLEncoding.EncodeToString(credential) + `"}` + "\n"; rec.Code != http.StatusOK || rec.Body.String() != want {
+		t.Fatalf("remove = %d %q, want 200 %q", rec.Code, rec.Body.String(), want)
 	}
 	row, _ = lastEvent(t, k.owner)
 	if row.Action != audit.PasskeyRemove || row.TargetID != ids[2] {

@@ -408,8 +408,14 @@ func TestRecoverLinkJoinsAnInvitedPerson(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	old := randomHash(t)
+	seedSess(t, ownerPool, ctx, lee, old, now.Add(time.Hour))
 	if finishLink(t, mux, leeSoft, recover) == "" {
 		t.Fatal("recover link did not sign in")
+	}
+	var oldLeft int
+	if err := ownerPool.QueryRow(ctx, `SELECT count(*) FROM identity.sessions WHERE token_hash = $1`, old).Scan(&oldLeft); err != nil || oldLeft != 0 {
+		t.Fatalf("old sessions after a recover = %d %v, want 0", oldLeft, err)
 	}
 	var leeJoined *time.Time
 	if err := pool.QueryRow(ctx, `SELECT joined_at FROM identity.users WHERE id = $1`, leeID).Scan(&leeJoined); err != nil {
