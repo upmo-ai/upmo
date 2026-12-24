@@ -628,6 +628,9 @@ func New(ctx context.Context, cfg Config, opts ...Option) (*App, error) {
 	routesSvc.Allow = providers.Allow
 	routesSvc.Teams = providers.Teams
 	routesSvc.Names = providers.Names
+	routesSvc.MemberRoutesAllowed = func(ctx context.Context, user string) (bool, error) {
+		return brainops.MemberRoutesAllowed(ctx, pool, user)
+	}
 	routeBook := gateway.NewRouteBook(pool)
 	usageLimits := gateway.NewUsageLimits(pool, log)
 	usageLimits.Allow = func(ctx context.Context, user string) (string, error) {

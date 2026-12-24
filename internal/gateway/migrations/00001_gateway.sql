@@ -818,17 +818,17 @@ CREATE POLICY routes_insert ON gateway.routes
   WITH CHECK (
     NOT installed
     AND owner_user_id = NULLIF(current_setting('upmo.user_id', true), '')::uuid
-    AND identity.may_manage(owner_user_id, visibility)
+    AND identity.may_manage_route(owner_user_id, visibility)
   );
 
 CREATE POLICY routes_update ON gateway.routes
   FOR UPDATE
-  USING (NOT installed AND identity.may_manage(owner_user_id, visibility))
-  WITH CHECK (NOT installed AND identity.may_manage(owner_user_id, visibility));
+  USING (NOT installed AND identity.may_manage_route(owner_user_id, visibility))
+  WITH CHECK (NOT installed AND identity.may_manage_route(owner_user_id, visibility));
 
 CREATE POLICY routes_delete ON gateway.routes
   FOR DELETE
-  USING (NOT installed AND identity.may_manage(owner_user_id, visibility));
+  USING (NOT installed AND identity.may_manage_route(owner_user_id, visibility));
 
 CREATE POLICY route_links_service ON gateway.route_links
   FOR ALL
@@ -848,7 +848,7 @@ CREATE POLICY route_links_insert ON gateway.route_links
     SELECT 1 FROM gateway.routes AS r
     WHERE r.id = route_id
       AND NOT r.installed
-      AND identity.may_manage(r.owner_user_id, r.visibility)
+      AND identity.may_manage_route(r.owner_user_id, r.visibility)
   ));
 
 CREATE POLICY route_links_update ON gateway.route_links
@@ -857,13 +857,13 @@ CREATE POLICY route_links_update ON gateway.route_links
     SELECT 1 FROM gateway.routes AS r
     WHERE r.id = route_id
       AND NOT r.installed
-      AND identity.may_manage(r.owner_user_id, r.visibility)
+      AND identity.may_manage_route(r.owner_user_id, r.visibility)
   ))
   WITH CHECK (EXISTS (
     SELECT 1 FROM gateway.routes AS r
     WHERE r.id = route_id
       AND NOT r.installed
-      AND identity.may_manage(r.owner_user_id, r.visibility)
+      AND identity.may_manage_route(r.owner_user_id, r.visibility)
   ));
 
 CREATE POLICY route_links_delete ON gateway.route_links
@@ -872,7 +872,7 @@ CREATE POLICY route_links_delete ON gateway.route_links
     SELECT 1 FROM gateway.routes AS r
     WHERE r.id = route_id
       AND NOT r.installed
-      AND identity.may_manage(r.owner_user_id, r.visibility)
+      AND identity.may_manage_route(r.owner_user_id, r.visibility)
   ));
 
 CREATE POLICY ledger_service ON gateway.ledger
@@ -1051,6 +1051,8 @@ GRANT EXECUTE ON FUNCTION identity.may_use(uuid, text, uuid[]) TO upmo_gateway;
 GRANT EXECUTE ON FUNCTION identity.may_manage(uuid, text) TO upmo_gateway;
 GRANT EXECUTE ON FUNCTION identity.may_manage_provider(uuid, text) TO upmo_gateway;
 GRANT EXECUTE ON FUNCTION identity.member_providers_allowed() TO upmo_gateway;
+GRANT EXECUTE ON FUNCTION identity.may_manage_route(uuid, text) TO upmo_gateway;
+GRANT EXECUTE ON FUNCTION identity.member_routes_allowed() TO upmo_gateway;
 
 -- The schema heads /version reports, for roles that may not read the goose
 -- tables.

@@ -1,10 +1,11 @@
 import { Group, Stack, Text, Title } from "@mantine/core";
 import { useQuery, useQueryClient } from "@tanstack/react-query";
 import { useState } from "react";
-import { Button, Input, PageHeader, Panel, Select } from "@upmo-ai/components";
+import { Button, Input, PageHeader, Panel, Select, Switch } from "@upmo-ai/components";
 
 import {
   agentsQueryKey,
+  gatewayRoutesQueryKey,
   usageLimitsQueryKey,
   useApi,
   type EditableLimitKind,
@@ -13,11 +14,9 @@ import {
 import { workspaceUpdate } from "../../app/brain-api";
 import { WORKSPACE_KEY } from "../../app/shell";
 import { memberWrite } from "../identity/members";
+import { WORKSPACE_SETTINGS_KEY } from "../models/member-routes";
 import { microToUsdText, usdToMicro } from "../providers/models";
 import { formatMicroUsd } from "../usage/format";
-
-/** The full settings. WORKSPACE_KEY itself holds only the name the shell shows. */
-const SETTINGS_KEY = [...WORKSPACE_KEY, "settings"] as const;
 
 const unavailableAgent = "Current agent (unavailable)";
 const readOnlyNote = "Viewing and editing raw monthly limits requires usage:view.";
@@ -42,10 +41,12 @@ function LoadError({ text, retry }: { text: string; retry: () => void }) {
 export function WorkspaceSettingsPage() {
   const api = useApi();
   const queryClient = useQueryClient();
-  const settings = useQuery({ queryKey: SETTINGS_KEY, queryFn: () => api.workspace() });
+  const settings = useQuery({ queryKey: WORKSPACE_SETTINGS_KEY, queryFn: () => api.workspace() });
   const agents = useQuery({ queryKey: agentsQueryKey(), queryFn: () => api.agents.list() });
   const limits = useQuery({ queryKey: usageLimitsQueryKey(), queryFn: () => api.usageLimits() });
   const [typed, setTyped] = useState<{ name: string; agentId: string } | null>(null);
+  // Set only once the person moves the switch, so a save keeps a fresh value they never touched.
+  const [memberRoutes, setMemberRoutes] = useState<boolean | undefined>(undefined);
   const [error, setError] = useState("");
   const [saved, setSaved] = useState(false);
   const [saving, setSaving] = useState(false);
@@ -75,14 +76,16 @@ export function WorkspaceSettingsPage() {
     }
   }
 
-  function save(name: string, agentId: string) {
+  function save(name: string, agentId: string, allowMemberRoutes: boolean | undefined) {
     return async () => {
       // A fresh read, so a change someone else made to a field this page does not edit is kept.
-      const body = workspaceUpdate(await api.workspace(), name, agentId);
+      const body = workspaceUpdate(await api.workspace(), name, agentId, allowMemberRoutes);
       if (api.live) await memberWrite("/api/workspace", "PUT", body);
       else await api.updateWorkspace(body);
+      setMemberRoutes(undefined);
       await queryClient.invalidateQueries({ queryKey: WORKSPACE_KEY });
-      await queryClient.invalidateQueries({ queryKey: SETTINGS_KEY });
+      await queryClient.invalidateQueries({ queryKey: WORKSPACE_SETTINGS_KEY });
+      await queryClient.invalidateQueries({ queryKey: gatewayRoutesQueryKey() });
     };
   }
 
@@ -95,7 +98,7 @@ export function WorkspaceSettingsPage() {
         <form
           onSubmit={(event) => {
             event.preventDefault();
-            void run(save(form.name, form.agentId));
+            void run(save(form.name, form.agentId, memberRoutes));
           }}
         >
           <Stack gap="sm">
@@ -110,6 +113,11 @@ export function WorkspaceSettingsPage() {
               allowDeselect={false}
               data={agentChoices}
               onChange={(next) => setTyped({ ...form, agentId: next ?? "" })}
+            />
+            <Switch
+              label="Members can have their own routes"
+              checked={memberRoutes ?? settings.data?.allow_member_routes ?? true}
+              onChange={(event) => setMemberRoutes(event.currentTarget.checked)}
             />
             {error ? (
               <Text role="alert" c="red">

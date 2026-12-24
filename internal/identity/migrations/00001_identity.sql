@@ -2084,6 +2084,49 @@ $$;
 REVOKE ALL ON FUNCTION identity.may_manage_provider(uuid, text) FROM PUBLIC;
 GRANT EXECUTE ON FUNCTION identity.may_manage_provider(uuid, text) TO upmo_app;
 
+-- The same rule for private routes: the stored switch, or the person in
+-- upmo.user_id is joined, enabled and their stored role manages settings.
+-- +goose StatementBegin
+CREATE FUNCTION identity.member_routes_allowed()
+RETURNS boolean
+LANGUAGE sql
+STABLE
+SECURITY DEFINER
+SET search_path = pg_catalog, pg_temp
+AS $$
+  SELECT COALESCE((SELECT allow_member_routes FROM identity.workspace WHERE id), true)
+    OR EXISTS (
+      SELECT 1
+      FROM identity.users AS u
+      JOIN identity.roles AS r ON r.id = u.role_id
+      WHERE u.id = NULLIF(current_setting('upmo.user_id', true), '')::uuid
+        AND u.joined_at IS NOT NULL
+        AND u.disabled_at IS NULL
+        AND 'settings:manage' = ANY (identity.role_permissions(r.key, r.permissions))
+    );
+$$;
+-- +goose StatementEnd
+
+REVOKE ALL ON FUNCTION identity.member_routes_allowed() FROM PUBLIC;
+GRANT EXECUTE ON FUNCTION identity.member_routes_allowed() TO upmo_app;
+
+-- +goose StatementBegin
+CREATE FUNCTION identity.may_manage_route(owner_user_id uuid, visibility text)
+RETURNS boolean
+LANGUAGE sql
+STABLE
+SET search_path = pg_catalog
+AS $$
+  SELECT identity.may_manage(owner_user_id, visibility)
+    AND (visibility <> 'private'
+      OR identity.member_routes_allowed()
+      OR 'settings:manage' = ANY (string_to_array(NULLIF(current_setting('upmo.allow', true), ''), ',')));
+$$;
+-- +goose StatementEnd
+
+REVOKE ALL ON FUNCTION identity.may_manage_route(uuid, text) FROM PUBLIC;
+GRANT EXECUTE ON FUNCTION identity.may_manage_route(uuid, text) TO upmo_app;
+
 -- +goose StatementBegin
 CREATE FUNCTION identity.workspace_owner()
 RETURNS boolean
@@ -2313,6 +2356,8 @@ DROP POLICY IF EXISTS workspace_update ON identity.workspace;
 DROP POLICY IF EXISTS workspace_select ON identity.workspace;
 DROP POLICY IF EXISTS workspace_owner ON identity.workspace;
 DROP FUNCTION IF EXISTS identity.workspace_owner();
+DROP FUNCTION IF EXISTS identity.may_manage_route(uuid, text);
+DROP FUNCTION IF EXISTS identity.member_routes_allowed();
 DROP FUNCTION IF EXISTS identity.may_manage_provider(uuid, text);
 DROP FUNCTION IF EXISTS identity.member_providers_allowed();
 DROP FUNCTION IF EXISTS identity.member_providers_allowed_for(uuid);
