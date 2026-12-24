@@ -7,6 +7,7 @@ import (
 	"time"
 
 	"github.com/jackc/pgx/v5"
+	"github.com/jackc/pgx/v5/pgconn"
 	"github.com/jackc/pgx/v5/pgxpool"
 
 	"github.com/upmo-ai/upmo/internal/identity/app"
@@ -137,7 +138,7 @@ func (p Passkeys) ChangeCredentials(ctx context.Context, user domain.UserID, kee
 
 // AddPasskey adds a passkey through ChangeCredentials and ends other sessions.
 // The passkey.add event is recorded in the same transaction.
-func (p Passkeys) AddPasskey(ctx context.Context, user domain.UserID, keep string, item domain.Credential, name string, now time.Time) (string, error) {
+func (p Passkeys) AddPasskey(ctx context.Context, user domain.UserID, keep string, actorTokenHash []byte, item domain.Credential, name string, now time.Time) (string, error) {
 	var id string
 	err := p.ChangeCredentials(ctx, user, keep,
 		func(c *domain.Credentials) error {
@@ -146,14 +147,10 @@ func (p Passkeys) AddPasskey(ctx context.Context, user domain.UserID, keep strin
 		},
 		func(tx pgx.Tx) error {
 			if err := tx.QueryRow(ctx, `
-				INSERT INTO identity.passkeys (
-				  user_id, credential_id, public_key, sign_count, aaguid, transports,
-				  backup_eligible, backup_state, attestation, name, created_at)
-				VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11)
-				RETURNING id::text`,
-				user, item.ID, item.PublicKey, item.SignCount, item.AAGUID, item.Transports,
+				SELECT identity.passkey_add($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11)::text`,
+				actorTokenHash, item.ID, item.PublicKey, item.SignCount, item.AAGUID, item.Transports,
 				item.BackupEligible, item.BackupState, item.Attestation, name, now).Scan(&id); err != nil {
-				return err
+				return mapActorDefinerError(err)
 			}
 			return audit.Record(ctx, tx, audit.Event{
 				Action:   audit.PasskeyAdd,
@@ -167,7 +164,7 @@ func (p Passkeys) AddPasskey(ctx context.Context, user domain.UserID, keep strin
 
 // RemovePasskey removes a passkey through ChangeCredentials and ends other
 // sessions. The passkey.remove event is recorded in the same transaction.
-func (p Passkeys) RemovePasskey(ctx context.Context, user domain.UserID, keep, id string) ([]byte, error) {
+func (p Passkeys) RemovePasskey(ctx context.Context, user domain.UserID, keep string, actorTokenHash []byte, id string) ([]byte, error) {
 	var credentialID []byte
 	err := p.ChangeCredentials(ctx, user, keep,
 		func(c *domain.Credentials) error {
@@ -175,12 +172,15 @@ func (p Passkeys) RemovePasskey(ctx context.Context, user domain.UserID, keep, i
 		},
 		func(tx pgx.Tx) error {
 			err := tx.QueryRow(ctx, `
-				DELETE FROM identity.passkeys WHERE id = $1 AND user_id = $2 RETURNING credential_id`, id, user).Scan(&credentialID)
+				SELECT identity.passkey_remove($1, $2::uuid)`, actorTokenHash, id).Scan(&credentialID)
 			if errors.Is(err, pgx.ErrNoRows) {
 				return app.ErrNotSignedIn
 			}
 			if err != nil {
-				return err
+				return mapPasskeyRemove(err)
+			}
+			if credentialID == nil {
+				return app.ErrNotSignedIn
 			}
 			return audit.Record(ctx, tx, audit.Event{
 				Action:   audit.PasskeyRemove,
@@ -200,22 +200,18 @@ func (p Passkeys) RedeemLink(ctx context.Context, user domain.UserID, linkHash [
 			return nil
 		},
 		func(tx pgx.Tx) error {
-			var spent bool
-			if err := tx.QueryRow(ctx, `SELECT identity.link_spend($1, $2)`, linkHash, now).Scan(&spent); err != nil {
+			var redeemed domain.UserID
+			if err := tx.QueryRow(ctx, `
+				SELECT identity.passkey_redeem($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11)`,
+				linkHash, credential.ID, credential.PublicKey, credential.SignCount, credential.AAGUID, credential.Transports,
+				credential.BackupEligible, credential.BackupState, credential.Attestation, name, now).Scan(&redeemed); err != nil {
+				if errors.Is(err, pgx.ErrNoRows) {
+					return app.ErrInvalidLink
+				}
 				return err
 			}
-			if !spent {
+			if redeemed != user {
 				return app.ErrInvalidLink
-			}
-			_, err := tx.Exec(ctx, `
-				INSERT INTO identity.passkeys (
-				  user_id, credential_id, public_key, sign_count, aaguid, transports,
-				  backup_eligible, backup_state, attestation, name, created_at)
-				VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11)`,
-				user, credential.ID, credential.PublicKey, credential.SignCount, credential.AAGUID, credential.Transports,
-				credential.BackupEligible, credential.BackupState, credential.Attestation, name, now)
-			if err != nil {
-				return err
 			}
 			if _, err := tx.Exec(ctx, `
 				UPDATE identity.users SET joined_at = $2
@@ -226,6 +222,19 @@ func (p Passkeys) RedeemLink(ctx context.Context, user domain.UserID, linkHash [
 			return err
 		},
 	)
+}
+
+func mapPasskeyRemove(err error) error {
+	var pgErr *pgconn.PgError
+	if errors.As(err, &pgErr) {
+		switch pgErr.Code {
+		case "23514":
+			return app.ErrLastPasskey
+		case "42501":
+			return app.ErrNotSignedIn
+		}
+	}
+	return err
 }
 
 // RedeemSSOLink atomically verifies and spends an 'sso' or 'sso_stepup' link,

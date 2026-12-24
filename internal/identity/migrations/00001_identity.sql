@@ -221,7 +221,8 @@ CREATE TABLE identity.webauthn_challenges (
   session jsonb NOT NULL,
   purpose text NOT NULL,
   user_id uuid,
-  expires_at timestamptz NOT NULL
+  expires_at timestamptz NOT NULL,
+  spent_at timestamptz
 );
 
 CREATE TABLE identity.sign_in_links (
@@ -239,10 +240,11 @@ CREATE UNIQUE INDEX sign_in_links_id ON identity.sign_in_links (id);
 CREATE TABLE identity.throttle (
   key text PRIMARY KEY,
   tokens double precision NOT NULL,
-  updated_at timestamptz NOT NULL
+  updated_at timestamptz NOT NULL,
+  full_at timestamptz NOT NULL
 );
 
-CREATE INDEX throttle_updated ON identity.throttle (updated_at);
+CREATE INDEX throttle_full_at ON identity.throttle (full_at);
 
 -- Password checks per address, counted by the worker as the owner: subject
 -- is the current email index MAC of the address, so an unknown address
@@ -387,10 +389,7 @@ GRANT SELECT (id, email_hash, email_hash_key_id, name, external_id, role_id, inv
   disabled_at, webauthn_handle, passkey_offered_at, time_zone, locale, avatar_key) ON identity.users TO upmo_app;
 GRANT UPDATE (password_hash, webauthn_handle, joined_at, passkey_offered_at) ON identity.users TO upmo_app;
 GRANT SELECT ON identity.teams TO upmo_app;
-GRANT SELECT, INSERT, UPDATE, DELETE ON
-  identity.passkeys,
-  identity.throttle
-TO upmo_app;
+GRANT SELECT ON identity.passkeys TO upmo_app;
 -- An edit changes the values only, never whose grant or which connector.
 GRANT SELECT, INSERT, DELETE ON identity.connector_grants TO upmo_app;
 GRANT UPDATE (resource_scope, resource_ids, changes) ON identity.connector_grants TO upmo_app;
@@ -406,7 +405,7 @@ GRANT UPDATE (last_used_at) ON identity.api_tokens TO upmo_app;
 GRANT SELECT (id, user_id, purpose, expires_at, used_at) ON identity.sign_in_links TO upmo_app;
 GRANT INSERT, UPDATE, DELETE ON identity.sign_in_links TO upmo_app;
 GRANT SELECT (purpose, user_id, expires_at) ON identity.webauthn_challenges TO upmo_app;
-GRANT INSERT, UPDATE, DELETE ON identity.webauthn_challenges TO upmo_app;
+GRANT INSERT (token_hash, session, purpose, user_id, expires_at), DELETE ON identity.webauthn_challenges TO upmo_app;
 GRANT SELECT ON identity.workspace TO upmo_app;
 -- Keep spend_ceiling_micro_usd writable only by the schema owner / provisioning
 -- control plane, never by upmo_app (so settings:manage cannot raise or clear it).
@@ -668,8 +667,10 @@ VOLATILE
 SECURITY DEFINER
 SET search_path = pg_catalog
 AS $$
-  DELETE FROM identity.webauthn_challenges AS challenge
+  UPDATE identity.webauthn_challenges AS challenge
+  SET spent_at = at
   WHERE challenge.token_hash = hash
+    AND challenge.spent_at IS NULL
     AND challenge.expires_at > at
   RETURNING challenge.session, challenge.purpose, challenge.user_id
 $$;
@@ -677,6 +678,290 @@ $$;
 
 REVOKE ALL ON FUNCTION identity.challenge_take(bytea, timestamptz) FROM PUBLIC;
 GRANT EXECUTE ON FUNCTION identity.challenge_take(bytea, timestamptz) TO upmo_app;
+
+-- +goose StatementBegin
+CREATE FUNCTION identity.passkey_add(
+  actor_token_hash bytea,
+  p_credential_id bytea,
+  p_public_key bytea,
+  p_sign_count bigint,
+  p_aaguid uuid,
+  p_transports text[],
+  p_backup_eligible boolean,
+  p_backup_state boolean,
+  p_attestation text,
+  p_name text,
+  p_created_at timestamptz
+)
+RETURNS uuid
+LANGUAGE plpgsql
+VOLATILE
+SECURITY DEFINER
+SET search_path = pg_catalog
+AS $$
+DECLARE
+  v_user_id uuid;
+  v_id uuid;
+BEGIN
+  SELECT person.id INTO v_user_id
+  FROM identity.sessions AS session
+  JOIN identity.users AS person ON person.id = session.user_id
+  WHERE session.token_hash = actor_token_hash
+    AND session.expires_at > pg_catalog.now()
+    AND person.disabled_at IS NULL
+    AND person.joined_at IS NOT NULL
+  FOR NO KEY UPDATE OF person;
+  IF NOT FOUND THEN
+    RAISE EXCEPTION 'identity: invalid actor session' USING ERRCODE = '42501';
+  END IF;
+
+  INSERT INTO identity.passkeys AS passkey (
+    user_id, credential_id, public_key, sign_count, aaguid, transports,
+    backup_eligible, backup_state, attestation, name, created_at
+  ) VALUES (
+    v_user_id, p_credential_id, p_public_key, p_sign_count, p_aaguid, p_transports,
+    p_backup_eligible, p_backup_state, p_attestation, p_name, p_created_at
+  ) RETURNING passkey.id INTO v_id;
+  RETURN v_id;
+END;
+$$;
+-- +goose StatementEnd
+
+REVOKE ALL ON FUNCTION identity.passkey_add(bytea, bytea, bytea, bigint, uuid, text[], boolean, boolean, text, text, timestamptz) FROM PUBLIC;
+GRANT EXECUTE ON FUNCTION identity.passkey_add(bytea, bytea, bytea, bigint, uuid, text[], boolean, boolean, text, text, timestamptz) TO upmo_app;
+
+-- +goose StatementBegin
+CREATE FUNCTION identity.passkey_rename(actor_token_hash bytea, p_id uuid, p_name text)
+RETURNS boolean
+LANGUAGE plpgsql
+VOLATILE
+SECURITY DEFINER
+SET search_path = pg_catalog
+AS $$
+DECLARE
+  v_user_id uuid;
+BEGIN
+  SELECT person.id INTO v_user_id
+  FROM identity.sessions AS session
+  JOIN identity.users AS person ON person.id = session.user_id
+  WHERE session.token_hash = actor_token_hash
+    AND session.expires_at > pg_catalog.now()
+    AND person.disabled_at IS NULL
+    AND person.joined_at IS NOT NULL
+  FOR NO KEY UPDATE OF person;
+  IF NOT FOUND THEN
+    RAISE EXCEPTION 'identity: invalid actor session' USING ERRCODE = '42501';
+  END IF;
+
+  UPDATE identity.passkeys AS passkey
+  SET name = p_name
+  WHERE passkey.id = p_id AND passkey.user_id = v_user_id;
+  RETURN FOUND;
+END;
+$$;
+-- +goose StatementEnd
+
+REVOKE ALL ON FUNCTION identity.passkey_rename(bytea, uuid, text) FROM PUBLIC;
+GRANT EXECUTE ON FUNCTION identity.passkey_rename(bytea, uuid, text) TO upmo_app;
+
+-- +goose StatementBegin
+CREATE FUNCTION identity.passkey_remove(actor_token_hash bytea, p_id uuid)
+RETURNS bytea
+LANGUAGE plpgsql
+VOLATILE
+SECURITY DEFINER
+SET search_path = pg_catalog
+AS $$
+DECLARE
+  v_user_id uuid;
+  v_credential_id bytea;
+BEGIN
+  SELECT person.id INTO v_user_id
+  FROM identity.sessions AS session
+  JOIN identity.users AS person ON person.id = session.user_id
+  WHERE session.token_hash = actor_token_hash
+    AND session.expires_at > pg_catalog.now()
+    AND person.disabled_at IS NULL
+    AND person.joined_at IS NOT NULL
+  FOR NO KEY UPDATE OF person;
+  IF NOT FOUND THEN
+    RAISE EXCEPTION 'identity: invalid actor session' USING ERRCODE = '42501';
+  END IF;
+
+  SELECT passkey.credential_id INTO v_credential_id
+  FROM identity.passkeys AS passkey
+  WHERE passkey.id = p_id AND passkey.user_id = v_user_id;
+  IF NOT FOUND THEN
+    RETURN NULL;
+  END IF;
+
+  IF NOT EXISTS (
+    SELECT 1 FROM identity.passkeys AS passkey
+    WHERE passkey.user_id = v_user_id AND passkey.id <> p_id
+  ) AND NOT EXISTS (
+    SELECT 1 FROM identity.users AS person
+    WHERE person.id = v_user_id AND person.password_hash IS NOT NULL
+  ) THEN
+    RAISE EXCEPTION 'identity: cannot remove the last sign-in method' USING ERRCODE = '23514';
+  END IF;
+
+  DELETE FROM identity.passkeys AS passkey WHERE passkey.id = p_id;
+  RETURN v_credential_id;
+END;
+$$;
+-- +goose StatementEnd
+
+REVOKE ALL ON FUNCTION identity.passkey_remove(bytea, uuid) FROM PUBLIC;
+GRANT EXECUTE ON FUNCTION identity.passkey_remove(bytea, uuid) TO upmo_app;
+
+-- +goose StatementBegin
+CREATE FUNCTION identity.passkey_redeem(
+  p_link_hash bytea,
+  p_credential_id bytea,
+  p_public_key bytea,
+  p_sign_count bigint,
+  p_aaguid uuid,
+  p_transports text[],
+  p_backup_eligible boolean,
+  p_backup_state boolean,
+  p_attestation text,
+  p_name text,
+  p_at timestamptz
+)
+RETURNS TABLE (user_id uuid)
+LANGUAGE plpgsql
+VOLATILE
+SECURITY DEFINER
+SET search_path = pg_catalog
+AS $$
+DECLARE
+  v_user_id uuid;
+BEGIN
+  SELECT link.user_id INTO v_user_id
+  FROM identity.sign_in_links AS link
+  WHERE link.token_hash = p_link_hash
+    AND link.used_at IS NULL
+    AND link.expires_at > p_at;
+  IF NOT FOUND THEN
+    RETURN;
+  END IF;
+
+  PERFORM 1 FROM identity.users AS person
+  WHERE person.id = v_user_id AND person.disabled_at IS NULL
+  FOR NO KEY UPDATE;
+  IF NOT FOUND THEN
+    RETURN;
+  END IF;
+
+  UPDATE identity.sign_in_links AS link
+  SET used_at = p_at
+  WHERE link.token_hash = p_link_hash
+    AND link.used_at IS NULL
+    AND link.expires_at > p_at;
+  IF NOT FOUND THEN
+    RETURN;
+  END IF;
+
+  INSERT INTO identity.passkeys AS passkey (
+    user_id, credential_id, public_key, sign_count, aaguid, transports,
+    backup_eligible, backup_state, attestation, name, created_at
+  ) VALUES (
+    v_user_id, p_credential_id, p_public_key, p_sign_count, p_aaguid, p_transports,
+    p_backup_eligible, p_backup_state, p_attestation, p_name, p_at
+  );
+  RETURN QUERY SELECT v_user_id;
+END;
+$$;
+-- +goose StatementEnd
+
+REVOKE ALL ON FUNCTION identity.passkey_redeem(bytea, bytea, bytea, bigint, uuid, text[], boolean, boolean, text, text, timestamptz) FROM PUBLIC;
+GRANT EXECUTE ON FUNCTION identity.passkey_redeem(bytea, bytea, bytea, bigint, uuid, text[], boolean, boolean, text, text, timestamptz) TO upmo_app;
+
+-- +goose StatementBegin
+CREATE FUNCTION identity.passkey_touch(
+  p_challenge_hash bytea,
+  p_credential_id bytea,
+  p_count bigint,
+  p_at timestamptz
+)
+RETURNS void
+LANGUAGE plpgsql
+VOLATILE
+SECURITY DEFINER
+SET search_path = pg_catalog
+AS $$
+DECLARE
+  v_user_id uuid;
+BEGIN
+  SELECT passkey.user_id INTO v_user_id
+  FROM identity.passkeys AS passkey
+  WHERE passkey.credential_id = p_credential_id
+  FOR UPDATE;
+  IF NOT FOUND THEN
+    RAISE EXCEPTION 'identity: invalid passkey touch' USING ERRCODE = '42501';
+  END IF;
+
+  DELETE FROM identity.webauthn_challenges AS challenge
+  WHERE challenge.token_hash = p_challenge_hash
+    AND challenge.spent_at IS NOT NULL
+    AND challenge.purpose IN ('sign-in', 'step-up')
+    AND (challenge.purpose <> 'step-up' OR challenge.user_id = v_user_id);
+  IF NOT FOUND THEN
+    RAISE EXCEPTION 'identity: invalid passkey touch' USING ERRCODE = '42501';
+  END IF;
+
+  UPDATE identity.passkeys AS passkey
+  SET sign_count = GREATEST(passkey.sign_count, p_count), last_used_at = p_at
+  WHERE passkey.credential_id = p_credential_id;
+END;
+$$;
+-- +goose StatementEnd
+
+REVOKE ALL ON FUNCTION identity.passkey_touch(bytea, bytea, bigint, timestamptz) FROM PUBLIC;
+GRANT EXECUTE ON FUNCTION identity.passkey_touch(bytea, bytea, bigint, timestamptz) TO upmo_app;
+
+-- +goose StatementBegin
+CREATE FUNCTION identity.throttle_take(p_key text, p_at timestamptz, p_burst double precision, p_per_second double precision)
+RETURNS TABLE (allowed boolean, tokens double precision)
+LANGUAGE plpgsql
+VOLATILE
+SECURITY DEFINER
+SET search_path = pg_catalog
+AS $$
+BEGIN
+  IF p_burst <= 0 OR p_per_second <= 0 THEN
+    RAISE EXCEPTION 'identity: throttle limits must be positive' USING ERRCODE = '22023';
+  END IF;
+
+  RETURN QUERY
+  INSERT INTO identity.throttle AS throttle (key, tokens, updated_at, full_at)
+  VALUES (
+    p_key, p_burst - 1, p_at,
+    p_at + pg_catalog.make_interval(secs => 1 / p_per_second)
+  )
+  ON CONFLICT (key) DO UPDATE
+  SET tokens = LEAST(p_burst, throttle.tokens + pg_catalog.date_part('epoch', p_at - throttle.updated_at) * p_per_second) - 1,
+      updated_at = p_at,
+      full_at = p_at + pg_catalog.make_interval(secs => (
+        p_burst - (LEAST(p_burst, throttle.tokens + pg_catalog.date_part('epoch', p_at - throttle.updated_at) * p_per_second) - 1)
+      ) / p_per_second)
+  RETURNING throttle.tokens >= 0, throttle.tokens;
+
+  WITH full AS (
+    SELECT throttle.key
+    FROM identity.throttle AS throttle
+    WHERE throttle.full_at <= p_at
+    FOR UPDATE SKIP LOCKED
+  )
+  DELETE FROM identity.throttle AS throttle
+  USING full
+  WHERE throttle.key = full.key;
+END;
+$$;
+-- +goose StatementEnd
+
+REVOKE ALL ON FUNCTION identity.throttle_take(text, timestamptz, double precision, double precision) FROM PUBLIC;
+GRANT EXECUTE ON FUNCTION identity.throttle_take(text, timestamptz, double precision, double precision) TO upmo_app;
 
 -- Shared access rules for config objects (providers, connectors, routes).
 -- +goose StatementBegin
@@ -2382,6 +2667,12 @@ DROP FUNCTION IF EXISTS identity.teams_of(uuid);
 DROP FUNCTION IF EXISTS identity.may_manage(uuid, text);
 DROP FUNCTION IF EXISTS identity.may_use(uuid, text, uuid[]);
 DROP FUNCTION IF EXISTS identity.can_use(uuid, uuid[], uuid, text, uuid[]);
+DROP FUNCTION IF EXISTS identity.throttle_take(text, timestamptz, double precision, double precision);
+DROP FUNCTION IF EXISTS identity.passkey_touch(bytea, bytea, bigint, timestamptz);
+DROP FUNCTION IF EXISTS identity.passkey_redeem(bytea, bytea, bytea, bigint, uuid, text[], boolean, boolean, text, text, timestamptz);
+DROP FUNCTION IF EXISTS identity.passkey_remove(bytea, uuid);
+DROP FUNCTION IF EXISTS identity.passkey_rename(bytea, uuid, text);
+DROP FUNCTION IF EXISTS identity.passkey_add(bytea, bytea, bytea, bigint, uuid, text[], boolean, boolean, text, text, timestamptz);
 DROP FUNCTION IF EXISTS identity.challenge_take(bytea, timestamptz);
 DROP FUNCTION IF EXISTS identity.link_spend(bytea, timestamptz);
 DROP FUNCTION IF EXISTS identity.link_find(bytea, timestamptz);

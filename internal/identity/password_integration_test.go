@@ -263,7 +263,7 @@ func TestPasswordAndPasskeyRemovalsCannotBothPass(t *testing.T) {
 	wg.Add(2)
 	go func() {
 		defer wg.Done()
-		_, err := store.RemovePasskey(ctx, user, actor.ID, passkey)
+		_, err := store.RemovePasskey(ctx, user, actor.ID, actor.TokenHash, passkey)
 		errs <- err
 	}()
 	go func() {

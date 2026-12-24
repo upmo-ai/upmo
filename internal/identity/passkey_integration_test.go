@@ -348,7 +348,7 @@ func TestTwoRemovalsCannotBothPass(t *testing.T) {
 		wg.Add(1)
 		go func() {
 			defer wg.Done()
-			_, err := store.RemovePasskey(ctx, uid, actor.ID, id)
+			_, err := store.RemovePasskey(ctx, uid, actor.ID, actor.TokenHash, id)
 			errs <- err
 		}()
 	}

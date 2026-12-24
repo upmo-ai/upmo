@@ -154,11 +154,14 @@ func (disabledPass) LinkEmail(context.Context, []byte) (string, error) {
 func (disabledPass) AccountByCredential(context.Context, []byte, []byte) (domain.Account, error) {
 	return domain.Account{}, app.ErrNotSignedIn
 }
-func (disabledPass) InsertPasskey(context.Context, domain.UserID, domain.Credential, string, time.Time) (string, error) {
+func (disabledPass) AddPasskey(context.Context, domain.UserID, string, []byte, domain.Credential, string, time.Time) (string, error) {
 	return "", nil
 }
-func (disabledPass) TouchPasskey(context.Context, []byte, uint32, time.Time) error { return nil }
-func (disabledPass) Join(context.Context, domain.UserID, time.Time) error          { return nil }
+func (disabledPass) RedeemLink(context.Context, domain.UserID, []byte, domain.Credential, string, time.Time) error {
+	return nil
+}
+func (disabledPass) TouchPasskey(context.Context, []byte, []byte, uint32, time.Time) error { return nil }
+func (disabledPass) Join(context.Context, domain.UserID, time.Time) error                  { return nil }
 func (disabledPass) Take(context.Context, string, time.Time, float64, float64) (bool, time.Duration, error) {
 	return true, 0, nil
 }
@@ -174,7 +177,7 @@ func (disabledPass) SignInPolicy(context.Context, domain.UserID) (bool, string, 
 func (disabledPass) ListPasskeys(context.Context, domain.UserID) ([]app.PasskeyRecord, error) {
 	return nil, nil
 }
-func (disabledPass) RenamePasskey(context.Context, domain.UserID, string, string) error { return nil }
-func (disabledPass) DeletePasskey(context.Context, domain.UserID, string) ([]byte, error) {
+func (disabledPass) RenamePasskey(context.Context, []byte, string, string) error { return nil }
+func (disabledPass) RemovePasskey(context.Context, domain.UserID, string, []byte, string) ([]byte, error) {
 	return nil, nil
 }
