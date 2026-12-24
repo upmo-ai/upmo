@@ -719,6 +719,9 @@ func openWorkerJobs(owner *pgxpool.Pool, cfg config.Config, secrets secretchain.
 	}
 	gateway.AddSpendChecker(workers, owner, workspaceZone, reg, log)
 	gateway.AddHoldSweeper(workers, owner, log)
+	if cfg.EmbedRoute != "" {
+		gateway.AddEmbeddingSeeder(workers, owner, cfg.EmbedRoute, log)
+	}
 	gateway.AddUsageRollup(workers, owner, workspaceZone, log)
 	gateway.AddProviderChecker(workers, gateway.ProviderCheckDeps{
 		Owner:   owner,
@@ -751,6 +754,9 @@ func openWorkerJobs(owner *pgxpool.Pool, cfg config.Config, secrets secretchain.
 		gateway.HoldSweepPeriodic(),
 		gateway.ProviderCheckPeriodic(), gateway.CatalogRefreshPeriodic(),
 		gateway.UsageRollupPeriodic(),
+	}
+	if cfg.EmbedRoute != "" {
+		periodic = append(periodic, gateway.EmbeddingSeedPeriodic())
 	}
 	if cfg.AuditWebhookURL != "" || cfg.AuditSyslogAddr != "" {
 		audit.AddPusher(workers, owner, audit.PushConfig{

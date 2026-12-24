@@ -59,6 +59,7 @@ const (
 	AvatarSet        Action = "avatar.set"
 	AvatarRemove     Action = "avatar.remove"
 	WorkspaceUpdate  Action = "workspace.update"
+	EmbeddingUpdate  Action = "embedding.update"
 )
 
 // Team membership and connector grant actions are User Access Management events.
@@ -98,6 +99,7 @@ func init() {
 		"time_zone", "locale", "default_route", "default_agent_id",
 		"allow_member_providers", "allow_member_routes",
 		"allow_member_connectors", "allow_member_agents", "sso_required")
+	register(EmbeddingUpdate, "workspace", classAPIActivity, activityUnknown, "account_id", "model")
 
 	register(TeamCreate, "team", classUserAccessManagement, activityUnknown)
 	register(TeamMemberAdd, "team", classUserAccessManagement, activityUnknown, "user_id")

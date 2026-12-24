@@ -13,7 +13,10 @@ import (
 	"github.com/upmo-ai/upmo/internal/platform/trustfence"
 )
 
-const prefixBytes = 200 * domain.TokenBytes
+const (
+	prefixBytes    = 200 * domain.TokenBytes
+	EmbeddingBatch = 64
+)
 
 var (
 	// ErrTitle is a source with no title.
@@ -224,8 +227,8 @@ func prepare(ctx context.Context, summarizer Summarizer, embedder Embedder, piec
 		return pieces, nil
 	}
 	var model string
-	for start := 0; start < len(texts); start += 64 {
-		end := min(start+64, len(texts))
+	for start := 0; start < len(texts); start += EmbeddingBatch {
+		end := min(start+EmbeddingBatch, len(texts))
 		gotModel, vectors, err := embedder.Embed(ctx, texts[start:end])
 		if err != nil {
 			return nil, err

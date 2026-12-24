@@ -2645,7 +2645,7 @@ export function createStubApi(options: StubOptions = {}): ApiClient {
           chatRole,
           { role: "summarize", source: "reply", state: "same_as_reply", route: null, model: null },
           { role: "memory_extract", source: "configured", state: "memory_off", route: { id: null, name: "memory-extract" }, model: null },
-          { role: "memory_embed", source: "configured", state: "memory_off", route: { id: null, name: "memory-embed" }, model: null },
+          { role: "memory_embed", source: "configured", state: "memory_off", route: null, model: null },
         ];
       },
       async setChatDefault(choice) {

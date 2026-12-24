@@ -1071,7 +1071,12 @@ func buildHandler(
 	modelRoles{
 		defaults: chatBook, providers: ideps.providers, routes: ideps.routes,
 		chatRoute: cfg.ChatRoute,
-		memoryOn:  cfg.GatewayURL != "" && cfg.GatewayKey != "", log: log,
+		embedding: func(ctx context.Context) (string, string, error) {
+			var accountID, model string
+			err := pool.QueryRow(ctx, `SELECT COALESCE(account_id::text, ''), model FROM identity.embedding_model()`).Scan(&accountID, &model)
+			return accountID, model, err
+		},
+		memoryOn: cfg.GatewayURL != "" && cfg.GatewayKey != "", log: log,
 	}.mount(mux, func(next http.Handler) http.Handler {
 		return identity.RequireSession(sessions, next)
 	})

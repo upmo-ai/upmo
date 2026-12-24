@@ -68,8 +68,10 @@ describe("UPM-483 models rules", () => {
       "Summarize: same as the reply",
     );
     expect(
-      roleLine({ role: "memory_embed", source: "configured", state: "memory_off", route: { id: null, name: "memory-embed" }, model: null }, name),
+      roleLine({ role: "memory_embed", source: "configured", state: "memory_off", route: null, model: null }, name),
     ).toBe("Memory embed: memory is off");
+	  expect(roleLine({ role: "memory_embed", source: "configured", state: "no_usable_model", route: null, model: null }, name)).toBe("Memory embed: No usable model");
+	  expect(roleLine({ role: "memory_embed", source: "configured", state: "ready", route: null, model: { account_id: "a1", model_id: "m1" } }, name)).toBe("Memory embed: m1 on Own");
     expect(
       roleLine({ role: "memory_extract", source: "configured", state: "route_missing", route: { id: null, name: "memory-extract" }, model: null }, name),
     ).toBe("Memory extract: route memory-extract is missing");

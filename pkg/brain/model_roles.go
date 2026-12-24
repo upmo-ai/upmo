@@ -18,7 +18,6 @@ const msgRolesReadErr = "Could not read model roles."
 // The route names the memory worker calls when no other is configured.
 const (
 	memoryExtractRoute = "memory-extract"
-	memoryEmbedRoute   = "memory-embed"
 )
 
 // chatDefaultReader reads a person's own chat default.
@@ -30,13 +29,13 @@ type chatDefaultReader interface {
 // the signed-in person right now, read the way dispatch would pick it but
 // without calling a provider.
 type modelRoles struct {
-	defaults   chatDefaultReader
-	providers  gateway.Providers
-	routes     gateway.RouteService
-	chatRoute  string
-	embedRoute string
-	memoryOn   bool
-	log        *slog.Logger
+	defaults  chatDefaultReader
+	providers gateway.Providers
+	routes    gateway.RouteService
+	chatRoute string
+	embedding func(context.Context) (accountID, model string, err error)
+	memoryOn  bool
+	log       *slog.Logger
 }
 
 func (h modelRoles) mount(mux *http.ServeMux, session func(http.Handler) http.Handler) {
@@ -106,12 +105,15 @@ func (h modelRoles) resolve(ctx context.Context, user string) ([]roleRow, error)
 			v.routes = append(v.routes, r)
 		}
 	}
-	embed := cmp.Or(h.embedRoute, memoryEmbedRoute)
+	accountID, model, err := h.embedding(ctx)
+	if err != nil {
+		return nil, err
+	}
 	return []roleRow{
 		v.chat(saved, cmp.Or(h.chatRoute, "chat")),
 		{Role: "summarize", Source: "reply", State: "same_as_reply"},
 		v.memory("memory_extract", memoryExtractRoute, h.memoryOn, v.streamHop(false)),
-		v.memory("memory_embed", embed, h.memoryOn, v.embedHop),
+		v.workspaceEmbed(h.memoryOn, accountID, model),
 	}, nil
 }
 
@@ -190,16 +192,6 @@ func (v roleView) streamHop(listed bool) func(gateway.Provider, gateway.ListedHo
 	}
 }
 
-// embedHop is a hop the uncredentialed embed call may take: a house account
-// whose adapter embeds at its base URL, with an embedding model.
-func (v roleView) embedHop(a gateway.Provider, hop gateway.ListedHop) bool {
-	if !a.Share.House || !hasModel(a, hop.Model, false) || !gateway.EmbedAdapter(a.Adapter, a.BaseURL) {
-		return false
-	}
-	kind := a.ModelKinds[hop.Model]
-	return kind == "" || kind == gateway.KindEmbedding
-}
-
 func routeOf(r gateway.ListedRoute) *roleRoute {
 	id := r.ID
 	return &roleRoute{ID: &id, Name: r.Name}
@@ -269,5 +261,23 @@ func (v roleView) memory(role, name string, on bool, ok func(gateway.Provider, g
 	if r.Capability == want && v.anyHop(r, ok) {
 		row.State = "ready"
 	}
+	return row
+}
+
+// workspaceEmbed mirrors the route-free Embed call: only its configured
+// account may be named, and a private account is never a usable setting.
+func (v roleView) workspaceEmbed(on bool, accountID, model string) roleRow {
+	row := roleRow{Role: "memory_embed", Source: "configured", State: "memory_off"}
+	if !on {
+		return row
+	}
+	row.State = "no_usable_model"
+	a, ok := v.accounts[accountID]
+	if !ok || model == "" || (!a.Share.House && a.Share.Visibility != "everyone") ||
+		!hasModel(a, model, false) || !gateway.EmbedAdapter(a.Adapter, a.BaseURL) {
+		return row
+	}
+	row.State = "ready"
+	row.Model = &roleModel{AccountID: accountID, ModelID: model}
 	return row
 }
