@@ -43,6 +43,8 @@ The `--in <file>` flag is required for `upmo restore`. It does 4 things:
 
 If the archive is older than the schema, restore migrates it forward. Run `upmo migrate` only if restore says the forward migration failed after the data was restored.
 
+The worker and `upmo migrate` record a checksum for each migration file they apply. They stop with an error when an applied file has changed, or when the database has no checksum for it. The error names the schema and the file. Before beta, the fix is to rebuild the database.
+
 Restore refuses an archive whose key id is not in the keyring.
 
 Restore writes the volumes to `UPMO_ARTIFACTS_DIR` and `UPMO_KNOWLEDGE_DIR`, or to their defaults. It creates a directory if it is missing.

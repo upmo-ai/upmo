@@ -37,6 +37,22 @@ func TestFeature_UPM354_MigrateAllSeedsSnapshot(t *testing.T) {
 	}
 }
 
+func TestMigrateAllRefusesChangedAppliedFile(t *testing.T) {
+	ctx := context.Background()
+	owner := pgtest.New(t)
+	if err := MigrateAll(ctx, owner); err != nil {
+		t.Fatalf("MigrateAll: %v", err)
+	}
+	if _, err := owner.Exec(ctx, `UPDATE tasks.goose_checksums SET sha256 = 'x' WHERE version_id = 1`); err != nil {
+		t.Fatal(err)
+	}
+	err := MigrateAll(ctx, owner)
+	const want = "migrate: tasks: 00001_tasks.sql changed after it was applied; rebuild the database"
+	if err == nil || err.Error() != want {
+		t.Fatalf("want error %q, got %v", want, err)
+	}
+}
+
 func TestPrepareSchemasAtSubsetVersionOneWithRiver(t *testing.T) {
 	ctx := context.Background()
 	owner := pgtest.New(t)
@@ -60,5 +76,19 @@ func TestPrepareSchemasAtSubsetVersionOneWithRiver(t *testing.T) {
 	}
 	if riverMigSelect {
 		t.Fatal("upmo_app has SELECT on platform.river_migration, want false")
+	}
+	var checksumPriv bool
+	if err := owner.QueryRow(ctx, `SELECT has_table_privilege('upmo_app', 'platform.goose_checksums', 'SELECT, INSERT, UPDATE, DELETE')`).Scan(&checksumPriv); err != nil {
+		t.Fatal(err)
+	}
+	if checksumPriv {
+		t.Fatal("upmo_app has a privilege on platform.goose_checksums, want none")
+	}
+	var auditSums int
+	if err := owner.QueryRow(ctx, `SELECT count(*) FROM audit.goose_checksums`).Scan(&auditSums); err != nil {
+		t.Fatal(err)
+	}
+	if auditSums != 1 {
+		t.Fatalf("audit.goose_checksums rows = %d, want 1", auditSums)
 	}
 }
