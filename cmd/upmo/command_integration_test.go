@@ -262,6 +262,7 @@ func TestMigrateCommandAppliesAllSchemasAndAgents(t *testing.T) {
 			Insert: []string{"check_criteria", "connector_ids", "created_at", "default_model_id", "default_model_provider", "default_route", "description", "enabled", "id", "installed", "instructions", "knowledge_folder_ids", "name", "owner_user_id", "pack_version", "plan_approval", "role", "slug", "team_ids", "tool_classes", "updated_at", "version", "visibility"},
 			Update: []string{"check_criteria", "connector_ids", "default_model_id", "default_model_provider", "default_route", "description", "enabled", "instructions", "knowledge_folder_ids", "name", "plan_approval", "role", "slug", "team_ids", "tool_classes", "updated_at", "version", "visibility"},
 		},
+		"agents.goose_checksums":  {},
 		"agents.goose_db_version": {},
 		"agents.lessons": {
 			Table:  []string{"DELETE", "INSERT", "SELECT"},
@@ -279,6 +280,7 @@ func TestMigrateCommandAppliesAllSchemasAndAgents(t *testing.T) {
 			Select: []string{"created_at", "id", "kind", "mime", "name", "object_key", "object_type", "owner_user_id", "size_bytes", "store", "task_id", "visibility", "visibility_team_id"},
 			Insert: []string{"created_at", "id", "kind", "mime", "name", "object_key", "object_type", "owner_user_id", "size_bytes", "store", "task_id", "visibility", "visibility_team_id"},
 		},
+		"artifacts.goose_checksums":  {},
 		"artifacts.goose_db_version": {},
 		"audit.anchors":              {},
 		"audit.events": {
@@ -289,6 +291,7 @@ func TestMigrateCommandAppliesAllSchemasAndAgents(t *testing.T) {
 		"audit.events_y2026m11":  {},
 		"audit.events_y2026m12":  {},
 		"audit.events_y2027m01":  {},
+		"audit.goose_checksums":  {},
 		"audit.goose_db_version": {},
 		"audit.head":             {},
 		"audit.pending": {
@@ -324,6 +327,7 @@ func TestMigrateCommandAppliesAllSchemasAndAgents(t *testing.T) {
 			Select: []string{"author_id", "body", "chat_id", "created_at", "id", "kind", "line_id", "private_read", "source_ref", "title", "untrusted"},
 			Insert: []string{"author_id", "body", "chat_id", "created_at", "id", "kind", "line_id", "private_read", "source_ref", "title", "untrusted"},
 		},
+		"chat.goose_checksums":  {},
 		"chat.goose_db_version": {},
 		"chat.holds": {
 			Table:  []string{"INSERT", "SELECT"},
@@ -358,6 +362,7 @@ func TestMigrateCommandAppliesAllSchemasAndAgents(t *testing.T) {
 			Insert: []string{"bar", "fingerprint", "hit", "kind", "route", "total", "updated_at", "verdict"},
 			Update: []string{"bar", "fingerprint", "hit", "kind", "route", "total", "updated_at", "verdict"},
 		},
+		"decisions.goose_checksums":  {},
 		"decisions.goose_db_version": {},
 		"gateway.account_models_seen": {
 			Table:  []string{"DELETE", "INSERT", "SELECT"},
@@ -372,6 +377,7 @@ func TestMigrateCommandAppliesAllSchemasAndAgents(t *testing.T) {
 			Insert: []string{"ciphertext", "created_at", "key_id", "nonce", "ref", "wrap_nonce", "wrapped_key"},
 			Update: []string{"ciphertext", "created_at", "key_id", "nonce", "wrap_nonce", "wrapped_key"},
 		},
+		"gateway.goose_checksums":  {},
 		"gateway.goose_db_version": {},
 		"gateway.ledger": {
 			Table:  []string{"SELECT"},
@@ -443,6 +449,7 @@ func TestMigrateCommandAppliesAllSchemasAndAgents(t *testing.T) {
 			Insert: []string{"changes", "connector", "resource_ids", "resource_scope", "user_id"},
 			Update: []string{"changes", "resource_ids", "resource_scope"},
 		},
+		"identity.goose_checksums":  {},
 		"identity.goose_db_version": {},
 		"identity.passkeys": {
 			Table:  []string{"DELETE", "INSERT", "SELECT", "UPDATE"},
@@ -517,6 +524,7 @@ func TestMigrateCommandAppliesAllSchemasAndAgents(t *testing.T) {
 			Insert: []string{"id", "name", "object_type", "owner_user_id", "visibility", "visibility_team_id"},
 			Update: []string{"id", "name", "object_type", "visibility", "visibility_team_id"},
 		},
+		"knowledge.goose_checksums":  {},
 		"knowledge.goose_db_version": {},
 		"knowledge.sources": {
 			Table:  []string{"DELETE", "INSERT", "SELECT"},
@@ -540,6 +548,7 @@ func TestMigrateCommandAppliesAllSchemasAndAgents(t *testing.T) {
 			Insert: []string{"claim", "claim_hash", "claim_tsv", "created_at", "embedding", "embedding_model", "id", "invalid_at", "last_confirmed_at", "source_id", "source_kind", "source_seq", "superseded_by", "trust", "user_id", "valid_from"},
 			Update: []string{"embedding", "embedding_model", "invalid_at", "last_confirmed_at", "superseded_by"},
 		},
+		"memory.goose_checksums":  {},
 		"memory.goose_db_version": {},
 		"memory.profiles": {
 			Table:  []string{"INSERT", "SELECT"},
@@ -547,6 +556,7 @@ func TestMigrateCommandAppliesAllSchemasAndAgents(t *testing.T) {
 			Insert: []string{"body", "updated_at", "user_id"},
 			Update: []string{"body", "updated_at"},
 		},
+		"notices.goose_checksums":  {},
 		"notices.goose_db_version": {},
 		"notices.notifications": {
 			Table:  []string{"INSERT", "SELECT"},
@@ -554,6 +564,7 @@ func TestMigrateCommandAppliesAllSchemasAndAgents(t *testing.T) {
 			Insert: []string{"created_at", "dismissed_at", "id", "kind", "task_id", "title", "user_id"},
 			Update: []string{"dismissed_at"},
 		},
+		"platform.goose_checksums":  {},
 		"platform.goose_db_version": {},
 		"platform.outbox": {
 			Table:  []string{"DELETE", "INSERT", "SELECT", "UPDATE"},
@@ -586,6 +597,7 @@ func TestMigrateCommandAppliesAllSchemasAndAgents(t *testing.T) {
 			Insert: []string{"created_at", "metadata", "name", "paused_at", "updated_at"},
 			Update: []string{"created_at", "metadata", "name", "paused_at", "updated_at"},
 		},
+		"runtime.goose_checksums":  {},
 		"runtime.goose_db_version": {},
 		"runtime.task_sandboxes": {
 			Table:  []string{"DELETE"},
@@ -634,6 +646,7 @@ func TestMigrateCommandAppliesAllSchemasAndAgents(t *testing.T) {
 			Table:  []string{"SELECT"},
 			Select: []string{"body", "created_at", "id", "kind", "private_read", "run_id", "source_ref", "task_id", "title", "untrusted"},
 		},
+		"tasks.goose_checksums":  {},
 		"tasks.goose_db_version": {},
 		"tasks.orphan_charges":   {},
 		"tasks.run_events": {
