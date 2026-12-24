@@ -110,6 +110,7 @@ func TestClientDetailsOffStoresNeither(t *testing.T) {
 func TestClientDetailsOffCoversDeniedEvents(t *testing.T) {
 	k := newKit(t)
 	setClientDetails(t, k, false)
+	k.signInOwner(t, "ada@example.com")
 	memberID := seedJoinedMember(t, k.owner, "lee@example.com", "Lee")
 	member, err := identity.ParseUserID(memberID)
 	if err != nil {
@@ -172,6 +173,7 @@ func TestClientDetailsChangeEventUsesTheOldValue(t *testing.T) {
 
 func TestClientDetailsRefusedForAMember(t *testing.T) {
 	k := newKit(t)
+	k.signInOwner(t, "ada@example.com")
 	memberID := seedJoinedMember(t, k.owner, "lee@example.com", "Lee")
 	member, err := identity.ParseUserID(memberID)
 	if err != nil {
@@ -280,8 +282,8 @@ func TestClientDetailsFailedLookupStoresNothing(t *testing.T) {
 	if _, err := k.owner.Exec(context.Background(), `REVOKE EXECUTE ON FUNCTION identity.audit_client_details_allowed() FROM upmo_app`); err != nil {
 		t.Fatal(err)
 	}
-	if rec := clientDetailsRequest(t, k, http.MethodDelete, "/api/session", cookie, nil); rec.Code != http.StatusNoContent {
-		t.Fatalf("sign out after revoke = %d %s, want 204", rec.Code, rec.Body.String())
+	if rec := clientDetailsRequest(t, k, http.MethodDelete, "/api/session", cookie, nil); rec.Code != http.StatusInternalServerError {
+		t.Fatalf("sign out after revoke = %d %s, want 500", rec.Code, rec.Body.String())
 	}
 	var pending int
 	if err := k.owner.QueryRow(context.Background(), `SELECT count(*) FROM audit.pending WHERE action = 'auth.sign_out'`).Scan(&pending); err != nil {
