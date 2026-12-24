@@ -157,9 +157,6 @@ func Ingest(
 			}
 		}
 		ready, err := prepare(ctx, summarizer, embedder, pieces)
-		if errors.Is(err, ErrNoEmbeddingModel) {
-			ready, err = prepare(ctx, summarizer, nil, pieces)
-		}
 		if err != nil {
 			return err
 		}
@@ -230,6 +227,9 @@ func prepare(ctx context.Context, summarizer Summarizer, embedder Embedder, piec
 	for start := 0; start < len(texts); start += EmbeddingBatch {
 		end := min(start+EmbeddingBatch, len(texts))
 		gotModel, vectors, err := embedder.Embed(ctx, texts[start:end])
+		if errors.Is(err, ErrNoEmbeddingModel) {
+			return pieces, nil
+		}
 		if err != nil {
 			return nil, err
 		}

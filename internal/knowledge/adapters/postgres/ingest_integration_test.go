@@ -286,8 +286,8 @@ func TestVectorNeedsAWorkspaceModel(t *testing.T) {
 	}
 }
 
-// UPM-338 5.d: with no workspace model a source added over HTTP is ready and
-// has no vector.
+// UPM-338 5.d: with no workspace model a source or clip added over HTTP is
+// ready and has no vector.
 func TestIngestWithoutWorkspaceModel(t *testing.T) {
 	owner := up(t)
 	pgtest.SetEmbeddingModel(t, owner, "", "")
@@ -319,12 +319,18 @@ func TestIngestWithoutWorkspaceModel(t *testing.T) {
 	if rec.Code != http.StatusCreated || embeds != 1 {
 		t.Fatalf("add source = %d %q, embed calls = %d, want 201 and 1", rec.Code, rec.Body.String(), embeds)
 	}
-	var status string
-	if err := owner.QueryRow(context.Background(), `SELECT status FROM knowledge.sources`).Scan(&status); err != nil || status != "ready" {
-		t.Fatalf("status = %q %v, want ready", status, err)
+	rec = httptest.NewRecorder()
+	mux.ServeHTTP(rec, httptest.NewRequest(http.MethodPost, "/api/knowledge/folders/"+folder+"/sources/clip",
+		strings.NewReader(`{"url":"https://example.com/tea","title":"Clip","markdown":"The kettle holds tea."}`)))
+	if rec.Code != http.StatusCreated || embeds != 2 {
+		t.Fatalf("add clip = %d %q, embed calls = %d, want 201 and 2", rec.Code, rec.Body.String(), embeds)
 	}
-	if got := countChunks(t, owner); got != [2]int{1, 0} {
-		t.Fatalf("chunks, vectors = %v, want [1 0]", got)
+	var ready int
+	if err := owner.QueryRow(context.Background(), `SELECT count(*) FROM knowledge.sources WHERE status = 'ready'`).Scan(&ready); err != nil || ready != 2 {
+		t.Fatalf("ready sources = %d %v, want 2", ready, err)
+	}
+	if got := countChunks(t, owner); got != [2]int{2, 0} {
+		t.Fatalf("chunks, vectors = %v, want [2 0]", got)
 	}
 }
 
