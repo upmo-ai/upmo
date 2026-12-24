@@ -97,7 +97,7 @@ import {
   type SourceProvenance,
   type SourceStatus,
 } from "../features/knowledge/types";
-import type { Chat, ChatAttachment, ChatHold, ChatHoldCall, ChatLine, ChatSummary, LineRole } from "../features/chat/types";
+import type { Chat, ChatAttachment, ChatAttempt, ChatHold, ChatHoldCall, ChatLimitKind, ChatLine, ChatSummary, LineRole } from "../features/chat/types";
 import {
   routeCapabilities,
   type ChatDefaultChoice,
@@ -148,6 +148,18 @@ function isShareLevel(value: unknown): value is ShareLevel {
 
 function isRole(value: unknown): value is LineRole {
   return value === "user" || value === "assistant";
+}
+
+/** An automation limit never stops a chat line, so it is not one chat shows. */
+function isChatLimit(value: unknown): value is ChatLimitKind {
+  return value === "person" || value === "workspace" || value === "ceiling";
+}
+
+/** A real calendar day written YYYY-MM-DD. */
+function isCalendarDay(value: unknown): value is string {
+  if (typeof value !== "string" || !/^\d{4}-\d{2}-\d{2}$/.test(value)) return false;
+  const time = Date.parse(`${value}T00:00:00Z`);
+  return !Number.isNaN(time) && new Date(time).toISOString().startsWith(value);
 }
 
 function record(value: unknown, what: string): Json {
@@ -445,7 +457,13 @@ export function toChatLine(value: unknown): ChatLine {
   if (Array.isArray(source.attempts) && source.attempts.length > 0) {
     parsed.attempts = source.attempts.map((item) => {
       const attempt = record(item, "attempt");
-      return { model: text(attempt, "model"), reason: text(attempt, "reason") };
+      const parsedAttempt: ChatAttempt = { model: text(attempt, "model"), reason: text(attempt, "reason") };
+      // A limit is kept only with a reset day; anything else reads as a plain attempt.
+      if (isChatLimit(attempt.limit) && isCalendarDay(attempt.resets_on)) {
+        parsedAttempt.limit = attempt.limit;
+        parsedAttempt.resets_on = attempt.resets_on;
+      }
+      return parsedAttempt;
     });
   }
   if (Array.isArray(source.attachments) && source.attachments.length > 0) {

@@ -25,11 +25,15 @@ const (
 )
 
 // LimitReached reports that a metered attempt would exceed a spend limit.
+// PeriodStart is the month it was refused in. Ceiling says a workspace limit
+// is the control-plane ceiling, which raising the workspace limit cannot lift.
 type LimitReached struct {
-	Kind  string
-	Limit int64
-	Spent int64
-	Held  int64
+	Kind        string
+	Limit       int64
+	Spent       int64
+	Held        int64
+	PeriodStart time.Time
+	Ceiling     bool
 }
 
 func (e LimitReached) Error() string {

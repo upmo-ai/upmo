@@ -371,25 +371,34 @@ func TestFeature_UPM355_RefusedCallNeverReachesAdapter(t *testing.T) {
 
 	// Also verify HTTP/RPC edge maps LimitReached to 429 refusal, not 500, and logs limit/spent/held server-side.
 	setUsageLimit(t, w, domain.LimitPerson, pinAuthor, 10)
+	w.disp.Now = func() time.Time { return time.Date(2026, 12, 24, 12, 0, 0, 0, time.UTC) }
 	var logBuf bytes.Buffer
 	mux := http.NewServeMux()
 	httpapi.Handler{
 		Dispatch: w.disp,
 		Log:      slog.New(slog.NewTextHandler(&logBuf, nil)),
 	}.Mount(mux)
-	for _, tc := range []struct{ path, body string }{
-		{httpapi.PathChat, fmt.Sprintf(`{"route":"pin-house","prompt":"hi","user_id":%q,"source":"chat"}`, pinAuthor)},
-		{httpapi.PathChatStream, fmt.Sprintf(`{"route":"pin-house","prompt":"hi","user_id":%q,"source":"chat"}`, pinAuthor)},
-		{httpapi.PathDecide, fmt.Sprintf(`{"route":"pin-decide","kind":"yesno","prompt":"hi","user_id":%q,"source":"chat"}`, pinAuthor)},
-		{httpapi.PathEmbed, fmt.Sprintf(`{"route":"pin-ledger-embed","inputs":["hi"],"user_id":%q,"source":"chat"}`, pinAuthor)},
+	const personBody = "gateway: person monthly spend limit reached\n"
+	for _, tc := range []struct {
+		path, body string
+		code       int
+		want       string
+	}{
+		{httpapi.PathChat, fmt.Sprintf(`{"route":"pin-house","prompt":"hi","user_id":%q,"source":"chat"}`, pinAuthor), http.StatusTooManyRequests, personBody},
+		// A chat-source stream ends in a limit frame; every other caller keeps the 429.
+		{httpapi.PathChatStream, fmt.Sprintf(`{"route":"pin-house","prompt":"hi","user_id":%q,"source":"chat"}`, pinAuthor), http.StatusOK,
+			`{"error":{"failure_class":"limit_reached","model":"","message":"gateway: person monthly spend limit reached","limit_kind":"person","resets_on":"2027-01-01"}}` + "\n"},
+		{httpapi.PathChatStream, fmt.Sprintf(`{"route":"pin-house","prompt":"hi","user_id":%q,"source":"task"}`, pinAuthor), http.StatusTooManyRequests, personBody},
+		{httpapi.PathDecide, fmt.Sprintf(`{"route":"pin-decide","kind":"yesno","prompt":"hi","user_id":%q,"source":"chat"}`, pinAuthor), http.StatusTooManyRequests, personBody},
+		{httpapi.PathEmbed, fmt.Sprintf(`{"route":"pin-ledger-embed","inputs":["hi"],"user_id":%q,"source":"chat"}`, pinAuthor), http.StatusTooManyRequests, personBody},
 	} {
 		rec := httptest.NewRecorder()
 		mux.ServeHTTP(rec, httptest.NewRequest(http.MethodPost, tc.path, strings.NewReader(tc.body)))
-		if rec.Code != http.StatusTooManyRequests {
-			t.Fatalf("HTTP %s status = %d, want %d (body: %s)", tc.path, rec.Code, http.StatusTooManyRequests, rec.Body.String())
+		if rec.Code != tc.code {
+			t.Fatalf("HTTP %s status = %d, want %d (body: %s)", tc.path, rec.Code, tc.code, rec.Body.String())
 		}
-		if !strings.Contains(rec.Body.String(), domain.LimitPerson) {
-			t.Fatalf("HTTP %s body %q does not name limit", tc.path, rec.Body.String())
+		if !strings.Contains(rec.Body.String(), domain.LimitPerson) || rec.Body.String() != tc.want {
+			t.Fatalf("HTTP %s body %q, want %q", tc.path, rec.Body.String(), tc.want)
 		}
 	}
 	for _, want := range []string{"kind=person", "subject_id=" + pinAuthor, "limit_micro_usd=10", "spent_micro_usd=0", "held_micro_usd=0"} {
@@ -518,6 +527,90 @@ func TestFeature_UPM355_WorkspaceLimitCappedByCeiling(t *testing.T) {
 }
 
 type failingLimitStore struct{ err error }
+
+// postLimited posts body to path on a gateway over w and returns the answer.
+func postLimited(w pinWorld, path, body string) *httptest.ResponseRecorder {
+	mux := http.NewServeMux()
+	httpapi.Handler{Dispatch: w.disp}.Mount(mux)
+	rec := httptest.NewRecorder()
+	mux.ServeHTTP(rec, httptest.NewRequest(http.MethodPost, path, strings.NewReader(body)))
+	return rec
+}
+
+func TestChatLimitFrameNamesTheLimit(t *testing.T) {
+	for _, tc := range []struct {
+		name, zone, resets string
+		now                time.Time
+	}{
+		{"utc", "UTC", "2027-01-01", time.Date(2026, 12, 24, 12, 0, 0, 0, time.UTC)},
+		// 2026-12-31T12:00Z is already January 1 in Kiritimati (UTC+14).
+		{"kiritimati", "Pacific/Kiritimati", "2027-02-01", time.Date(2026, 12, 31, 12, 0, 0, 0, time.UTC)},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			w := newPinWorld(t, nil)
+			adapter := &limitAdapter{}
+			attachLimitAdapter(&w, adapter)
+			w.disp.Now = func() time.Time { return tc.now }
+			w.disp.TimeZone = func(context.Context) (string, error) { return tc.zone, nil }
+			setUsageLimit(t, w, domain.LimitPerson, pinAuthor, 10)
+
+			rec := postLimited(w, httpapi.PathChatStream, fmt.Sprintf(`{"route":"pin-house","prompt":"hi","user_id":%q,"source":"chat"}`, pinAuthor))
+			want := `{"error":{"failure_class":"limit_reached","model":"","message":"gateway: person monthly spend limit reached","limit_kind":"person","resets_on":"` + tc.resets + `"}}` + "\n"
+			if rec.Code != http.StatusOK || rec.Body.String() != want {
+				t.Fatalf("stream = %d %q, want 200 %q", rec.Code, rec.Body.String(), want)
+			}
+			if got := rec.Header().Get("Content-Type"); got != "application/x-ndjson" {
+				t.Fatalf("content type = %q", got)
+			}
+			if adapter.callCount() != 0 {
+				t.Fatalf("adapter calls = %d, want 0", adapter.callCount())
+			}
+		})
+	}
+}
+
+func TestChatLimitFrameNamesTheCeiling(t *testing.T) {
+	w := newPinWorld(t, nil)
+	attachLimitAdapter(&w, &limitAdapter{})
+	w.disp.Now = func() time.Time { return time.Date(2026, 12, 24, 12, 0, 0, 0, time.UTC) }
+	body := fmt.Sprintf(`{"route":"pin-house","prompt":"hi","user_id":%q,"source":"chat"}`, pinAuthor)
+	for _, tc := range []struct {
+		name               string
+		workspace, ceiling int64 // -1 is unset
+		kind               string
+	}{
+		{"ceiling under workspace", 20, 10, "ceiling"},
+		{"ceiling with no workspace", -1, 10, "ceiling"},
+		{"ceiling equal to workspace", 10, 10, "ceiling"},
+		{"workspace under ceiling", 10, 20, "workspace"},
+	} {
+		if _, err := w.pool.Exec(context.Background(), `DELETE FROM gateway.usage_limits`); err != nil {
+			t.Fatal(err)
+		}
+		if tc.workspace >= 0 {
+			setUsageLimit(t, w, domain.LimitWorkspace, "", tc.workspace)
+		}
+		setUsageLimit(t, w, domain.LimitCeiling, "", tc.ceiling)
+
+		rec := postLimited(w, httpapi.PathChatStream, body)
+		want := `{"error":{"failure_class":"limit_reached","model":"","message":"gateway: workspace monthly spend limit reached","limit_kind":"` + tc.kind + `","resets_on":"2027-01-01"}}` + "\n"
+		if rec.Code != http.StatusOK || rec.Body.String() != want {
+			t.Fatalf("%s: stream = %d %q, want 200 %q", tc.name, rec.Code, rec.Body.String(), want)
+		}
+		rec = postLimited(w, httpapi.PathChat, body)
+		if rec.Code != http.StatusTooManyRequests || rec.Body.String() != "gateway: workspace monthly spend limit reached\n" {
+			t.Fatalf("%s: /chat = %d %q", tc.name, rec.Code, rec.Body.String())
+		}
+		_, err := w.disp.ChatCall(context.Background(), "pin-house", "", domain.Principal{User: pinAuthor, Source: domain.SourceChat}, domain.Input{
+			Messages: []domain.Message{{Role: domain.RoleUser, Text: "hi"}},
+		})
+		var reached domain.LimitReached
+		if !errors.As(err, &reached) || reached.Kind != domain.LimitWorkspace || err.Error() != "gateway: workspace monthly spend limit reached" ||
+			reached.Ceiling != (tc.kind == "ceiling") {
+			t.Fatalf("%s: err = %v (%+v)", tc.name, err, reached)
+		}
+	}
+}
 
 func (f failingLimitStore) Reserve(context.Context, app.ReserveRequest) (app.Reservation, error) {
 	return app.Reservation{}, f.err

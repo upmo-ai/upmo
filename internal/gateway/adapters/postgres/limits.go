@@ -2,6 +2,7 @@ package postgres
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"time"
 
@@ -198,6 +199,13 @@ func (s Store) Reserve(ctx context.Context, req app.ReserveRequest) (app.Reserva
 			return app.Reservation{}, err
 		}
 		if err := domain.CheckLimit(target.kind, target.limit, spent, held, req.Estimate); err != nil {
+			var reached domain.LimitReached
+			if errors.As(err, &reached) {
+				reached.PeriodStart = req.PeriodStart
+				// The ceiling binds unless a lower workspace limit does; when equal, raising the workspace limit cannot help.
+				reached.Ceiling = target.kind == domain.LimitWorkspace && ceilingRaw != nil && (wsRaw == nil || *wsRaw >= *ceilingRaw)
+				return app.Reservation{}, reached
+			}
 			return app.Reservation{}, err
 		}
 		if err := adjustSpendRow(ctx, tx, target.kind, target.subjectID, period, req.Estimate, 0); err != nil {
