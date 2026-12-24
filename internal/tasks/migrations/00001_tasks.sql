@@ -743,8 +743,8 @@ REVOKE ALL ON FUNCTION tasks.end_task(uuid) FROM PUBLIC;
 GRANT EXECUTE ON FUNCTION tasks.end_task(uuid) TO upmo_app;
 
 -- spawn_child opens one runner-owned subtask of a live, claimed, runner-owned
--- Working parent from the settled turn. The child copies owner, agent, allow
--- and taint from the parent row; limit_child and escrow_child still apply.
+-- Working parent from the settled turn. The child copies owner, agent, allow,
+-- taint and plan approval from the parent row; limit_child and escrow_child still apply.
 -- +goose StatementBegin
 CREATE FUNCTION tasks.spawn_child(parent uuid, claim uuid, child_goal text, child_budget bigint)
 RETURNS uuid
@@ -768,7 +768,7 @@ BEGIN
   END IF;
   PERFORM pg_catalog.set_config('upmo.escrow_probe', parent::text, true);
   SELECT task.owner_user_id, task.runner_owned, task.status, task.paused, task.awaiting,
-         task.claim_token, task.agent_id, task.agent_version, task.allow, task.tainted
+         task.claim_token, task.agent_id, task.agent_version, task.allow, task.tainted, task.plan_approval
     INTO parent_rec
   FROM tasks.tasks AS task
   WHERE task.id = parent
@@ -790,7 +790,7 @@ BEGIN
   INSERT INTO tasks.tasks (id, owner_user_id, visibility, goal, status, parent_id, budget, allow, tainted,
                            runner_owned, agent_id, agent_version, flow, plan_approval)
   VALUES (child_id, parent_rec.owner_user_id, 'private', child_goal, 'Planning', parent, child_budget,
-          parent_rec.allow, parent_rec.tainted, true, parent_rec.agent_id, parent_rec.agent_version, 'standard', 'risky');
+          parent_rec.allow, parent_rec.tainted, true, parent_rec.agent_id, parent_rec.agent_version, 'standard', parent_rec.plan_approval);
   child_run := uuidv7();
   INSERT INTO tasks.runs (id, task_id, state) VALUES (child_run, child_id, 'queued');
   INSERT INTO tasks.run_events (run_id, seq, from_state, to_state, input)
@@ -1846,7 +1846,6 @@ CREATE POLICY tasks_runner_owned_insert ON tasks.tasks
       AND claim_token IS NULL
       AND lease_until IS NULL
       AND flow = 'standard'
-      AND plan_approval = 'risky'
       AND plan IS NULL
       AND plan_digest = ''
       AND NOT passes

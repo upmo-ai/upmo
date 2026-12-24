@@ -421,16 +421,20 @@ func (s Store) OpenAuto(ctx context.Context, access app.Access, in app.AutoOpenI
 		return app.AutoOpenResult{}, err
 	}
 
+	pref := in.PlanApproval
+	if pref == "" {
+		pref = domain.PlanApprovalRisky
+	}
 	var id string
 	err = tx.QueryRow(ctx, `
 		INSERT INTO tasks.tasks (
 			owner_user_id, visibility, goal, status, allow, budget,
-			runner_owned, agent_id, open_key, open_digest
+			runner_owned, agent_id, open_key, open_digest, plan_approval
 		)
-		VALUES ($1::uuid, 'private', $2, $3, $4, $5, true, $6::uuid, $7::uuid, $8)
+		VALUES ($1::uuid, 'private', $2, $3, $4, $5, true, $6::uuid, $7::uuid, $8, $9)
 		RETURNING id::text`,
 		access.UserID, effect.Goal, string(next), access.Allow, in.Budget,
-		in.AgentID, in.OpenKey, in.OpenDigest).Scan(&id)
+		in.AgentID, in.OpenKey, in.OpenDigest, string(pref)).Scan(&id)
 	var pgErr *pgconn.PgError
 	if errors.As(err, &pgErr) && pgErr.Code == uniqueViolation && pgErr.ConstraintName == "tasks_open_key_idx" {
 		_ = tx.Rollback(ctx)

@@ -100,7 +100,7 @@ func (s TaskTurnStore) CommitSettledRunnerTurn(ctx context.Context, commit agent
 			}
 		}
 		if !verifying {
-			if err := applyRunnerStageTools(ctx, tx, commit, userID, domain.Status(status), planRaw, domain.Flow(flow), planApproval, planDigest, spent, held, budget, tainted || commit.Exposure.Tainted, s.CanRun); err != nil {
+			if err := applyRunnerStageTools(ctx, tx, commit, userID, domain.Status(status), planRaw, domain.Flow(flow), planApproval, planDigest, spent, held, budget, tainted || commit.Exposure.Tainted, s.CanRun, s.Impact); err != nil {
 				return err
 			}
 		}
@@ -647,7 +647,7 @@ func taskRunUnique(args app.RunJobArgs) ([]byte, byte, error) {
 func uuidOK(value string) bool           { _, err := uuid.Parse(value); return err == nil && len(value) == 36 }
 func stringsJoin(values []string) string { return strings.Join(values, ",") }
 
-func applyRunnerStageTools(ctx context.Context, tx pgx.Tx, commit agentloop.TurnCommit, userID string, status domain.Status, planRaw []byte, flow domain.Flow, planApproval, planDigest string, spent, held, budget int64, tainted, canRun bool) error {
+func applyRunnerStageTools(ctx context.Context, tx pgx.Tx, commit agentloop.TurnCommit, userID string, status domain.Status, planRaw []byte, flow domain.Flow, planApproval, planDigest string, spent, held, budget int64, tainted, canRun, impact bool) error {
 	results := make(map[string]bool)
 	for _, msg := range commit.Messages {
 		if msg.Role == agentloop.RoleTool {
@@ -708,7 +708,7 @@ func applyRunnerStageTools(ctx context.Context, tx pgx.Tx, commit agentloop.Turn
 						return fmt.Errorf("tasks: dismiss findings: %w", err)
 					}
 				}
-				needsPerson := domain.PlanNeedsPerson(domain.PlanApproval(planApproval), domain.Facts{HasImpact: input.HasImpact, Tainted: tainted, OverBudget: budget > 0 && spent >= budget-held, DigestChanged: planDigest != "" && planDigest != digest, FirstPlan: first})
+				needsPerson := domain.PlanNeedsPerson(domain.PlanApproval(planApproval), domain.Facts{HasImpact: input.HasImpact || impact, Tainted: tainted, OverBudget: (budget > 0 && spent >= budget-held) || budget > domain.DefaultBudget, DigestChanged: planDigest != "" && planDigest != digest, FirstPlan: first})
 				kind := domain.Advance
 				if needsPerson {
 					kind = domain.AskPlan

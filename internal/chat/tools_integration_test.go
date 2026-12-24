@@ -116,7 +116,7 @@ func (t rigActionTools) StartTask(ctx context.Context, access chat.Access, scope
 		return chat.StartedTask{}, err
 	}
 	if !found {
-		gate := tasks.AutoGate{Registered: func() bool { return true }, AgentUsable: func(context.Context, string, string) (bool, error) { return true, nil }}
+		gate := tasks.AutoGate{Registered: func() bool { return true }, AgentUsable: func(context.Context, string, string) (tasks.PlanApproval, bool, error) { return "risky", true, nil }}
 		res, err = tasks.OpenAutoChecked(ctx, t.tasks, gate, taskAccess, tasks.AutoOpenInput{Goal: in.Goal, AgentID: in.AgentID, Budget: tasks.DefaultBudget, OpenKey: in.OpenKey, OpenDigest: digest})
 		if err != nil {
 			return chat.StartedTask{}, err

@@ -61,7 +61,7 @@ type taskRunSnapshot struct {
 	AgentID, TeamID, Goal, Flow, PlanApproval, Status, Visibility, Repo string
 	Budget, Spent, Held                                                 int64
 	Plan, Result                                                        []byte
-	Tainted, Paused                                                     bool
+	Tainted, Paused, PlanApproved                                       bool
 }
 
 // RunTaskTurn runs one turn, then releases the task sandbox when the turn
@@ -185,6 +185,10 @@ func (w TaskRunWorker) runTaskTurn(ctx context.Context, args app.RunJobArgs) err
 	if w.Sandboxes.Ready() {
 		classes = agent.ToolClasses
 	}
+	if claim.Status != domain.Planning && !snapshot.PlanApproved {
+		// Shell and file run only after a person approved a plan for this task.
+		classes = slices.DeleteFunc(slices.Clone(classes), impactClass)
+	}
 	var review *app.Review
 	var result domain.Result
 	var workerModel string
@@ -298,7 +302,7 @@ func (w TaskRunWorker) runTaskTurn(ctx context.Context, args app.RunJobArgs) err
 	// classes holds the agent's classes only when sandboxd is Ready.
 	canRun := slices.Contains(classes, "shell")
 	live := func(ctx context.Context) error { return w.Store.CheckClaim(ctx, access, args.TaskID, claim.Token) }
-	turnStore := TaskTurnStore{Store: w.Store, Scope: modelAccess, ClaimToken: claim.Token, CanRun: canRun, ParentSeen: parentSeen, WorkerModel: workerModel, ReviewSameModel: reviewSame}
+	turnStore := TaskTurnStore{Store: w.Store, Scope: modelAccess, ClaimToken: claim.Token, CanRun: canRun, Impact: slices.ContainsFunc(agent.ToolClasses, impactClass), ParentSeen: parentSeen, WorkerModel: workerModel, ReviewSameModel: reviewSame}
 	if claim.Status == domain.Verifying && coreCriteria(*plan) {
 		var checker *TaskSandboxManager
 		if canRun {
@@ -535,8 +539,10 @@ func (w TaskRunWorker) loadTask(ctx context.Context, access app.Access, args app
 	scope := agentloop.AccessScope{UserID: args.UserID, Allow: access.Allow, UserTeams: teams, ObjectID: args.TaskID}
 	var out taskRunSnapshot
 	err := w.Store.NarrowedTx(ctx, scope, func(tx pgx.Tx) error {
-		err := tx.QueryRow(ctx, `SELECT COALESCE(agent_id::text,''), COALESCE(visibility_team_id::text,''), goal, flow, plan_approval, status, budget, spent, held, plan, result, tainted, paused, visibility, repo FROM tasks.tasks WHERE id=$1::uuid`, args.TaskID).Scan(
-			&out.AgentID, &out.TeamID, &out.Goal, &out.Flow, &out.PlanApproval, &out.Status, &out.Budget, &out.Spent, &out.Held, &out.Plan, &out.Result, &out.Tainted, &out.Paused, &out.Visibility, &out.Repo)
+		err := tx.QueryRow(ctx, `SELECT COALESCE(agent_id::text,''), COALESCE(visibility_team_id::text,''), goal, flow, plan_approval, status, budget, spent, held, plan, result, tainted, paused, visibility, repo,
+			EXISTS (SELECT 1 FROM tasks.approvals AS approval WHERE approval.task_id = task.id AND approval.reason = 'plan' AND approval.state = 'approved')
+			FROM tasks.tasks AS task WHERE id=$1::uuid`, args.TaskID).Scan(
+			&out.AgentID, &out.TeamID, &out.Goal, &out.Flow, &out.PlanApproval, &out.Status, &out.Budget, &out.Spent, &out.Held, &out.Plan, &out.Result, &out.Tainted, &out.Paused, &out.Visibility, &out.Repo, &out.PlanApproved)
 		if err != nil {
 			return err
 		}
@@ -609,6 +615,9 @@ func planHasCriteria(plan domain.TaskPlan) bool {
 	}
 	return true
 }
+
+// impactClass is a tool class that reaches the task sandbox.
+func impactClass(class string) bool { return class == "shell" || class == "file" }
 
 func uuidNotEmpty(value string) bool {
 	_, err := uuid.Parse(value)

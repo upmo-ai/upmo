@@ -217,7 +217,7 @@ func TestSpawnChildAccess(t *testing.T) {
 		t.Fatal(err)
 	}
 	if gotOwner != ownerUser || gotAgent != agentID || gotVersion != 3 || !gotRunner || gotStatus != string(domain.Planning) ||
-		gotApproval != "risky" || gotFlow != "standard" || parentAllow == "" || gotAllow != parentAllow || !gotTainted ||
+		gotApproval != "never" || gotFlow != "standard" || parentAllow == "" || gotAllow != parentAllow || !gotTainted ||
 		gotBudget != 5000 || gotGoal != "Draft the summary" || gotParent != parent.ID {
 		t.Fatalf("child owner=%s agent=%s version=%d runner=%t status=%s approval=%s flow=%s allow=%q parent allow=%q tainted=%t budget=%d goal=%q parent=%s",
 			gotOwner, gotAgent, gotVersion, gotRunner, gotStatus, gotApproval, gotFlow, gotAllow, parentAllow, gotTainted, gotBudget, gotGoal, gotParent)
@@ -230,6 +230,16 @@ func TestSpawnChildAccess(t *testing.T) {
 	}
 	if got := subInt(t, owner, `SELECT held FROM tasks.tasks WHERE id = $1::uuid`, parent.ID); got != held+5000 {
 		t.Fatalf("parent held = %d, want %d", got, held+5000)
+	}
+	if _, err := owner.Exec(ctx, `UPDATE tasks.tasks SET plan_approval = 'always' WHERE id = $1::uuid`, parent.ID); err != nil {
+		t.Fatal(err)
+	}
+	strict, err := runnerSpawn(t, store.Runner, ownerAccess, parent.ID, claim.Token, "Check the summary", 5000, true)
+	if err != nil {
+		t.Fatalf("spawn under an always parent = %v", err)
+	}
+	if got := subText(t, owner, `SELECT plan_approval FROM tasks.tasks WHERE id = $1::uuid`, strict); got != "always" {
+		t.Fatalf("child of an always parent plan_approval = %s, want always", got)
 	}
 }
 
@@ -253,7 +263,7 @@ func TestTaskRunSpawnSubtask(t *testing.T) {
 		WHERE child.id = $1::uuid`, child).Scan(&gotOwner, &gotAgent, &gotRunner, &gotStatus, &gotApproval, &gotFlow, &gotAllow, &parentAllow, &gotTainted, &gotBudget); err != nil {
 		t.Fatal(err)
 	}
-	if gotOwner != ownerUser || gotAgent != agentID || !gotRunner || gotStatus != string(domain.Planning) || gotApproval != "risky" ||
+	if gotOwner != ownerUser || gotAgent != agentID || !gotRunner || gotStatus != string(domain.Planning) || gotApproval != "never" ||
 		gotFlow != "standard" || gotAllow != parentAllow || gotTainted || gotBudget != 5000 {
 		t.Fatalf("child owner=%s agent=%s runner=%t status=%s approval=%s flow=%s allow=%q/%q tainted=%t budget=%d",
 			gotOwner, gotAgent, gotRunner, gotStatus, gotApproval, gotFlow, gotAllow, parentAllow, gotTainted, gotBudget)
