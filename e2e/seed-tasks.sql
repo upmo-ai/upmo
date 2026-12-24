@@ -221,7 +221,8 @@ INSERT INTO tasks.approvals (id, task_id, user_id, tool, reason, action, preview
     'Working', true, now() - interval '20 minutes');
 
 -- The bell's notifications: finished and failed are about seeded tasks, a
--- proposal is about no task (the table's CHECK says so), and none is dismissed.
+-- proposal and a spend limit notice are about no task (the table's CHECK says
+-- so for a proposal), and none is dismissed.
 INSERT INTO notices.notifications (id, user_id, kind, title, task_id, created_at) VALUES
   ('e2e00000-0000-7000-8000-00000000b001', :'ada'::uuid, 'failed', 'The weekly close failed',
     'e2e00000-0000-7000-8000-000000000004', now() - interval '43 minutes'),
@@ -230,7 +231,9 @@ INSERT INTO notices.notifications (id, user_id, kind, title, task_id, created_at
   ('e2e00000-0000-7000-8000-00000000b003', :'ada'::uuid, 'proposal', 'Archive the October statements',
     NULL, now() - interval '21 minutes'),
   ('e2e00000-0000-7000-8000-00000000b004', :'ada'::uuid, 'question', 'Renew the domain before Friday?',
-    NULL, now() - interval '20 minutes');
+    NULL, now() - interval '20 minutes'),
+  ('e2e00000-0000-7000-8000-00000000b005', :'ada'::uuid, 'limit_reached',
+    'Your $50.00 monthly spend limit is reached. It resets on January 1.', NULL, now() - interval '19 minutes');
 
 \o
 COMMIT;

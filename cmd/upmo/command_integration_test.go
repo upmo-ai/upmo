@@ -435,6 +435,7 @@ func TestMigrateCommandAppliesAllSchemasAndAgents(t *testing.T) {
 		"gateway.usage_limits": {
 			Select: []string{"amount_micro_usd", "kind", "subject_id", "updated_at"},
 		},
+		"gateway.usage_notices": {},
 		"gateway.usage_spend": {
 			Select: []string{"held_micro_usd", "kind", "period_start", "spent_micro_usd", "subject_id"},
 		},
@@ -698,6 +699,18 @@ func TestMigrateCommandAppliesAllSchemasAndAgents(t *testing.T) {
 
 	gotPrivs := grantMap(t, owner, "upmo_app", wantSchemas)
 	compareGrantMap(t, "upmo_app", gotPrivs, wantPrivs)
+	// The spend limit notice markers are the worker's alone.
+	for _, role := range []string{"upmo_app", "upmo_gateway"} {
+		var granted bool
+		if err := owner.QueryRow(ctx, `
+			SELECT has_table_privilege($1, 'gateway.usage_notices', 'SELECT, INSERT, UPDATE, DELETE, TRUNCATE')
+			    OR has_any_column_privilege($1, 'gateway.usage_notices', 'SELECT, INSERT, UPDATE')`, role).Scan(&granted); err != nil {
+			t.Fatal(err)
+		}
+		if granted {
+			t.Errorf("%s has a privilege on gateway.usage_notices, want none", role)
+		}
+	}
 	var redactedTurnsAppExec, redactedTurnsPublicExec bool
 	if err := owner.QueryRow(ctx, `
 		SELECT has_function_privilege('upmo_app', p.oid, 'EXECUTE'),

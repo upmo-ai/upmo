@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"log/slog"
 	"time"
 
 	"github.com/google/uuid"
@@ -204,6 +205,8 @@ func (s Store) Reserve(ctx context.Context, req app.ReserveRequest) (app.Reserva
 				reached.PeriodStart = req.PeriodStart
 				// The ceiling binds unless a lower workspace limit does; when equal, raising the workspace limit cannot help.
 				reached.Ceiling = target.kind == domain.LimitWorkspace && ceilingRaw != nil && (wsRaw == nil || *wsRaw >= *ceilingRaw)
+				_ = tx.Rollback(ctx)
+				s.recordRefusal(ctx, target, period)
 				return app.Reservation{}, reached
 			}
 			return app.Reservation{}, err
@@ -241,6 +244,23 @@ func (s Store) Reserve(ctx context.Context, req app.ReserveRequest) (app.Reserva
 		Source:       req.Source,
 		AutomationID: automationID,
 	}, nil
+}
+
+// recordRefusal stores the limit a refused call met on the target's spend row,
+// creating the row when the month has none. It runs after the refused
+// transaction ended, writes only when the amount changed, and a failure is
+// logged without touching the refusal.
+func (s Store) recordRefusal(ctx context.Context, target limitTarget, period string) {
+	if _, err := s.Pool.Exec(ctx, `
+		INSERT INTO gateway.usage_spend AS spend (kind, subject_id, period_start, refused_limit_micro_usd)
+		VALUES ($1, $2::uuid, $3::date, $4)
+		ON CONFLICT (kind, subject_id, period_start) DO UPDATE
+		SET refused_limit_micro_usd = EXCLUDED.refused_limit_micro_usd
+		WHERE spend.refused_limit_micro_usd IS DISTINCT FROM EXCLUDED.refused_limit_micro_usd`,
+		target.kind, uuidOrNil(target.subjectID), period, *target.limit,
+	); err != nil {
+		slog.WarnContext(ctx, "gateway refusal record failed", "kind", target.kind, "period_start", period, "error", err)
+	}
 }
 
 func reservationTargetsFor(res app.Reservation) []limitTarget {
@@ -471,4 +491,70 @@ func CheckSpend(ctx context.Context, pool *pgxpool.Pool, timeZone string) ([]Spe
 		return nil, fmt.Errorf("gateway: check spend: %w", err)
 	}
 	return out, nil
+}
+
+// LimitSubject is one workspace or person spend row of a period with the limit
+// in force for it, nil when there is none. Refused is the limit amount in
+// force at the last refused call.
+type LimitSubject struct {
+	Kind      string
+	SubjectID string
+	Spent     int64
+	Refused   *int64
+	Limit     *int64
+}
+
+// LimitSubjects lists the workspace and person spend rows of period with the
+// effective limit of each, on the owner pool.
+func LimitSubjects(ctx context.Context, owner *pgxpool.Pool, period time.Time) ([]LimitSubject, error) {
+	if owner == nil {
+		return nil, fmt.Errorf("gateway: no database")
+	}
+	rows, err := owner.Query(ctx, `
+		SELECT spend.kind, COALESCE(spend.subject_id::text, ''), spend.spent_micro_usd, spend.refused_limit_micro_usd,
+		       person.amount_micro_usd,
+		       (SELECT amount_micro_usd FROM gateway.usage_limits WHERE kind = 'workspace'),
+		       (SELECT amount_micro_usd FROM gateway.usage_limits WHERE kind = 'ceiling'),
+		       (SELECT amount_micro_usd FROM gateway.usage_limits WHERE kind = 'person_default')
+		FROM gateway.usage_spend AS spend
+		LEFT JOIN gateway.usage_limits AS person
+		  ON spend.kind = 'person' AND person.kind = 'person' AND person.subject_id = spend.subject_id
+		WHERE spend.period_start = $1::date AND spend.kind IN ('workspace', 'person')
+		ORDER BY spend.kind DESC, spend.subject_id`, period.Format("2006-01-02"))
+	if err != nil {
+		return nil, fmt.Errorf("gateway: limit subjects: %w", err)
+	}
+	defer rows.Close()
+	var out []LimitSubject
+	for rows.Next() {
+		var s LimitSubject
+		var person, workspace, ceiling, personDefault *int64
+		if err := rows.Scan(&s.Kind, &s.SubjectID, &s.Spent, &s.Refused, &person, &workspace, &ceiling, &personDefault); err != nil {
+			return nil, fmt.Errorf("gateway: limit subjects: %w", err)
+		}
+		if s.Kind == domain.LimitWorkspace {
+			s.Limit = domain.EffectiveWorkspaceLimit(workspace, ceiling)
+		} else {
+			s.Limit = domain.EffectivePersonLimit(person, personDefault)
+		}
+		out = append(out, s)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, fmt.Errorf("gateway: limit subjects: %w", err)
+	}
+	return out, nil
+}
+
+// MarkLimitNoticeTx records that threshold of limit is noticed for the subject
+// and period, and reports false when it already was.
+func MarkLimitNoticeTx(ctx context.Context, tx pgx.Tx, kind, subjectID string, period time.Time, threshold int, limit int64) (bool, error) {
+	tag, err := tx.Exec(ctx, `
+		INSERT INTO gateway.usage_notices (kind, subject_id, period_start, threshold, limit_micro_usd)
+		VALUES ($1, $2::uuid, $3::date, $4, $5)
+		ON CONFLICT DO NOTHING`,
+		kind, uuidOrNil(subjectID), period.Format("2006-01-02"), threshold, limit)
+	if err != nil {
+		return false, fmt.Errorf("gateway: limit notice marker: %w", err)
+	}
+	return tag.RowsAffected() == 1, nil
 }

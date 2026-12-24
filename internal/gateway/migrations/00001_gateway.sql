@@ -420,6 +420,8 @@ CREATE TABLE gateway.usage_spend (
   period_start date NOT NULL,
   spent_micro_usd bigint NOT NULL DEFAULT 0,
   held_micro_usd bigint NOT NULL DEFAULT 0,
+  -- The limit amount in force at the last refused call of the period.
+  refused_limit_micro_usd bigint,
   CONSTRAINT usage_spend_kind_check CHECK (kind IN ('workspace', 'person', 'automation')),
   CONSTRAINT usage_spend_subject_check CHECK (
     (kind = 'workspace' AND subject_id IS NULL)
@@ -427,7 +429,27 @@ CREATE TABLE gateway.usage_spend (
   ),
   CONSTRAINT usage_spend_spent_check CHECK (spent_micro_usd >= 0),
   CONSTRAINT usage_spend_held_check CHECK (held_micro_usd >= 0),
+  CONSTRAINT usage_spend_refused_check CHECK (refused_limit_micro_usd >= 0),
   CONSTRAINT usage_spend_key UNIQUE NULLS NOT DISTINCT (kind, subject_id, period_start)
+);
+
+-- One row per spend limit notice sent: a threshold of one limit amount for one
+-- subject and period is noticed once.
+CREATE TABLE gateway.usage_notices (
+  kind text NOT NULL,
+  subject_id uuid,
+  period_start date NOT NULL,
+  threshold smallint NOT NULL,
+  limit_micro_usd bigint NOT NULL,
+  created_at timestamptz NOT NULL DEFAULT now(),
+  CONSTRAINT usage_notices_kind_check CHECK (kind IN ('workspace', 'person')),
+  CONSTRAINT usage_notices_subject_check CHECK (
+    (kind = 'workspace' AND subject_id IS NULL)
+    OR (kind = 'person' AND subject_id IS NOT NULL)
+  ),
+  CONSTRAINT usage_notices_threshold_check CHECK (threshold IN (80, 100)),
+  CONSTRAINT usage_notices_limit_check CHECK (limit_micro_usd >= 0),
+  CONSTRAINT usage_notices_key UNIQUE NULLS NOT DISTINCT (kind, subject_id, period_start, threshold, limit_micro_usd)
 );
 
 CREATE TABLE gateway.usage_holds (
@@ -661,6 +683,8 @@ ALTER TABLE gateway.usage_spend ENABLE ROW LEVEL SECURITY;
 ALTER TABLE gateway.usage_spend FORCE ROW LEVEL SECURITY;
 ALTER TABLE gateway.usage_holds ENABLE ROW LEVEL SECURITY;
 ALTER TABLE gateway.usage_holds FORCE ROW LEVEL SECURITY;
+ALTER TABLE gateway.usage_notices ENABLE ROW LEVEL SECURITY;
+ALTER TABLE gateway.usage_notices FORCE ROW LEVEL SECURITY;
 ALTER TABLE gateway.usage_daily ENABLE ROW LEVEL SECURITY;
 ALTER TABLE gateway.usage_daily FORCE ROW LEVEL SECURITY;
 ALTER TABLE gateway.usage_daily_state ENABLE ROW LEVEL SECURITY;
@@ -919,6 +943,11 @@ CREATE POLICY usage_spend_select ON gateway.usage_spend
   );
 
 CREATE POLICY usage_holds_service ON gateway.usage_holds
+  FOR ALL
+  USING (gateway.serving())
+  WITH CHECK (gateway.serving());
+
+CREATE POLICY usage_notices_service ON gateway.usage_notices
   FOR ALL
   USING (gateway.serving())
   WITH CHECK (gateway.serving());
@@ -1408,6 +1437,7 @@ DROP FUNCTION IF EXISTS gateway.provider_account_used_by_shared_route(uuid);
 DROP FUNCTION IF EXISTS gateway.shared_route_name_taken(text, uuid);
 DROP FUNCTION IF EXISTS gateway.set_provider_pricing_map(uuid, text, jsonb);
 
+DROP TABLE IF EXISTS gateway.usage_notices;
 DROP TABLE IF EXISTS gateway.usage_holds;
 DROP TABLE IF EXISTS gateway.usage_spend;
 DROP TABLE IF EXISTS gateway.usage_limits;

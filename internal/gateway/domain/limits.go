@@ -90,6 +90,23 @@ func EffectivePersonLimit(person, personDefault *int64) *int64 {
 	return nil
 }
 
+// LimitThreshold returns 100 when spent reached limit or the last refusal was
+// at this limit, 80 when spent is at 80% of it, and 0 otherwise or when there
+// is no limit. Refused is the limit amount in force at the last refusal.
+func LimitThreshold(limit *int64, spent int64, refused *int64) int {
+	switch {
+	case limit == nil:
+		return 0
+	case spent >= *limit || (refused != nil && *refused == *limit):
+		return 100
+	// limit - limit/5 is 80% rounded up and cannot overflow for limit >= 0.
+	case *limit > 0 && spent >= *limit-*limit/5:
+		return 80
+	default:
+		return 0
+	}
+}
+
 // ReserveHoldMicroUSDPerMTok is the hold-only fallback rate used by
 // ReserveEstimate when a vendor has no catalog rates. It is never billed.
 const ReserveHoldMicroUSDPerMTok int64 = 75_000_000

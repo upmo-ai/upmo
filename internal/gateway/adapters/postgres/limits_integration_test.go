@@ -17,6 +17,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgconn"
 	"github.com/jackc/pgx/v5/pgxpool"
 	"github.com/riverqueue/river"
@@ -1444,5 +1445,103 @@ func TestFeature_UPM422_TracerStaleHoldSweepPinnedClock(t *testing.T) {
 	wsHeld, personHeld = readHeld(t)
 	if wsHeld != estimate || personHeld != estimate {
 		t.Fatalf("after early sweep held ws=%d person=%d, want %d", wsHeld, personHeld, estimate)
+	}
+}
+
+// TestReserveRefusalRecordFailure: a refusal records the limit it was refused
+// at, once per amount, on a row it creates when the month has none. When that
+// record fails the caller still gets the same refusal and no counter moves.
+func TestReserveRefusalRecordFailure(t *testing.T) {
+	w := newPinWorld(t, nil)
+	ctx := context.Background()
+	var logs bytes.Buffer
+	previous := slog.Default()
+	slog.SetDefault(slog.New(slog.NewTextHandler(&logs, nil)))
+	t.Cleanup(func() { slog.SetDefault(previous) })
+
+	december := time.Date(2026, 12, 1, 0, 0, 0, 0, time.UTC)
+	january := time.Date(2027, 1, 1, 0, 0, 0, 0, time.UTC)
+	setUsageLimit(t, w, domain.LimitPerson, pinAuthor, 10)
+	store := postgres.Store{Pool: pgtest.Login(t, w.pool, "upmo_gateway")}
+	reserve := func(period time.Time, limit int64) {
+		t.Helper()
+		_, err := store.Reserve(ctx, app.ReserveRequest{UserID: pinAuthor, Source: domain.SourceChat, Estimate: 100, PeriodStart: period})
+		want := domain.LimitReached{Kind: domain.LimitPerson, Limit: limit, PeriodStart: period}
+		var got domain.LimitReached
+		if !errors.As(err, &got) || got != want || err.Error() != "gateway: person monthly spend limit reached" {
+			t.Fatalf("Reserve(%s) = %v (%+v), want %+v", period.Format("2006-01-02"), err, got, want)
+		}
+	}
+	type spendRow struct {
+		spent, held int64
+		refused     *int64
+		version     string
+	}
+	read := func(period time.Time) (spendRow, bool) {
+		t.Helper()
+		var r spendRow
+		err := w.pool.QueryRow(ctx, `
+			SELECT spent_micro_usd, held_micro_usd, refused_limit_micro_usd, xmin::text
+			FROM gateway.usage_spend
+			WHERE kind = 'person' AND subject_id = $1::uuid AND period_start = $2::date`,
+			pinAuthor, period.Format("2006-01-02")).Scan(&r.spent, &r.held, &r.refused, &r.version)
+		if errors.Is(err, pgx.ErrNoRows) {
+			return r, false
+		}
+		if err != nil {
+			t.Fatal(err)
+		}
+		return r, true
+	}
+
+	// The first call of the month is refused: its row exists after, unspent and
+	// unheld, with the refused limit.
+	reserve(december, 10)
+	first, ok := read(december)
+	if !ok || first.spent != 0 || first.held != 0 || first.refused == nil || *first.refused != 10 {
+		t.Fatalf("after the first refusal: row %t %+v, want spent 0 held 0 refused 10", ok, first)
+	}
+	// A second refusal at the same limit leaves the row as it was.
+	reserve(december, 10)
+	if again, _ := read(december); again.version != first.version {
+		t.Fatalf("a second refusal at the same limit rewrote the row: version %s, then %s", first.version, again.version)
+	}
+
+	if _, err := w.pool.Exec(ctx, `
+		CREATE FUNCTION gateway.refusal_record_fails() RETURNS trigger LANGUAGE plpgsql AS $$
+		BEGIN
+		  IF NEW.refused_limit_micro_usd IS NOT NULL
+		     AND (TG_OP = 'INSERT' OR NEW.refused_limit_micro_usd IS DISTINCT FROM OLD.refused_limit_micro_usd) THEN
+		    RAISE EXCEPTION 'refusal record fails';
+		  END IF;
+		  RETURN NEW;
+		END $$;
+		CREATE TRIGGER refusal_record_fails BEFORE INSERT OR UPDATE ON gateway.usage_spend
+		  FOR EACH ROW EXECUTE FUNCTION gateway.refusal_record_fails()`); err != nil {
+		t.Fatal(err)
+	}
+	// The record fails on an existing row and on a month with no row: the
+	// caller still gets the refusal, and nothing else changed.
+	setUsageLimit(t, w, domain.LimitPerson, pinAuthor, 20)
+	reserve(december, 20)
+	if after, _ := read(december); after.spent != 0 || after.held != 0 || after.refused == nil || *after.refused != 10 || after.version != first.version {
+		t.Fatalf("after a failed record: row %+v (refused %v), want it unchanged at version %s with refused 10", after, after.refused, first.version)
+	}
+	reserve(january, 20)
+	if _, ok := read(january); ok {
+		t.Fatal("a failed record left a row for January")
+	}
+	var spent, held, holds int64
+	if err := w.pool.QueryRow(ctx, `
+		SELECT COALESCE(sum(spent_micro_usd), 0)::bigint, COALESCE(sum(held_micro_usd), 0)::bigint,
+		       (SELECT count(*) FROM gateway.usage_holds)
+		FROM gateway.usage_spend`).Scan(&spent, &held, &holds); err != nil {
+		t.Fatal(err)
+	}
+	if spent != 0 || held != 0 || holds != 0 {
+		t.Fatalf("counters spent=%d held=%d holds=%d, want 0 0 0", spent, held, holds)
+	}
+	if got := strings.Count(logs.String(), "gateway refusal record failed"); got != 2 {
+		t.Fatalf("logged %d failed records, want 2: %s", got, logs.String())
 	}
 }
