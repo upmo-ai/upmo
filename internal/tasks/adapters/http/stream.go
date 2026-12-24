@@ -18,6 +18,11 @@ type statusJSON struct {
 	Phase  string `json:"phase"`
 }
 
+// liveJSON is the whole live text so far of the turn in flight. "" clears it.
+type liveJSON struct {
+	Text string `json:"text"`
+}
+
 // resumeAfter returns the id of the last event the client has: the Last-Event-ID
 // header, which wins, else the after query. It reports false for one that is
 // no id.
@@ -67,6 +72,7 @@ func (h Handler) stream(w http.ResponseWriter, r *http.Request) {
 		Person: access.UserID,
 		Access: access,
 		After:  after,
+		Owner:  view.CanControl,
 	}
 	if h.Renew != nil {
 		spec.Renew = func(ctx context.Context) (app.Access, bool, error) { return h.Renew(ctx, r) }
@@ -98,7 +104,8 @@ func (h Handler) stream(w http.ResponseWriter, r *http.Request) {
 	out := stream.NewSSEWriter(w)
 
 	if out.Hello() != nil ||
-		writeStatus(out, view.Status, view.Phase) != nil {
+		writeStatus(out, view.Status, view.Phase) != nil ||
+		h.writeOpenLive(r.Context(), out, access, view.ID) != nil {
 		reason = "write failed"
 		return
 	}
@@ -142,9 +149,29 @@ func writeStatus(s stream.SSEWriter, status domain.Shown, phase domain.Status) e
 	return s.Event("status", "", statusJSON{Status: string(status), Phase: string(phase)})
 }
 
+// writeOpenLive sends the live text of a turn in flight, read once with this
+// person's own access after Subscribe, so a stream that opens late or after
+// a newer line still shows it. It has no id, so the browser's cursor never
+// moves back; a newer text still queued in the hub follows it. A failed read
+// sends nothing: live text is best effort.
+func (h Handler) writeOpenLive(ctx context.Context, s stream.SSEWriter, access app.Access, taskID string) error {
+	live, ok := h.View.(app.LiveReader)
+	if !ok {
+		return nil
+	}
+	text, found, err := live.LiveText(ctx, access, taskID)
+	if err != nil || !found {
+		return nil
+	}
+	return s.Event("live", "", liveJSON{Text: text})
+}
+
 func writeMessage(s stream.SSEWriter, m app.StreamMessage) error {
 	switch m.Kind {
 	case app.StreamLine:
+		if m.Event.Type == app.LiveType {
+			return s.Event("live", m.Event.ID, liveJSON{Text: m.Event.Message})
+		}
 		return s.Event("line", m.Event.ID, eventBody(m.Event))
 	case app.StreamStatus:
 		return writeStatus(s, m.Summary.Status, m.Summary.Phase)
