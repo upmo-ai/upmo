@@ -6,10 +6,16 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 	"errors"
+	"image"
+	_ "image/gif"
+	_ "image/jpeg"
+	_ "image/png"
 	"io"
 	"path"
 	"strings"
 	"unicode/utf8"
+
+	_ "golang.org/x/image/webp"
 )
 
 const (
@@ -63,6 +69,9 @@ type Attachment struct {
 	Extracted string `json:"-"`
 }
 
+// IsImage reports whether the attachment is stored in chat.images.
+func (a Attachment) IsImage() bool { return strings.HasPrefix(a.Mime, "image/") }
+
 var attachmentExtMime = map[string]string{
 	".txt":  "text/plain",
 	".md":   "text/markdown",
@@ -70,6 +79,21 @@ var attachmentExtMime = map[string]string{
 	".docx": "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
 	".html": "text/html",
 	".htm":  "text/html",
+}
+
+var imageExt = map[string]bool{
+	".png":  true,
+	".jpg":  true,
+	".jpeg": true,
+	".webp": true,
+	".gif":  true,
+}
+
+var imageMIME = map[string]string{
+	"png":  "image/png",
+	"jpeg": "image/jpeg",
+	"gif":  "image/gif",
+	"webp": "image/webp",
 }
 
 // CheckAttachments validates count, total size, file names, extensions, declared MIME types,
@@ -100,6 +124,28 @@ func CheckAttachments(files []RawAttachment) ([]Attachment, error) {
 			return nil, ErrAttachmentSize
 		}
 		ext := strings.ToLower(path.Ext(name))
+		if imageExt[ext] {
+			if len(f.Bytes) > MaxImageBytes {
+				return nil, ErrImageSize
+			}
+			if declared := baseMediaType(f.DeclaredMime); declared != "" && declared != "application/octet-stream" && !isImageMIME(declared) {
+				return nil, ErrAttachment
+			}
+			config, format, err := image.DecodeConfig(bytes.NewReader(f.Bytes))
+			mime, ok := imageMIME[format]
+			if err != nil || !ok {
+				return nil, ErrAttachment
+			}
+			if config.Width < 1 || config.Height < 1 {
+				return nil, ErrAttachment
+			}
+			if config.Width > MaxImageSide || config.Height > MaxImageSide {
+				return nil, ErrImageDimensions
+			}
+			sum := sha256.Sum256(f.Bytes)
+			out = append(out, Attachment{Name: name, Mime: mime, SizeBytes: len(f.Bytes), SHA256: hex.EncodeToString(sum[:]), Bytes: f.Bytes})
+			continue
+		}
 		wantMime, ok := attachmentExtMime[ext]
 		if !ok {
 			return nil, ErrAttachment
@@ -122,6 +168,15 @@ func CheckAttachments(files []RawAttachment) ([]Attachment, error) {
 		})
 	}
 	return out, nil
+}
+
+func isImageMIME(mime string) bool {
+	for _, imageType := range imageMIME {
+		if mime == imageType {
+			return true
+		}
+	}
+	return false
 }
 
 func baseMediaType(raw string) string {

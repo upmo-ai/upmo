@@ -454,12 +454,15 @@ func ConvertAttachments(ctx context.Context, converter BodyConverter, raw []doma
 	if err != nil {
 		return nil, err
 	}
-	if converter == nil {
-		return nil, domain.ErrAttachment
-	}
 	cctx, cancel := context.WithTimeout(ctx, DefaultConvertTimeout)
 	defer cancel()
 	for i := range checked {
+		if checked[i].IsImage() {
+			continue
+		}
+		if converter == nil {
+			return nil, domain.ErrAttachment
+		}
 		markdown, err := converter.ToMarkdown(cctx, checked[i].Mime, raw[i].Bytes)
 		if err != nil {
 			return nil, domain.ErrAttachment

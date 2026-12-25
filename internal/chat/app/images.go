@@ -14,5 +14,37 @@ type imageModel struct {
 }
 
 func (m imageModel) Complete(ctx context.Context, req agentloop.PromptRequest) (agentloop.PromptResponse, error) {
-	return m.inner.Complete(ctx, req)
+	var ids []string
+	for _, message := range req.Messages {
+		for _, image := range message.Images {
+			ids = append(ids, image.ID)
+		}
+	}
+	if len(ids) == 0 {
+		return m.inner.Complete(ctx, req)
+	}
+	access, err := m.access(ctx)
+	if err != nil {
+		return agentloop.PromptResponse{}, err
+	}
+	loaded, err := m.load(ctx, access, ids)
+	if err != nil {
+		return agentloop.PromptResponse{}, err
+	}
+	copyReq := req
+	copyReq.Messages = append([]agentloop.Message(nil), req.Messages...)
+	for i := range copyReq.Messages {
+		if len(copyReq.Messages[i].Images) == 0 {
+			continue
+		}
+		copyReq.Messages[i].Images = append([]agentloop.Image(nil), req.Messages[i].Images...)
+		for j := range copyReq.Messages[i].Images {
+			data, ok := loaded[copyReq.Messages[i].Images[j].ID]
+			if !ok {
+				return agentloop.PromptResponse{}, ErrGone
+			}
+			copyReq.Messages[i].Images[j].Data = data
+		}
+	}
+	return m.inner.Complete(ctx, copyReq)
 }

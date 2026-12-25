@@ -99,6 +99,7 @@ func estimateMessages(messages []Message) int {
 	total := 0
 	for _, message := range messages {
 		total += TokenEstimate(message.Text) + TokenEstimate(message.ToolName) + TokenEstimate(message.ToolID)
+		total += len(message.Images) * ImageTokenEstimate
 		for _, call := range message.ToolCalls {
 			total += TokenEstimate(call.Name) + TokenEstimate(call.ID) + TokenEstimate(string(call.Arguments))
 		}
@@ -111,6 +112,7 @@ func cloneMessages(messages []Message) []Message {
 	copy(cloned, messages)
 	for i := range cloned {
 		cloned[i].ToolCalls = append([]ToolCall(nil), messages[i].ToolCalls...)
+		cloned[i].Images = append([]Image(nil), messages[i].Images...)
 	}
 	return cloned
 }

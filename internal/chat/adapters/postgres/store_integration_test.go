@@ -166,7 +166,7 @@ func TestSayStoresImages(t *testing.T) {
 	if err != nil || len(got.Lines) != 1 || len(got.Lines[0].Attachments) != 2 || len(got.Lines[0].Attachments[0].Bytes) != 0 || !got.Tainted {
 		t.Fatalf("stored line = %+v err=%v, want tainted metadata without image bytes", got, err)
 	}
-	if err := app.Delete(ctx, store, app.Access{UserID: ownerUser, Allow: "chat:delete"}, opened.ID); err != nil {
+	if err := app.Delete(ctx, store, app.Access{UserID: ownerUser, Allow: "chat:view,chat:delete"}, opened.ID); err != nil {
 		t.Fatal(err)
 	}
 	var count int

@@ -71,10 +71,23 @@ func TestReplySendsImages(t *testing.T) {
 		s.delta("seen")
 		s.done("vision", 1, 1, nil)
 	})
-	for range 2 {
-		if err := r.run(r.lastJob(), 1); err != nil {
-			t.Fatal(err)
-		}
+	if err := r.run(r.lastJob(), 1); err != nil {
+		t.Fatal(err)
+	}
+	// Between rounds the run keeps the history, by image id only.
+	var imageID string
+	if err := r.owner.QueryRow(context.Background(), `SELECT id::text FROM chat.images WHERE chat_id = $1::uuid`, chatID).Scan(&imageID); err != nil {
+		t.Fatal(err)
+	}
+	var history string
+	if err := r.owner.QueryRow(context.Background(), `SELECT history::text FROM chat.runs WHERE chat_id = $1::uuid`, chatID).Scan(&history); err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(history, imageID) || strings.Contains(history, "cG5n") {
+		t.Fatalf("run history = %q, want the image id %s and no image data", history, imageID)
+	}
+	if err := r.run(r.lastJob(), 1); err != nil {
+		t.Fatal(err)
 	}
 	r.completed(r.lastJob())
 	r.say(chatID, "and now?", "")
@@ -89,17 +102,6 @@ func TestReplySendsImages(t *testing.T) {
 		if got := imageParts(call); len(got) != 1 || got[0] != "image image/png cG5n" {
 			t.Fatalf("call %d image parts = %v, want one image/png cG5n", i+1, got)
 		}
-	}
-	var imageID string
-	if err := r.owner.QueryRow(context.Background(), `SELECT id::text FROM chat.images WHERE chat_id = $1::uuid`, chatID).Scan(&imageID); err != nil {
-		t.Fatal(err)
-	}
-	var history string
-	if err := r.owner.QueryRow(context.Background(), `SELECT string_agg(history::text, ' ') FROM chat.runs WHERE chat_id = $1::uuid`, chatID).Scan(&history); err != nil {
-		t.Fatal(err)
-	}
-	if !strings.Contains(history, imageID) || strings.Contains(history, "cG5n") {
-		t.Fatalf("run history = %q, want the image id %s and no image data", history, imageID)
 	}
 }
 
