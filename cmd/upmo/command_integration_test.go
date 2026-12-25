@@ -506,8 +506,8 @@ func TestMigrateCommandAppliesAllSchemasAndAgents(t *testing.T) {
 		},
 		"identity.workspace": {
 			Table:  []string{"SELECT"},
-			Select: []string{"allow_member_agents", "allow_member_connectors", "allow_member_providers", "allow_member_routes", "default_agent_id", "default_route", "id", "locale", "logo_url", "name", "spend_ceiling_micro_usd", "sso_required", "time_zone", "updated_at"},
-			Update: []string{"allow_member_agents", "allow_member_connectors", "allow_member_providers", "allow_member_routes", "default_agent_id", "default_route", "locale", "logo_url", "name", "sso_required", "time_zone", "updated_at"},
+			Select: []string{"allow_member_agents", "allow_member_connectors", "allow_member_providers", "allow_member_routes", "audit_client_details", "default_agent_id", "default_route", "id", "locale", "logo_url", "name", "spend_ceiling_micro_usd", "sso_required", "time_zone", "updated_at"},
+			Update: []string{"allow_member_agents", "allow_member_connectors", "allow_member_providers", "allow_member_routes", "audit_client_details", "default_agent_id", "default_route", "locale", "logo_url", "name", "sso_required", "time_zone", "updated_at"},
 		},
 		"knowledge.chunks": {
 			Table:  []string{"DELETE", "INSERT", "SELECT"},

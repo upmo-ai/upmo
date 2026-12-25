@@ -21,6 +21,7 @@ func TestParseWorkspaceUpdate(t *testing.T) {
 		AllowMemberRoutes:     false,
 		AllowMemberConnectors: true,
 		AllowMemberAgents:     false,
+		AuditClientDetails:    true,
 		SSORequired:           true,
 	}
 	got, err := ParseWorkspaceUpdate(valid)
@@ -32,6 +33,9 @@ func TestParseWorkspaceUpdate(t *testing.T) {
 	}
 	if got.DefaultAgentID == nil || *got.DefaultAgentID != agentID {
 		t.Fatalf("agent id = %v", got.DefaultAgentID)
+	}
+	if !got.AuditClientDetails {
+		t.Fatal("audit client details = false, want true")
 	}
 
 	utc := valid

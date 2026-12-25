@@ -1314,6 +1314,7 @@ export function toWorkspaceSettings(value: unknown): WorkspaceSettings {
     allow_member_routes: flag(source, "allow_member_routes"),
     allow_member_connectors: flag(source, "allow_member_connectors"),
     allow_member_agents: flag(source, "allow_member_agents"),
+    audit_client_details: flag(source, "audit_client_details"),
     sso_required: flag(source, "sso_required"),
     updated_at: text(source, "updated_at"),
   };
@@ -1321,8 +1322,8 @@ export function toWorkspaceSettings(value: unknown): WorkspaceSettings {
 
 /**
  * The PUT /api/workspace body: the fresh settings with only the name, the
- * default agent and, when given, the member routes switch changed. It names
- * each field, so updated_at is never sent (the brain refuses unknown fields).
+ * default agent and, when given, either switch changed. It names each field,
+ * so updated_at is never sent (the brain refuses unknown fields).
  * An empty agent clears to null.
  */
 export function workspaceUpdate(
@@ -1330,6 +1331,7 @@ export function workspaceUpdate(
   name: string,
   agentId: string,
   allowMemberRoutes?: boolean,
+  auditClientDetails?: boolean,
 ): WorkspaceSettingsUpdate {
   return {
     name,
@@ -1342,6 +1344,7 @@ export function workspaceUpdate(
     allow_member_routes: allowMemberRoutes ?? fresh.allow_member_routes,
     allow_member_connectors: fresh.allow_member_connectors,
     allow_member_agents: fresh.allow_member_agents,
+    audit_client_details: auditClientDetails ?? fresh.audit_client_details,
     sso_required: fresh.sso_required,
   };
 }
