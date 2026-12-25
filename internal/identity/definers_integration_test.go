@@ -36,6 +36,9 @@ var actorDefiners = []string{
 	"identity.add_team_member(bytea, uuid, uuid)",
 	"identity.remove_team_member(bytea, uuid, uuid)",
 	"identity.team_create(bytea, text)",
+	"identity.passkey_add(bytea, bytea, bytea, bigint, uuid, text[], boolean, boolean, text, text, timestamptz)",
+	"identity.passkey_rename(bytea, uuid, text)",
+	"identity.passkey_remove(bytea, uuid)",
 }
 
 // definerWorld is the cast the actor definer tests share: a joined owner
@@ -138,6 +141,18 @@ func TestActorDefinersRefuseABadHash(t *testing.T) {
 	team := w.team(t, "T1")
 	task := w.randomUUID(t)
 	grants := `[{"subject_type":"person","subject_id":"` + w.ownerID + `","level":"editor"}]`
+	var passkey string
+	if err := w.owner.QueryRow(w.ctx, `
+		INSERT INTO identity.passkeys (
+		  user_id, credential_id, public_key, sign_count, aaguid, transports,
+		  backup_eligible, backup_state, attestation, name, created_at)
+		VALUES ($1::uuid, 'ada-1', 'ada-1', 0, '00000000-0000-0000-0000-000000000000', '{}', false, false, 'none', 'Passkey', now())
+		RETURNING id::text`, w.ownerID).Scan(&passkey); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := w.owner.Exec(w.ctx, `UPDATE identity.users SET password_hash = 'hash' WHERE id = $1::uuid`, w.ownerID); err != nil {
+		t.Fatal(err)
+	}
 	calls := map[string]struct {
 		sql  string
 		args []any
@@ -149,6 +164,10 @@ func TestActorDefinersRefuseABadHash(t *testing.T) {
 		"add_team_member":       {`SELECT * FROM identity.add_team_member($1, $2::uuid, $3::uuid)`, []any{team, w.ownerID}},
 		"remove_team_member":    {`SELECT * FROM identity.remove_team_member($1, $2::uuid, $3::uuid)`, []any{team, w.ownerID}},
 		"team_create":           {`SELECT * FROM identity.team_create($1, $2)`, []any{"T2"}},
+		"passkey_add": {`SELECT identity.passkey_add($1, $2, $2, 0, '00000000-0000-0000-0000-000000000000'::uuid, '{}'::text[], false, false, 'none', 'Stray', now())`,
+			[]any{[]byte("stray")}},
+		"passkey_rename": {`SELECT identity.passkey_rename($1, $2::uuid, 'Stray')`, []any{passkey}},
+		"passkey_remove": {`SELECT identity.passkey_remove($1, $2::uuid)`, []any{passkey}},
 	}
 	if len(calls) != len(actorDefiners) {
 		t.Fatalf("calls cover %d definers, want all %d", len(calls), len(actorDefiners))
@@ -173,6 +192,9 @@ func TestActorDefinersRefuseABadHash(t *testing.T) {
 	}
 	if got := w.count(t, "identity.team_members"); got != members {
 		t.Fatalf("team_members = %d, want %d unchanged", got, members)
+	}
+	if got := w.count(t, "identity.passkeys WHERE name = 'Passkey'"); got != 1 {
+		t.Fatalf("passkeys = %d, want the one seeded, unchanged", got)
 	}
 }
 
