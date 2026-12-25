@@ -331,7 +331,26 @@ func TestTaskGoal(t *testing.T) {
 	}
 }
 
-// refusingStartTools fails the test when the handler reaches StartTask.
+func TestCreateAutomationToolSchema(t *testing.T) {
+	if createAutomationTool.Description != "create a task template and a switched-off automation for the author" {
+		t.Fatalf("description = %q", createAutomationTool.Description)
+	}
+	var schema struct {
+		Properties map[string]json.RawMessage `json:"properties"`
+		Required   []string                   `json:"required"`
+	}
+	if err := json.Unmarshal(createAutomationTool.Schema, &schema); err != nil {
+		t.Fatal(err)
+	}
+	if string(schema.Properties["goal"]) != `{"type":"string","minLength":1,"maxLength":200}` || string(schema.Properties["name"]) != `{"type":"string","minLength":1,"maxLength":80}` || string(schema.Properties["kind"]) != `{"type":"string","enum":["cron","webhook"]}` {
+		t.Fatalf("schema properties = %s", createAutomationTool.Schema)
+	}
+	if strings.Join(schema.Required, ",") != "goal,name,agent_id,kind,spec,budget_cents" {
+		t.Fatalf("required = %v", schema.Required)
+	}
+}
+
+// refusingStartTools fails the test when a refused handler reaches its action.
 type refusingStartTools struct {
 	ActionTools
 	t *testing.T
@@ -340,6 +359,30 @@ type refusingStartTools struct {
 func (r refusingStartTools) StartTask(context.Context, Access, agentloop.AccessScope, StartTaskInput) (StartedTask, error) {
 	r.t.Fatal("StartTask called for a refused call")
 	return StartedTask{}, nil
+}
+
+func (r refusingStartTools) CreateAutomation(context.Context, Access, agentloop.AccessScope, AutomationInput) (string, string, error) {
+	r.t.Fatal("CreateAutomation called for a refused call")
+	return "", "", nil
+}
+
+func TestCreateAutomationHandlerRefusesInvalidArguments(t *testing.T) {
+	w := &replyWorker{deps: ReplyDeps{Tools: refusingStartTools{t: t}}}
+	handler := directTools(w, Claim{}, &liveAccess{access: Access{UserID: "u"}})["create_automation"]
+	for _, tc := range []struct {
+		name, args, want string
+	}{
+		{"goal too long", `{"goal":"` + strings.Repeat("g", 201) + `","name":"Daily","agent_id":"a","kind":"cron","spec":"daily","budget_cents":1}`, "goal must be between 1 and 200 characters"},
+		{"name too long", `{"goal":"Daily","name":"` + strings.Repeat("n", 81) + `","agent_id":"a","kind":"cron","spec":"daily","budget_cents":1}`, "name must be between 1 and 80 characters"},
+		{"event kind", `{"goal":"Daily","name":"Daily","agent_id":"a","kind":"event","spec":"daily","budget_cents":1}`, "kind must be cron or webhook"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			res, err := handler(context.Background(), nil, agentloop.ToolCall{ID: "c1", Name: "create_automation", Arguments: json.RawMessage(tc.args)})
+			if err == nil || !res.IsError || res.Output != tc.want {
+				t.Fatalf("handler = %+v, %v; want %q as an error", res, err, tc.want)
+			}
+		})
+	}
 }
 
 func TestStartTaskHandlerRefusesUnknownContext(t *testing.T) {

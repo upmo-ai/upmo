@@ -2,6 +2,7 @@ package domain
 
 import (
 	"errors"
+	"strings"
 	"testing"
 )
 
@@ -34,13 +35,14 @@ func TestFillReplacesEverySlot(t *testing.T) {
 	}
 }
 
-func TestBreakerTripsOnTheThirdFailure(t *testing.T) {
-	next, tripped := Breaker(1)
-	if next != 2 || tripped {
-		t.Fatalf("second = %d %v", next, tripped)
+func TestTimeZone(t *testing.T) {
+	for _, zone := range []string{"", "Local", "Mars/Base", strings.Repeat("A", ZoneRunes+1)} {
+		if got, err := TimeZone(zone); !errors.Is(err, ErrInput) {
+			t.Fatalf("TimeZone(%q) = %q %v, want ErrInput", zone, got, err)
+		}
 	}
-	next, tripped = Breaker(2)
-	if next != BreakerLimit || !tripped {
-		t.Fatalf("third = %d %v", next, tripped)
+	got, err := TimeZone(" Europe/Berlin ")
+	if err != nil || got != "Europe/Berlin" {
+		t.Fatalf("TimeZone(\" Europe/Berlin \") = %q %v", got, err)
 	}
 }

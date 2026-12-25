@@ -22,7 +22,8 @@ const (
 	defaultTaskListLimit = 20
 	maxTaskListLimit     = 50
 	maxMemoryClaimRunes  = 500
-	maxAutoGoalRunes     = 500
+	maxAutoGoalRunes     = 200
+	maxAutoNameRunes     = 80
 	maxAutoSpecRunes     = 200
 	maxAutoBudgetCents   = 100000
 )
@@ -68,6 +69,7 @@ type AgentItem struct {
 // AutomationInput holds the arguments for creating a task template and automation from chat.
 type AutomationInput struct {
 	Goal        string `json:"goal"`
+	Name        string `json:"name"`
 	AgentID     string `json:"agent_id"`
 	Kind        string `json:"kind"`
 	Spec        string `json:"spec"`
@@ -126,8 +128,8 @@ var (
 	}
 	createAutomationTool = agentloop.ToolDef{
 		Name:        "create_automation",
-		Description: "create a task template and active automation trigger for the author",
-		Schema:      json.RawMessage(`{"type":"object","properties":{"goal":{"type":"string","minLength":1,"maxLength":500},"agent_id":{"type":"string"},"kind":{"type":"string","enum":["cron","webhook","event"]},"spec":{"type":"string","minLength":1,"maxLength":200},"budget_cents":{"type":"integer","minimum":1,"maximum":100000}},"required":["goal","agent_id","kind","spec","budget_cents"],"additionalProperties":false}`),
+		Description: "create a task template and a switched-off automation for the author",
+		Schema:      json.RawMessage(`{"type":"object","properties":{"goal":{"type":"string","minLength":1,"maxLength":200},"name":{"type":"string","minLength":1,"maxLength":80},"agent_id":{"type":"string"},"kind":{"type":"string","enum":["cron","webhook"]},"spec":{"type":"string","minLength":1,"maxLength":200},"budget_cents":{"type":"integer","minimum":1,"maximum":100000}},"required":["goal","name","agent_id","kind","spec","budget_cents"],"additionalProperties":false}`),
 		Category:    agentloop.CategoryDirect,
 		Op:          agentloop.OpChange,
 	}
@@ -429,11 +431,16 @@ func directTools(w *replyWorker, claim Claim, live *liveAccess) map[string]agent
 				return agentloop.ToolResult{Output: "invalid arguments", IsError: true}, err
 			}
 			args.Goal = strings.TrimSpace(trustfence.NeutralizeSlot(args.Goal))
+			args.Name = strings.TrimSpace(args.Name)
 			args.AgentID = strings.TrimSpace(args.AgentID)
 			args.Kind = strings.TrimSpace(args.Kind)
 			args.Spec = strings.TrimSpace(args.Spec)
 			if args.Goal == "" || utf8.RuneCountInString(args.Goal) > maxAutoGoalRunes {
-				err := errors.New("goal must be between 1 and 500 characters")
+				err := errors.New("goal must be between 1 and 200 characters")
+				return agentloop.ToolResult{Output: err.Error(), IsError: true}, err
+			}
+			if args.Name == "" || utf8.RuneCountInString(args.Name) > maxAutoNameRunes {
+				err := errors.New("name must be between 1 and 80 characters")
 				return agentloop.ToolResult{Output: err.Error(), IsError: true}, err
 			}
 			if args.AgentID == "" {
@@ -441,9 +448,9 @@ func directTools(w *replyWorker, claim Claim, live *liveAccess) map[string]agent
 				return agentloop.ToolResult{Output: err.Error(), IsError: true}, err
 			}
 			switch args.Kind {
-			case "cron", "webhook", "event":
+			case "cron", "webhook":
 			default:
-				err := errors.New("kind must be cron, webhook, or event")
+				err := errors.New("kind must be cron or webhook")
 				return agentloop.ToolResult{Output: err.Error(), IsError: true}, err
 			}
 			if args.Spec == "" || utf8.RuneCountInString(args.Spec) > maxAutoSpecRunes {

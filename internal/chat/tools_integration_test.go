@@ -21,6 +21,7 @@ import (
 	"github.com/upmo-ai/upmo/internal/agents"
 	"github.com/upmo-ai/upmo/internal/chat"
 	"github.com/upmo-ai/upmo/internal/chat/app"
+	"github.com/upmo-ai/upmo/internal/identity"
 	"github.com/upmo-ai/upmo/internal/kernel"
 	"github.com/upmo-ai/upmo/internal/memory"
 	"github.com/upmo-ai/upmo/internal/platform/agentloop"
@@ -168,7 +169,11 @@ func (t rigActionTools) CreateAutomation(ctx context.Context, access chat.Access
 	if err != nil {
 		return "", "", err
 	}
-	automationID, err := tasks.SaveAutomation(ctx, t.tasks, taskAccess, templateID, in.Kind, in.Spec)
+	zone, err := identity.PersonTimeZone(ctx, t.tasks.Pool, access.UserID)
+	if err != nil {
+		return "", "", err
+	}
+	automationID, err := tasks.SaveAutomation(ctx, t.tasks, taskAccess, tasks.NewAutomation{TemplateID: templateID, Name: in.Name, Kind: in.Kind, Spec: in.Spec, TimeZone: zone})
 	if err != nil {
 		return "", "", err
 	}
@@ -438,7 +443,7 @@ func TestMutatingUpmoToolsHoldByDefaultAndExecuteWithAllowance(t *testing.T) {
 
 	ownerFull := chat.Access{
 		UserID: ownerUser,
-		Allow:  "chat:create,chat:view,chat:edit,task:create,task:view,task:edit,agent:create,agent:view,agent:edit",
+		Allow:  "chat:create,chat:view,chat:edit,task:create,task:view,task:edit,automation:create,automation:view,automation:edit,agent:create,agent:view,agent:edit",
 		Teams:  "{" + toolsTeamA + "}",
 	}
 	r.setAccess(ownerUser, ownerFull)
@@ -558,7 +563,7 @@ func TestMutatingUpmoToolsHoldByDefaultAndExecuteWithAllowance(t *testing.T) {
 		s.doneCalls("m1", 1, 1, nil, stubTool{
 			ID:   "auto1",
 			Name: "create_automation",
-			Args: fmt.Sprintf(`{"goal":"Weekly digest","agent_id":%q,"kind":"cron","spec":"0 9 * * 1","budget_cents":500}`, agent.ID),
+			Args: fmt.Sprintf(`{"goal":"Weekly digest","name":"Weekly digest","agent_id":%q,"kind":"cron","spec":"0 9 * * 1","budget_cents":500}`, agent.ID),
 		})
 	})
 	if err := r.run(r.lastJob(), 1); err != nil {
@@ -578,8 +583,16 @@ func TestMutatingUpmoToolsHoldByDefaultAndExecuteWithAllowance(t *testing.T) {
 
 	// 4. Verify CreateAutomation itself persists template + automation under narrowed RLS
 	// once executed after approval.
+	if _, err := r.owner.Exec(ctx, `UPDATE identity.workspace SET time_zone = 'Asia/Dhaka'`); err != nil {
+		t.Fatal(err)
+	}
+	var personZone *string
+	if err := r.owner.QueryRow(ctx, `SELECT time_zone FROM identity.users WHERE id = $1::uuid`, ownerUser).Scan(&personZone); err != nil || personZone != nil {
+		t.Fatalf("person zone = %v, %v; want NULL", personZone, err)
+	}
 	tplID, autoID, err := tools.CreateAutomation(ctx, ownerFull, chat.AccessScope{}, chat.AutomationInput{
 		Goal:        "Weekly digest",
+		Name:        "Weekly digest",
 		AgentID:     agent.ID,
 		Kind:        "cron",
 		Spec:        "0 9 * * 1",
@@ -594,6 +607,20 @@ func TestMutatingUpmoToolsHoldByDefaultAndExecuteWithAllowance(t *testing.T) {
 	}
 	if savedBudget != 5_000_000 {
 		t.Fatalf("template budget = %d, want 5000000", savedBudget)
+	}
+	var name, mode, zone string
+	if err := r.owner.QueryRow(ctx, `SELECT name, mode, time_zone FROM tasks.automations WHERE id = $1::uuid`, autoID).Scan(&name, &mode, &zone); err != nil {
+		t.Fatal(err)
+	}
+	if name != "Weekly digest" || mode != "off" || zone != "Asia/Dhaka" {
+		t.Fatalf("automation = name:%q mode:%q zone:%q", name, mode, zone)
+	}
+	// The person's own zone wins over the workspace's.
+	if _, err := r.owner.Exec(ctx, `UPDATE identity.users SET time_zone = 'Europe/Berlin' WHERE id = $1::uuid`, ownerUser); err != nil {
+		t.Fatal(err)
+	}
+	if own, err := identity.PersonTimeZone(ctx, r.pool, ownerUser); err != nil || own != "Europe/Berlin" {
+		t.Fatalf("person zone = %q %v, want Europe/Berlin", own, err)
 	}
 
 	// 5. Verify save_memory refuses if the chat becomes shared mid-round.
@@ -692,7 +719,7 @@ func TestCreateAutomationHoldApprovalDoesNotCreateAllowance(t *testing.T) {
 	r, _ := newToolsRig(t)
 	seedToolsIdentity(t, r)
 	ctx := context.Background()
-	ownerFull := chat.Access{UserID: ownerUser, Allow: "chat:create,chat:view,chat:edit,task:create,task:view,task:edit,agent:create,agent:view,agent:edit", Teams: "{" + toolsTeamA + "}"}
+	ownerFull := chat.Access{UserID: ownerUser, Allow: "chat:create,chat:view,chat:edit,task:create,task:view,task:edit,automation:create,automation:view,automation:edit,agent:create,agent:view,agent:edit", Teams: "{" + toolsTeamA + "}"}
 	r.setAccess(ownerUser, ownerFull)
 	agent, err := agents.CreateAgent(ctx, r.agents, nil, agents.Access{UserID: ownerUser, Allow: ownerFull.Allow, Teams: ownerFull.Teams}, agents.AgentFields{Name: "Ops", Enabled: true})
 	if err != nil {
@@ -702,7 +729,7 @@ func TestCreateAutomationHoldApprovalDoesNotCreateAllowance(t *testing.T) {
 	if err := app.Say(ctx, r.store, ownerFull, chatID, "repeat this automation", app.Picks{}); err != nil {
 		t.Fatal(err)
 	}
-	args := fmt.Sprintf(`{"goal":"Weekly digest","agent_id":%q,"kind":"cron","spec":"0 9 * * 1","budget_cents":500}`, agent.ID)
+	args := fmt.Sprintf(`{"goal":"Weekly digest","name":"Weekly digest","agent_id":%q,"kind":"cron","spec":"0 9 * * 1","budget_cents":500}`, agent.ID)
 	callStart := len(r.stub.seen())
 	r.stub.reply(func(call int, s *frames) {
 		switch call {
@@ -1287,7 +1314,7 @@ func TestSharedChatReplyRunsAsAuthorStripsPersonalMemoryAndIsolatesHolds(t *test
 	// Owner opens a chat and shares it with otherUser as editor.
 	ownerFull := chat.Access{
 		UserID: ownerUser,
-		Allow:  "chat:create,chat:view,chat:edit,task:create,task:view,task:edit,agent:view",
+		Allow:  "chat:create,chat:view,chat:edit,task:create,task:view,task:edit,automation:create,automation:view,automation:edit,agent:view",
 		Teams:  "{" + toolsTeamA + "}",
 	}
 	r.setAccess(ownerUser, ownerFull)
@@ -1300,7 +1327,7 @@ func TestSharedChatReplyRunsAsAuthorStripsPersonalMemoryAndIsolatesHolds(t *test
 
 	editorFull := chat.Access{
 		UserID:     otherUser,
-		Allow:      "chat:create,chat:view,chat:edit,task:create,task:view,task:edit,agent:view",
+		Allow:      "chat:create,chat:view,chat:edit,task:create,task:view,task:edit,automation:create,automation:view,automation:edit,agent:view",
 		Teams:      "{" + toolsTeamA + "}",
 		SharedView: "{" + chatID + "}",
 		SharedEdit: "{" + chatID + "}",
@@ -1333,7 +1360,7 @@ func TestSharedChatReplyRunsAsAuthorStripsPersonalMemoryAndIsolatesHolds(t *test
 			s.doneCalls("m1", 1, 1, nil, stubTool{
 				ID:   "ca1",
 				Name: "create_automation",
-				Args: `{"goal":"Weekly summary","agent_id":"","kind":"cron","spec":"0 9 * * 1","budget_cents":500}`,
+				Args: `{"goal":"Weekly summary","name":"Weekly summary","agent_id":"","kind":"cron","spec":"0 9 * * 1","budget_cents":500}`,
 			})
 			return
 		}

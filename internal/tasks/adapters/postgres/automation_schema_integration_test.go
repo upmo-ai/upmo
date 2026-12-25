@@ -1,0 +1,935 @@
+//go:build integration
+
+package postgres_test
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"strings"
+	"testing"
+	"time"
+
+	"github.com/jackc/pgx/v5"
+	"github.com/jackc/pgx/v5/pgxpool"
+
+	"github.com/upmo-ai/upmo/internal/tasks/adapters/postgres"
+	"github.com/upmo-ai/upmo/internal/tasks/app"
+	"github.com/upmo-ai/upmo/internal/tasks/domain"
+	"github.com/upmo-ai/upmo/internal/testutil/pgtest"
+)
+
+func TestNewAutomationIsOff(t *testing.T) {
+	owner := up(t)
+	store := postgres.Store{Pool: pgtest.App(t, owner)}
+	id := saveSchemaAutomation(t, store, "Morning digest", domain.KindCron)
+	var mode, name string
+	var armed *string
+	if err := owner.QueryRow(context.Background(), `
+		SELECT mode, name, armed_at::text FROM tasks.automations WHERE id = $1::uuid`, id).Scan(&mode, &name, &armed); err != nil {
+		t.Fatal(err)
+	}
+	if mode != domain.ModeOff || armed != nil || name != "Morning digest" {
+		t.Fatalf("automation = mode:%q armed:%v name:%q", mode, armed, name)
+	}
+}
+
+func TestAppCannotWriteSchedulerColumns(t *testing.T) {
+	owner := up(t)
+	store := postgres.Store{Pool: pgtest.App(t, owner)}
+	id := saveSchemaAutomation(t, store, "Scheduler columns", domain.KindCron)
+	pool := pgtest.App(t, owner)
+	for _, stmt := range []string{
+		`UPDATE tasks.automations SET next_fire_at = now() WHERE id = $1::uuid`,
+		`UPDATE tasks.automations SET armed_at = now() WHERE id = $1::uuid`,
+		`UPDATE tasks.automations SET failures = 1 WHERE id = $1::uuid`,
+		`UPDATE tasks.automations SET key_hash = decode(repeat('00', 32), 'hex') WHERE id = $1::uuid`,
+		`SELECT key_hash FROM tasks.automations WHERE id = $1::uuid`,
+		`INSERT INTO tasks.automations (owner_user_id, template_id, name, kind, spec, time_zone, mode) SELECT owner_user_id, template_id, 'Mode insert', kind, spec, time_zone, 'off' FROM tasks.automations WHERE id = $1::uuid`,
+		`INSERT INTO tasks.automations (owner_user_id, template_id, name, kind, spec, time_zone, failures) SELECT owner_user_id, template_id, 'Failures insert', kind, spec, time_zone, 0 FROM tasks.automations WHERE id = $1::uuid`,
+	} {
+		schemaAppRefused(t, pool, stmt, id)
+	}
+}
+
+func TestTwentyOnPerOwner(t *testing.T) {
+	owner := up(t)
+	store := postgres.Store{Pool: pgtest.App(t, owner)}
+	ids := make([]string, domain.MaxOn+1)
+	for i := range ids {
+		ids[i] = saveSchemaAutomation(t, store, "Scheduled task", domain.KindCron)
+	}
+	for _, id := range ids[:domain.MaxOn] {
+		if err := app.SetMode(context.Background(), store, ownerAccess, id, domain.ModeOn); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := app.SetMode(context.Background(), store, ownerAccess, ids[domain.MaxOn], domain.ModeOn); !errors.Is(err, domain.ErrOnLimit) {
+		t.Fatalf("twenty-first switch on = %v, want %v", err, domain.ErrOnLimit)
+	}
+	var mode string
+	if err := owner.QueryRow(context.Background(), `SELECT mode FROM tasks.automations WHERE id = $1::uuid`, ids[domain.MaxOn]).Scan(&mode); err != nil {
+		t.Fatal(err)
+	}
+	if mode != domain.ModeOff {
+		t.Fatalf("twenty-first mode = %q, want off", mode)
+	}
+	if err := app.SetMode(context.Background(), store, ownerAccess, ids[0], domain.ModeOff); err != nil {
+		t.Fatal(err)
+	}
+	if err := app.SetMode(context.Background(), store, ownerAccess, ids[domain.MaxOn], domain.ModeOn); err != nil {
+		t.Fatalf("switch on after one off = %v", err)
+	}
+}
+
+func TestOnLimitRace(t *testing.T) {
+	pgtest.BothOrders(t, map[string]func(*testing.T){
+		"child-first": func(t *testing.T) { raceOnLimit(t, 0) },
+		"end-first":   func(t *testing.T) { raceOnLimit(t, 1) },
+	})
+}
+
+func TestOnLimitCannotBeBypassed(t *testing.T) {
+	owner := up(t)
+	store := postgres.Store{Pool: pgtest.App(t, owner)}
+	id := saveSchemaAutomation(t, store, "Owner guard", domain.KindCron)
+	// No WHERE: a WHERE on id applies the select policy, which hides the row
+	// before the trigger can refuse the switch-on.
+	for _, tc := range []struct {
+		name, allow string
+		pool        *pgxpool.Pool
+	}{
+		{"app without the view names", "task:edit,automation:edit", store.Pool},
+		{"table owner with an empty allow", "", owner},
+	} {
+		func() {
+			tx, err := tc.pool.Begin(context.Background())
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer func() { _ = tx.Rollback(context.Background()) }()
+			if _, err := tx.Exec(context.Background(), `SELECT set_config('upmo.user_id', $1, true), set_config('upmo.allow', $2, true)`, ownerUser, tc.allow); err != nil {
+				t.Fatal(err)
+			}
+			if _, err := tx.Exec(context.Background(), `UPDATE tasks.automations SET mode = 'on'`); sqlState(err) != "42501" || !strings.Contains(err.Error(), "tasks: automation owner") {
+				t.Errorf("%s: switch on = %v, want 42501 tasks: automation owner", tc.name, err)
+			}
+		}()
+	}
+	var mode string
+	if err := owner.QueryRow(context.Background(), `SELECT mode FROM tasks.automations WHERE id = $1::uuid`, id).Scan(&mode); err != nil {
+		t.Fatal(err)
+	}
+	if mode != domain.ModeOff {
+		t.Fatalf("mode after refused updates = %q, want off", mode)
+	}
+	for n := 0; n < domain.MaxOn; n++ {
+		otherID := saveSchemaAutomation(t, store, fmt.Sprintf("Other %d", n), domain.KindCron)
+		if _, err := owner.Exec(context.Background(), `UPDATE tasks.automations SET owner_user_id = $2::uuid WHERE id = $1::uuid`, otherID, otherUser); err != nil {
+			t.Fatal(err)
+		}
+		if err := app.SetMode(context.Background(), store, app.Access{UserID: otherUser, Allow: ownerAccess.Allow}, otherID, domain.ModeOn); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := app.SetMode(context.Background(), store, ownerAccess, id, domain.ModeOn); err != nil {
+		t.Fatal(err)
+	}
+	if err := app.Reassign(context.Background(), store, app.Access{UserID: adminUser, Allow: "members:manage"}, id, otherUser); err != nil {
+		t.Fatal(err)
+	}
+	var reassignedOwner string
+	var armed *string
+	if err := owner.QueryRow(context.Background(), `SELECT owner_user_id::text, mode, armed_at::text FROM tasks.automations WHERE id = $1::uuid`, id).Scan(&reassignedOwner, &mode, &armed); err != nil {
+		t.Fatal(err)
+	}
+	if reassignedOwner != otherUser || mode != domain.ModeOff || armed != nil {
+		t.Fatalf("reassigned = owner:%s mode:%s armed:%v", reassignedOwner, mode, armed)
+	}
+	var on int
+	if err := owner.QueryRow(context.Background(), `SELECT count(*) FROM tasks.automations WHERE owner_user_id = $1::uuid AND mode = 'on'`, otherUser).Scan(&on); err != nil {
+		t.Fatal(err)
+	}
+	if on != domain.MaxOn {
+		t.Fatalf("other owner on after reassign = %d, want %d", on, domain.MaxOn)
+	}
+	leftID := saveSchemaAutomation(t, store, "Left owner", domain.KindCron)
+	if err := app.OwnerLeft(context.Background(), store, ownerAccess, ownerUser); err != nil {
+		t.Fatal(err)
+	}
+	tx, err := owner.Begin(context.Background())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = tx.Rollback(context.Background()) }()
+	if _, err := tx.Exec(context.Background(), `SELECT set_config('upmo.user_id', $1, true), set_config('upmo.allow', $2, true)`, ownerUser, ownerAccess.Allow); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := tx.Exec(context.Background(), `UPDATE tasks.automations SET mode = 'on', reason = '' WHERE id = $1::uuid`, leftID); sqlState(err) != "23514" || !strings.Contains(err.Error(), "automations_live_check") {
+		t.Fatalf("owner-left switch on = %v, want 23514 automations_live_check", err)
+	}
+	var leftMode, leftReason string
+	if err := owner.QueryRow(context.Background(), `SELECT mode, reason FROM tasks.automations WHERE id = $1::uuid`, leftID).Scan(&leftMode, &leftReason); err != nil {
+		t.Fatal(err)
+	}
+	if leftMode != domain.ModeOff || leftReason != domain.ReasonOwnerLeft {
+		t.Fatalf("owner-left row = mode:%q reason:%q", leftMode, leftReason)
+	}
+}
+
+func TestManagerCannotSwitchOn(t *testing.T) {
+	owner := up(t)
+	store := postgres.Store{Pool: pgtest.App(t, owner)}
+	id := saveSchemaAutomation(t, store, "Manager guard", domain.KindCron)
+	manager := app.Access{UserID: adminUser, Allow: "members:manage"}
+	if err := app.SetMode(context.Background(), store, manager, id, domain.ModeOn); !errors.Is(err, app.ErrAccess) {
+		t.Fatalf("manager switch on = %v, want %v", err, app.ErrAccess)
+	}
+	if err := app.SetMode(context.Background(), store, manager, id, domain.ModeOff); err != nil {
+		t.Fatalf("manager switch off = %v", err)
+	}
+}
+
+func TestAutomationNeedsBothPermissions(t *testing.T) {
+	owner := up(t)
+	store := postgres.Store{Pool: pgtest.App(t, owner)}
+	ctx := context.Background()
+	id := saveSchemaAutomation(t, store, "Both permissions", domain.KindEvent)
+	if err := app.SetMode(ctx, store, ownerAccess, id, domain.ModeOn); err != nil {
+		t.Fatal(err)
+	}
+	const view = "task:view,automation:view"
+	const edit = view + ",task:edit,automation:edit"
+	const full = edit + ",task:create,automation:create"
+	without := func(name string) string {
+		var kept []string
+		for _, part := range strings.Split(full, ",") {
+			if part != name {
+				kept = append(kept, part)
+			}
+		}
+		return strings.Join(kept, ",")
+	}
+	// A caller the update policy refuses finds no row to lock, so the store
+	// answers ErrGone. A refused insert answers ErrAccess.
+	for _, tc := range []struct {
+		name               string
+		access             app.Access
+		rows               int
+		save, setOff, fire error
+	}{
+		{"viewer", app.Access{UserID: ownerUser, Allow: view}, 1, app.ErrAccess, app.ErrGone, app.ErrGone},
+		{"member", app.Access{UserID: ownerUser, Allow: full}, 1, nil, nil, nil},
+		{"admin", app.Access{UserID: adminUser, Allow: full + ",members:manage"}, 1, nil, nil, app.ErrGone},
+		{"stranger", app.Access{UserID: otherUser, Allow: full}, 0, nil, app.ErrGone, app.ErrGone},
+		{"no task:view", app.Access{UserID: ownerUser, Allow: without("task:view")}, 0, app.ErrAccess, app.ErrGone, app.ErrGone},
+		{"no automation:view", app.Access{UserID: ownerUser, Allow: without("automation:view")}, 0, app.ErrAccess, app.ErrGone, app.ErrGone},
+		{"no task:edit", app.Access{UserID: ownerUser, Allow: without("task:edit")}, 1, nil, app.ErrGone, app.ErrGone},
+		{"no automation:edit", app.Access{UserID: ownerUser, Allow: without("automation:edit")}, 1, nil, app.ErrGone, app.ErrGone},
+		{"no task:create", app.Access{UserID: ownerUser, Allow: without("task:create")}, 1, app.ErrAccess, nil, app.ErrAccess},
+		{"no automation:create", app.Access{UserID: ownerUser, Allow: without("automation:create")}, 1, app.ErrAccess, nil, nil},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			asRole(t, owner, "upmo_app", tc.access, false, func(tx pgx.Tx) {
+				var rows int
+				if err := tx.QueryRow(ctx, `SELECT count(*) FROM tasks.automations WHERE id = $1::uuid`, id).Scan(&rows); err != nil || rows != tc.rows {
+					t.Fatalf("select = %d rows, %v; want %d", rows, err, tc.rows)
+				}
+			})
+
+			// The caller's own template, so only the automation insert can refuse.
+			var templateID string
+			if err := owner.QueryRow(ctx, `
+				INSERT INTO tasks.templates (owner_user_id, goal, agent_id, budget)
+				VALUES ($1::uuid, 'File the report', '018f3b2c-7a10-7c4a-8e11-aaaaaaaaaaaa', 40)
+				RETURNING id::text`, tc.access.UserID).Scan(&templateID); err != nil {
+				t.Fatal(err)
+			}
+			_, err := app.SaveAutomation(ctx, store, tc.access, domain.NewAutomation{TemplateID: templateID, Name: "Pair", Kind: domain.KindEvent, Spec: "daily", TimeZone: "UTC"})
+			saved := countRows(t, owner, `SELECT count(*) FROM tasks.automations WHERE template_id = $1::uuid`, templateID)
+			if tc.name == "no task:view" {
+				// The template read needs task:view, so the save stops before the insert.
+				if !errors.Is(err, app.ErrGone) || saved != 0 {
+					t.Fatalf("save = %v with %d rows, want %v and none", err, saved, app.ErrGone)
+				}
+			} else if !errors.Is(err, tc.save) || (saved == 1) != (tc.save == nil) {
+				t.Fatalf("save = %v with %d rows, want %v", err, saved, tc.save)
+			}
+
+			taskID, _, err := app.Fire(ctx, store, tc.access, id, "pair "+tc.name, nil, "")
+			fires := countRows(t, owner, `SELECT count(*) FROM tasks.automation_fires WHERE dedup_key = $1`, "pair "+tc.name)
+			if !errors.Is(err, tc.fire) || (taskID != "") != (tc.fire == nil) || (fires == 1) != (tc.fire == nil) {
+				t.Fatalf("fire = %q %v with %d rows, want %v", taskID, err, fires, tc.fire)
+			}
+
+			if err := app.SetMode(ctx, store, tc.access, id, domain.ModeOff); !errors.Is(err, tc.setOff) {
+				t.Fatalf("switch off = %v, want %v", err, tc.setOff)
+			}
+			want := domain.ModeOn
+			if tc.setOff == nil {
+				want = domain.ModeOff
+			}
+			if failures, mode, _ := automationState(t, owner, id); mode != want || failures != 0 {
+				t.Fatalf("after switch off = mode:%s failures:%d, want %s and 0", mode, failures, want)
+			}
+			if tc.setOff == nil {
+				if err := app.SetMode(ctx, store, ownerAccess, id, domain.ModeOn); err != nil {
+					t.Fatal(err)
+				}
+			}
+		})
+	}
+}
+
+func TestDailyFireLimit(t *testing.T) {
+	owner := up(t)
+	store := postgres.Store{Pool: pgtest.App(t, owner)}
+	id := saveSchemaAutomation(t, store, "Daily limit", domain.KindEvent)
+	if err := app.SetMode(context.Background(), store, ownerAccess, id, domain.ModeOn); err != nil {
+		t.Fatal(err)
+	}
+	for n := 0; n < domain.MaxFiresPerDay; n++ {
+		if _, _, err := app.Fire(context.Background(), store, ownerAccess, id, fmt.Sprintf("key-%d", n), nil, ""); err != nil {
+			t.Fatalf("fire %d = %v", n, err)
+		}
+	}
+	_, reused, err := app.Fire(context.Background(), store, ownerAccess, id, "refused", nil, "")
+	var notOpened domain.NotOpened
+	if reused || !errors.As(err, &notOpened) || notOpened.Outcome != domain.OutcomeRefused || notOpened.Reason != domain.ReasonDailyLimit {
+		t.Fatalf("limit fire = reused:%t err:%v", reused, err)
+	}
+	var refused, failures, tasks int
+	if err := owner.QueryRow(context.Background(), `SELECT count(*), max(failures) FROM tasks.automation_fires AS fire JOIN tasks.automations AS automation ON automation.id = fire.automation_id WHERE fire.automation_id = $1::uuid AND fire.dedup_key = 'refused'`, id).Scan(&refused, &failures); err != nil {
+		t.Fatal(err)
+	}
+	if err := owner.QueryRow(context.Background(), `SELECT count(*) FROM tasks.tasks WHERE automation_id = $1::uuid AND id IN (SELECT task_id FROM tasks.automation_fires WHERE automation_id = $1::uuid AND dedup_key = 'refused')`, id).Scan(&tasks); err != nil {
+		t.Fatal(err)
+	}
+	if refused != 1 || tasks != 0 || failures != 0 {
+		t.Fatalf("refused fire = rows:%d tasks:%d failures:%d", refused, tasks, failures)
+	}
+	_, reused, err = app.Fire(context.Background(), store, ownerAccess, id, "refused", nil, "")
+	if !reused || !errors.As(err, &notOpened) || notOpened.Reason != domain.ReasonDailyLimit {
+		t.Fatalf("dedup refused fire = reused:%t err:%v", reused, err)
+	}
+	if err := owner.QueryRow(context.Background(), `SELECT count(*) FROM tasks.automation_fires WHERE automation_id = $1::uuid AND dedup_key = 'refused'`, id).Scan(&refused); err != nil {
+		t.Fatal(err)
+	}
+	if refused != 1 {
+		t.Fatalf("refused rows after dedup = %d, want 1", refused)
+	}
+}
+
+func TestDailyFireLimitExpiresAfterTwentyFourHours(t *testing.T) {
+	owner := up(t)
+	store := postgres.Store{Pool: pgtest.App(t, owner)}
+	id := saveSchemaAutomation(t, store, "Expired fire", domain.KindEvent)
+	if err := app.SetMode(context.Background(), store, ownerAccess, id, domain.ModeOn); err != nil {
+		t.Fatal(err)
+	}
+	for n := 0; n < domain.MaxFiresPerDay; n++ {
+		if _, _, err := app.Fire(context.Background(), store, ownerAccess, id, fmt.Sprintf("old-%d", n), nil, ""); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if _, err := owner.Exec(context.Background(), `
+		UPDATE tasks.automation_fires SET fired_at = now() - interval '25 hours'
+		WHERE automation_id = $1::uuid AND dedup_key = 'old-0'`, id); err != nil {
+		t.Fatal(err)
+	}
+	if opened, _, err := app.Fire(context.Background(), store, ownerAccess, id, "new", nil, ""); err != nil || opened == "" {
+		t.Fatalf("fire after expiry = %q %v", opened, err)
+	}
+}
+
+func TestDailyLimitRace(t *testing.T) {
+	pgtest.BothOrders(t, map[string]func(*testing.T){
+		"child-first": func(t *testing.T) { raceDailyLimit(t, "race-one") },
+		"end-first":   func(t *testing.T) { raceDailyLimit(t, "race-two") },
+	})
+}
+
+func TestAutomationDefinersUnderPlainOwner(t *testing.T) {
+	owner := up(t)
+	store := postgres.Store{Pool: pgtest.App(t, owner)}
+	limitIDs := make([]string, domain.MaxOn+1)
+	for n := range limitIDs {
+		limitIDs[n] = saveSchemaAutomation(t, store, fmt.Sprintf("Plain limit %d", n), domain.KindCron)
+	}
+	dailyID := saveSchemaAutomation(t, store, "Plain daily", domain.KindEvent)
+	breakerID, err := app.SaveAutomation(context.Background(), store, ownerAccess, domain.NewAutomation{
+		TemplateID: saveAutomationTemplate(t, store, "File the {{kind}}", 40),
+		Name:       "Plain breaker",
+		Kind:       domain.KindEvent,
+		Spec:       "daily",
+		TimeZone:   "UTC",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	sweepID := saveSchemaAutomation(t, store, "Plain sweep", domain.KindEvent)
+	dueID := saveSchemaAutomation(t, store, "Plain due", domain.KindCron)
+	// The app role has no grant on fired_at, so the table owner back-dates the rows.
+	for _, row := range []struct{ key, age string }{{"kept", "89 days"}, {"expired", "91 days"}} {
+		if _, err := owner.Exec(context.Background(), `INSERT INTO tasks.automation_fires (automation_id, dedup_key, outcome, reason, fired_at) VALUES ($1::uuid, $2, 'skipped', 'previous_open', now() - $3::interval)`, sweepID, row.key, row.age); err != nil {
+			t.Fatal(err)
+		}
+	}
+	_, plainOwner := tableOwner(t, owner,
+		[]string{"tasks.automations", "tasks.automation_fires"},
+		[]string{"tasks.arm_automation()", "tasks.count_automation_fire(uuid, boolean)", "tasks.automations_due(integer)"}, true)
+	for _, id := range limitIDs[:domain.MaxOn] {
+		if err := app.SetMode(context.Background(), store, ownerAccess, id, domain.ModeOn); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := app.SetMode(context.Background(), store, ownerAccess, limitIDs[domain.MaxOn], domain.ModeOn); !errors.Is(err, domain.ErrOnLimit) {
+		t.Fatalf("plain owner twenty-first switch on = %v, want %v", err, domain.ErrOnLimit)
+	}
+	for _, id := range limitIDs[:domain.MaxOn] {
+		if err := app.SetMode(context.Background(), store, ownerAccess, id, domain.ModeOff); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := app.SetMode(context.Background(), store, ownerAccess, dailyID, domain.ModeOn); err != nil {
+		t.Fatal(err)
+	}
+	for n := 0; n < domain.MaxFiresPerDay; n++ {
+		if _, _, err := app.Fire(context.Background(), store, ownerAccess, dailyID, fmt.Sprintf("plain-%d", n), nil, ""); err != nil {
+			t.Fatalf("plain fire %d = %v", n, err)
+		}
+	}
+	if _, _, err := app.Fire(context.Background(), store, ownerAccess, dailyID, "plain-refused", nil, ""); err == nil {
+		t.Fatal("plain daily limit opened a task")
+	} else {
+		var notOpened domain.NotOpened
+		if !errors.As(err, &notOpened) || notOpened.Outcome != domain.OutcomeRefused || notOpened.Reason != domain.ReasonDailyLimit {
+			t.Fatalf("plain daily refusal = %v", err)
+		}
+	}
+	if err := app.SetMode(context.Background(), store, ownerAccess, breakerID, domain.ModeOn); err != nil {
+		t.Fatal(err)
+	}
+	for n := 0; n < domain.BreakerLimit; n++ {
+		if _, _, err := app.Fire(context.Background(), store, ownerAccess, breakerID, fmt.Sprintf("miss-%d", n), nil, ""); !errors.Is(err, domain.ErrSlot) {
+			t.Fatalf("plain breaker miss %d = %v", n, err)
+		}
+	}
+	if failures, mode, reason := automationState(t, owner, breakerID); failures != domain.BreakerLimit || mode != domain.ModeOff || reason != domain.ReasonBreaker {
+		t.Fatalf("plain breaker = failures:%d mode:%q reason:%q", failures, mode, reason)
+	}
+	if deleted, err := postgres.FireSweep(context.Background(), plainOwner); err != nil || deleted != 1 {
+		t.Fatalf("plain owner fire sweep = %d, %v", deleted, err)
+	}
+	if got := countRows(t, owner, `SELECT count(*) FROM tasks.automation_fires WHERE automation_id = $1::uuid`, sweepID); got != 1 {
+		t.Fatalf("plain owner sweep rows = %d, want 1", got)
+	}
+	if err := app.SetMode(context.Background(), store, ownerAccess, dueID, domain.ModeOn); err != nil {
+		t.Fatal(err)
+	}
+	runner := pgtest.Runner(t, owner)
+	tx, err := runner.Begin(context.Background())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = tx.Rollback(context.Background()) }()
+	if _, err := tx.Exec(context.Background(), `SELECT set_config('upmo.user_id', $1, true)`, ownerUser); err != nil {
+		t.Fatal(err)
+	}
+	var got string
+	if err := tx.QueryRow(context.Background(), `SELECT id::text FROM tasks.automations_due(1)`).Scan(&got); err != nil || got != dueID {
+		t.Fatalf("plain owner due = %q, %v; want %q", got, err, dueID)
+	}
+	if _, err := pgtest.App(t, owner).Exec(context.Background(), `SELECT * FROM tasks.automations_due(1)`); sqlState(err) != "42501" {
+		t.Fatalf("plain owner app due = %v, want 42501", err)
+	}
+}
+
+func TestFireOutcomeShape(t *testing.T) {
+	owner := up(t)
+	store := postgres.Store{Pool: pgtest.App(t, owner)}
+	id := saveSchemaAutomation(t, store, "Outcome shape", domain.KindEvent)
+	ctx := context.Background()
+	asRole(t, owner, "upmo_app", ownerAccess, true, func(tx pgx.Tx) {
+		if _, err := tx.Exec(ctx, `INSERT INTO tasks.automation_fires (automation_id, dedup_key, outcome, reason) VALUES ($1::uuid, 'skipped', 'skipped', 'previous_open')`, id); err != nil {
+			t.Fatal(err)
+		}
+	})
+	var outcome, reason string
+	if err := owner.QueryRow(ctx, `SELECT outcome, reason FROM tasks.automation_fires WHERE automation_id = $1::uuid AND dedup_key = 'skipped'`, id).Scan(&outcome, &reason); err != nil || outcome != domain.OutcomeSkipped || reason != "previous_open" {
+		t.Fatalf("stored skipped fire = outcome:%q reason:%q err:%v", outcome, reason, err)
+	}
+	for _, stmt := range []string{
+		`INSERT INTO tasks.automation_fires (automation_id, dedup_key, outcome) VALUES ($1::uuid, 'empty-reason', 'skipped')`,
+		`INSERT INTO tasks.automation_fires (automation_id, dedup_key, outcome) VALUES ($1::uuid, 'no-task', 'opened')`,
+		`INSERT INTO tasks.automation_fires (automation_id, dedup_key, task_id, outcome, reason) VALUES ($1::uuid, 'has-task', $1::uuid, 'skipped', 'previous_open')`,
+	} {
+		asRole(t, owner, "upmo_app", ownerAccess, false, func(tx pgx.Tx) {
+			if _, err := tx.Exec(ctx, stmt, id); sqlState(err) != "23514" {
+				t.Fatalf("outcome shape %q = %v, want 23514", stmt, err)
+			}
+		})
+	}
+}
+
+func TestFireSweepKeepsNinetyDays(t *testing.T) {
+	owner := up(t)
+	store := postgres.Store{Pool: pgtest.App(t, owner)}
+	id := saveSchemaAutomation(t, store, "Sweep fires", domain.KindEvent)
+	ctx := context.Background()
+	for _, row := range []struct {
+		key string
+		age string
+	}{
+		{"kept", "89 days"},
+		{"expired", "91 days"},
+	} {
+		if _, err := owner.Exec(ctx, `
+			INSERT INTO tasks.automation_fires (automation_id, dedup_key, outcome, reason, fired_at)
+			VALUES ($1::uuid, $2, 'skipped', 'previous_open', now() - $3::interval)`, id, row.key, row.age); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if deleted, err := postgres.FireSweep(ctx, owner); err != nil || deleted != 1 {
+		t.Fatalf("FireSweep = %d, %v, want 1, nil", deleted, err)
+	}
+	var keys []string
+	rows, err := owner.Query(ctx, `SELECT dedup_key FROM tasks.automation_fires WHERE automation_id = $1::uuid ORDER BY dedup_key`, id)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer rows.Close()
+	for rows.Next() {
+		var key string
+		if err := rows.Scan(&key); err != nil {
+			t.Fatal(err)
+		}
+		keys = append(keys, key)
+	}
+	if err := rows.Err(); err != nil {
+		t.Fatal(err)
+	}
+	if len(keys) != 1 || keys[0] != "kept" {
+		t.Fatalf("fires after sweep = %v, want [kept]", keys)
+	}
+}
+
+func TestArmClearsNextFire(t *testing.T) {
+	owner := up(t)
+	store := postgres.Store{Pool: pgtest.App(t, owner)}
+	id := saveSchemaAutomation(t, store, "Arm state", domain.KindCron)
+	if err := app.SetMode(context.Background(), store, ownerAccess, id, domain.ModeOn); err != nil {
+		t.Fatal(err)
+	}
+	runner := pgtest.Runner(t, owner)
+	tx, err := runner.Begin(context.Background())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := tx.Exec(context.Background(), `SELECT set_config('upmo.user_id', $1, true)`, ownerUser); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := tx.Exec(context.Background(), `UPDATE tasks.automations SET next_fire_at = now() WHERE id = $1::uuid`, id); err != nil {
+		t.Fatal(err)
+	}
+	if err := tx.Commit(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	var firstArmed string
+	if err := owner.QueryRow(context.Background(), `SELECT armed_at::text FROM tasks.automations WHERE id = $1::uuid`, id).Scan(&firstArmed); err != nil {
+		t.Fatal(err)
+	}
+	if err := app.SetMode(context.Background(), store, ownerAccess, id, domain.ModeOff); err != nil {
+		t.Fatal(err)
+	}
+	if err := app.SetMode(context.Background(), store, ownerAccess, id, domain.ModeOn); err != nil {
+		t.Fatal(err)
+	}
+	var armed, next *string
+	if err := owner.QueryRow(context.Background(), `SELECT armed_at::text, next_fire_at::text FROM tasks.automations WHERE id = $1::uuid`, id).Scan(&armed, &next); err != nil {
+		t.Fatal(err)
+	}
+	if armed == nil || next != nil {
+		t.Fatalf("armed=%v next=%v", armed, next)
+	}
+	if _, err := owner.Exec(context.Background(), `SELECT pg_sleep(0.001)`); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := owner.Exec(context.Background(), `UPDATE tasks.automations SET spec = 'weekly' WHERE id = $1::uuid`, id); err != nil {
+		t.Fatal(err)
+	}
+	var later bool
+	if err := owner.QueryRow(context.Background(), `SELECT armed_at > $2::timestamptz AND next_fire_at IS NULL FROM tasks.automations WHERE id = $1::uuid`, id, firstArmed).Scan(&later); err != nil {
+		t.Fatal(err)
+	}
+	if !later {
+		t.Fatal("trigger change did not re-arm and clear next fire")
+	}
+}
+
+func TestFireStoresTaskAllow(t *testing.T) {
+	owner := up(t)
+	store := postgres.Store{Pool: pgtest.App(t, owner)}
+	id := saveSchemaAutomation(t, store, "Allow filter", domain.KindEvent)
+	if err := app.SetMode(context.Background(), store, ownerAccess, id, domain.ModeOn); err != nil {
+		t.Fatal(err)
+	}
+	taskID, _, err := app.Fire(context.Background(), store, ownerAccess, id, "allow", nil, "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	var allow string
+	if err := owner.QueryRow(context.Background(), `SELECT allow FROM tasks.tasks WHERE id = $1::uuid`, taskID).Scan(&allow); err != nil {
+		t.Fatal(err)
+	}
+	if strings.Contains(allow, "automation:") || allow != "task:create,task:view,task:edit" {
+		t.Fatalf("task allow = %q", allow)
+	}
+}
+
+func TestAutomationsDue(t *testing.T) {
+	owner := up(t)
+	store := postgres.Store{Pool: pgtest.App(t, owner)}
+	dueID := saveSchemaAutomation(t, store, "Due", domain.KindCron)
+	nullID := saveSchemaAutomation(t, store, "Null due", domain.KindCron)
+	futureID := saveSchemaAutomation(t, store, "Future", domain.KindCron)
+	offID := saveSchemaAutomation(t, store, "Off due", domain.KindCron)
+	webhookID := saveSchemaAutomation(t, store, "Webhook due", domain.KindWebhook)
+	for _, id := range []string{dueID, nullID, futureID} {
+		if err := app.SetMode(context.Background(), store, ownerAccess, id, domain.ModeOn); err != nil {
+			t.Fatal(err)
+		}
+	}
+	runner := pgtest.Runner(t, owner)
+	tx, err := runner.Begin(context.Background())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := tx.Exec(context.Background(), `SELECT set_config('upmo.user_id', $1, true)`, ownerUser); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := tx.Exec(context.Background(), `UPDATE tasks.automations SET next_fire_at = now() - interval '1 minute' WHERE id = $1::uuid`, dueID); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := tx.Exec(context.Background(), `UPDATE tasks.automations SET next_fire_at = now() + interval '1 minute' WHERE id = $1::uuid`, futureID); err != nil {
+		t.Fatal(err)
+	}
+	if err := tx.Commit(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	if err := app.SetMode(context.Background(), store, ownerAccess, webhookID, domain.ModeOn); err != nil {
+		t.Fatal(err)
+	}
+	rows, err := runner.Query(context.Background(), `SELECT id::text FROM tasks.automations_due(10)`)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer rows.Close()
+	var ids []string
+	for rows.Next() {
+		var id string
+		if err := rows.Scan(&id); err != nil {
+			t.Fatal(err)
+		}
+		ids = append(ids, id)
+	}
+	if err := rows.Err(); err != nil {
+		t.Fatal(err)
+	}
+	if len(ids) != 2 || ids[0] != nullID || ids[1] != dueID {
+		t.Fatalf("due automations = %v, want [%s %s]", ids, nullID, dueID)
+	}
+	if _, err := pgtest.App(t, owner).Exec(context.Background(), `SELECT * FROM tasks.automations_due(1)`); sqlState(err) != "42501" {
+		t.Fatalf("app automations_due = %v, want 42501", err)
+	}
+	otherID := saveSchemaAutomation(t, store, "Other runner", domain.KindCron)
+	if _, err := owner.Exec(context.Background(), `UPDATE tasks.automations SET owner_user_id = $2::uuid WHERE id = $1::uuid`, otherID, otherUser); err != nil {
+		t.Fatal(err)
+	}
+	otherTx, err := runner.Begin(context.Background())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = otherTx.Rollback(context.Background()) }()
+	if _, err := otherTx.Exec(context.Background(), `SELECT set_config('upmo.user_id', $1, true)`, ownerUser); err != nil {
+		t.Fatal(err)
+	}
+	tag, err := otherTx.Exec(context.Background(), `UPDATE tasks.automations SET next_fire_at = now() WHERE id = $1::uuid`, otherID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if tag.RowsAffected() != 0 {
+		t.Fatalf("runner update of another owner's row = %d, want 0", tag.RowsAffected())
+	}
+	_ = offID
+}
+
+func TestAutomationColumnChecks(t *testing.T) {
+	owner := up(t)
+	store := postgres.Store{Pool: pgtest.App(t, owner)}
+	templateID := saveAutomationTemplate(t, store, "File the report", 40)
+	for _, in := range []struct {
+		name, kind, zone, key, constraint string
+	}{
+		{"", "cron", "UTC", "NULL", "automations_name_check"},
+		{strings.Repeat("n", domain.NameRunes+1), "cron", "UTC", "NULL", "automations_name_check"},
+		{"Bad zone", "cron", "", "NULL", "automations_zone_check"},
+		{"Webhook key", "webhook", "UTC", "decode(repeat('00', 31), 'hex')", "automations_key_check"},
+		{"Cron key", "cron", "UTC", "decode(repeat('00', 32), 'hex')", "automations_key_check"},
+	} {
+		stmt := fmt.Sprintf(`INSERT INTO tasks.automations (owner_user_id, template_id, name, kind, spec, time_zone, key_hash) VALUES ($1::uuid, $2::uuid, '%s', '%s', 'daily', '%s', %s)`, in.name, in.kind, in.zone, in.key)
+		if _, err := owner.Exec(context.Background(), stmt, ownerUser, templateID); sqlState(err) != "23514" || !strings.Contains(err.Error(), in.constraint) {
+			t.Fatalf("column check %q = %v, want 23514 %s", in.name, err, in.constraint)
+		}
+	}
+	var notify string
+	if err := owner.QueryRow(context.Background(), `SELECT notify FROM tasks.automations WHERE id = $1::uuid`, saveSchemaAutomation(t, store, "Notify", domain.KindWebhook)).Scan(&notify); err != nil {
+		t.Fatal(err)
+	}
+	if notify != "every" {
+		t.Fatalf("default notify = %q", notify)
+	}
+	if _, err := owner.Exec(context.Background(), `INSERT INTO tasks.automations (owner_user_id, template_id, name, kind, spec, time_zone, notify) VALUES ($1::uuid, $2::uuid, 'Bad notify', 'cron', 'daily', 'UTC', 'none')`, ownerUser, templateID); sqlState(err) != "23514" || !strings.Contains(err.Error(), "automations_notify_check") {
+		t.Fatalf("notify check = %v, want 23514 automations_notify_check", err)
+	}
+	var keySize int
+	if err := owner.QueryRow(context.Background(), `
+		INSERT INTO tasks.automations (owner_user_id, template_id, name, kind, spec, time_zone, key_hash)
+		VALUES ($1::uuid, $2::uuid, 'Webhook key', 'webhook', 'daily', 'UTC', decode(repeat('00', 32), 'hex'))
+		RETURNING octet_length(key_hash)`, ownerUser, templateID).Scan(&keySize); err != nil || keySize != 32 {
+		t.Fatalf("webhook key size = %d, %v, want 32, nil", keySize, err)
+	}
+	for _, stmt := range []struct {
+		query, constraint string
+	}{
+		{`INSERT INTO tasks.automations (owner_user_id, template_id, name, kind, spec, time_zone, mode) VALUES ($1::uuid, $2::uuid, 'Unarmed', 'cron', 'daily', 'UTC', 'on')`, "automations_armed_check"},
+		{`INSERT INTO tasks.automations (owner_user_id, template_id, name, kind, spec, time_zone, next_fire_at) VALUES ($1::uuid, $2::uuid, 'Off next', 'cron', 'daily', 'UTC', now())`, "automations_armed_check"},
+	} {
+		tx, err := owner.Begin(context.Background())
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, err := tx.Exec(context.Background(), `ALTER TABLE tasks.automations DISABLE TRIGGER automations_arm`); err != nil {
+			_ = tx.Rollback(context.Background())
+			t.Fatal(err)
+		}
+		if _, err := tx.Exec(context.Background(), stmt.query, ownerUser, templateID); sqlState(err) != "23514" || !strings.Contains(err.Error(), stmt.constraint) {
+			_ = tx.Rollback(context.Background())
+			t.Fatalf("armed check = %v, want 23514 %s", err, stmt.constraint)
+		}
+		if err := tx.Rollback(context.Background()); err != nil {
+			t.Fatal(err)
+		}
+	}
+}
+
+func TestManagerFireDoesNotTripBreaker(t *testing.T) {
+	owner := up(t)
+	store := postgres.Store{Pool: pgtest.App(t, owner)}
+	id := saveSchemaAutomation(t, store, "Manager fire", domain.KindEvent)
+	if err := app.SetMode(context.Background(), store, ownerAccess, id, domain.ModeOn); err != nil {
+		t.Fatal(err)
+	}
+	manager := app.Access{UserID: adminUser, Allow: "members:manage"}
+	for n := 0; n < domain.BreakerLimit; n++ {
+		if _, _, err := app.Fire(context.Background(), store, manager, id, fmt.Sprintf("manager-%d", n), nil, ""); !errors.Is(err, app.ErrGone) {
+			t.Fatalf("manager fire %d = %v, want %v", n, err, app.ErrGone)
+		}
+	}
+	failures, mode, _ := automationState(t, owner, id)
+	if failures != 0 || mode != domain.ModeOn {
+		t.Fatalf("manager fire state = failures:%d mode:%s", failures, mode)
+	}
+}
+
+func raceOnLimit(t *testing.T, first int) {
+	t.Helper()
+	owner := up(t)
+	store := postgres.Store{Pool: pgtest.App(t, owner)}
+	for n := 0; n < domain.MaxOn-1; n++ {
+		id := saveSchemaAutomation(t, store, fmt.Sprintf("Existing %d", n), domain.KindCron)
+		if err := app.SetMode(context.Background(), store, ownerAccess, id, domain.ModeOn); err != nil {
+			t.Fatal(err)
+		}
+	}
+	ids := []string{
+		saveSchemaAutomation(t, store, "Race one", domain.KindCron),
+		saveSchemaAutomation(t, store, "Race two", domain.KindCron),
+	}
+	firstID, secondID := ids[first], ids[1-first]
+	tx, err := store.Pool.Begin(context.Background())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = tx.Rollback(context.Background()) }()
+	if _, err := tx.Exec(context.Background(), `SELECT set_config('upmo.user_id', $1, true), set_config('upmo.allow', $2, true)`, ownerUser, ownerAccess.Allow); err != nil {
+		t.Fatal(err)
+	}
+	var mode, reason string
+	if err := tx.QueryRow(context.Background(), `SELECT mode, reason FROM tasks.automations WHERE id = $1::uuid FOR UPDATE`, firstID).Scan(&mode, &reason); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := tx.Exec(context.Background(), `UPDATE tasks.automations SET mode = $2 WHERE id = $1::uuid`, firstID, domain.ModeOn); err != nil {
+		t.Fatal(err)
+	}
+	pid := automationPID(t, tx)
+	done := make(chan error, 1)
+	go func() { done <- app.SetMode(context.Background(), store, ownerAccess, secondID, domain.ModeOn) }()
+	waitAutomationBlocked(t, store.Pool, pid)
+	if err := tx.Commit(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	if err := <-done; !errors.Is(err, domain.ErrOnLimit) {
+		t.Fatalf("second switch on = %v, want %v", err, domain.ErrOnLimit)
+	}
+	var on int
+	if err := owner.QueryRow(context.Background(), `SELECT count(*) FROM tasks.automations WHERE owner_user_id = $1::uuid AND mode = 'on'`, ownerUser).Scan(&on); err != nil {
+		t.Fatal(err)
+	}
+	if on != domain.MaxOn {
+		t.Fatalf("on after race = %d, want %d", on, domain.MaxOn)
+	}
+}
+
+func raceDailyLimit(t *testing.T, firstKey string) {
+	t.Helper()
+	owner := up(t)
+	store := postgres.Store{Pool: pgtest.App(t, owner)}
+	id := saveSchemaAutomation(t, store, "Daily race", domain.KindEvent)
+	if err := app.SetMode(context.Background(), store, ownerAccess, id, domain.ModeOn); err != nil {
+		t.Fatal(err)
+	}
+	for n := 0; n < domain.MaxFiresPerDay-1; n++ {
+		if _, _, err := app.Fire(context.Background(), store, ownerAccess, id, fmt.Sprintf("seed-%d", n), nil, ""); err != nil {
+			t.Fatal(err)
+		}
+	}
+	secondKey := "race-one"
+	if firstKey == secondKey {
+		secondKey = "race-two"
+	}
+	tx, err := store.Pool.Begin(context.Background())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = tx.Rollback(context.Background()) }()
+	if _, err := tx.Exec(context.Background(), `SELECT set_config('upmo.user_id', $1, true), set_config('upmo.allow', $2, true)`, ownerUser, ownerAccess.Allow); err != nil {
+		t.Fatal(err)
+	}
+	var mode string
+	if err := tx.QueryRow(context.Background(), `SELECT mode FROM tasks.automations WHERE id = $1::uuid FOR UPDATE`, id).Scan(&mode); err != nil || mode != domain.ModeOn {
+		t.Fatalf("lock daily fire = mode:%q err:%v", mode, err)
+	}
+	pid := automationPID(t, tx)
+	done := make(chan error, 1)
+	go func() { _, _, err := app.Fire(context.Background(), store, ownerAccess, id, secondKey, nil, ""); done <- err }()
+	waitAutomationBlocked(t, store.Pool, pid)
+	rawOpenAutomationFire(t, tx, id, firstKey)
+	if err := tx.Commit(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	var notOpened domain.NotOpened
+	if err := <-done; !errors.As(err, &notOpened) || notOpened.Outcome != domain.OutcomeRefused || notOpened.Reason != domain.ReasonDailyLimit {
+		t.Fatalf("second fire = %v, want refused daily limit", err)
+	}
+	var openedRows, refusedRows int
+	if err := owner.QueryRow(context.Background(), `SELECT count(*) FROM tasks.automation_fires WHERE automation_id = $1::uuid AND dedup_key IN ('race-one', 'race-two') AND outcome = 'opened'`, id).Scan(&openedRows); err != nil {
+		t.Fatal(err)
+	}
+	if err := owner.QueryRow(context.Background(), `SELECT count(*) FROM tasks.automation_fires WHERE automation_id = $1::uuid AND dedup_key IN ('race-one', 'race-two') AND outcome = 'refused'`, id).Scan(&refusedRows); err != nil {
+		t.Fatal(err)
+	}
+	if openedRows != 1 || refusedRows != 1 {
+		t.Fatalf("race fire rows = opened:%d refused:%d, want 1:1", openedRows, refusedRows)
+	}
+}
+
+func automationPID(t *testing.T, tx pgx.Tx) int32 {
+	t.Helper()
+	var pid int32
+	if err := tx.QueryRow(context.Background(), `SELECT pg_backend_pid()`).Scan(&pid); err != nil {
+		t.Fatal(err)
+	}
+	return pid
+}
+
+func waitAutomationBlocked(t *testing.T, pool *pgxpool.Pool, pid int32) {
+	t.Helper()
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	defer cancel()
+	for {
+		blocked, err := pgtest.BlockedBy(ctx, pool, pid)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if blocked {
+			return
+		}
+		select {
+		case <-ctx.Done():
+			t.Fatal("automation race did not block")
+		case <-time.After(10 * time.Millisecond):
+		}
+	}
+}
+
+func rawOpenAutomationFire(t *testing.T, tx pgx.Tx, automationID, key string) {
+	t.Helper()
+	ctx := context.Background()
+	var opened int
+	if err := tx.QueryRow(ctx, `SELECT count(*) FROM tasks.automation_fires WHERE automation_id = $1::uuid AND outcome = 'opened' AND fired_at > now() - interval '24 hours'`, automationID).Scan(&opened); err != nil || opened != domain.MaxFiresPerDay-1 {
+		t.Fatalf("opened fires before raw fire = %d, %v", opened, err)
+	}
+	var goal string
+	var budget int64
+	if err := tx.QueryRow(ctx, `SELECT goal, budget FROM tasks.automation_template($1::uuid)`, automationID).Scan(&goal, &budget); err != nil {
+		t.Fatal(err)
+	}
+	var taskID string
+	if err := tx.QueryRow(ctx, `
+		INSERT INTO tasks.tasks (owner_user_id, visibility, goal, status, allow, automation_id, budget)
+		VALUES ($1::uuid, 'private', $2, 'Preparing', 'task:create,task:view,task:edit', $3::uuid, $4)
+		RETURNING id::text`, ownerUser, goal, automationID, budget).Scan(&taskID); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := tx.Exec(ctx, `INSERT INTO tasks.task_events (task_id, seq, from_status, to_status, input, actor) VALUES ($1::uuid, 1, '', 'Preparing', 'open', 'person')`, taskID); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := tx.Exec(ctx, `INSERT INTO tasks.automation_fires (automation_id, dedup_key, task_id, outcome) VALUES ($1::uuid, $2, $3::uuid, 'opened')`, automationID, key, taskID); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := tx.Exec(ctx, `SELECT tasks.count_automation_fire($1::uuid, false)`, automationID); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func saveSchemaAutomation(t *testing.T, store postgres.Store, name, kind string) string {
+	t.Helper()
+	templateID := saveAutomationTemplate(t, store, "File the report", 40)
+	id, err := app.SaveAutomation(context.Background(), store, ownerAccess, domain.NewAutomation{
+		TemplateID: templateID,
+		Name:       name,
+		Kind:       kind,
+		Spec:       "daily",
+		TimeZone:   "UTC",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	return id
+}
+
+func schemaAppRefused(t *testing.T, pool *pgxpool.Pool, stmt, id string) {
+	t.Helper()
+	tx, err := pool.Begin(context.Background())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = tx.Rollback(context.Background()) }()
+	if _, err := tx.Exec(context.Background(), `SELECT set_config('upmo.user_id', $1, true), set_config('upmo.allow', $2, true)`, ownerUser, ownerAccess.Allow); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := tx.Exec(context.Background(), stmt, id); sqlState(err) != "42501" {
+		t.Fatalf("%s = %v, want 42501", stmt, err)
+	}
+}

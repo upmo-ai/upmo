@@ -19,7 +19,7 @@ import (
 // SQLSTATE 42501; the store answers ErrAccess (403), never a wrapped 500 error,
 // and the rolled-back transaction leaves no row. The automation_fires insert
 // sits behind the task insert in Fire, so it cannot be refused on its own.
-var narrowAccess = app.Access{UserID: ownerUser, Allow: "task:view,task:edit"}
+var narrowAccess = app.Access{UserID: ownerUser, Allow: "task:view,task:edit,automation:view,automation:edit"}
 
 func TestTemplateSaveWithoutCreateIsRefused(t *testing.T) {
 	owner := up(t)
@@ -48,14 +48,14 @@ func TestAutomationSaveWithoutCreateIsRefused(t *testing.T) {
 	ctx := context.Background()
 	templateID := saveAutomationTemplate(t, store, "File the {{kind}}", 40)
 
-	if _, err := app.SaveAutomation(ctx, store, narrowAccess, templateID, domain.KindEvent, "receipts.filed"); !errors.Is(err, app.ErrAccess) {
+	if _, err := app.SaveAutomation(ctx, store, narrowAccess, domain.NewAutomation{TemplateID: templateID, Name: "Receipt filed", Kind: domain.KindEvent, Spec: "receipts.filed", TimeZone: "UTC"}); !errors.Is(err, app.ErrAccess) {
 		t.Fatalf("save automation error = %v, want %v", err, app.ErrAccess)
 	}
 	if got := countRows(t, owner, `SELECT count(*) FROM tasks.automations WHERE template_id = $1::uuid`, templateID); got != 0 {
 		t.Fatalf("automations after refusal = %d, want 0", got)
 	}
 
-	if _, err := app.SaveAutomation(ctx, store, ownerAccess, templateID, domain.KindEvent, "receipts.filed"); err != nil {
+	if _, err := app.SaveAutomation(ctx, store, ownerAccess, domain.NewAutomation{TemplateID: templateID, Name: "Receipt filed", Kind: domain.KindEvent, Spec: "receipts.filed", TimeZone: "UTC"}); err != nil {
 		t.Fatalf("save automation with create: %v", err)
 	}
 	if got := countRows(t, owner, `SELECT count(*) FROM tasks.automations WHERE template_id = $1::uuid`, templateID); got != 1 {
@@ -68,8 +68,11 @@ func TestFireWithoutCreateIsRefused(t *testing.T) {
 	store := postgres.Store{Pool: pgtest.App(t, owner)}
 	ctx := context.Background()
 	templateID := saveAutomationTemplate(t, store, "File the {{kind}}", 40)
-	automationID, err := app.SaveAutomation(ctx, store, ownerAccess, templateID, domain.KindEvent, "receipts.filed")
+	automationID, err := app.SaveAutomation(ctx, store, ownerAccess, domain.NewAutomation{TemplateID: templateID, Name: "Receipt filed", Kind: domain.KindEvent, Spec: "receipts.filed", TimeZone: "UTC"})
 	if err != nil {
+		t.Fatal(err)
+	}
+	if err := app.SetMode(ctx, store, ownerAccess, automationID, domain.ModeOn); err != nil {
 		t.Fatal(err)
 	}
 	values := map[string]string{"kind": "receipts"}

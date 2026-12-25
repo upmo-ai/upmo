@@ -4,6 +4,7 @@ package brain
 
 import (
 	"context"
+	"errors"
 	"testing"
 
 	"github.com/google/uuid"
@@ -164,9 +165,56 @@ func TestBrainChatActionToolsRespectAuthorNarrowedRLS(t *testing.T) {
 		t.Fatalf("brain SaveMemory = %q err=%v", factID, err)
 	}
 	tplID, autoID, err := actionTools.CreateAutomation(ctx, adaChat, teamAScope, chat.AutomationInput{
-		Goal: "Daily check", AgentID: agentA.ID, Kind: "cron", Spec: "0 8 * * *", BudgetCents: 250,
+		Goal: "Daily check", Name: "Daily check", AgentID: agentA.ID, Kind: "cron", Spec: "0 8 * * *", BudgetCents: 250,
 	})
 	if err != nil || tplID == "" || autoID == "" {
 		t.Fatalf("brain CreateAutomation = tpl=%q auto=%q err=%v", tplID, autoID, err)
+	}
+}
+
+func TestCreateAutomationRefusalLeavesNoTemplate(t *testing.T) {
+	ctx := context.Background()
+	owner := pgtest.New(t)
+	if err := audit.Up(ctx, owner); err != nil {
+		t.Fatal(err)
+	}
+	if err := migrate.Up(ctx, owner, identity.Schema, identity.Migrations()); err != nil {
+		t.Fatal(err)
+	}
+	if err := migrate.Up(ctx, owner, tasks.Schema, tasks.Migrations()); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := owner.Exec(ctx, `
+		INSERT INTO identity.users (email, email_hash, email_hash_key_id, name, role_id, joined_at)
+		SELECT 'ada@example.test', sha256(convert_to('ada@example.test', 'UTF8')), 'test', 'Ada', id, now()
+		FROM identity.roles WHERE key = 'owner'`); err != nil {
+		t.Fatal(err)
+	}
+	var roleID, userID string
+	if err := owner.QueryRow(ctx, `INSERT INTO identity.roles (name, permissions) VALUES ('Task creator only', ARRAY['task:create', 'task:view', 'task:edit']) RETURNING id::text`).Scan(&roleID); err != nil {
+		t.Fatal(err)
+	}
+	if err := owner.QueryRow(ctx, `
+		INSERT INTO identity.users (email, email_hash, email_hash_key_id, name, role_id, joined_at)
+		VALUES ('creator@example.test', sha256(convert_to('creator@example.test', 'UTF8')), 'test', 'Creator', $1::uuid, now())
+		RETURNING id::text`, roleID).Scan(&userID); err != nil {
+		t.Fatal(err)
+	}
+	pool := pgtest.App(t, owner)
+	tools := chatActionTools{
+		tasks:   tasks.NewStore(pool, pgtest.Runner(t, owner), nil),
+		members: identity.Members(pool, nil, "", nil, nil),
+	}
+	_, _, err := tools.CreateAutomation(ctx, chat.Access{UserID: userID}, chat.AccessScope{UserID: userID}, chat.AutomationInput{
+		Goal: "Daily report", Name: "Daily report", AgentID: "018f3b2c-7a10-7c4a-8e11-aaaaaaaaaaaa", Kind: "cron", Spec: "0 9 * * *", BudgetCents: 100,
+	})
+	if !errors.Is(err, tasks.ErrAccess) {
+		t.Fatalf("CreateAutomation = %v, want %v", err, tasks.ErrAccess)
+	}
+	for _, table := range []string{"templates", "automations"} {
+		var count int
+		if err := owner.QueryRow(ctx, `SELECT count(*) FROM tasks.`+table).Scan(&count); err != nil || count != 0 {
+			t.Fatalf("%s after refusal = %d, %v; want 0", table, count, err)
+		}
 	}
 }

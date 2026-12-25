@@ -42,6 +42,21 @@ func WorkspaceTimeZone(ctx context.Context, pool *pgxpool.Pool) (string, error) 
 	return tz, nil
 }
 
+// PersonTimeZone returns the person's configured zone, or the workspace zone.
+func PersonTimeZone(ctx context.Context, pool *pgxpool.Pool, userID string) (string, error) {
+	if pool == nil {
+		return "UTC", nil
+	}
+	var zone *string
+	if err := pool.QueryRow(ctx, `SELECT time_zone FROM identity.users WHERE id = $1::uuid`, userID).Scan(&zone); err != nil {
+		return "", err
+	}
+	if zone != nil && *zone != "" {
+		return *zone, nil
+	}
+	return WorkspaceTimeZone(ctx, pool)
+}
+
 // SettingsManagers returns the IDs of all active (joined, non-disabled) users
 // holding settings:manage, through the identity.settings_manager_ids definer.
 func SettingsManagers(ctx context.Context, pool *pgxpool.Pool) ([]string, error) {

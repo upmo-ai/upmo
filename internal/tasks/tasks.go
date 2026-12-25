@@ -58,12 +58,14 @@ type (
 	Task           = app.Task
 	TaskSummary    = app.TaskSummary
 	Template       = domain.Template
+	NewAutomation  = domain.NewAutomation
 	PlanApproval   = domain.PlanApproval
 	Input          = domain.Input
 	EditorSigner   = app.EditorSigner
 	EditorTokens   = app.EditorTokens
 	RunJobArgs     = app.RunJobArgs
 	SweepJobArgs   = app.SweepJobArgs
+	FireSweepArgs  = postgres.FireSweepArgs
 	SettleJobArgs  = app.SettleJobArgs
 	TaskRunner     = app.TaskRunner
 	WakeBook       = app.WakeBook
@@ -111,6 +113,14 @@ var EnqueueSweepTx = postgres.EnqueueSweepTx
 func AddSweepWorker(workers *river.Workers, store Store) {
 	postgres.AddSweepWorker(workers, store)
 }
+
+// AddFireSweep registers the owner automation-fire retention worker.
+func AddFireSweep(workers *river.Workers, owner *pgxpool.Pool) {
+	postgres.AddFireSweep(workers, owner)
+}
+
+// FireSweepPeriodic schedules automation-fire retention daily.
+func FireSweepPeriodic() *river.PeriodicJob { return postgres.FireSweepPeriodic() }
 
 // AddSettleWorker registers the durable orphan settlement worker on workers.
 func AddSettleWorker(workers *river.Workers, store Store) {
@@ -188,9 +198,9 @@ func SaveTemplate(ctx context.Context, book TemplateBook, access Access, id stri
 	return app.SaveTemplate(ctx, book, access, id, in)
 }
 
-// SaveAutomation validates the caller and trigger and records an active automation for templateID.
-func SaveAutomation(ctx context.Context, book Automations, access Access, templateID, kind, spec string) (string, error) {
-	return app.SaveAutomation(ctx, book, access, templateID, kind, spec)
+// SaveAutomation validates the caller, name, trigger and zone and records a switched-off automation.
+func SaveAutomation(ctx context.Context, book Automations, access Access, in NewAutomation) (string, error) {
+	return app.SaveAutomation(ctx, book, access, in)
 }
 
 // The task share port and what it carries. Another context's data sits behind
