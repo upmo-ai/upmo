@@ -208,9 +208,14 @@ SELECT pg_temp.step('e2e00000-0000-7000-8000-000000000009', 'hold', 'Working', '
 -- One pending approval for each waiting task, the way the brain's run asks:
 -- owned by the one who decides, with the action the card shows. The decide_once
 -- trigger only guards updates, so a pending insert needs no tricks.
-INSERT INTO tasks.approvals (id, task_id, user_id, tool, reason, action, created_at) VALUES
+-- The email holds one call as the batch hold stores it, so the card shows
+-- what will run.
+INSERT INTO tasks.approvals (id, task_id, user_id, tool, reason, action, calls, created_at) VALUES
   ('e2e00000-0000-7000-8000-00000000a003', 'e2e00000-0000-7000-8000-000000000003', :'ada'::uuid,
-    'smtp', 'ask', 'Email the October supplier statements to ap@supplier.example', now() - interval '46 minutes'),
+    'smtp', 'ask', 'Email the October supplier statements to ap@supplier.example',
+    ARRAY['{"call_id":"e2e-call-a003","tool_name":"smtp","op":"change","arguments":{"to":"ap@supplier.example","subject":"October supplier statements"},"action":"Email the October supplier statements to ap@supplier.example","preview":"to: ap@supplier.example\nsubject: October supplier statements","untrusted_origin":false}'::jsonb],
+    now() - interval '46 minutes');
+INSERT INTO tasks.approvals (id, task_id, user_id, tool, reason, action, created_at) VALUES
   ('e2e00000-0000-7000-8000-00000000a008', 'e2e00000-0000-7000-8000-000000000008', :'ada'::uuid,
     'smtp', 'ask', 'Send the renewal notice to billing@registrar.example', now() - interval '26 minutes');
 

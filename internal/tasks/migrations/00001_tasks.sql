@@ -2488,12 +2488,18 @@ CREATE INDEX approvals_user_idx ON tasks.approvals (user_id, created_at DESC);
 ALTER TABLE tasks.approvals ENABLE ROW LEVEL SECURITY;
 ALTER TABLE tasks.approvals FORCE ROW LEVEL SECURITY;
 
+-- An approval can hold private data, so only the task owner and an editor,
+-- whose guards read the row, see it. Another viewer gets tasks.waiting_reason.
 CREATE POLICY approvals_select ON tasks.approvals
   FOR SELECT
   USING (EXISTS (
     SELECT 1 FROM tasks.tasks AS task
     WHERE task.id = task_id
       AND identity.may('view', task.object_type, task.owner_user_id, task.visibility, task.visibility_team_id, task.id)
+      AND (
+        task.owner_user_id = NULLIF(current_setting('upmo.user_id', true), '')::uuid
+        OR identity.may('edit', task.object_type, task.owner_user_id, task.visibility, task.visibility_team_id, task.id)
+      )
   ));
 
 CREATE POLICY approvals_insert ON tasks.approvals
@@ -2601,6 +2607,59 @@ CREATE TRIGGER approvals_owner_decides
 
 GRANT SELECT, INSERT ON tasks.approvals TO upmo_app;
 GRANT UPDATE (state, decided_at, answer) ON tasks.approvals TO upmo_app;
+
+-- tasks.waiting_reason gives anyone who may view a task the one word of why it
+-- waits, and nothing else of the approval. It checks identity.may itself,
+-- because the table owner also sees open children through
+-- tasks_owner_open_children. Because tasks.approvals has FORCE ROW LEVEL
+-- SECURITY, an owner that is neither a superuser nor BYPASSRLS reads the
+-- pending row through approvals_owner_reason, which admits only the task set
+-- transaction-locally in upmo.approval_probe; the function clears it before
+-- returning. upmo_app holds EXECUTE only on the function.
+-- +goose StatementBegin
+CREATE FUNCTION tasks.waiting_reason(p_task uuid)
+RETURNS text
+LANGUAGE plpgsql
+VOLATILE
+SECURITY DEFINER
+SET search_path = pg_catalog
+AS $$
+DECLARE
+  v_reason text;
+BEGIN
+  IF NOT EXISTS (
+    SELECT 1 FROM tasks.tasks AS task
+    WHERE task.id = p_task
+      AND task.status = 'Needs approval'
+      AND identity.may('view', task.object_type, task.owner_user_id, task.visibility, task.visibility_team_id, task.id)
+  ) THEN
+    RETURN NULL;
+  END IF;
+
+  PERFORM pg_catalog.set_config('upmo.approval_probe', p_task::text, true);
+
+  SELECT approval.reason INTO v_reason
+  FROM tasks.approvals AS approval
+  WHERE approval.task_id = p_task AND approval.state = 'pending';
+
+  PERFORM pg_catalog.set_config('upmo.approval_probe', '', true);
+
+  RETURN v_reason;
+END;
+$$;
+-- +goose StatementEnd
+
+REVOKE ALL ON FUNCTION tasks.waiting_reason(uuid) FROM PUBLIC;
+GRANT EXECUTE ON FUNCTION tasks.waiting_reason(uuid) TO upmo_app;
+
+CREATE POLICY approvals_owner_reason ON tasks.approvals
+  FOR SELECT
+  USING (
+    current_user = pg_catalog.pg_get_userbyid(
+      (SELECT relowner FROM pg_catalog.pg_class WHERE oid = 'tasks.approvals'::regclass))
+    AND state = 'pending'
+    AND task_id = NULLIF(current_setting('upmo.approval_probe', true), '')::uuid
+  );
 
 CREATE TABLE tasks.findings (
   id uuid PRIMARY KEY DEFAULT uuidv7(),
@@ -3243,6 +3302,8 @@ DROP TABLE IF EXISTS tasks.settlements;
 DROP TABLE IF EXISTS tasks.action_logs;
 DROP TABLE IF EXISTS tasks.turns;
 DROP TABLE IF EXISTS tasks.findings;
+DROP POLICY IF EXISTS approvals_owner_reason ON tasks.approvals;
+DROP FUNCTION IF EXISTS tasks.waiting_reason(uuid);
 DROP TRIGGER IF EXISTS approvals_owner_decides ON tasks.approvals;
 DROP FUNCTION IF EXISTS tasks.approvals_owner_decides();
 DROP TRIGGER IF EXISTS approvals_decide_once ON tasks.approvals;
