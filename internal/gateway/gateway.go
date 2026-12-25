@@ -173,6 +173,7 @@ func Mount(mux *http.ServeMux, pool *pgxpool.Pool, secrets app.KeyReader, log *s
 		Dispatch: app.Dispatch{
 			Routes:         store,
 			Pins:           store,
+			Workspace:      store,
 			Accounts:       store,
 			Secrets:        secrets,
 			Prices:         store,

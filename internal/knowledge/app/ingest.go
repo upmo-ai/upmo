@@ -13,7 +13,10 @@ import (
 	"github.com/upmo-ai/upmo/internal/platform/trustfence"
 )
 
-const prefixBytes = 200 * domain.TokenBytes
+const (
+	prefixBytes    = 200 * domain.TokenBytes
+	EmbeddingBatch = 64
+)
 
 var (
 	// ErrTitle is a source with no title.
@@ -30,6 +33,8 @@ var (
 	ErrQuery = errors.New("knowledge: query")
 	// ErrBody is a source body that is not valid UTF-8.
 	ErrBody = errors.New("knowledge: body")
+	// ErrNoEmbeddingModel leaves chunks stored for full-text search.
+	ErrNoEmbeddingModel = errors.New("knowledge: no embedding model")
 )
 
 // Access is the person and the allow list for this transaction.
@@ -218,19 +223,27 @@ func prepare(ctx context.Context, summarizer Summarizer, embedder Embedder, piec
 	if embedder == nil {
 		return pieces, nil
 	}
-	model, vectors, err := embedder.Embed(ctx, texts)
-	if err != nil {
-		return nil, err
-	}
-	if strings.TrimSpace(model) == "" || len(vectors) != len(pieces) {
-		return nil, errors.New("knowledge: embed")
-	}
-	for i, vector := range vectors {
-		if err := domain.VectorOK(vector); err != nil {
+	var model string
+	for start := 0; start < len(texts); start += EmbeddingBatch {
+		end := min(start+EmbeddingBatch, len(texts))
+		gotModel, vectors, err := embedder.Embed(ctx, texts[start:end])
+		if errors.Is(err, ErrNoEmbeddingModel) {
+			return pieces, nil
+		}
+		if err != nil {
 			return nil, err
 		}
-		pieces[i].Vector = vector
-		pieces[i].Model = model
+		if model != "" && model != gotModel || strings.TrimSpace(gotModel) == "" || len(vectors) != end-start {
+			return nil, errors.New("knowledge: embed")
+		}
+		model = gotModel
+		for i, vector := range vectors {
+			if err := domain.VectorOK(vector); err != nil {
+				return nil, err
+			}
+			pieces[start+i].Vector = vector
+			pieces[start+i].Model = model
+		}
 	}
 	return pieces, nil
 }

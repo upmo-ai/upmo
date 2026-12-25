@@ -207,14 +207,23 @@ type Secrets interface {
 }
 
 // KeyMode says which access rule a dispatch key read checks: the person's
-// own reach, a caller-named BYO ref, or a house account.
+// own reach, a caller-named BYO ref, a house account, or the workspace's
+// embedding account.
 type KeyMode string
 
 const (
-	KeyPerson KeyMode = "person"
-	KeyBYO    KeyMode = "byo"
-	KeyHouse  KeyMode = "house"
+	KeyPerson    KeyMode = "person"
+	KeyBYO       KeyMode = "byo"
+	KeyHouse     KeyMode = "house"
+	KeyWorkspace KeyMode = "workspace"
 )
+
+// WorkspaceEmbedding reads the workspace's embedding account and model as
+// one link. It is domain.ErrNoEmbeddingModel when none is set, and
+// domain.ErrEmbeddingAccount when the account may no longer be used.
+type WorkspaceEmbedding interface {
+	EmbeddingLink(ctx context.Context) (domain.Link, error)
+}
 
 // KeyRequest is one key read before one completion request. Link carries
 // the account id, ref, adapter, base URL and plan kind the attempt will use.
@@ -271,6 +280,9 @@ type VendorCaps func(vendor, model string) (have []string, ok bool)
 type Dispatch struct {
 	Routes Routes
 	Pins   PinAccounts
+	// Workspace serves an embed call that names no route. Nil is a workspace
+	// with no embedding model.
+	Workspace WorkspaceEmbedding
 	// Accounts builds a person's chat route when the default one does not
 	// exist. Nil keeps the missing route an ErrNoRoute.
 	Accounts ChatAccounts
@@ -1644,16 +1656,33 @@ func (d Dispatch) EmbedCall(ctx context.Context, routeName, credentialRef string
 		return "", nil, err
 	}
 	inputBytes := embedInputBytes(inputs)
-	route, err := d.routeByName(ctx, routeName, who)
-	if err != nil {
-		return "", nil, err
-	}
-	if route.Capability != domain.CapEmbed {
-		return "", nil, fmt.Errorf("gateway: route %q is %s", routeName, route.Capability)
-	}
-	links, err := route.LinksFor(credentialRef)
-	if err != nil {
-		return "", nil, err
+	workspace := routeName == ""
+	var links []domain.Link
+	if workspace {
+		if credentialRef != "" {
+			return "", nil, domain.ErrEmbedCredential
+		}
+		if d.Workspace == nil {
+			return "", nil, domain.ErrNoEmbeddingModel
+		}
+		link, err := d.Workspace.EmbeddingLink(ctx)
+		if err != nil {
+			return "", nil, err
+		}
+		links = []domain.Link{link}
+		routeName = domain.WorkspaceEmbedRoute
+	} else {
+		route, err := d.routeByName(ctx, routeName, who)
+		if err != nil {
+			return "", nil, err
+		}
+		if route.Capability != domain.CapEmbed {
+			return "", nil, fmt.Errorf("gateway: route %q is %s", routeName, route.Capability)
+		}
+		links, err = route.LinksFor(credentialRef)
+		if err != nil {
+			return "", nil, err
+		}
 	}
 	var last error
 	for _, link := range links {
@@ -1675,7 +1704,11 @@ func (d Dispatch) EmbedCall(ctx context.Context, routeName, credentialRef string
 		for {
 			// The key is read, and access re-checked, before every request.
 			started := time.Now()
-			key, kerr := d.Secrets.Read(ctx, keyRequest(link, credentialRef, who, false))
+			req := keyRequest(link, credentialRef, who, false)
+			if workspace {
+				req.Mode = KeyWorkspace
+			}
+			key, kerr := d.Secrets.Read(ctx, req)
 			if errors.Is(kerr, ErrKeyRefused) {
 				if werr := d.refused(ctx, routeName, link, who, inputBytes); werr != nil {
 					return "", nil, werr

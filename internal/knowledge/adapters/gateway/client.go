@@ -20,11 +20,10 @@ import (
 
 const pathEmbed = "/upmo.gateway.v1.Gateway/Embed"
 
-// Client calls the install embed route for knowledge work.
+// Client embeds knowledge text with the workspace embedding model.
 type Client struct {
-	base       string
-	http       *http.Client
-	embedRoute string
+	base string
+	http *http.Client
 }
 
 // Call is one person's embed calls (ledger attribution).
@@ -35,15 +34,11 @@ type Call struct {
 
 // Open builds a client. baseURL is the install setting and serviceKey the
 // gateway key (UPMO_GATEWAY_KEY).
-// embedRoute is the gateway embed route name. development and caFile
-// (UPMO_TLS_CA_FILE) decide the TLS the gateway must offer.
-func Open(baseURL, serviceKey, embedRoute string, development bool, caFile string) (Client, error) {
+// development and caFile (UPMO_TLS_CA_FILE) decide the TLS the gateway must offer.
+func Open(baseURL, serviceKey string, development bool, caFile string) (Client, error) {
 	parsed, err := url.Parse(baseURL)
 	if err != nil || parsed.Host == "" || (parsed.Scheme != "http" && parsed.Scheme != "https") {
 		return Client{}, fmt.Errorf("knowledge: gateway url")
-	}
-	if embedRoute == "" {
-		return Client{}, fmt.Errorf("knowledge: gateway route")
 	}
 	derived, err := svcsig.ParseAudienceKey(serviceKey, svcsig.AudienceGateway)
 	if err != nil {
@@ -58,9 +53,8 @@ func Open(baseURL, serviceKey, embedRoute string, development bool, caFile strin
 		return Client{}, err
 	}
 	return Client{
-		base:       strings.TrimRight(baseURL, "/"),
-		http:       &http.Client{Transport: transport, CheckRedirect: tlscheck.NoRedirect},
-		embedRoute: embedRoute,
+		base: strings.TrimRight(baseURL, "/"),
+		http: &http.Client{Transport: transport, CheckRedirect: tlscheck.NoRedirect},
 	}, nil
 }
 
@@ -79,7 +73,6 @@ func (c Call) Embed(ctx context.Context, texts []string) (string, [][]float32, e
 		Vectors [][]float64 `json:"vectors"`
 	}
 	if err := c.client.post(ctx, pathEmbed, map[string]any{
-		"route":   c.client.embedRoute,
 		"inputs":  texts,
 		"user_id": c.userID,
 		"source":  gatewayapi.SourceKnowledge,
@@ -111,11 +104,14 @@ func (c Client) post(ctx context.Context, path string, body any, dest any) error
 		return fmt.Errorf("knowledge: gateway: %w", err)
 	}
 	defer func() { _ = res.Body.Close() }()
-	payload, err := io.ReadAll(io.LimitReader(res.Body, 1<<20))
+	payload, err := io.ReadAll(io.LimitReader(res.Body, 8<<20))
 	if err != nil {
 		return fmt.Errorf("knowledge: gateway: %w", err)
 	}
 	if res.StatusCode != http.StatusOK {
+		if res.StatusCode == http.StatusConflict {
+			return app.ErrNoEmbeddingModel
+		}
 		return fmt.Errorf("knowledge: gateway %d", res.StatusCode)
 	}
 	if err := json.Unmarshal(payload, dest); err != nil {

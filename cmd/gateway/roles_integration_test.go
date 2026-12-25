@@ -660,3 +660,79 @@ func TestGatewayStartsAsUpmoGatewayWithoutMigrating(t *testing.T) {
 		t.Fatal("gateway did not stop on SIGTERM")
 	}
 }
+
+// UPM-338 4.a and 4.b: key mode workspace reads only the workspace's
+// embedding account, while it is enabled, house or shared with everyone, and
+// its model is not retired there.
+func TestWorkspaceKeyMode(t *testing.T) {
+	t.Setenv("UPMO_CREDENTIAL_k_house", "sk-house")
+	owner, person := chatAccountsOwner(t)
+	ctx := t.Context()
+	var house, everyone string
+	if err := owner.QueryRow(ctx, `
+		INSERT INTO gateway.provider_accounts (name, adapter, credential_ref, plan_kind, house, visibility)
+		VALUES ('house', 'fake', 'k_house', 'local', true, 'everyone') RETURNING id::text`).Scan(&house); err != nil {
+		t.Fatal(err)
+	}
+	if err := owner.QueryRow(ctx, `
+		INSERT INTO gateway.provider_accounts (owner_user_id, name, adapter, credential_ref, plan_kind, house, visibility)
+		VALUES ($1::uuid, 'shared', 'fake', 'k_shared', 'local', false, 'everyone') RETURNING id::text`, person).Scan(&everyone); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := owner.Exec(ctx, `
+		INSERT INTO gateway.provider_models (account_id, model, position)
+		VALUES ($1::uuid, 'm1', 1), ($2::uuid, 'm1', 1)`, house, everyone); err != nil {
+		t.Fatal(err)
+	}
+	gw := dispatchPool(t, owner)
+	refs := map[string]string{house: "k_house", everyone: "k_shared"}
+	read := func(account string) error {
+		_, err := gw.Exec(ctx, `
+			SELECT * FROM gateway.credential_for_dispatch($1::uuid, $2, 'fake', '', 'local', 'workspace', NULL, NULL)`,
+			account, refs[account])
+		return err
+	}
+	refused := func(label, account string) {
+		t.Helper()
+		var pgErr *pgconn.PgError
+		if err := read(account); !errors.As(err, &pgErr) || pgErr.Code != "42501" || pgErr.ConstraintName != "credential_for_dispatch" {
+			t.Fatalf("%s = %v, want 42501 marked credential_for_dispatch", label, err)
+		}
+	}
+	exec := func(stmt string, args ...any) {
+		t.Helper()
+		if _, err := owner.Exec(ctx, stmt, args...); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	pgtest.SetEmbeddingModel(t, owner, house, "m1")
+	if err := read(house); err != nil {
+		t.Fatalf("the setting's house account = %v, want a row", err)
+	}
+	key, err := gateway.DispatchKeys{Pool: gw, Env: secretchain.EnvSecrets{}}.Read(ctx, gatewayapp.KeyRequest{
+		Mode: gatewayapp.KeyWorkspace,
+		Link: domain.Link{Model: "m1", Account: domain.Account{ID: house, CredentialRef: "k_house", Adapter: "fake", PlanKind: "local"}},
+	})
+	if err != nil || key.Secret != "sk-house" || key.Visibility != "everyone" {
+		t.Fatalf("DispatchKeys workspace read = %+v %v, want sk-house everyone", key, err)
+	}
+	refused("an everyone account that is not the setting", everyone)
+
+	pgtest.SetEmbeddingModel(t, owner, everyone, "m1")
+	if err := read(everyone); err != nil {
+		t.Fatalf("the setting's everyone account = %v, want a row", err)
+	}
+	refused("the house account once it is not the setting", house)
+	exec(`UPDATE gateway.provider_accounts SET visibility = 'private' WHERE id = $1::uuid`, everyone)
+	refused("the setting's account made private", everyone)
+	exec(`UPDATE gateway.provider_accounts SET visibility = 'everyone', enabled = false WHERE id = $1::uuid`, everyone)
+	refused("the setting's account disabled", everyone)
+
+	pgtest.SetEmbeddingModel(t, owner, house, "m1")
+	exec(`UPDATE gateway.provider_models SET retired = true WHERE account_id = $1::uuid AND model = 'm1'`, house)
+	refused("the setting's house account with m1 retired", house)
+	pgtest.SetEmbeddingModel(t, owner, "", "")
+	exec(`UPDATE gateway.provider_models SET retired = false WHERE account_id = $1::uuid`, house)
+	refused("no setting", house)
+}
