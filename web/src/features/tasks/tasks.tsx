@@ -42,7 +42,7 @@ import { MarkdownView } from "../artifacts/markdown-view";
 import { ShareDialog } from "../identity/share-dialog";
 import { usdToMicro } from "../providers/models";
 import { CaretIcon, ShellIcon } from "../../ui/icons";
-import { ApprovalAnnouncer, ApprovalCard } from "./approval-card";
+import { ApprovalAnnouncer, ApprovalCard, WaitingAnnouncer, WaitingCard } from "./approval-card";
 import { taskControls } from "./controls";
 import { NewTaskDialog } from "./new-task-dialog";
 import { preparingPollMs, streamingPollMs, workingPollMs } from "./preparing";
@@ -416,6 +416,8 @@ export function TaskPage() {
   // Fail closed: approvals that could not be read may hold one, so steer as if one is pending.
   const hasPendingApproval = approvals.data === undefined || pending.length > 0;
   const controls = taskControls(task, hasPendingApproval);
+  // A viewer who is not the owner learns only why the task waits, and never decides.
+  const waitingReason = task.can_control === true ? null : (task.waiting_reason ?? null);
   const live = task.status === "Working" && !isPaused;
   const steering = steer.isPending || end.isPending;
   const failing = openSubtasks(task.subtasks);
@@ -445,15 +447,18 @@ export function TaskPage() {
   return (
     <Stack gap="md" className="task-screen task-detail-page">
       <ApprovalAnnouncer pending={approvals.data ? pending : undefined} />
+      <WaitingAnnouncer reason={waitingReason} />
       {approvals.isError ? (
         <Group gap="xs">
           <Text role="alert" c="red">Approvals could not be loaded.</Text>
           <Button variant="default" size="xs" onClick={() => void approvals.refetch()}>Retry</Button>
         </Group>
       ) : null}
-      {pending.map((approval) => (
-        <ApprovalCard key={approval.id} approval={approval} />
-      ))}
+      {waitingReason !== null ? (
+        <WaitingCard reason={waitingReason} />
+      ) : (
+        pending.map((approval) => <ApprovalCard key={approval.id} approval={approval} />)
+      )}
 
       <TaskHeader
         className="task-header"

@@ -41,6 +41,10 @@ const actions = {
 const questionPreview = "The supplier quotes in EUR and USD.";
 const questionWarning = "This came from content the task read. Check it before you answer.";
 
+// The seeded email holds one call: the card shows its action and preview as text, and why it waits.
+const emailPreview = "to: ap@supplier.example\nsubject: October supplier statements";
+const askSentence = "The agent wants to make a change that needs approval.";
+
 function pageUrl(path) {
   return new URL(path, url).href;
 }
@@ -312,6 +316,10 @@ async function approvalFlow(page) {
   await settleText(headerStatus(page), "Needs approval");
   const email = page.getByRole("group", { name: actions.email });
   await email.waitFor();
+  await settleText(email.locator(".chat-hold-call .chat-hold-action"), actions.email);
+  const held = (await email.locator(".chat-hold-call .chat-hold-preview").innerText()).trim();
+  if (held !== emailPreview) throw new Error(`email preview is ${JSON.stringify(held)}`);
+  await email.getByText(askSentence, { exact: true }).waitFor();
   await email.getByRole("button", { name: "Approve" }).click();
   await settleText(headerStatus(page), "Working");
   await email.waitFor({ state: "detached" });

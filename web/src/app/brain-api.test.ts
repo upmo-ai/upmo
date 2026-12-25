@@ -60,6 +60,7 @@ describe("toTask", () => {
       agent_id: null,
       run_state: null,
       pause_reason: null,
+      waiting_reason: null,
       cost: "US$2.10",
       spendLimit: "US$5.00",
       spentMicroUsd: 2_100_000,
@@ -93,6 +94,13 @@ describe("toTask", () => {
 
   it("maps the awaiting run state", () => {
     expect(toTask({ ...head, runner_owned: true, run_state: "awaiting" })).toMatchObject({ run_state: "awaiting" });
+  });
+
+  it("UPM-238 maps waiting_reason, null when absent, and refuses a number", () => {
+    expect(toTask({ ...head, waiting_reason: "plan" }).waiting_reason).toBe("plan");
+    expect(toTask({ ...head, waiting_reason: null }).waiting_reason).toBeNull();
+    expect(toTask(head).waiting_reason).toBeNull();
+    expect(() => toTask({ ...head, waiting_reason: 7 })).toThrow("The brain sent no waiting_reason.");
   });
 
   it("refuses unknown run states and pause reasons", () => {
@@ -187,8 +195,20 @@ describe("toApproval", () => {
       state: "pending",
       preview: "",
       untrustedOrigin: false,
+      calls: [],
     });
     expect(toApproval({ ...sent, state: "denied" }).state).toBe("denied");
+  });
+
+  it("UPM-238 maps the held calls, [] when absent, and refuses a call with no text preview", () => {
+    const call = { call_id: "c1", tool_name: "mail.send", op: "change", action: "Reply to Sam", preview: "to: sam@example.test", untrusted_origin: true };
+    expect(toApproval({ ...sent, calls: [call] }).calls).toEqual([
+      { callId: "c1", toolName: "mail.send", op: "change", action: "Reply to Sam", preview: "to: sam@example.test", untrustedOrigin: true },
+    ]);
+    expect(toApproval({ ...sent, calls: [] }).calls).toEqual([]);
+    expect(toApproval(sent).calls).toEqual([]);
+    expect(() => toApproval({ ...sent, calls: [{ ...call, preview: 7 }] })).toThrow("The brain sent no preview.");
+    expect(() => toApproval({ ...sent, calls: [{ ...call, untrusted_origin: "yes" }] })).toThrow("The brain sent no untrusted_origin.");
   });
 
   it("UPM-432 maps preview and untrusted_origin, with defaults when absent", () => {

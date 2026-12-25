@@ -35,6 +35,8 @@ type taskViewJSON struct {
 	PlanDigest string           `json:"plan_digest"`
 	Checks     []checkJSON      `json:"checks"`
 	Findings   []findingJSON    `json:"findings"`
+	// WaitingReason is the only part of a pending approval every viewer gets.
+	WaitingReason *string `json:"waiting_reason"`
 }
 
 // checkJSON is the latest check of one planned criterion.
@@ -125,6 +127,10 @@ func taskBody(task app.TaskView) taskViewJSON {
 		PlanDigest:  task.PlanDigest,
 		Checks:      make([]checkJSON, 0, len(task.Checks)),
 		Findings:    make([]findingJSON, 0, len(task.Findings)),
+	}
+	if task.WaitingReason != "" {
+		v := task.WaitingReason
+		body.WaitingReason = &v
 	}
 	for _, sub := range task.Subtasks {
 		body.Subtasks = append(body.Subtasks, subtaskJSON{ID: sub.ID, Title: sub.Title, Status: string(sub.Status)})

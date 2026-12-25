@@ -9,6 +9,7 @@ import (
 	"fmt"
 	"net/http"
 	"net/http/httptest"
+	"reflect"
 	"strings"
 	"sync"
 	"testing"
@@ -26,14 +27,15 @@ const askAction = "Send the March invoice to Sam"
 
 // approvalJSON is the wire shape of one approval.
 type approvalJSON struct {
-	ID              string `json:"id"`
-	TaskID          string `json:"task_id"`
-	Title           string `json:"title"`
-	Action          string `json:"action"`
-	Reason          string `json:"reason"`
-	State           string `json:"state"`
-	Preview         string `json:"preview"`
-	UntrustedOrigin bool   `json:"untrusted_origin"`
+	ID              string             `json:"id"`
+	TaskID          string             `json:"task_id"`
+	Title           string             `json:"title"`
+	Action          string             `json:"action"`
+	Reason          string             `json:"reason"`
+	State           string             `json:"state"`
+	Preview         string             `json:"preview"`
+	UntrustedOrigin bool               `json:"untrusted_origin"`
+	Calls           []approvalCallJSON `json:"calls"`
 }
 
 // request pauses a Working task through the use case and returns the approval.
@@ -220,12 +222,12 @@ func TestApproveResumesTheTask(t *testing.T) {
 		t.Fatalf("approve = %d %s", code, body)
 	}
 	got := decode[approvalJSON](t, body)
-	want := approvalJSON{ID: approval.ID, TaskID: task.ID, Title: "File the receipts", Action: askAction, Reason: "ask", State: "approved"}
-	if got != want {
+	want := approvalJSON{ID: approval.ID, TaskID: task.ID, Title: "File the receipts", Action: askAction, Reason: "ask", State: "approved", Calls: []approvalCallJSON{}}
+	if !reflect.DeepEqual(got, want) {
 		t.Fatalf("approve = %+v, want %+v", got, want)
 	}
 	var keys map[string]json.RawMessage
-	if err := json.Unmarshal(body, &keys); err != nil || len(keys) != 8 {
+	if err := json.Unmarshal(body, &keys); err != nil || len(keys) != 9 {
 		t.Fatalf("keys = %v %v", keys, err)
 	}
 
@@ -260,7 +262,7 @@ func TestDenyResumesTheTaskAndTellsTheAgent(t *testing.T) {
 	if code != http.StatusOK {
 		t.Fatalf("deny = %d %s", code, body)
 	}
-	if got := decode[approvalJSON](t, body); got.State != "denied" || got.ID != approval.ID || got.Title != "File the receipts" || got.Reason != "ask" {
+	if got := decode[approvalJSON](t, body); got.State != "denied" || got.ID != approval.ID || got.Title != "File the receipts" || got.Reason != "ask" || got.Calls == nil || len(got.Calls) != 0 {
 		t.Fatalf("deny = %+v", got)
 	}
 	if status := taskStatus(t, owner, task.ID); status != string(domain.Working) {
@@ -784,12 +786,12 @@ func TestListShowsPendingFirstThenTheMostRecentDecidedAndCapsAtFifty(t *testing.
 		}
 	}
 	want := []approvalJSON{
-		{newerApproval.ID, newer.ID, "Asked last", askAction, "ask", "pending", "", false},
-		{olderApproval.ID, older.ID, "Asked first", askAction, "ask", "pending", "", false},
-		{decidedApproval.ID, decided.ID, "Decided first", askAction, "ask", "approved", "", false},
+		{newerApproval.ID, newer.ID, "Asked last", askAction, "ask", "pending", "", false, []approvalCallJSON{}},
+		{olderApproval.ID, older.ID, "Asked first", askAction, "ask", "pending", "", false, []approvalCallJSON{}},
+		{decidedApproval.ID, decided.ID, "Decided first", askAction, "ask", "approved", "", false, []approvalCallJSON{}},
 	}
 	for i, item := range want {
-		if got[i] != item {
+		if !reflect.DeepEqual(got[i], item) {
 			t.Errorf("item %d = %+v, want %+v", i, got[i], item)
 		}
 	}
@@ -992,13 +994,13 @@ func TestApproveQuestionOverHTTP(t *testing.T) {
 	got := decode[approvalJSON](t, []byte(body))
 	want := approvalJSON{
 		ID: question.ID, TaskID: asking.ID, Title: "Confirm the invoice currency", Action: "Which currency?",
-		Reason: domain.ReasonQuestion, State: "approved", Preview: preview, UntrustedOrigin: false,
+		Reason: domain.ReasonQuestion, State: "approved", Preview: preview, UntrustedOrigin: false, Calls: []approvalCallJSON{},
 	}
-	if got != want {
+	if !reflect.DeepEqual(got, want) {
 		t.Fatalf("approve = %+v, want %+v", got, want)
 	}
 	var keys map[string]json.RawMessage
-	if err := json.Unmarshal([]byte(body), &keys); err != nil || len(keys) != 8 {
+	if err := json.Unmarshal([]byte(body), &keys); err != nil || len(keys) != 9 {
 		t.Fatalf("keys = %v %v", keys, err)
 	}
 	var answer string
@@ -1148,7 +1150,7 @@ func TestReviewHoldOnlyOwnerDecides(t *testing.T) {
 		body string
 	}{
 		{"editor", app.ErrApprovalOwner, http.StatusForbidden, `{"error":"only the owner decides this task"}`},
-		{"viewer", app.ErrAccess, http.StatusForbidden, `{"error":"unauthorized"}`},
+		{"viewer", app.ErrNoApproval, http.StatusNotFound, `{"error":"no such approval"}`},
 		{"stranger", app.ErrNoApproval, http.StatusNotFound, `{"error":"no such approval"}`},
 	} {
 		for _, kind := range []domain.Kind{domain.Approve, domain.Deny} {
