@@ -89,9 +89,12 @@ type pinJSON struct {
 }
 
 // attemptJSON is one model a reply tried and the phrase for why it failed.
+// Limit and ResetsOn are the spend limit facts, already masked for the reader.
 type attemptJSON struct {
-	Model  string `json:"model"`
-	Reason string `json:"reason"`
+	Model    string `json:"model"`
+	Reason   string `json:"reason"`
+	Limit    string `json:"limit,omitempty"`
+	ResetsOn string `json:"resets_on,omitempty"`
 }
 
 // allowanceJSON is one tool a person allowed for a chat, and when.
@@ -134,7 +137,7 @@ func lineBody(line app.Line) lineJSON {
 	}
 	attempts := make([]attemptJSON, 0, len(line.Attempts))
 	for _, attempt := range line.Attempts {
-		attempts = append(attempts, attemptJSON{Model: attempt.Model, Reason: domain.Reason(attempt.Class)})
+		attempts = append(attempts, attemptJSON{Model: attempt.Model, Reason: domain.Reason(attempt.Class), Limit: attempt.Limit, ResetsOn: attempt.ResetsOn})
 	}
 	var pin *pinJSON
 	if line.PinModel != nil {

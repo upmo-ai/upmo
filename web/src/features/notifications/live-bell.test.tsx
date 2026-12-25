@@ -28,7 +28,7 @@ type Call = { method: string; path: string; body: unknown };
  * answers like the real routes. The notifications are stored newest first, in a
  * different order than the bell sorts them, so the sort itself is exercised.
  */
-function brain(options: { refuseDecide?: boolean; refuseNotices?: () => Response } = {}) {
+function brain(options: { refuseDecide?: boolean; refuseNotices?: () => Response; moreNotices?: StoredNotice[] } = {}) {
   const tasks: StoredTask[] = [
     { id: waitingId, title: approvalTitle, status: "Needs approval", phase: "Working", spent_micro_usd: 0, budget_micro_usd: 0 },
     { id: doneId, title: "Reconcile the accounts", status: "Done", phase: "Verifying", spent_micro_usd: 0, budget_micro_usd: 0 },
@@ -41,6 +41,7 @@ function brain(options: { refuseDecide?: boolean; refuseNotices?: () => Response
     { id: "01990000-0000-7000-8000-0000000000c2", kind: "finished", title: "The accounts are reconciled", task_id: doneId },
     { id: "01990000-0000-7000-8000-0000000000c3", kind: "proposal", title: "Archive the old ledgers" },
     { id: questionId, kind: "question", title: "Where should the invoices go?" },
+    ...(options.moreNotices ?? []),
   ];
   const calls: Call[] = [];
 
@@ -141,6 +142,35 @@ describe("approvals and notifications from the brain", () => {
     const finished = within(rows[3]!).getByRole("link", { hidden: true });
     expect(finished.getAttribute("href")).toBe(`/tasks/${doneId}`);
     expect(within(rows[1]!).queryByRole("link", { hidden: true })).toBeNull();
+  });
+
+  it("UPM-356 lists the spend limit notices after the question and before the proposal", async () => {
+    vi.stubGlobal(
+      "fetch",
+      brain({
+        moreNotices: [
+          { id: "01990000-0000-7000-8000-0000000000c5", kind: "limit_near", title: "80% of your $50.00 monthly spend limit is used." },
+          {
+            id: "01990000-0000-7000-8000-0000000000c6",
+            kind: "limit_reached",
+            title: "The workspace's $50.00 monthly spend limit is reached. It resets on January 1.",
+          },
+        ],
+      }).fetcher,
+    );
+    renderAt("/tasks");
+
+    const dialog = await openBell();
+    const rows = within(dialog).getAllByRole("listitem", { hidden: true });
+    expect(rows.map((row) => row.textContent)).toEqual([
+      `Unread: ${approvalTitle}Needs your approvalApprove`,
+      "Unread: Where should the invoices go?QuestionDismiss",
+      "Unread: The workspace's $50.00 monthly spend limit is reached. It resets on January 1.Spend limit reachedDismiss",
+      "Unread: 80% of your $50.00 monthly spend limit is used.Near a spend limitDismiss",
+      "Unread: Archive the old ledgersProposalDismiss",
+      "Unread: The accounts are reconciledFinishedDismiss",
+      "Unread: The weekly close failedFailedDismiss",
+    ]);
   });
 
   it("approves from the task page, and the task works again after the refetch", async () => {

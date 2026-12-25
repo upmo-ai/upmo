@@ -524,6 +524,28 @@ describe("toChat and toChatLine", () => {
     expect(() => toChatLine({ ...failed, attempts: [{ model: "gpt-x" }] })).toThrow("no reason");
   });
 
+  it("keeps a spend limit and its reset day only when both are ones chat shows", () => {
+    const limited = (limit: unknown, resets_on: unknown) =>
+      toChatLine({
+        ...assistantLine,
+        status: "failed",
+        attempts: [{ model: "", reason: "spend limit reached", limit, resets_on }],
+      }).attempts;
+    for (const kind of ["person", "workspace", "ceiling"]) {
+      expect(limited(kind, "2027-01-01")).toEqual([{ model: "", reason: "spend limit reached", limit: kind, resets_on: "2027-01-01" }]);
+    }
+    for (const [kind, day] of [
+      ["automation", "2027-01-01"],
+      ["other", "2027-01-01"],
+      ["person", "soon"],
+      ["person", "2027-02-30"],
+      ["person", undefined],
+      [undefined, "2027-01-01"],
+    ]) {
+      expect(limited(kind, day)).toEqual([{ model: "", reason: "spend limit reached" }]);
+    }
+  });
+
   it("keeps an unknown assistant cost null, never zero", () => {
     expect(toChatLine({ ...assistantLine, cost_usd: null }).cost_usd).toBeNull();
     expect(toChat({ id: "01990000-0000-7000-8000-0000000000c1", lines: [] }).lines).toEqual([]);

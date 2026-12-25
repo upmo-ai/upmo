@@ -398,12 +398,12 @@ const writeDeadline = 30 * time.Second
 //	{"tool_call":{"index":0,"id":"...","name":"...","arguments_delta":"..."}}
 //	{"attempt":{"failed_model":"...","failure_class":"...","next_model":"..."}}
 //	{"done":{"model":"...","input_tokens":n,"output_tokens":n,"cache_read":n,"cache_write":n,"reasoning":n,"arrived":true,"cost_usd":x|null,"cost_micro_usd":n|null,"context_window":n}}
-//	{"error":{"failure_class":"...","model":"...","message":"..."}}
+//	{"error":{"failure_class":"...","model":"...","message":"...","limit_kind":"...","resets_on":"YYYY-MM-DD"}}
 //
 // Exactly one done or error frame ends the stream. The error message is a
 // fixed phrase by failure class. For chat without a credential ref, a missing
-// route or usable model ends the stream with an error frame. Other refusals
-// before the first frame use a plain HTTP error as for Chat.
+// route or usable model, or a spend limit, ends the stream with an error
+// frame. Other refusals before the first frame use a plain HTTP error as for Chat.
 func (h Handler) chatStream(w http.ResponseWriter, r *http.Request) {
 	var body chatBody
 	if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
@@ -427,16 +427,19 @@ func (h Handler) chatStream(w http.ResponseWriter, r *http.Request) {
 	out := &chatStreamOut{w: w, rc: http.NewResponseController(w), log: h.Log, who: who}
 	if err := h.streamReply(r.Context(), w, body, in, out); err != nil {
 		chat := who.Source == domain.SourceChat && body.CredentialRef == ""
+		var limitErr domain.LimitReached
+		limited := errors.As(err, &limitErr)
 		switch {
 		case chat && errors.Is(err, domain.ErrNoLink):
 			out.Fail(app.StreamFail{Class: domain.ClassNoModel, Err: domain.ErrNoLink})
 		case chat && errors.Is(err, domain.ErrNoRoute):
 			out.Fail(app.StreamFail{Class: domain.ClassNoRoute, Err: domain.ErrNoRoute})
+		case chat && limited && !out.ended:
+			out.limitFailure(limitErr)
 		case !out.started:
 			h.failDispatch(w, who, err)
 		case !out.ended:
-			var limitErr domain.LimitReached
-			if errors.As(err, &limitErr) {
+			if limited {
 				out.limitFailure(limitErr)
 			} else {
 				// The call stopped between frames; the stream still needs its end.
@@ -514,6 +517,9 @@ type (
 		FailureClass string `json:"failure_class"`
 		Model        string `json:"model"`
 		Message      string `json:"message"`
+		// LimitKind and ResetsOn are set on a limit_reached frame only.
+		LimitKind string `json:"limit_kind,omitempty"`
+		ResetsOn  string `json:"resets_on,omitempty"`
 	}
 )
 
@@ -607,9 +613,19 @@ func (s *chatStreamOut) internalFailure(err error) {
 func (s *chatStreamOut) limitFailure(err domain.LimitReached) {
 	s.ended = true
 	logLimitReached(s.log, s.who, err)
+	kind := err.Kind
+	if err.Ceiling {
+		kind = domain.LimitCeiling
+	}
+	var resetsOn string
+	if !err.PeriodStart.IsZero() {
+		resetsOn = err.PeriodStart.AddDate(0, 1, 0).Format(time.DateOnly)
+	}
 	_ = s.frame(chatStreamError{Error: chatStreamFailure{
 		FailureClass: "limit_reached",
 		Message:      err.Error(),
+		LimitKind:    kind,
+		ResetsOn:     resetsOn,
 	}})
 }
 
