@@ -307,3 +307,9 @@
   white-space: pre-wrap;
   overflow-wrap: anywhere;
 }
+
+/* The agent's text, plain with its line breaks */
+.task-agent-text {
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+}

@@ -54,6 +54,7 @@ import {
   isTaskFilter,
   messageEventType,
   noResult,
+  turnEventType,
   pendingResult,
   type Subtask,
   type Task,
@@ -231,6 +232,15 @@ function isMessage(event: TaskEvent) {
   return event.type === messageEventType;
 }
 
+function isTurn(event: TaskEvent) {
+  return event.type === turnEventType;
+}
+
+function eventMessage(ev: TaskEvent) {
+  if (isMessage(ev)) return `${ev.fromParent ? "From the parent task" : "You"}: ${ev.message}`;
+  return isTurn(ev) ? `Agent: ${ev.message}` : ev.message;
+}
+
 function streamEvents(events: TaskEvent[], live: boolean): EventItem[] {
   // Messages from people are not progress, so the live marker skips them.
   let liveIndex = -1;
@@ -241,7 +251,7 @@ function streamEvents(events: TaskEvent[], live: boolean): EventItem[] {
     id: ev.id,
     time: ev.time,
     status: ev.phase,
-    message: isMessage(ev) ? `${ev.fromParent ? "From the parent task" : "You"}: ${ev.message}` : ev.message,
+    message: eventMessage(ev),
     detail:
       ev.detail || ev.tools
         ? [
@@ -331,7 +341,7 @@ export function TaskPage() {
   // is read only now and then for the rest; otherwise it is polled as before.
   // The hook sits before the query because the refetchInterval callback
   // already runs during the first render.
-  const stream = useTaskStream(taskId);
+  const { state: stream, live: liveText } = useTaskStream(taskId);
   const queryClient = useQueryClient();
   // A 403 or 404 on this task: its cached data is dropped and not read again.
   const [refused, setRefused] = useState<{ taskId: string; status: number }>();
@@ -410,6 +420,7 @@ export function TaskPage() {
   const failing = openSubtasks(task.subtasks);
   const events = task.events ?? [];
   const messages = events.filter(isMessage);
+  const agentText = liveText ?? events.filter(isTurn).at(-1)?.message;
   const messageTooLong = taskMessage.length > messageMax;
   const send = () => {
     if (post.isPending || messageProblem(taskMessage) !== null) return;
@@ -519,6 +530,20 @@ export function TaskPage() {
                     done={phase === "Done"}
                     failed={phase === "Failed"}
                   />
+
+                  {agentText !== undefined ? (
+                    <Stack gap="xs" mt="md">
+                      <Title order={2}>Agent</Title>
+                      {/* Plain text only. Busy while live, never aria-live, so a screen reader is not read every half second. */}
+                      <Text
+                        className="task-agent-text"
+                        data-testid="task-agent"
+                        aria-busy={liveText !== undefined || undefined}
+                      >
+                        {agentText}
+                      </Text>
+                    </Stack>
+                  ) : null}
 
                   {task.subtasks && task.subtasks.length > 0 ? (
                     <Stack gap="xs" mt="md">

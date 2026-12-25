@@ -17,6 +17,8 @@ type Turns struct {
 	LastCost  *int64
 	// ClaimToken is the live runner claim, sent so the ledger row names it.
 	ClaimToken string
+	// OnText takes each text delta of a turn as it arrives. Nil takes none.
+	OnText func(string)
 }
 
 // ModelMeta is the route and pin of a task turn. DefaultRoute says Route is
@@ -43,7 +45,7 @@ func (m turnModel) Complete(ctx context.Context, req agentloop.PromptRequest) (a
 		PinAccount: m.turns.ModelMeta.PinAccount, RouteID: m.turns.ModelMeta.RouteID,
 		DefaultRoute: m.turns.ModelMeta.DefaultRoute, Stored: m.turns.ModelMeta.Stored,
 		System: req.System, Tools: tools, Messages: req.Messages,
-	})
+	}, m.turns.OnText)
 	if err != nil {
 		return agentloop.PromptResponse{}, err
 	}
