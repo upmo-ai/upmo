@@ -1595,6 +1595,7 @@ export function createBrainApi(): ApiClient {
   return {
     live: true,
     taskEventsStream: true,
+    accountStream: true,
     chatStream: true,
     async listTasks() {
       return list(await call("/api/tasks"), "tasks").map(toTask);
