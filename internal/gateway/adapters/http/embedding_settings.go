@@ -57,6 +57,10 @@ func (h EmbeddingSettingsHandler) estimate(w http.ResponseWriter, r *http.Reques
 	if !ok {
 		return
 	}
+	if err := h.Service.MayChange(r.Context(), user); err != nil {
+		h.refuse(w, err)
+		return
+	}
 	in, ok := decodeEmbeddingSetting(w, r)
 	if !ok {
 		return
@@ -76,6 +80,10 @@ func (h EmbeddingSettingsHandler) put(w http.ResponseWriter, r *http.Request) {
 	}
 	if h.StepUp == nil || !h.StepUp(r) {
 		writeRouteError(w, http.StatusForbidden, "sign in again")
+		return
+	}
+	if err := h.Service.MayChange(r.Context(), user); err != nil {
+		h.refuse(w, err)
 		return
 	}
 	in, ok := decodeEmbeddingSetting(w, r)
@@ -102,11 +110,6 @@ func decodeEmbeddingSetting(w http.ResponseWriter, r *http.Request) (app.Embeddi
 	dec := json.NewDecoder(http.MaxBytesReader(w, r.Body, embeddingSettingBody))
 	dec.DisallowUnknownFields()
 	if err := dec.Decode(&body); err != nil {
-		var tooBig *http.MaxBytesError
-		if errors.As(err, &tooBig) {
-			writeRouteError(w, http.StatusRequestEntityTooLarge, "That request is too large.")
-			return app.EmbeddingInput{}, false
-		}
 		writeRouteError(w, http.StatusBadRequest, "bad request")
 		return app.EmbeddingInput{}, false
 	}

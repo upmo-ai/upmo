@@ -104,6 +104,15 @@ func cleanEmbeddingInput(in EmbeddingInput) (EmbeddingInput, error) {
 	return in, nil
 }
 
+// MayChange refuses a person without settings:manage before their input is read.
+func (s EmbeddingSettings) MayChange(ctx context.Context, user string) error {
+	who, err := s.caller(ctx, user)
+	if err == nil && !who.mayShare() {
+		err = ErrEmbeddingForbidden
+	}
+	return err
+}
+
 // Get reads the setting for any signed-in person.
 func (s EmbeddingSettings) Get(ctx context.Context, user string) (EmbeddingSetting, error) {
 	who, err := s.caller(ctx, user)

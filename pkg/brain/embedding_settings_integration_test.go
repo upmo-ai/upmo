@@ -262,6 +262,10 @@ func TestEmbeddingSettingAccess(t *testing.T) {
 	}
 	r.want(t, r.member, http.MethodPut, "", embNext, "next", http.StatusForbidden, `{"error":"forbidden"}`)
 	r.want(t, r.member, http.MethodPost, "/estimate", embNext, "next", http.StatusForbidden, `{"error":"forbidden"}`)
+	// The refusal comes before the input is judged.
+	r.want(t, r.member, http.MethodPut, "", strings.Repeat("x", 65<<10), "next", http.StatusForbidden, `{"error":"forbidden"}`)
+	r.want(t, r.member, http.MethodPost, "/estimate", strings.Repeat("x", 65<<10), "next", http.StatusForbidden, `{"error":"forbidden"}`)
+	r.want(t, r.manager, http.MethodPut, "", strings.Repeat("x", 65<<10), "next", http.StatusBadRequest, `{"error":"bad request"}`)
 	r.want(t, r.stale, http.MethodPut, "", embNext, "next", http.StatusForbidden, `{"error":"sign in again"}`)
 	r.want(t, r.stale, http.MethodPost, "/estimate", embNext, "next", http.StatusOK, "")
 	r.untouched(t)
