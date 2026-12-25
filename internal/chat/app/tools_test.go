@@ -374,6 +374,8 @@ func TestCreateAutomationHandlerRefusesInvalidArguments(t *testing.T) {
 	}{
 		{"goal too long", `{"goal":"` + strings.Repeat("g", 201) + `","name":"Daily","agent_id":"a","kind":"cron","spec":"daily","budget_cents":1}`, "goal must be between 1 and 200 characters"},
 		{"name too long", `{"goal":"Daily","name":"` + strings.Repeat("n", 81) + `","agent_id":"a","kind":"cron","spec":"daily","budget_cents":1}`, "name must be between 1 and 80 characters"},
+		{"NUL in name", `{"goal":"Daily","name":"a\u0000b","agent_id":"a","kind":"cron","spec":"daily","budget_cents":1}`, "name and spec must not have a NUL character"},
+		{"NUL in spec", `{"goal":"Daily","name":"Daily","agent_id":"a","kind":"cron","spec":"a\u0000b","budget_cents":1}`, "name and spec must not have a NUL character"},
 		{"event kind", `{"goal":"Daily","name":"Daily","agent_id":"a","kind":"event","spec":"daily","budget_cents":1}`, "kind must be cron or webhook"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {

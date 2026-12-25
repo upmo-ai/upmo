@@ -46,3 +46,12 @@ func TestTimeZone(t *testing.T) {
 		t.Fatalf("TimeZone(\" Europe/Berlin \") = %q %v", got, err)
 	}
 }
+
+func TestAutomationTextRefusesNUL(t *testing.T) {
+	if _, err := AutomationName("a\x00b"); !errors.Is(err, ErrInput) {
+		t.Fatalf("name error = %v", err)
+	}
+	if _, err := Trigger(KindCron, "a\x00b"); !errors.Is(err, ErrInput) {
+		t.Fatalf("spec error = %v", err)
+	}
+}

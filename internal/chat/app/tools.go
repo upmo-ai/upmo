@@ -439,6 +439,10 @@ func directTools(w *replyWorker, claim Claim, live *liveAccess) map[string]agent
 				err := errors.New("goal must be between 1 and 200 characters")
 				return agentloop.ToolResult{Output: err.Error(), IsError: true}, err
 			}
+			if strings.ContainsRune(args.Name, 0) || strings.ContainsRune(args.Spec, 0) {
+				err := errors.New("name and spec must not have a NUL character")
+				return agentloop.ToolResult{Output: err.Error(), IsError: true}, err
+			}
 			if args.Name == "" || utf8.RuneCountInString(args.Name) > maxAutoNameRunes {
 				err := errors.New("name must be between 1 and 80 characters")
 				return agentloop.ToolResult{Output: err.Error(), IsError: true}, err

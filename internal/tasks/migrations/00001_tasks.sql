@@ -2951,6 +2951,14 @@ CREATE POLICY tasks_runner_update ON tasks.tasks
   USING (owner_user_id = NULLIF(current_setting('upmo.user_id', true), '')::uuid)
   WITH CHECK (owner_user_id = NULLIF(current_setting('upmo.user_id', true), '')::uuid);
 
+-- A run carries its owner's live permissions, members:manage included, and the
+-- app policies on this table admit every role. The runner still reaches only
+-- the owner's rows.
+CREATE POLICY automations_runner_own ON tasks.automations
+  AS RESTRICTIVE FOR ALL TO upmo_runner
+  USING (owner_user_id = NULLIF(current_setting('upmo.user_id', true), '')::uuid)
+  WITH CHECK (owner_user_id = NULLIF(current_setting('upmo.user_id', true), '')::uuid);
+
 CREATE POLICY automations_runner_select ON tasks.automations
   FOR SELECT TO upmo_runner
   USING (owner_user_id = NULLIF(current_setting('upmo.user_id', true), '')::uuid);
@@ -3247,6 +3255,7 @@ DROP POLICY IF EXISTS automation_fires_owner_sweep_delete ON tasks.automation_fi
 DROP POLICY IF EXISTS automation_fires_owner_sweep_select ON tasks.automation_fires;
 DROP POLICY IF EXISTS automations_runner_update ON tasks.automations;
 DROP POLICY IF EXISTS automations_runner_select ON tasks.automations;
+DROP POLICY IF EXISTS automations_runner_own ON tasks.automations;
 DROP POLICY IF EXISTS automations_owner_due ON tasks.automations;
 DROP FUNCTION IF EXISTS tasks.automations_due(int);
 DROP POLICY IF EXISTS automations_owner_exists ON tasks.automations;

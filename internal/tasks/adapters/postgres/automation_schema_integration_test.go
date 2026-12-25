@@ -281,6 +281,28 @@ func TestAutomationNeedsBothPermissions(t *testing.T) {
 	}
 }
 
+func TestFireInsertAndUsesNeedTheAutomationNames(t *testing.T) {
+	owner := up(t)
+	store := postgres.Store{Pool: pgtest.App(t, owner)}
+	ctx := context.Background()
+	id := saveSchemaAutomation(t, store, "Names", domain.KindEvent)
+	noEdit := app.Access{UserID: ownerUser, Allow: "task:create,task:view,task:edit,automation:create,automation:view"}
+	// Fire stops earlier at its row lock, so only a raw insert reaches this policy.
+	asRole(t, owner, "upmo_app", noEdit, false, func(tx pgx.Tx) {
+		if _, err := tx.Exec(ctx, `INSERT INTO tasks.automation_fires (automation_id, dedup_key, outcome, reason) VALUES ($1::uuid, 'raw', 'skipped', 'previous_open')`, id); sqlState(err) != "42501" {
+			t.Fatalf("raw fire without automation:edit = %v, want 42501", err)
+		}
+	})
+	agent := []string{"018f3b2c-7a10-7c4a-8e11-aaaaaaaaaaaa"}
+	if uses, err := store.AutomationUses(ctx, ownerAccess, agent); err != nil || len(uses) != 1 || uses[0] != "File the report" {
+		t.Fatalf("uses = %q %v, want the owner's one goal", uses, err)
+	}
+	noView := app.Access{UserID: ownerUser, Allow: "task:create,task:view,task:edit,automation:create,automation:edit"}
+	if uses, err := store.AutomationUses(ctx, noView, agent); err != nil || len(uses) != 0 {
+		t.Fatalf("uses without automation:view = %q %v, want none", uses, err)
+	}
+}
+
 func TestDailyFireLimit(t *testing.T) {
 	owner := up(t)
 	store := postgres.Store{Pool: pgtest.App(t, owner)}
@@ -302,10 +324,10 @@ func TestDailyFireLimit(t *testing.T) {
 	if err := owner.QueryRow(context.Background(), `SELECT count(*), max(failures) FROM tasks.automation_fires AS fire JOIN tasks.automations AS automation ON automation.id = fire.automation_id WHERE fire.automation_id = $1::uuid AND fire.dedup_key = 'refused'`, id).Scan(&refused, &failures); err != nil {
 		t.Fatal(err)
 	}
-	if err := owner.QueryRow(context.Background(), `SELECT count(*) FROM tasks.tasks WHERE automation_id = $1::uuid AND id IN (SELECT task_id FROM tasks.automation_fires WHERE automation_id = $1::uuid AND dedup_key = 'refused')`, id).Scan(&tasks); err != nil {
+	if err := owner.QueryRow(context.Background(), `SELECT count(*) FROM tasks.tasks WHERE automation_id = $1::uuid`, id).Scan(&tasks); err != nil {
 		t.Fatal(err)
 	}
-	if refused != 1 || tasks != 0 || failures != 0 {
+	if refused != 1 || tasks != domain.MaxFiresPerDay || failures != 0 {
 		t.Fatalf("refused fire = rows:%d tasks:%d failures:%d", refused, tasks, failures)
 	}
 	_, reused, err = app.Fire(context.Background(), store, ownerAccess, id, "refused", nil, "")
@@ -654,8 +676,13 @@ func TestAutomationsDue(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer func() { _ = otherTx.Rollback(context.Background()) }()
-	if _, err := otherTx.Exec(context.Background(), `SELECT set_config('upmo.user_id', $1, true)`, ownerUser); err != nil {
+	// A run carries its owner's live permissions: an admin's run must not reach others.
+	if _, err := otherTx.Exec(context.Background(), `SELECT set_config('upmo.user_id', $1, true), set_config('upmo.allow', $2, true)`, ownerUser, ownerAccess.Allow+",members:manage"); err != nil {
 		t.Fatal(err)
+	}
+	var seen int
+	if err := otherTx.QueryRow(context.Background(), `SELECT count(id) FROM tasks.automations WHERE owner_user_id = $1::uuid`, otherUser).Scan(&seen); err != nil || seen != 0 {
+		t.Fatalf("runner sees %d rows of another owner, %v; want 0", seen, err)
 	}
 	tag, err := otherTx.Exec(context.Background(), `UPDATE tasks.automations SET next_fire_at = now() WHERE id = $1::uuid`, otherID)
 	if err != nil {
@@ -677,6 +704,7 @@ func TestAutomationColumnChecks(t *testing.T) {
 		{"", "cron", "UTC", "NULL", "automations_name_check"},
 		{strings.Repeat("n", domain.NameRunes+1), "cron", "UTC", "NULL", "automations_name_check"},
 		{"Bad zone", "cron", "", "NULL", "automations_zone_check"},
+		{"Long zone", "cron", strings.Repeat("z", domain.ZoneRunes+1), "NULL", "automations_zone_check"},
 		{"Webhook key", "webhook", "UTC", "decode(repeat('00', 31), 'hex')", "automations_key_check"},
 		{"Cron key", "cron", "UTC", "decode(repeat('00', 32), 'hex')", "automations_key_check"},
 	} {

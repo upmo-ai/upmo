@@ -66,7 +66,7 @@ func (e NotOpened) Error() string { return "tasks: fire " + e.Outcome + ": " + e
 // AutomationName trims a name and checks its length.
 func AutomationName(name string) (string, error) {
 	name = strings.TrimSpace(name)
-	if name == "" || utf8.RuneCountInString(name) > NameRunes {
+	if name == "" || utf8.RuneCountInString(name) > NameRunes || strings.ContainsRune(name, 0) {
 		return "", ErrInput
 	}
 	return name, nil
@@ -92,7 +92,7 @@ func Trigger(kind, spec string) (string, error) {
 		return "", ErrInput
 	}
 	spec = strings.TrimSpace(spec)
-	if spec == "" || utf8.RuneCountInString(spec) > SpecRunes {
+	if spec == "" || utf8.RuneCountInString(spec) > SpecRunes || strings.ContainsRune(spec, 0) {
 		return "", ErrInput
 	}
 	return spec, nil

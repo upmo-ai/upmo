@@ -1902,8 +1902,13 @@ func (t chatActionTools) CreateAutomation(ctx context.Context, current chat.Acce
 	if err != nil {
 		return "", "", err
 	}
-	if !slices.Contains(strings.Split(allow, ","), "task:create") || !slices.Contains(strings.Split(allow, ","), "automation:create") {
-		return "", "", tasks.ErrAccess
+	// Refuse before the template is saved, so a refusal leaves none behind. The
+	// automation insert returns its id, so it needs the view name too.
+	held := strings.Split(allow, ",")
+	for _, name := range []string{"task:create", "automation:create", "automation:view"} {
+		if !slices.Contains(held, name) {
+			return "", "", tasks.ErrAccess
+		}
 	}
 	access.Allow = allow
 	zone, err := identity.PersonTimeZone(ctx, t.tasks.Pool, current.UserID)
