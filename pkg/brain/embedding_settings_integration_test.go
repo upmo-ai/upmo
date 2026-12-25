@@ -421,7 +421,12 @@ func TestEmbeddingEstimate(t *testing.T) {
 	r.exec(t, `INSERT INTO gateway.price_overrides (account_id, model, input_micro_usd_per_mtok, updated_by) VALUES ($1::uuid, 'priced', 2000000000, $2::uuid)`, embPriced, embManager)
 	estimate(embPriced, "priced", 8012000.0, "override")
 	r.exec(t, `DELETE FROM gateway.price_overrides`)
-	r.exec(t, `DELETE FROM gateway.prices`)
+	r.exec(t, `DELETE FROM gateway.prices WHERE model = 'priced'`)
+	// No price for the model: the vendor's highest rate, as billing does, and
+	// nothing at all for a vendor with no prices.
+	r.exec(t, `INSERT INTO gateway.prices (vendor, model, version, input_usd_per_mtok) VALUES ('openai', 'dearest', 'v', 3000)`)
+	estimate(embPriced, "priced", 12018000.0, "estimate")
+	r.exec(t, `UPDATE gateway.provider_accounts SET base_url = 'https://embed.example.test' WHERE id = $1::uuid`, embPriced)
 	estimate(embPriced, "priced", nil, "unknown")
 	estimate(embNext, "next", nil, "")
 	r.untouched(t)
