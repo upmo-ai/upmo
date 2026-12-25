@@ -14,7 +14,7 @@ func (f Facts) InRetrieve(ctx context.Context, userID string, fn func(app.Retrie
 	})
 }
 
-func (p personTx) NearText(ctx context.Context, asOf time.Time, vector []float32, limit int) ([]app.Candidate, error) {
+func (p personTx) NearText(ctx context.Context, asOf time.Time, model string, vector []float32, limit int) ([]app.Candidate, error) {
 	if _, err := p.tx.Exec(ctx, `SET LOCAL hnsw.iterative_scan = relaxed_order`); err != nil {
 		return nil, fmt.Errorf("memory: set iterative scan: %w", err)
 	}
@@ -28,9 +28,10 @@ func (p personTx) NearText(ctx context.Context, asOf time.Time, vector []float32
 		  AND embedding IS NOT NULL
 		  AND valid_from <= $2
 		  AND (invalid_at IS NULL OR invalid_at > $2)
-		ORDER BY embedding <=> $3::halfvec(1024)
-		LIMIT $4`,
-		p.userID, asOf, formatHalfvec(vector), limit)
+		  AND embedding_model = $3
+		ORDER BY embedding <=> $4::halfvec(1024)
+		LIMIT $5`,
+		p.userID, asOf, model, formatHalfvec(vector), limit)
 	if err != nil {
 		return nil, fmt.Errorf("memory: near text: %w", err)
 	}

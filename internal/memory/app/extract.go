@@ -96,7 +96,7 @@ type Tx interface {
 	Hashes(ctx context.Context) (active, forgotten [][32]byte, err error)
 	Confirm(ctx context.Context, hash [32]byte, at time.Time) error
 	ConfirmID(ctx context.Context, id string, at time.Time) error
-	Near(ctx context.Context, vector []float32) (action, id string, err error)
+	Near(ctx context.Context, model string, vector []float32) (action, id string, err error)
 	Add(ctx context.Context, fact Fact) error
 }
 
@@ -224,7 +224,7 @@ func embedKeep(ctx context.Context, tx Tx, embedder Embedder, src Source, keep [
 		if err := domain.Valid(vectors[i]); err != nil {
 			return err
 		}
-		action, id, err := tx.Near(ctx, vectors[i])
+		action, id, err := tx.Near(ctx, model, vectors[i])
 		if err != nil {
 			return err
 		}

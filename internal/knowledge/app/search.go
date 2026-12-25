@@ -57,7 +57,7 @@ type Lexical struct {
 // applied before each limit.
 type Finder interface {
 	Lexical(ctx context.Context, access Access, folderID, query string, limit int) ([]Lexical, error)
-	Near(ctx context.Context, access Access, folderID string, vector []float32, limit int) ([]Lexical, error)
+	Near(ctx context.Context, access Access, folderID, model string, vector []float32, limit int) ([]Lexical, error)
 }
 
 // Reranker reorders fused hits. It cannot add a chunk absent from the fused set.
@@ -122,11 +122,11 @@ func near(
 	if embedder == nil {
 		return nil
 	}
-	_, vectors, err := embedder.Embed(ctx, []string{query})
+	model, vectors, err := embedder.Embed(ctx, []string{query})
 	if err != nil || len(vectors) != 1 || domain.VectorOK(vectors[0]) != nil {
 		return nil
 	}
-	hits, err := finder.Near(ctx, access, folderID, vectors[0], DenseCandidates)
+	hits, err := finder.Near(ctx, access, folderID, model, vectors[0], DenseCandidates)
 	if err != nil || len(hits) == 0 {
 		return nil
 	}

@@ -152,8 +152,8 @@ func (p personTx) ConfirmID(ctx context.Context, id string, at time.Time) error 
 	return nil
 }
 
-func (p personTx) Near(ctx context.Context, vector []float32) (string, string, error) {
-	return ScanNear(ctx, p.tx, p.userID, vector)
+func (p personTx) Near(ctx context.Context, model string, vector []float32) (string, string, error) {
+	return ScanNear(ctx, p.tx, p.userID, model, vector)
 }
 
 func (p personTx) Add(ctx context.Context, fact app.Fact) error {

@@ -216,6 +216,7 @@ const (
 	KeyBYO       KeyMode = "byo"
 	KeyHouse     KeyMode = "house"
 	KeyWorkspace KeyMode = "workspace"
+	KeyReindex   KeyMode = "reindex"
 )
 
 // WorkspaceEmbedding reads the workspace's embedding account and model as
@@ -223,6 +224,11 @@ const (
 // domain.ErrEmbeddingAccount when the account may no longer be used.
 type WorkspaceEmbedding interface {
 	EmbeddingLink(ctx context.Context) (domain.Link, error)
+}
+
+// ReindexEmbedding reads the running reindex target as one link.
+type ReindexEmbedding interface {
+	ReindexLink(ctx context.Context) (domain.Link, error)
 }
 
 // KeyRequest is one key read before one completion request. Link carries
@@ -1652,6 +1658,15 @@ func chatStreamTools(ctx context.Context, streamer StreamChatter, attempt Attemp
 // per input. A vector of the wrong shape skips that link. Nothing is returned
 // until every vector is EmbedDim, finite, and non-zero.
 func (d Dispatch) EmbedCall(ctx context.Context, routeName, credentialRef string, who domain.Principal, inputs []string) (string, [][]float32, error) {
+	return d.embedCall(ctx, routeName, credentialRef, who, inputs, false)
+}
+
+// ReindexEmbedCall embeds only with the account and model of the running reindex.
+func (d Dispatch) ReindexEmbedCall(ctx context.Context, who domain.Principal, inputs []string) (string, [][]float32, error) {
+	return d.embedCall(ctx, "", "", who, inputs, true)
+}
+
+func (d Dispatch) embedCall(ctx context.Context, routeName, credentialRef string, who domain.Principal, inputs []string, reindex bool) (string, [][]float32, error) {
 	if err := domain.CheckEmbedInputs(inputs); err != nil {
 		return "", nil, err
 	}
@@ -1663,9 +1678,22 @@ func (d Dispatch) EmbedCall(ctx context.Context, routeName, credentialRef string
 			return "", nil, domain.ErrEmbedCredential
 		}
 		if d.Workspace == nil {
+			if reindex {
+				return "", nil, domain.ErrNoReindex
+			}
 			return "", nil, domain.ErrNoEmbeddingModel
 		}
-		link, err := d.Workspace.EmbeddingLink(ctx)
+		var link domain.Link
+		var err error
+		if reindex {
+			state, ok := d.Workspace.(ReindexEmbedding)
+			if !ok {
+				return "", nil, domain.ErrNoReindex
+			}
+			link, err = state.ReindexLink(ctx)
+		} else {
+			link, err = d.Workspace.EmbeddingLink(ctx)
+		}
 		if err != nil {
 			return "", nil, err
 		}
@@ -1705,7 +1733,9 @@ func (d Dispatch) EmbedCall(ctx context.Context, routeName, credentialRef string
 			// The key is read, and access re-checked, before every request.
 			started := time.Now()
 			req := keyRequest(link, credentialRef, who, false)
-			if workspace {
+			if reindex {
+				req.Mode = KeyReindex
+			} else if workspace {
 				req.Mode = KeyWorkspace
 			}
 			key, kerr := d.Secrets.Read(ctx, req)
@@ -1763,6 +1793,9 @@ func (d Dispatch) EmbedCall(ctx context.Context, routeName, credentialRef string
 			}
 			break
 		}
+	}
+	if reindex && errors.Is(last, ErrKeyRefused) {
+		return "", nil, domain.ErrReindexEmbeddingAccount
 	}
 	if last == nil {
 		last = fmt.Errorf("gateway: route %q exhausted", routeName)

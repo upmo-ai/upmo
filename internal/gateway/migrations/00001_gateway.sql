@@ -1329,6 +1329,98 @@ REVOKE ALL ON FUNCTION gateway.task_ledger_totals(uuid, uuid) FROM PUBLIC;
 GRANT USAGE ON SCHEMA gateway TO upmo_runner;
 GRANT EXECUTE ON FUNCTION gateway.task_ledger_totals(uuid, uuid) TO upmo_runner;
 
+CREATE TABLE gateway.embedding_reindex (
+  id bool PRIMARY KEY DEFAULT true CHECK (id),
+  run_id uuid NOT NULL,
+  account_id uuid NOT NULL,
+  model text NOT NULL CHECK (model <> ''),
+  state text NOT NULL CHECK (state IN ('running', 'done', 'failed')),
+  total bigint NOT NULL DEFAULT 0,
+  done bigint NOT NULL DEFAULT 0,
+  error text NOT NULL DEFAULT '',
+  started_by uuid NOT NULL,
+  started_at timestamptz NOT NULL,
+  progress_at timestamptz NOT NULL,
+  -- The first failed batch since the last stored one; NULL while batches work.
+  failing_since timestamptz,
+  finished_at timestamptz
+);
+
+ALTER TABLE gateway.embedding_reindex ENABLE ROW LEVEL SECURITY;
+ALTER TABLE gateway.embedding_reindex FORCE ROW LEVEL SECURITY;
+
+CREATE POLICY embedding_reindex_settings ON gateway.embedding_reindex
+  FOR SELECT TO upmo_app
+  USING (
+    NULLIF(current_setting('upmo.user_id', true), '') IS NOT NULL
+    AND COALESCE(
+      'settings:manage' = ANY(string_to_array(NULLIF(current_setting('upmo.allow', true), ''), ',')),
+      false
+    )
+  );
+CREATE POLICY embedding_reindex_gateway ON gateway.embedding_reindex
+  FOR SELECT TO upmo_gateway USING (true);
+GRANT SELECT ON gateway.embedding_reindex TO upmo_app, upmo_gateway;
+
+-- +goose StatementBegin
+CREATE FUNCTION gateway.start_embedding_reindex(p_account uuid, p_model text)
+RETURNS void
+LANGUAGE plpgsql
+SECURITY DEFINER
+SET search_path = pg_catalog, pg_temp
+AS $$
+DECLARE
+  v_user uuid := NULLIF(current_setting('upmo.user_id', true), '')::uuid;
+  v_model text := btrim(COALESCE(p_model, ''));
+  v_state text;
+  v_inserted boolean := false;
+BEGIN
+  IF v_user IS NULL OR NOT COALESCE(
+    'settings:manage' = ANY(string_to_array(NULLIF(current_setting('upmo.allow', true), ''), ',')),
+    false
+  ) THEN
+    RAISE EXCEPTION 'gateway: starting embedding reindex needs settings:manage' USING ERRCODE = '42501';
+  END IF;
+  IF v_model = '' OR NOT EXISTS (
+    SELECT 1
+    FROM gateway.provider_accounts AS a
+    WHERE a.id = p_account
+      AND a.enabled
+      AND (a.house OR a.visibility = 'everyone')
+      AND NOT EXISTS (
+        SELECT 1 FROM gateway.provider_models AS pm
+        WHERE pm.account_id = a.id AND pm.model = v_model AND pm.retired
+      )
+  ) THEN
+    RAISE EXCEPTION 'gateway: embedding reindex account refused'
+      USING CONSTRAINT = 'embedding_reindex_account';
+  END IF;
+
+  INSERT INTO gateway.embedding_reindex (id, run_id, account_id, model, state, started_by, started_at, progress_at)
+  VALUES (true, uuidv7(), p_account, v_model, 'running', v_user, now(), now())
+  ON CONFLICT (id) DO NOTHING
+  RETURNING true INTO v_inserted;
+  SELECT state INTO v_state FROM gateway.embedding_reindex WHERE id FOR UPDATE;
+  IF NOT COALESCE(v_inserted, false) AND v_state = 'running' THEN
+    RAISE EXCEPTION 'gateway: embedding reindex is already running'
+      USING CONSTRAINT = 'embedding_reindex_running';
+  END IF;
+  IF NOT COALESCE(v_inserted, false) THEN
+    UPDATE gateway.embedding_reindex
+    SET run_id = uuidv7(), account_id = p_account, model = v_model, state = 'running',
+        total = 0, done = 0, error = '', started_by = v_user,
+        started_at = now(), progress_at = now(), failing_since = NULL, finished_at = NULL
+    WHERE id;
+  END IF;
+  DELETE FROM knowledge.chunk_vectors_next;
+  DELETE FROM memory.fact_vectors_next;
+END;
+$$;
+-- +goose StatementEnd
+
+REVOKE ALL ON FUNCTION gateway.start_embedding_reindex(uuid, text) FROM PUBLIC;
+GRANT EXECUTE ON FUNCTION gateway.start_embedding_reindex(uuid, text) TO upmo_app;
+
 -- The one credential read the gateway has: before every completion request,
 -- one statement checks that the caller may still use the account, that the
 -- account still holds the ref and the endpoint the attempt will use, and
@@ -1357,7 +1449,7 @@ BEGIN
      OR credential_for_dispatch.mode IS NULL
      OR credential_for_dispatch.ref IS NULL
      OR credential_for_dispatch.ref !~ '^[A-Za-z0-9_]+$'
-     OR credential_for_dispatch.mode NOT IN ('person', 'byo', 'house', 'workspace')
+     OR credential_for_dispatch.mode NOT IN ('person', 'byo', 'house', 'workspace', 'reindex')
      OR (credential_for_dispatch.mode = 'person' AND credential_for_dispatch.person IS NULL) THEN
     RAISE EXCEPTION 'gateway: dispatch credential refused' USING ERRCODE = '42501', CONSTRAINT = 'credential_for_dispatch';
   END IF;
@@ -1394,6 +1486,14 @@ BEGIN
             SELECT 1 FROM gateway.provider_models AS pm
             WHERE pm.account_id = a.id AND pm.model = (SELECT model FROM identity.embedding_model()) AND pm.retired
           )
+        WHEN 'reindex' THEN a.id = (SELECT account_id FROM gateway.embedding_reindex WHERE id AND state = 'running')
+          AND (a.house OR a.visibility = 'everyone')
+          AND NOT EXISTS (
+            SELECT 1 FROM gateway.provider_models AS pm
+            WHERE pm.account_id = a.id
+              AND pm.model = (SELECT model FROM gateway.embedding_reindex WHERE id AND state = 'running')
+              AND pm.retired
+          )
         ELSE identity.can_use(credential_for_dispatch.person, t.teams, a.owner_user_id, a.visibility, a.team_ids)
           AND (a.visibility <> 'private' OR identity.member_providers_allowed_for(credential_for_dispatch.person))
       END;
@@ -1410,6 +1510,8 @@ GRANT EXECUTE ON FUNCTION gateway.credential_for_dispatch(uuid, text, text, text
 -- +goose Down
 
 DROP FUNCTION IF EXISTS gateway.credential_for_dispatch(uuid, text, text, text, text, text, uuid, uuid);
+DROP FUNCTION IF EXISTS gateway.start_embedding_reindex(uuid, text);
+DROP TABLE IF EXISTS gateway.embedding_reindex;
 DROP FUNCTION IF EXISTS gateway.task_ledger_totals(uuid, uuid);
 REVOKE USAGE ON SCHEMA gateway FROM upmo_runner;
 

@@ -259,6 +259,124 @@ func TestMixedEmbeddingModelIsRefused(t *testing.T) {
 	}
 }
 
+// UPM-565 5.d: after the setting changes, an old vector cannot enter the
+// live table.
+func TestReindexRefusesOldModel(t *testing.T) {
+	owner := up(t)
+	pgtest.SetEmbeddingModel(t, owner, pgtest.EmbedAccount, "m2")
+	store := postgres.Store{Pool: pgtest.App(t, owner)}
+	folder, err := app.CreateFolder(context.Background(), store, ownerAccess, "Tea")
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, err = app.Ingest(context.Background(), store, ownerAccess, nil, &recordingEmbed{model: "m1"}, app.Draft{
+		FolderID: folder, Title: "Old", Body: "Ada prefers oolong tea.",
+	})
+	var pgErr *pgconn.PgError
+	if !errors.As(err, &pgErr) || pgErr.ConstraintName != "one_embedding_model" || !strings.Contains(err.Error(), "mixed embedding_model") {
+		t.Fatalf("old model = %v, want one_embedding_model mixed embedding_model", err)
+	}
+}
+
+// UPM-565 5.e: a save that crosses the switch reruns ingest and embeds again.
+func TestIngestCrossesReindex(t *testing.T) {
+	owner := up(t)
+	pgtest.SetEmbeddingModel(t, owner, pgtest.EmbedAccount, "m1")
+	store := postgres.Store{Pool: pgtest.App(t, owner)}
+	folder, err := app.CreateFolder(context.Background(), store, ownerAccess, "Tea")
+	if err != nil {
+		t.Fatal(err)
+	}
+	embed := &switchEmbed{t: t, owner: owner}
+	if _, err := app.Ingest(context.Background(), store, ownerAccess, nil, embed, app.Draft{
+		FolderID: folder, Title: "Switch", Body: "Ada prefers oolong tea.",
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if embed.calls != 2 {
+		t.Fatalf("embed calls = %d, want 2", embed.calls)
+	}
+	var model string
+	if err := owner.QueryRow(context.Background(), `SELECT embedding_model FROM knowledge.chunks`).Scan(&model); err != nil || model != "m2" {
+		t.Fatalf("stored model = %q %v, want m2", model, err)
+	}
+}
+
+// UPM-565 6.a: a vector from another model cannot produce a dense hit.
+func TestNearNeedsTheSameModel(t *testing.T) {
+	owner := up(t)
+	store := postgres.Store{Pool: pgtest.App(t, owner)}
+	folder, err := app.CreateFolder(context.Background(), store, ownerAccess, "Tea")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := app.Ingest(context.Background(), store, ownerAccess, nil, &axisEmbed{model: "model-a", axis: 0}, app.Draft{
+		FolderID: folder, Title: "Tea", Body: "Ada prefers oolong tea.",
+	}); err != nil {
+		t.Fatal(err)
+	}
+	hits, err := store.Near(context.Background(), ownerAccess, folder, "model-b", embeddingAxis(0), 1)
+	if err != nil || len(hits) != 0 {
+		t.Fatalf("other-model near = %+v %v, want no rows", hits, err)
+	}
+}
+
+// UPM-565 7.a: deleting a source removes its staged vector too.
+func TestReindexStagingCascades(t *testing.T) {
+	owner := up(t)
+	store := postgres.Store{Pool: pgtest.App(t, owner)}
+	folder, err := app.CreateFolder(context.Background(), store, ownerAccess, "Tea")
+	if err != nil {
+		t.Fatal(err)
+	}
+	result, err := app.Ingest(context.Background(), store, ownerAccess, nil, &axisEmbed{model: "model-a", axis: 0}, app.Draft{
+		FolderID: folder, Title: "Tea", Body: "Ada prefers oolong tea.",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := owner.Exec(context.Background(), `
+		INSERT INTO knowledge.chunk_vectors_next (source_id, revision, seq, embedding)
+		SELECT source_id, revision, seq, embedding FROM knowledge.chunks WHERE source_id = $1::uuid`, result.ID); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := owner.Exec(context.Background(), `DELETE FROM knowledge.sources WHERE id = $1::uuid`, result.ID); err != nil {
+		t.Fatal(err)
+	}
+	var staged int
+	if err := owner.QueryRow(context.Background(), `SELECT count(*) FROM knowledge.chunk_vectors_next`).Scan(&staged); err != nil || staged != 0 {
+		t.Fatalf("staged chunks = %d %v, want 0", staged, err)
+	}
+}
+
+type switchEmbed struct {
+	t     *testing.T
+	owner *pgxpool.Pool
+	calls int
+}
+
+func (e *switchEmbed) Embed(_ context.Context, texts []string) (string, [][]float32, error) {
+	e.calls++
+	if e.calls == 1 {
+		pgtest.SetEmbeddingModel(e.t, e.owner, pgtest.EmbedAccount, "m2")
+	}
+	model := "m2"
+	if e.calls == 1 {
+		model = "m1"
+	}
+	vectors := make([][]float32, len(texts))
+	for i := range vectors {
+		vectors[i] = embeddingAxis(0)
+	}
+	return model, vectors, nil
+}
+
+func embeddingAxis(i int) []float32 {
+	v := make([]float32, domain.Dim)
+	v[i] = 1
+	return v
+}
+
 // UPM-338 5.c: with no workspace model, a vector is refused and a chunk
 // without one is stored.
 func TestVectorNeedsAWorkspaceModel(t *testing.T) {

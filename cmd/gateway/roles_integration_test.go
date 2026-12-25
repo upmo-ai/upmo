@@ -7,6 +7,7 @@ import (
 	"context"
 	"encoding/base64"
 	"errors"
+	"io/fs"
 	"net"
 	"net/http"
 	"net/url"
@@ -26,6 +27,8 @@ import (
 	"github.com/upmo-ai/upmo/internal/gateway/adapters/postgres"
 	gatewayapp "github.com/upmo-ai/upmo/internal/gateway/app"
 	"github.com/upmo-ai/upmo/internal/gateway/domain"
+	"github.com/upmo-ai/upmo/internal/knowledge"
+	"github.com/upmo-ai/upmo/internal/memory"
 	"github.com/upmo-ai/upmo/internal/platform/migrate"
 	"github.com/upmo-ai/upmo/internal/platform/notices"
 	"github.com/upmo-ai/upmo/internal/platform/secretchain"
@@ -208,6 +211,40 @@ func TestGatewayRoleGrants(t *testing.T) {
 		INSERT INTO gateway.ledger (route, link_position, model, plan_kind, failure_class, source)
 		VALUES ('draft', 1, 'stub', 'local', 'ok', 'system')`); sqlState(err) != "42501" {
 		t.Fatalf("ledger insert as upmo_app = %v, want 42501", err)
+	}
+}
+
+// UPM-565 3.a: gateway observes state only; neither serving role can touch
+// staging or start a reindex.
+func TestGatewayReindexPrivileges(t *testing.T) {
+	owner := pgtest.New(t)
+	ctx := t.Context()
+	for _, schema := range []struct {
+		name string
+		fs   fs.FS
+	}{
+		{gateway.Schema, gateway.Migrations()},
+		{knowledge.Schema, knowledge.Migrations()},
+		{memory.Schema, memory.Migrations()},
+	} {
+		if err := migrate.Up(ctx, owner, schema.name, schema.fs); err != nil {
+			t.Fatal(err)
+		}
+	}
+	for _, role := range []string{"upmo_gateway", "upmo_runner"} {
+		var stateSelect, stateWrite, chunks, facts, start bool
+		if err := owner.QueryRow(ctx, `
+			SELECT has_table_privilege($1, 'gateway.embedding_reindex', 'SELECT'),
+			       has_table_privilege($1, 'gateway.embedding_reindex', 'INSERT, UPDATE, DELETE'),
+			       has_table_privilege($1, 'knowledge.chunk_vectors_next', 'SELECT, INSERT, UPDATE, DELETE'),
+			       has_table_privilege($1, 'memory.fact_vectors_next', 'SELECT, INSERT, UPDATE, DELETE'),
+			       has_function_privilege($1, 'gateway.start_embedding_reindex(uuid, text)', 'EXECUTE')`, role).
+			Scan(&stateSelect, &stateWrite, &chunks, &facts, &start); err != nil {
+			t.Fatal(err)
+		}
+		if stateWrite || chunks || facts || start || stateSelect != (role == "upmo_gateway") {
+			t.Fatalf("%s reindex privileges: state select=%t write=%t chunks=%t facts=%t start=%t", role, stateSelect, stateWrite, chunks, facts, start)
+		}
 	}
 }
 

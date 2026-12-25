@@ -70,6 +70,9 @@ services:
       UPMO_AVATARS_DIR: /var/upmo/avatars
       # Optional one-time seed route for the workspace embedding model.
       UPMO_EMBED_ROUTE: ${UPMO_EMBED_ROUTE:-}
+      # The worker calls gateway only for an active embedding reindex.
+      UPMO_GATEWAY_URL: http://gateway:8082
+      UPMO_GATEWAY_KEY: upmo_svc_gateway_Z2dnZ2dnZ2dnZ2dnZ2dnZ2dnZ2dnZ2dnZ2dnZ2dnZ2c
       # Optional comma-separated upmo_svc_* keys for /api/v1/provision/* control-plane
       # routes (supports key rotation). Leave empty/unset to disable provisioning (404).
       # UPMO_PROVISION_KEYS: ""

@@ -122,6 +122,28 @@ func TestWorkerKeysEachCallerHoldsOnlyItsOwn(t *testing.T) {
 	}
 }
 
+// UPM-565: the worker may leave the gateway client unset, but validates the
+// URL and key exactly as brain does before a reindex uses them.
+func TestWorkerGatewayClientConfig(t *testing.T) {
+	base := processEnv(t, "worker")
+	if cfg, err := load(lookupFrom(base)); err != nil || cfg.GatewayURL != "" || cfg.GatewayKey != "" {
+		t.Fatalf("worker without gateway = %+v %v", cfg, err)
+	}
+	dev := processEnv(t, "worker")
+	dev["UPMO_ENV"] = "development"
+	dev["UPMO_GATEWAY_URL"] = "http://gateway:8082"
+	dev["UPMO_GATEWAY_KEY"] = gwKey
+	cfg, err := load(lookupFrom(dev))
+	if err != nil || cfg.GatewayURL != "http://gateway:8082" || cfg.GatewayKey != gwKey {
+		t.Fatalf("worker gateway = %+v %v", cfg, err)
+	}
+	prod := processEnv(t, "worker")
+	prod["UPMO_GATEWAY_URL"] = "http://gateway:8082"
+	if _, err := load(lookupFrom(prod)); err == nil || err.Error() != "config: UPMO_GATEWAY_URL must be https" {
+		t.Fatalf("worker HTTP gateway = %v", err)
+	}
+}
+
 // Invariant 11: UPMO_WORKER_URL is https in production; development allows
 // http on loopback and one DNS label.
 func TestWorkerURLMustBeHTTPSInProduction(t *testing.T) {

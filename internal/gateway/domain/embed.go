@@ -1,6 +1,7 @@
 package domain
 
 import (
+	"errors"
 	"fmt"
 	"math"
 	"strings"
@@ -27,6 +28,12 @@ var (
 	ErrEmbeddingAccount error = Invalid("The workspace embedding model cannot be used.")
 	// ErrEmbedCredential is a credential ref on such a call.
 	ErrEmbedCredential error = Invalid("An embed call without a route takes no credential.")
+	// ErrNoReindex is an embed reindex call with no running state.
+	ErrNoReindex error = Invalid("No reindex is running.")
+	// ErrReindexEmbeddingAccount is a running reindex whose account is no longer usable.
+	ErrReindexEmbeddingAccount = errors.New("gateway: the reindex embedding account cannot be used")
+	// ErrReindexEmbedBody is a reindex call that names a caller-controlled route or payer.
+	ErrReindexEmbedBody error = Invalid("A reindex embed call takes no route, credential or person.")
 )
 
 // CheckEmbedInputs rejects an empty batch, a blank text, or a batch over the cap.
