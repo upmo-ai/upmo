@@ -658,6 +658,7 @@ func TestProvisionProvidersQuotasAndBypassResistance(t *testing.T) {
 		"allow_member_routes":     true,
 		"allow_member_connectors": true,
 		"allow_member_agents":     true,
+		"audit_client_details":    true,
 		"sso_required":            false,
 		"spend_ceiling_micro_usd": 999999999,
 	})
@@ -681,6 +682,7 @@ func TestProvisionProvidersQuotasAndBypassResistance(t *testing.T) {
 		"allow_member_routes":     true,
 		"allow_member_connectors": true,
 		"allow_member_agents":     true,
+		"audit_client_details":    true,
 		"sso_required":            false,
 	})
 	wsReq2 := httptest.NewRequest(http.MethodPut, "/api/workspace", bytes.NewReader(wsBody2))

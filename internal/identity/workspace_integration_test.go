@@ -228,6 +228,10 @@ func TestWorkspaceMigrationDownUp(t *testing.T) {
 	if _, err := provider.Up(ctx); err != nil {
 		t.Fatalf("re-up: %v", err)
 	}
+	var auditClientDetails bool
+	if err := owner.QueryRow(ctx, `SELECT audit_client_details FROM identity.workspace WHERE id = true`).Scan(&auditClientDetails); err != nil || !auditClientDetails {
+		t.Fatalf("audit_client_details after re-up = %v, %v; want true, nil", auditClientDetails, err)
+	}
 	var version int
 	if err := owner.QueryRow(ctx, `SELECT max(version_id) FROM identity.goose_db_version WHERE is_applied`).Scan(&version); err != nil {
 		t.Fatal(err)
@@ -299,12 +303,13 @@ func TestWorkspaceHTTP(t *testing.T) {
 		AllowMemberRoutes     bool    `json:"allow_member_routes"`
 		AllowMemberConnectors bool    `json:"allow_member_connectors"`
 		AllowMemberAgents     bool    `json:"allow_member_agents"`
+		AuditClientDetails    bool    `json:"audit_client_details"`
 		SSORequired           bool    `json:"sso_required"`
 	}
 	if err := json.Unmarshal(getMember.Body.Bytes(), &got); err != nil {
 		t.Fatal(err)
 	}
-	if got.Name != "Workspace" || got.TimeZone != "UTC" || got.Locale != "en-GB" || got.SSORequired || !got.AllowMemberProviders {
+	if got.Name != "Workspace" || got.TimeZone != "UTC" || got.Locale != "en-GB" || got.SSORequired || !got.AllowMemberProviders || !got.AuditClientDetails {
 		t.Fatalf("defaults = %+v", got)
 	}
 
@@ -363,6 +368,7 @@ func TestWorkspaceHTTP(t *testing.T) {
 		"allow_member_routes":     true,
 		"allow_member_connectors": false,
 		"allow_member_agents":     true,
+		"audit_client_details":    false,
 		"sso_required":            true,
 	})
 	if putAdmin.Code != http.StatusOK {
@@ -378,7 +384,7 @@ func TestWorkspaceHTTP(t *testing.T) {
 	if got.Name != "Acme Corp" || got.LogoURL != "https://acme.example/logo.svg" ||
 		got.TimeZone != "America/New_York" || got.Locale != "en-US" || got.DefaultRoute != "primary" ||
 		got.DefaultAgentID == nil || *got.DefaultAgentID != agentID ||
-		got.AllowMemberProviders || !got.AllowMemberRoutes || got.AllowMemberConnectors || !got.AllowMemberAgents || !got.SSORequired {
+		got.AllowMemberProviders || !got.AllowMemberRoutes || got.AllowMemberConnectors || !got.AllowMemberAgents || got.AuditClientDetails || !got.SSORequired {
 		t.Fatalf("persisted workspace = %+v", got)
 	}
 
@@ -389,6 +395,7 @@ func TestWorkspaceHTTP(t *testing.T) {
 		"allow_member_routes",
 		"allow_member_connectors",
 		"allow_member_agents",
+		"audit_client_details",
 	} {
 		partial := workspacePayload(map[string]any{"name": "Partial", "sso_required": true})
 		delete(partial, omitted)
@@ -404,7 +411,7 @@ func TestWorkspaceHTTP(t *testing.T) {
 	if err := json.Unmarshal(afterPartial.Body.Bytes(), &got); err != nil {
 		t.Fatal(err)
 	}
-	if got.Name != "Acme Corp" || !got.SSORequired || got.AllowMemberProviders || !got.AllowMemberRoutes || got.AllowMemberConnectors || !got.AllowMemberAgents {
+	if got.Name != "Acme Corp" || !got.SSORequired || got.AllowMemberProviders || !got.AllowMemberRoutes || got.AllowMemberConnectors || !got.AllowMemberAgents || got.AuditClientDetails {
 		t.Fatalf("workspace mutated after partial PUT: %+v", got)
 	}
 }
@@ -642,6 +649,7 @@ func workspacePayload(overrides map[string]any) map[string]any {
 		"allow_member_routes":     true,
 		"allow_member_connectors": true,
 		"allow_member_agents":     true,
+		"audit_client_details":    true,
 		"sso_required":            false,
 	}
 	maps.Copy(payload, overrides)

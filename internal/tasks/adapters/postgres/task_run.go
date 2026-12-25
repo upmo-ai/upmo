@@ -289,7 +289,10 @@ func (w TaskRunWorker) runTaskTurn(ctx context.Context, args app.RunJobArgs) err
 		}
 	}
 	var paidCost int64
-	model := taskgateway.Turns{Client: w.Gateway, TaskID: args.TaskID, ClaimToken: claim.Token, AgentID: agent.ID, TeamID: snapshot.TeamID, LastCost: &paidCost}
+	liveText := &liveWriter{ctx: ctx, write: func(ctx context.Context, text string) error {
+		return w.Store.WriteLiveText(ctx, access, args.TaskID, claim.Token, text, claim.PrivateRead)
+	}}
+	model := taskgateway.Turns{Client: w.Gateway, TaskID: args.TaskID, ClaimToken: claim.Token, AgentID: agent.ID, TeamID: snapshot.TeamID, LastCost: &paidCost, OnText: liveText.add}
 	model.ModelMeta.Route = meta.Route
 	model.ModelMeta.PinProvider = meta.PinProvider
 	model.ModelMeta.PinModel = meta.PinModel
@@ -327,7 +330,7 @@ func (w TaskRunWorker) runTaskTurn(ctx context.Context, args app.RunJobArgs) err
 		Paused: snapshot.Paused, Exposure: agentloop.ExposureState{Tainted: claim.Tainted, PrivateRead: claim.PrivateRead},
 		Catalog: agentloop.NewToolCatalog(tools, nil), Seq: claim.MsgSeq,
 	}
-	reserveModel := reserveBeforeCall{model: model.Bind(), store: w.Store, access: access, taskID: args.TaskID, token: claim.Token, meta: meta}
+	reserveModel := reserveBeforeCall{model: model.Bind(), store: w.Store, access: access, taskID: args.TaskID, token: claim.Token, meta: meta, live: liveText}
 	executor := agentloop.DefaultExecutor{Direct: handlers}
 	if boxClasses := sandboxClasses(tools); len(boxClasses) > 0 {
 		executor.Sandbox = &TaskSandboxManager{
@@ -421,9 +424,12 @@ type reserveBeforeCall struct {
 	taskID string
 	token  string
 	meta   gatewayapi.TaskModelMeta
+	// live is closed when the call returns, before the turn commits.
+	live *liveWriter
 }
 
 func (m reserveBeforeCall) Complete(ctx context.Context, req agentloop.PromptRequest) (agentloop.PromptResponse, error) {
+	defer m.live.close()
 	inputBytes := len(req.System)
 	for _, tool := range req.Tools {
 		inputBytes += len(tool.Name) + len(tool.Description) + len(tool.Schema)

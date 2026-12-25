@@ -452,10 +452,8 @@ func TestMigrateCommandAppliesAllSchemasAndAgents(t *testing.T) {
 		"identity.goose_checksums":  {},
 		"identity.goose_db_version": {},
 		"identity.passkeys": {
-			Table:  []string{"DELETE", "INSERT", "SELECT", "UPDATE"},
+			Table:  []string{"SELECT"},
 			Select: []string{"aaguid", "attestation", "backup_eligible", "backup_state", "created_at", "credential_id", "id", "last_used_at", "name", "public_key", "sign_count", "transports", "user_id"},
-			Insert: []string{"aaguid", "attestation", "backup_eligible", "backup_state", "created_at", "credential_id", "id", "last_used_at", "name", "public_key", "sign_count", "transports", "user_id"},
-			Update: []string{"aaguid", "attestation", "backup_eligible", "backup_state", "created_at", "credential_id", "id", "last_used_at", "name", "public_key", "sign_count", "transports", "user_id"},
 		},
 		"identity.password_verify_window": {},
 		"identity.provision_nonces":       {},
@@ -487,26 +485,20 @@ func TestMigrateCommandAppliesAllSchemasAndAgents(t *testing.T) {
 			Table:  []string{"SELECT"},
 			Select: []string{"external_id", "id", "name"},
 		},
-		"identity.throttle": {
-			Table:  []string{"DELETE", "INSERT", "SELECT", "UPDATE"},
-			Select: []string{"key", "tokens", "updated_at"},
-			Insert: []string{"key", "tokens", "updated_at"},
-			Update: []string{"key", "tokens", "updated_at"},
-		},
+		"identity.throttle": {},
 		"identity.users": {
 			Select: []string{"avatar_key", "disabled_at", "email_hash", "email_hash_key_id", "external_id", "id", "invited_at", "joined_at", "locale", "name", "passkey_offered_at", "role_id", "time_zone", "webauthn_handle"},
 			Update: []string{"joined_at", "passkey_offered_at", "password_hash", "webauthn_handle"},
 		},
 		"identity.webauthn_challenges": {
-			Table:  []string{"DELETE", "INSERT", "UPDATE"},
+			Table:  []string{"DELETE"},
 			Select: []string{"expires_at", "purpose", "user_id"},
 			Insert: []string{"expires_at", "purpose", "session", "token_hash", "user_id"},
-			Update: []string{"expires_at", "purpose", "session", "token_hash", "user_id"},
 		},
 		"identity.workspace": {
 			Table:  []string{"SELECT"},
-			Select: []string{"allow_member_agents", "allow_member_connectors", "allow_member_providers", "allow_member_routes", "default_agent_id", "default_route", "id", "locale", "logo_url", "name", "spend_ceiling_micro_usd", "sso_required", "time_zone", "updated_at"},
-			Update: []string{"allow_member_agents", "allow_member_connectors", "allow_member_providers", "allow_member_routes", "default_agent_id", "default_route", "locale", "logo_url", "name", "sso_required", "time_zone", "updated_at"},
+			Select: []string{"allow_member_agents", "allow_member_connectors", "allow_member_providers", "allow_member_routes", "audit_client_details", "default_agent_id", "default_route", "id", "locale", "logo_url", "name", "spend_ceiling_micro_usd", "sso_required", "time_zone", "updated_at"},
+			Update: []string{"allow_member_agents", "allow_member_connectors", "allow_member_providers", "allow_member_routes", "audit_client_details", "default_agent_id", "default_route", "locale", "logo_url", "name", "sso_required", "time_zone", "updated_at"},
 		},
 		"knowledge.chunks": {
 			Table:  []string{"DELETE", "INSERT", "SELECT"},
@@ -692,6 +684,10 @@ func TestMigrateCommandAppliesAllSchemasAndAgents(t *testing.T) {
 		"tasks.turns": {
 			Table:  []string{"SELECT"},
 			Select: []string{"actor", "body", "cost_micro_usd", "created_at", "id", "input_tokens", "is_error", "model", "offloaded", "output_tokens", "private_read", "role", "run_id", "seq", "tainted", "task_id", "tool_calls", "tool_id", "tool_name"},
+		},
+		"tasks.live_turns": {
+			Table:  []string{"SELECT"},
+			Select: []string{"body", "id", "private_read", "task_id", "updated_at"},
 		},
 	}
 
@@ -993,6 +989,8 @@ func TestRunnerGrantMap(t *testing.T) {
 	want["tasks.findings"] = rolePrivs{Table: []string{"INSERT", "SELECT"}, Select: findingsTableCols, Insert: findingsTableCols}
 	turnCols := []string{"actor", "body", "cost_micro_usd", "created_at", "id", "input_tokens", "is_error", "model", "offloaded", "output_tokens", "private_read", "role", "run_id", "seq", "tainted", "task_id", "tool_calls", "tool_id", "tool_name"}
 	want["tasks.turns"] = rolePrivs{Table: []string{"INSERT", "SELECT"}, Select: turnCols, Insert: turnCols}
+	liveCols := []string{"body", "id", "private_read", "task_id", "updated_at"}
+	want["tasks.live_turns"] = rolePrivs{Table: []string{"INSERT", "SELECT", "UPDATE"}, Select: liveCols, Insert: liveCols, Update: liveCols}
 	approvalCols := []string{"action", "answer", "calls", "created_at", "decided_at", "from_status", "id", "preview", "reason", "state", "task_id", "tool", "untrusted_origin", "user_id"}
 	want["tasks.approvals"] = rolePrivs{Table: []string{"INSERT", "SELECT"}, Select: approvalCols, Insert: approvalCols, Update: []string{"decided_at", "state"}}
 	eventCols := []string{"actor", "at", "from_status", "id", "input", "seq", "task_id", "to_status"}

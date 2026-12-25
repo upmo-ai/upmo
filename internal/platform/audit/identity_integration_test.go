@@ -44,6 +44,8 @@ func newKit(t *testing.T) *kit {
 	log := slog.New(slog.NewTextHandler(io.Discard, nil))
 	sessions := identity.Sessions(appPool, identity.IdleTimeout, identity.MaxAge)
 	emails := sealer.WorkerEmail(t, owner)
+	members := identity.Members(appPool, emails, "http://localhost:5173", nil, log)
+	tokens := identity.APITokens(appPool, log)
 	passkeys, err := identity.Passkeys(appPool, emails, sessions, "http://localhost:5173", "localhost", log)
 	if err != nil {
 		t.Fatal(err)
@@ -53,13 +55,14 @@ func newKit(t *testing.T) *kit {
 	mux := http.NewServeMux()
 	// MountAPITokens registers the session routes and accepts a bearer on
 	// GET /api/session, as brain does; there is no separate MountSessions.
-	identity.MountAPITokens(mux, sessions, identity.APITokens(appPool, log), log, passwords.HasPassword, appPool, nil)
+	identity.MountAPITokens(mux, sessions, tokens, log, passwords.HasPassword, appPool, nil)
 	identity.MountPasskeys(mux, passkeys, passwords, nil)
-	identity.MountMembers(mux, identity.Members(appPool, emails, "http://localhost:5173", nil, log), sessions)
+	identity.MountMembers(mux, members, sessions)
 	identity.MountRoles(mux, identity.Roles(appPool, log), sessions)
 	identity.MountTeams(mux, identity.Teams(appPool, log), sessions)
 	identity.MountConnectorGrants(mux, identity.ConnectorGrants(appPool), passkeys)
 	identity.MountWorkspace(mux, identity.Workspace(appPool), passkeys)
+	(&audit.ReadHandler{Pool: appPool}).Mount(mux, audit.Guard(auditCallers{sessions: sessions, tokens: tokens, members: members}))
 	return &kit{owner: owner, app: appPool, served: mount(t, mux, appPool), passkeys: passkeys}
 }
 
@@ -618,8 +621,13 @@ func TestPasskeyLifecycleSealsEvents(t *testing.T) {
 
 	// The fresh sign-in may remove the spare passkey.
 	fresh := cookieValue(t, finish, httpapi.CookieName)
-	if rec := k.sessionCall(http.MethodDelete, "/api/passkeys/"+ids[2], fresh, nil); rec.Code != http.StatusOK {
-		t.Fatalf("remove = %d %s", rec.Code, rec.Body.String())
+	var credential []byte
+	if err := k.owner.QueryRow(context.Background(), `SELECT credential_id FROM identity.passkeys WHERE id = $1::uuid`, ids[2]).Scan(&credential); err != nil {
+		t.Fatal(err)
+	}
+	rec = k.sessionCall(http.MethodDelete, "/api/passkeys/"+ids[2], fresh, nil)
+	if want := `{"credential_id":"` + base64.RawURLEncoding.EncodeToString(credential) + `"}` + "\n"; rec.Code != http.StatusOK || rec.Body.String() != want {
+		t.Fatalf("remove = %d %q, want 200 %q", rec.Code, rec.Body.String(), want)
 	}
 	row, _ = lastEvent(t, k.owner)
 	if row.Action != audit.PasskeyRemove || row.TargetID != ids[2] {
@@ -1567,6 +1575,7 @@ func TestWorkspaceUpdateAndSSOSignInAudit(t *testing.T) {
 		"allow_member_routes":     true,
 		"allow_member_connectors": true,
 		"allow_member_agents":     true,
+		"audit_client_details":    true,
 		"sso_required":            false,
 	})
 	if deniedPut.Code != http.StatusForbidden {
@@ -1589,6 +1598,7 @@ func TestWorkspaceUpdateAndSSOSignInAudit(t *testing.T) {
 		"allow_member_routes":     true,
 		"allow_member_connectors": true,
 		"allow_member_agents":     true,
+		"audit_client_details":    true,
 		"sso_required":            true,
 	}
 	k.passkeySessions(t)

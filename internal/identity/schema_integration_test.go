@@ -536,7 +536,7 @@ func TestPasswordChangeDoesNotFireTheOwnerGuard(t *testing.T) {
 		  (SELECT count(*) FROM pg_constraint WHERE conname = 'users_name_check'),
 		  (SELECT count(*) FROM pg_indexes WHERE schemaname = 'identity' AND indexname = 'shares_object'),
 		  (SELECT count(*) FROM pg_indexes WHERE schemaname = 'identity' AND indexname = 'sign_in_links_id'),
-		  (SELECT count(*) FROM pg_indexes WHERE schemaname = 'identity' AND indexname = 'throttle_updated')`).Scan(&nameCheck, &shares, &links, &throttle); err != nil {
+		  (SELECT count(*) FROM pg_indexes WHERE schemaname = 'identity' AND indexname = 'throttle_full_at')`).Scan(&nameCheck, &shares, &links, &throttle); err != nil {
 		t.Fatal(err)
 	}
 	if nameCheck != 1 || shares != 1 || links != 1 || throttle != 1 {

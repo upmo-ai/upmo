@@ -275,7 +275,7 @@ func (h Passkeys) addFinish(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	body, _ := io.ReadAll(io.LimitReader(r.Body, 1<<16))
-	if err := h.Pass.FinishAdd(r.Context(), session.UserID, session.ID, challenge(r), body); err != nil {
+	if err := h.Pass.FinishAdd(r.Context(), session.UserID, session.ID, session.TokenHash, challenge(r), body); err != nil {
 		clearChallenge(w)
 		if refuseSignedOut(w, err) {
 			return
@@ -299,7 +299,7 @@ func (h Passkeys) rename(w http.ResponseWriter, r *http.Request) {
 		writeRaw(w, http.StatusBadRequest, unauthorized)
 		return
 	}
-	if err := h.Pass.Store.RenamePasskey(r.Context(), session.UserID, r.PathValue("id"), input.Name); err != nil {
+	if err := h.Pass.Store.RenamePasskey(r.Context(), session.TokenHash, r.PathValue("id"), input.Name); err != nil {
 		writeRaw(w, http.StatusNotFound, unauthorized)
 		return
 	}
@@ -311,7 +311,7 @@ func (h Passkeys) remove(w http.ResponseWriter, r *http.Request) {
 	if !ok {
 		return
 	}
-	credentialID, err := h.Pass.RemovePasskey(r.Context(), session.UserID, session.ID, r.PathValue("id"))
+	credentialID, err := h.Pass.RemovePasskey(r.Context(), session.UserID, session.ID, session.TokenHash, r.PathValue("id"))
 	if errors.Is(err, app.ErrLastPasskey) {
 		writeRaw(w, http.StatusConflict, lastPasskey)
 		return
