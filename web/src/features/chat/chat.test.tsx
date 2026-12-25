@@ -5,6 +5,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { App } from "../../App";
 import { BrainError, createStubApi, type ApiClient, type Chat, type ChatSummary } from "../../app/api";
 import { AppProviders } from "../../theme";
+import type { ChatAttempt } from "./types";
 
 // A reply that lands at once, so most tests do not wait for the stub's delay.
 const quick = () => createStubApi({ replyDelayMs: 0 });
@@ -1859,5 +1860,99 @@ describe("UPM-540 chat message chrome", () => {
     expect(within(log).queryByText(/^18 tokens/)).toBeNull();
     expect(within(log).getByText(/ · 184 tokens · /)).toBeTruthy();
     expect(within(log).getAllByRole("button", { name: "Retry" })).toHaveLength(1);
+  });
+});
+
+describe("UPM-356 a reply stopped by a spend limit", () => {
+  afterEach(() => {
+    cleanup();
+  });
+
+  const raise = "You can raise it in workspace settings.";
+  const ask = "Someone who manages workspace settings can raise it.";
+  const resets = "It resets on January 1.";
+
+  /** The roadmap chat answered by one failed reply with attempts, read by a person of view. */
+  function limitClient(attempts: ChatAttempt[], view: "admin" | "member", body = "") {
+    const base = quick();
+    const session = { answered: false };
+    const client: ApiClient = {
+      ...base,
+      session: {
+        async get() {
+          const user = { ...(await base.session.get()), view };
+          session.answered = true;
+          return user;
+        },
+      },
+      chats: {
+        ...base.chats,
+        async get(id) {
+          const chat = await base.chats.get(id);
+          if (id !== "roadmap-priorities") return chat;
+          return { ...chat, lines: [chat.lines[0], { ...retriedReply("limit-1", body, "failed"), attempts }] };
+        },
+      },
+    };
+    return { client, session };
+  }
+
+  async function limitShown(attempts: ChatAttempt[], view: "admin" | "member", body = "") {
+    const { client, session } = limitClient(attempts, view, body);
+    renderChat("/chat", client);
+    await waitFor(() => expect(session.answered).toBe(true));
+    await waitFor(() => expect(messageLog().querySelector(".chat-failed")).not.toBeNull());
+    return messageLog();
+  }
+
+  const limitText = (log: HTMLElement) => log.querySelector(".chat-limit")?.textContent;
+
+  for (const [limit, words] of [
+    ["person", "You reached your monthly spend limit."],
+    ["workspace", "The workspace reached its monthly spend limit."],
+  ] as const) {
+    it(`says a ${limit} limit stopped the reply, who can raise it and when it resets`, async () => {
+      const attempts: ChatAttempt[] = [{ model: "", reason: "spend limit reached", limit, resets_on: "2027-01-01" }];
+      let log = await limitShown(attempts, "member");
+      await waitFor(() => expect(limitText(log)).toBe(`${words} ${ask} ${resets}`));
+      expect(within(log).queryByRole("link", { name: "workspace settings" })).toBeNull();
+      expect(log.querySelector(".chat-attempts")).toBeNull();
+      cleanup();
+
+      log = await limitShown(attempts, "admin");
+      await waitFor(() => expect(limitText(log)).toBe(`${words} ${raise} ${resets}`));
+      expect(within(log).getByRole("link", { name: "workspace settings" }).getAttribute("href")).toBe("/admin/workspace");
+    });
+  }
+
+  it("says a ceiling is set outside the workspace, with no one to raise it", async () => {
+    const attempts: ChatAttempt[] = [{ model: "", reason: "spend limit reached", limit: "ceiling", resets_on: "2027-01-01" }];
+    const words = `The workspace reached its monthly spend limit. This limit is set outside the workspace. ${resets}`;
+    for (const view of ["member", "admin"] as const) {
+      const log = await limitShown(attempts, view);
+      await waitFor(() => expect(limitText(log)).toBe(words));
+      expect(within(log).queryByRole("link", { name: "workspace settings" })).toBeNull();
+      cleanup();
+    }
+  });
+
+  it("keeps the models tried before the limit and the partial text", async () => {
+    const log = await limitShown(
+      [
+        { model: "m1", reason: "timed out" },
+        { model: "m2", reason: "spend limit reached", limit: "person", resets_on: "2027-01-01" },
+      ],
+      "member",
+      "Partial answer",
+    );
+    await waitFor(() => expect(limitText(log)).toBe(`You reached your monthly spend limit. ${ask} ${resets}`));
+    expect(log.querySelector(".chat-attempts")?.textContent).toBe("Tried m1 (timed out).");
+    expect(within(log).getByText("Partial answer")).toBeTruthy();
+  });
+
+  it("reads a failed line with no limit as before", async () => {
+    const log = await limitShown([{ model: "m1", reason: "timed out" }, { model: "m2", reason: "spend limit reached" }], "admin");
+    expect(log.querySelector(".chat-attempts")?.textContent).toBe("Tried m1 (timed out), then m2 (spend limit reached).");
+    expect(log.querySelector(".chat-limit")).toBeNull();
   });
 });

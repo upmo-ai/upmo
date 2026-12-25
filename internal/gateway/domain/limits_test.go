@@ -122,6 +122,37 @@ func TestCheckLimit(t *testing.T) {
 	}
 }
 
+func TestLimitThreshold(t *testing.T) {
+	p := func(v int64) *int64 { return &v }
+	const maxInt = int64(^uint64(0) >> 1)
+	for _, tc := range []struct {
+		name    string
+		limit   *int64
+		spent   int64
+		refused *int64
+		want    int
+	}{
+		{"no limit", nil, maxInt, p(0), 0},
+		{"under 80%", p(50_000_000), 39_999_999, nil, 0},
+		{"at 80%", p(50_000_000), 40_000_000, nil, 80},
+		{"just under the limit", p(50_000_000), 49_999_999, nil, 80},
+		{"at the limit", p(50_000_000), 50_000_000, nil, 100},
+		{"limit 1 unspent", p(1), 0, nil, 0},
+		{"limit 1 spent", p(1), 1, nil, 100},
+		{"limit 0 unspent", p(0), 0, nil, 100},
+		{"refused at this limit", p(50_000_000), 1_000_000, p(50_000_000), 100},
+		{"refused at an older limit", p(60_000_000), 1_000_000, p(50_000_000), 0},
+		{"max under 80%", p(maxInt), maxInt - maxInt/5 - 1, nil, 0},
+		{"max at 80%", p(maxInt), maxInt - maxInt/5, nil, 80},
+		{"max just under", p(maxInt), maxInt - 1, nil, 80},
+		{"max reached", p(maxInt), maxInt, nil, 100},
+	} {
+		if got := LimitThreshold(tc.limit, tc.spent, tc.refused); got != tc.want {
+			t.Errorf("%s: LimitThreshold = %d, want %d", tc.name, got, tc.want)
+		}
+	}
+}
+
 func TestCleanLimitInput(t *testing.T) {
 	p := func(v int64) *int64 { return &v }
 	uid := "018F3B2C-7A10-7C4A-8E11-111111111111"

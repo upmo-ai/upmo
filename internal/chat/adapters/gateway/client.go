@@ -14,6 +14,7 @@ import (
 	"net/http"
 	"net/url"
 	"strings"
+	"time"
 
 	"github.com/google/uuid"
 
@@ -123,11 +124,15 @@ type Done struct {
 }
 
 // Failure is the error frame of a stream: the class, the model that was
-// writing, and a message meant for logs only.
+// writing, and a message meant for logs only. Limit and ResetsOn, on a spend
+// limit refusal, name the limit (person, workspace, ceiling or automation)
+// and the first day of the next period, YYYY-MM-DD.
 type Failure struct {
-	Class   string `json:"failure_class"`
-	Model   string `json:"model"`
-	Message string `json:"message"`
+	Class    string `json:"failure_class"`
+	Model    string `json:"model"`
+	Message  string `json:"message"`
+	Limit    string `json:"limit_kind"`
+	ResetsOn string `json:"resets_on"`
 }
 
 func (f *Failure) Error() string {
@@ -324,8 +329,23 @@ func oneFrame(text string, onDelta func(string), onAttempt func(Attempt)) (*Done
 	case f.Done != nil:
 		return f.Done, nil
 	case f.Error != nil:
+		if !knownLimit(f.Error) {
+			f.Error.Limit, f.Error.ResetsOn = "", ""
+		}
 		return nil, f.Error
 	default:
 		return nil, fmt.Errorf("chat: gateway frame")
 	}
+}
+
+// knownLimit reports whether a failure carries a limit kind chat knows and a
+// YYYY-MM-DD reset day, on a limit_reached frame.
+func knownLimit(f *Failure) bool {
+	switch f.Limit {
+	case "person", "workspace", "ceiling", "automation":
+	default:
+		return false
+	}
+	day, err := time.Parse(time.DateOnly, f.ResetsOn)
+	return f.Class == ClassLimitReached && err == nil && day.Format(time.DateOnly) == f.ResetsOn
 }

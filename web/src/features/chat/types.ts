@@ -55,7 +55,13 @@ export type LineStatus = "done" | "failed" | "stopped" | "pending";
 export interface ChatAttempt {
   model: string;
   reason: string;
+  /** The spend limit that stopped the reply. Only the person who asked gets it. */
+  limit?: ChatLimitKind;
+  /** The day the limit resets, YYYY-MM-DD. Set with limit. */
+  resets_on?: string;
 }
+
+export type ChatLimitKind = "person" | "workspace" | "ceiling";
 
 /** A model that failed before the reply began, and the one tried next. */
 export interface ChatNotice {
