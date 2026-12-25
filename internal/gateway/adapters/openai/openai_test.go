@@ -57,6 +57,53 @@ func TestAdapterMapsStatusToClass(t *testing.T) {
 	}
 }
 
+func TestOpenAISendsImageParts(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		msg  domain.Message
+		want string
+	}{
+		{
+			name: "image then message text",
+			msg:  domain.Message{Role: domain.RoleUser, Text: "What is this?", Parts: []domain.Part{{Kind: domain.InputImage, MIMEType: "image/png", Data: "YWJj"}}},
+			want: `[{"type":"image_url","image_url":{"url":"data:image/png;base64,YWJj","detail":"high"}},{"type":"text","text":"What is this?"}]`,
+		},
+		{
+			name: "image and blank text",
+			msg:  domain.Message{Role: domain.RoleUser, Parts: []domain.Part{{Kind: domain.InputImage, MIMEType: "image/png", Data: "YWJj"}}},
+			want: `[{"type":"image_url","image_url":{"url":"data:image/png;base64,YWJj","detail":"high"}}]`,
+		},
+		{
+			name: "text parts preserve order",
+			msg:  domain.Message{Role: domain.RoleUser, Parts: []domain.Part{{Kind: domain.InputText, Text: "first"}, {Kind: domain.InputText, Text: "second"}}},
+			want: `[{"type":"text","text":"first"},{"type":"text","text":"second"}]`,
+		},
+		{
+			name: "no parts remains a string",
+			msg:  domain.Message{Role: domain.RoleUser, Text: "What is this?"},
+			want: `"What is this?"`,
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			raw, err := encodeChat("m", domain.Request{Messages: []domain.Message{tc.msg}})
+			if err != nil {
+				t.Fatal(err)
+			}
+			var body struct {
+				Messages []struct {
+					Content json.RawMessage `json:"content"`
+				} `json:"messages"`
+			}
+			if err := json.Unmarshal(raw, &body); err != nil {
+				t.Fatal(err)
+			}
+			if len(body.Messages) != 1 || string(body.Messages[0].Content) != tc.want {
+				t.Fatalf("content = %s, want %s", body.Messages[0].Content, tc.want)
+			}
+		})
+	}
+}
+
 func TestAdapterEmbedOrdersByIndex(t *testing.T) {
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if r.URL.Path != "/v1/embeddings" {

@@ -60,6 +60,22 @@ func (m *memLedger) Record(_ context.Context, row domain.Entry) error {
 	return nil
 }
 
+type imageHoldLimit struct {
+	want int64
+	got  int64
+}
+
+func (l *imageHoldLimit) Reserve(_ context.Context, req ReserveRequest) (Reservation, error) {
+	l.got = req.Estimate
+	if req.Estimate != l.want {
+		return Reservation{}, domain.Invalid("image hold estimate is wrong")
+	}
+	return Reservation{}, domain.LimitReached{Kind: domain.LimitPerson}
+}
+
+func (*imageHoldLimit) Settle(context.Context, Reservation, domain.Entry) error { return nil }
+func (*imageHoldLimit) Release(context.Context, Reservation) error              { return nil }
+
 func TestDispatchRetriesThenAdvances(t *testing.T) {
 	house := domain.Account{ID: "h", Adapter: "fake", CredentialRef: "house", House: true}
 	r := domain.Route{
@@ -1374,7 +1390,7 @@ func TestDispatchRefusesUnsupportedInputBeforeProviderCall(t *testing.T) {
 	in := domain.Input{
 		Messages: []domain.Message{{
 			Role:  domain.RoleUser,
-			Parts: []domain.Part{{Kind: domain.InputImage, MIMEType: "image/png", Data: "abc"}},
+			Parts: []domain.Part{{Kind: domain.InputImage, MIMEType: "image/png", Data: "YWJj"}},
 		}},
 	}
 	_, err := disp.ChatCall(context.Background(), "draft", "", domain.Principal{}, in)
@@ -1393,5 +1409,35 @@ func TestDispatchRefusesUnsupportedInputBeforeProviderCall(t *testing.T) {
 	}
 	if streamer.calls != 0 || sink.deltas != 0 || sink.done != nil || sink.fail != nil {
 		t.Fatalf("stream touched provider or sink: calls=%d sink=%+v", streamer.calls, sink)
+	}
+}
+
+func TestRequestInputBytesCountsImagesFlat(t *testing.T) {
+	for _, data := range []string{"YWJj", strings.Repeat("x", 5<<20)} {
+		got := requestInputBytes(domain.Request{Messages: []domain.Message{{
+			Role:  domain.RoleUser,
+			Parts: []domain.Part{{Kind: domain.InputImage, MIMEType: "image/png", Data: data}},
+		}}})
+		if got != 40_000 {
+			t.Fatalf("image input bytes = %d, want 40000", got)
+		}
+	}
+}
+
+func TestImageHoldRespectsTheLimit(t *testing.T) {
+	account := domain.Account{ID: "metered", Provider: "openai", Adapter: "recording", CredentialRef: "house", House: true, PlanKind: domain.PlanMetered}
+	provider := &scriptChatter{reply: "never"}
+	limit := &imageHoldLimit{want: domain.ReserveEstimate(domain.PlanMetered, domain.ReserveHoldMicroUSDPerMTok, 40_000, 0)}
+	d := Dispatch{
+		Routes:  memRoutes{domain.Route{Name: "draft", Capability: domain.CapChat, Links: []domain.Link{{Position: 1, Account: account, Model: "vision"}}}},
+		Secrets: memSecrets{map[string]string{"house": "secret"}}, Limits: limit,
+		Prices: inputPrices{inputs: map[string][]string{"vision": {domain.InputText, domain.InputImage}}},
+		Chat:   map[string]Chatter{"recording": provider},
+	}
+	in := domain.Input{Messages: []domain.Message{{Role: domain.RoleUser, Parts: []domain.Part{{Kind: domain.InputImage, MIMEType: "image/png", Data: "YWJj"}}}}}
+	_, err := d.ChatCall(t.Context(), "draft", "", domain.Principal{User: "u1", Source: domain.SourceChat}, in)
+	var reached domain.LimitReached
+	if !errors.As(err, &reached) || provider.calls != 0 || limit.got != limit.want {
+		t.Fatalf("err=%v calls=%d hold=%d, want LimitReached, zero calls, and %d", err, provider.calls, limit.got, limit.want)
 	}
 }
