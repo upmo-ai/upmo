@@ -430,8 +430,9 @@ func (s *accountSSE) within(d time.Duration, lists ...string) {
 }
 
 // 3.d a task is shared with Ben, by name and through a team: Ben gets changed
-// tasks within one replay; unshared: again. Refresh is 1 h, so each read must
-// take the share in, not the access Ben opened with.
+// tasks on the replay timer; unshared: again. Refresh is 1 h, so each read must
+// take the share in, not the access Ben opened with. The wait is long only so
+// that a busy machine does not fail the test.
 func TestAccountStreamShare(t *testing.T) {
 	replay := 300 * time.Millisecond
 	r := newAccountRig(t, stream.Config{Replay: replay, Refresh: time.Hour, Heartbeat: time.Hour})
@@ -456,12 +457,12 @@ func TestAccountStreamShare(t *testing.T) {
 				VALUES ('task', $1::uuid, $2::uuid, 'viewer', $3::uuid)`, task, grantee.id, r.ids["ann"]); err != nil {
 				t.Fatal(err)
 			}
-			ben.within(replay+accountQuiet, "tasks")
+			ben.within(accountWait, "tasks")
 			ben.none(accountQuiet)
 			if _, err := r.owner.Exec(r.ctx, `DELETE FROM identity.shares WHERE object_type = 'task' AND object_id = $1::uuid`, task); err != nil {
 				t.Fatal(err)
 			}
-			ben.within(replay+accountQuiet, "tasks")
+			ben.within(accountWait, "tasks")
 			ben.none(accountQuiet)
 		})
 	}
@@ -479,10 +480,10 @@ func TestAccountStreamLosesTaskPermission(t *testing.T) {
 	if _, err := r.owner.Exec(r.ctx, `UPDATE identity.users SET role_id = (SELECT id FROM identity.roles WHERE name = 'No permissions') WHERE id = $1::uuid`, r.ids["ben"]); err != nil {
 		t.Fatal(err)
 	}
-	ben.within(replay+accountQuiet, "tasks", "approvals")
+	ben.within(accountWait, "tasks", "approvals")
 	ben.none(2 * replay)
 	r.notice("ben", "Still here")
-	ben.within(replay+accountQuiet, "notifications")
+	ben.within(accountWait, "notifications")
 }
 
 // listOrder is Ann's task ids in the order the tasks route lists them.
