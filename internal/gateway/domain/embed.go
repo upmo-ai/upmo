@@ -34,6 +34,10 @@ var (
 	ErrReindexEmbeddingAccount = errors.New("gateway: the reindex embedding account cannot be used")
 	// ErrReindexEmbedBody is a reindex call that names a caller-controlled route or payer.
 	ErrReindexEmbedBody error = Invalid("A reindex embed call takes no route, credential or person.")
+	// ErrTestEmbedBody is a test embed call with caller-controlled routing or text.
+	ErrTestEmbedBody error = Invalid("A test embed call names one account and one person.")
+	// ErrTestEmbedding is a test response that cannot become an Upmo vector.
+	ErrTestEmbedding error = Invalid("The test embedding is not usable.")
 )
 
 // CheckEmbedInputs rejects an empty batch, a blank text, or a batch over the cap.

@@ -300,6 +300,8 @@ type UsageLimitsHandler = httpapi.UsageLimitsHandler
 // UsageHandler serves the usage reports to a signed-in person.
 type UsageHandler = httpapi.UsageHandler
 
+// EmbeddingSettingsHandler serves the embedding-model settings routes.
+
 // A model request and the input it is built from.
 type (
 	Input                 = domain.Input

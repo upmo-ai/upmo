@@ -1666,6 +1666,51 @@ func (d Dispatch) ReindexEmbedCall(ctx context.Context, who domain.Principal, in
 	return d.embedCall(ctx, "", "", who, inputs, true)
 }
 
+// TestEmbedCall checks one candidate workspace embedding model with a fixed
+// input. The account lookup and person key mode are deliberately distinct
+// from the installed workspace setting.
+func (d Dispatch) TestEmbedCall(ctx context.Context, who domain.Principal, accountID, model string) (string, [][]float32, error) {
+	if who.User == "" || who.Source != domain.SourceSystem {
+		return "", nil, domain.ErrTestEmbedBody
+	}
+	state, ok := d.Workspace.(interface {
+		TestEmbeddingLink(context.Context, string, string) (domain.Link, error)
+	})
+	if !ok {
+		return "", nil, domain.ErrEmbeddingAccount
+	}
+	link, err := state.TestEmbeddingLink(ctx, accountID, model)
+	if err != nil {
+		return "", nil, err
+	}
+	embedder := d.Embed[link.Account.Adapter]
+	if embedder == nil {
+		return "", nil, domain.ErrEmbeddingAccount
+	}
+	input := []string{"Upmo embedding test"}
+	key, err := d.Secrets.Read(ctx, keyRequest(link, "", who, true))
+	if err != nil {
+		return "", nil, err
+	}
+	attempt := Attempt{Adapter: link.Account.Adapter, BaseURL: link.Account.BaseURL, Model: link.Model, PlanKind: link.Account.PlanKind, Secret: key.Secret}
+	ctx, cancel := context.WithTimeout(ctx, 10*time.Second)
+	defer cancel()
+	vectors, usage, class, err := embedder.Embed(ctx, attempt, input)
+	if err != nil || class != domain.ClassOK {
+		if err == nil {
+			err = fmt.Errorf("gateway: test embed %s", class)
+		}
+		return "", nil, err
+	}
+	if err := domain.CheckEmbeddings(1, vectors); err != nil {
+		return "", nil, domain.ErrTestEmbedding
+	}
+	if _, _, _, err := d.recordAttempt(ctx, "embedding:test", key.billed(link), key.ViaTeam, who, class, usage, len(input[0]), 0, time.Now(), true, false, Reservation{}, true); err != nil {
+		return "", nil, err
+	}
+	return link.Model, vectors, nil
+}
+
 func (d Dispatch) embedCall(ctx context.Context, routeName, credentialRef string, who domain.Principal, inputs []string, reindex bool) (string, [][]float32, error) {
 	if err := domain.CheckEmbedInputs(inputs); err != nil {
 		return "", nil, err
