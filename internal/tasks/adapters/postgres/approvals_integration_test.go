@@ -1075,6 +1075,13 @@ func TestDenyAPlanWithANoteOverHTTP(t *testing.T) {
 	if got := taskStatus(t, owner, taskID); got != string(domain.NeedsApproval) {
 		t.Fatalf("task is %s after refusals", got)
 	}
+	approvalOf := strings.TrimSuffix(strings.TrimPrefix(denyPath, "/api/approvals/"), "/deny")
+	if got := taskText(t, owner, `SELECT answer FROM tasks.approvals WHERE id = $1`, approvalOf); got != "" {
+		t.Fatalf("answer after refusals = %q, want empty", got)
+	}
+	if got := chatBodies(taskID); len(got) != 0 {
+		t.Fatalf("chat bodies after refusals = %q, want none", got)
+	}
 
 	code, body := sendBody(h, "owner", denyPath, `{"note":"  split step 2  "}`)
 	if code != http.StatusOK {
@@ -1086,8 +1093,11 @@ func TestDenyAPlanWithANoteOverHTTP(t *testing.T) {
 	if got := taskStatus(t, owner, taskID); got != string(domain.Planning) {
 		t.Fatalf("task is %s after the deny, want Planning", got)
 	}
-	if got := chatBodies(taskID); !equalLines(got, []string{"split step 2"}) {
-		t.Fatalf("chat bodies = %q, want [\"split step 2\"]", got)
+	if got := taskText(t, owner, `SELECT answer FROM tasks.approvals WHERE id = $1`, approvalOf); got != "split step 2" {
+		t.Fatalf("answer = %q, want split step 2", got)
+	}
+	if got := chatBodies(taskID); len(got) != 0 {
+		t.Fatalf("chat bodies = %q, want none", got)
 	}
 
 	// No body at all still denies the plan, and leaves no note.
