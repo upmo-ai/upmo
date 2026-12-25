@@ -31,6 +31,7 @@ import (
 	"github.com/upmo-ai/upmo/internal/kernel"
 	"github.com/upmo-ai/upmo/internal/knowledge"
 	"github.com/upmo-ai/upmo/internal/memory"
+	"github.com/upmo-ai/upmo/internal/platform/account"
 	"github.com/upmo-ai/upmo/internal/platform/audit"
 	"github.com/upmo-ai/upmo/internal/platform/brainops"
 	"github.com/upmo-ai/upmo/internal/platform/buildinfo"
@@ -41,6 +42,7 @@ import (
 	"github.com/upmo-ai/upmo/internal/platform/logging"
 	"github.com/upmo-ai/upmo/internal/platform/metrics"
 	"github.com/upmo-ai/upmo/internal/platform/notices"
+	"github.com/upmo-ai/upmo/internal/platform/stream"
 	"github.com/upmo-ai/upmo/internal/platform/svcsig"
 	"github.com/upmo-ai/upmo/internal/platform/tlscheck"
 	"github.com/upmo-ai/upmo/internal/platform/trustfence"
@@ -272,6 +274,7 @@ type App struct {
 	boxes       *runtime.TaskSandboxes
 	streams     *tasks.StreamHub
 	chatStreams *chat.StreamHub
+	accounts    *account.Hub[tasks.Access]
 	runner      *pgxpool.Pool
 	ownsRunner  bool
 	ownsApp     bool
@@ -350,6 +353,9 @@ func (a *App) closeStreams() {
 	}
 	if a.chatStreams != nil {
 		a.chatStreams.Close()
+	}
+	if a.accounts != nil {
+		a.accounts.Close()
 	}
 }
 
@@ -860,11 +866,16 @@ func New(ctx context.Context, cfg Config, opts ...Option) (*App, error) {
 	streams.Start(ctx)
 	chatStreams := chat.NewStreamHub(pool, listenConn, log, chat.StreamConfig{})
 	chatStreams.Start(ctx)
+	accounts := newAccountHub(pool, ideps.runner, ideps.notices, stream.Listener{
+		Config: listenConn, Log: log, Channel: "account_stream", Subject: "person", ApplicationName: "upmo-account-stream",
+	}, log, stream.Config{Replay: 15 * time.Second})
+	accounts.Start(ctx)
 
-	handler, err := buildHandler(deps, ideps, boxes, work, streams, chatStreams, o)
+	handler, err := buildHandler(deps, ideps, boxes, work, streams, chatStreams, accounts, o)
 	if err != nil {
 		streams.Close()
 		chatStreams.Close()
+		accounts.Close()
 		_ = work.Stop(ctx)
 		cleanupPools()
 		return nil, err
@@ -879,6 +890,7 @@ func New(ctx context.Context, cfg Config, opts ...Option) (*App, error) {
 		boxes:       boxes,
 		streams:     streams,
 		chatStreams: chatStreams,
+		accounts:    accounts,
 		runner:      runner,
 		ownsRunner:  ownsRunner,
 		ownsApp:     ownsApp,
@@ -894,6 +906,7 @@ func buildHandler(
 	work *jobs.Client,
 	streams *tasks.StreamHub,
 	chatStreams *chat.StreamHub,
+	accounts *account.Hub[tasks.Access],
 	o options,
 ) (http.Handler, error) {
 	pool := deps.App
@@ -978,6 +991,45 @@ func buildHandler(
 				return tasks.Access{}, false, err
 			}
 			return taskAccess(ctx, person.UserID)
+		},
+	}.Mount(mux, func(next http.Handler) http.Handler {
+		return identity.RequireSession(sessions, next)
+	})
+
+	// The account stream reads with the person's task access. A person without
+	// one still has notifications, so a missing task access is the user id
+	// alone and never a lost stream.
+	accountAccess := func(ctx context.Context, user identity.UserID) (tasks.Access, error) {
+		access, ok, err := taskAccess(ctx, user)
+		if err != nil {
+			return tasks.Access{}, err
+		}
+		if !ok {
+			return tasks.Access{UserID: user.String()}, nil
+		}
+		return access, nil
+	}
+	account.Handler[tasks.Access]{
+		Hub:     accounts,
+		Metrics: reg,
+		Access: func(r *http.Request) (string, tasks.Access, bool) {
+			person, ok := identity.SessionFrom(r.Context())
+			if !ok {
+				return "", tasks.Access{}, false
+			}
+			access, err := accountAccess(r.Context(), person.UserID)
+			if err != nil {
+				access = tasks.Access{UserID: person.UserID.String()}
+			}
+			return person.UserID.String(), access, true
+		},
+		Renew: func(ctx context.Context, r *http.Request) (tasks.Access, bool, error) {
+			person, ok, err := identity.Recheck(ctx, sessions, r)
+			if err != nil || !ok {
+				return tasks.Access{}, false, err
+			}
+			access, err := accountAccess(ctx, person.UserID)
+			return access, err == nil, err
 		},
 	}.Mount(mux, func(next http.Handler) http.Handler {
 		return identity.RequireSession(sessions, next)
@@ -1426,6 +1478,49 @@ func taskAccessFor(ctx context.Context, members identity.MemberService, user ide
 		SharedView: shares.SharedView,
 		SharedEdit: shares.SharedEdit,
 	}, true, nil
+}
+
+// newAccountHub is the account stream over the three lists the task pages and
+// the bell read, each through its existing read and with the person's own
+// access. A refused task or approvals read is an empty list.
+func newAccountHub(pool, runner *pgxpool.Pool, noticeStore notices.Store, feed stream.Feed, log *slog.Logger, cfg stream.Config) *account.Hub[tasks.Access] {
+	book := tasks.NewStore(pool, runner, nil)
+	return account.NewHub([]account.Reader[tasks.Access]{
+		{List: "tasks", Read: func(ctx context.Context, access tasks.Access) (any, error) {
+			list, err := tasks.ListTasks(ctx, book, access)
+			if errors.Is(err, tasks.ErrAccess) {
+				return nil, nil
+			}
+			if err != nil {
+				return nil, err
+			}
+			// A lease renewal moves updated_at, and with it the order. The
+			// page shows neither, so neither counts as a change.
+			for i := range list {
+				list[i].UpdatedAt = time.Time{}
+			}
+			slices.SortFunc(list, func(a, b tasks.TaskSummary) int { return strings.Compare(a.ID, b.ID) })
+			return list, nil
+		}},
+		{List: "approvals", Read: func(ctx context.Context, access tasks.Access) (any, error) {
+			// The approvals route refuses an empty allow list the same way.
+			if access.Allow == "" {
+				return nil, nil
+			}
+			list, err := book.Approvals(ctx, access)
+			if errors.Is(err, tasks.ErrAccess) {
+				return nil, nil
+			}
+			return list, err
+		}},
+		{List: "notifications", Read: func(ctx context.Context, access tasks.Access) (any, error) {
+			person, err := uuid.Parse(access.UserID)
+			if err != nil {
+				return nil, err
+			}
+			return noticeStore.List(ctx, person, notices.MaxLimit)
+		}},
+	}, feed, log, cfg)
 }
 
 func agentAccess(ctx context.Context, members identity.MemberService, user identity.UserID) (agents.Access, bool, error) {
