@@ -207,7 +207,7 @@ func (s Store) DecideWithInput(ctx context.Context, access app.Access, approvalI
 		SET state = $2, decided_at = now()
 		WHERE id = $1::uuid`
 	answerArgs := []any{approvalID, string(next)}
-	if kind == domain.Approve && approval.Reason == domain.ReasonQuestion {
+	if (kind == domain.Approve && approval.Reason == domain.ReasonQuestion) || (kind == domain.Deny && approval.Reason == domain.ReasonPlan) {
 		answerSQL = `
 		UPDATE tasks.approvals
 		SET state = $2, decided_at = now(), answer = $3
@@ -245,13 +245,6 @@ func (s Store) DecideWithInput(ctx context.Context, access app.Access, approvalI
 		case domain.ReasonAsk, domain.ReasonExpired, domain.ReasonTrifecta, domain.ReasonWriteguard:
 			if _, err := insertChatEvent(ctx, tx, taskID, domain.DeniedLine); err != nil {
 				return app.Approval{}, err
-			}
-		case domain.ReasonPlan:
-			note := strings.TrimSpace(body)
-			if note != "" {
-				if _, err := insertChatEvent(ctx, tx, taskID, note); err != nil {
-					return app.Approval{}, err
-				}
 			}
 		}
 	}

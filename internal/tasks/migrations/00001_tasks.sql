@@ -39,6 +39,7 @@ CREATE TABLE tasks.tasks (
   status text NOT NULL,
   parent_id uuid REFERENCES tasks.tasks (id),
   parent_seen int NOT NULL DEFAULT 0,
+  decision_seen uuid,
   budget bigint NOT NULL DEFAULT 0,
   held bigint NOT NULL DEFAULT 0,
   reserved bigint NOT NULL DEFAULT 0,
@@ -1823,7 +1824,7 @@ REVOKE UPDATE (
   agent_id, agent_version, template_id, source_chat_id, up_to_line_id, dry_run,
   tainted, private_read, runner_owned, awaiting, claim_token, lease_until, held, reserved, spent,
   pause_reason, passes, flow, plan_approval, plan, plan_digest, stalls, failures, replanned, last_gap,
-  open_key, open_digest, repo, parent_seen
+  open_key, open_digest, repo, parent_seen, decision_seen
 ) ON tasks.tasks FROM upmo_app;
 
 CREATE POLICY tasks_runner_owned_insert ON tasks.tasks
@@ -3039,7 +3040,7 @@ GRANT SELECT ON tasks.tasks TO upmo_runner;
 GRANT UPDATE (
   status, cause, passes, plan, plan_digest, result, stalls, failures, replanned, last_gap,
   spent, reserved, paused, tainted, private_read, claim_token, lease_until, awaiting, updated_at,
-  parent_seen
+  parent_seen, decision_seen
 ) ON tasks.tasks TO upmo_runner;
 GRANT SELECT, INSERT ON tasks.checks TO upmo_runner;
 GRANT SELECT ON tasks.review_findings TO upmo_runner;
