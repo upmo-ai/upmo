@@ -31,7 +31,7 @@ func TestNearDupUsesPgvectorCosine(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	action, reason, err := postgres.NearDup(ctx, tx, person, same)
+	action, reason, err := postgres.NearDup(ctx, tx, person, "model-a", same)
 	_ = tx.Rollback(ctx)
 	if err != nil {
 		t.Fatal(err)
@@ -44,7 +44,7 @@ func TestNearDupUsesPgvectorCosine(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	action, reason, err = postgres.NearDup(ctx, tx, person, other)
+	action, reason, err = postgres.NearDup(ctx, tx, person, "model-a", other)
 	_ = tx.Rollback(ctx)
 	if err != nil {
 		t.Fatal(err)
@@ -60,7 +60,7 @@ func TestNearDupUsesPgvectorCosine(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	action, reason, err = postgres.NearDup(ctx, tx, person, same)
+	action, reason, err = postgres.NearDup(ctx, tx, person, "model-a", same)
 	_ = tx.Rollback(ctx)
 	if err != nil {
 		t.Fatal(err)

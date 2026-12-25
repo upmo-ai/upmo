@@ -4,6 +4,7 @@ import (
 	"context"
 	"crypto/sha256"
 	"net/url"
+	"slices"
 	"strings"
 	"unicode/utf8"
 
@@ -61,6 +62,7 @@ func IngestClip(
 	hash := sha256.Sum256([]byte(body))
 	var result Result
 	err = store.InTx(ctx, access, func(tx Tx) error {
+		result = Result{}
 		sourceID, folderID, err := tx.FindClip(ctx, ref)
 		if err != nil {
 			return err
@@ -78,7 +80,7 @@ func IngestClip(
 				return nil
 			}
 		}
-		ready, err := prepare(ctx, summarizer, embedder, pieces)
+		ready, err := prepare(ctx, summarizer, embedder, slices.Clone(pieces))
 		if err != nil {
 			return err
 		}

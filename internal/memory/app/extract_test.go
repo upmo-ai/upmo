@@ -140,7 +140,7 @@ func (m *memStore) ConfirmID(_ context.Context, id string, _ time.Time) error {
 	return nil
 }
 
-func (m *memStore) Near(context.Context, []float32) (string, string, error) {
+func (m *memStore) Near(context.Context, string, []float32) (string, string, error) {
 	if m.nearAction == "" {
 		return "insert", "", nil
 	}

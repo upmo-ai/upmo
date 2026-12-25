@@ -15,12 +15,12 @@ import (
 // NearDup finds the nearest forgotten vector for this person, then the nearest
 // active one, using the pgvector cosine distance on halfvec(1024). No index:
 // a personal set is scanned exactly.
-func NearDup(ctx context.Context, tx pgx.Tx, userID, embedding string) (string, string, error) {
-	forgotten, err := nearest(ctx, tx, userID, embedding, true)
+func NearDup(ctx context.Context, tx pgx.Tx, userID, model, embedding string) (string, string, error) {
+	forgotten, err := nearest(ctx, tx, userID, model, embedding, true)
 	if err != nil {
 		return "", "", err
 	}
-	active, err := nearest(ctx, tx, userID, embedding, false)
+	active, err := nearest(ctx, tx, userID, model, embedding, false)
 	if err != nil {
 		return "", "", err
 	}
@@ -30,13 +30,13 @@ func NearDup(ctx context.Context, tx pgx.Tx, userID, embedding string) (string, 
 
 // ScanNear is the write-time cosine check for one new vector. The id is the
 // forgotten row on drop, the active row on reinforce, and empty on insert.
-func ScanNear(ctx context.Context, tx pgx.Tx, userID string, vector []float32) (string, string, error) {
+func ScanNear(ctx context.Context, tx pgx.Tx, userID, model string, vector []float32) (string, string, error) {
 	emb := formatHalfvec(vector)
-	forgotten, err := nearest(ctx, tx, userID, emb, true)
+	forgotten, err := nearest(ctx, tx, userID, model, emb, true)
 	if err != nil {
 		return "", "", err
 	}
-	active, err := nearest(ctx, tx, userID, emb, false)
+	active, err := nearest(ctx, tx, userID, model, emb, false)
 	if err != nil {
 		return "", "", err
 	}
@@ -67,17 +67,18 @@ func formatHalfvec(v []float32) string {
 	return b.String()
 }
 
-func nearest(ctx context.Context, tx pgx.Tx, userID, embedding string, forgotten bool) ([]domain.Hit, error) {
+func nearest(ctx context.Context, tx pgx.Tx, userID, model, embedding string, forgotten bool) ([]domain.Hit, error) {
 	var hit domain.Hit
 	err := tx.QueryRow(ctx, `
-		SELECT id::text, trust, 1 - (embedding <=> $2::halfvec(1024))
+		SELECT id::text, trust, 1 - (embedding <=> $3::halfvec(1024))
 		FROM memory.facts
 		WHERE user_id = $1::uuid
 		  AND embedding IS NOT NULL
-		  AND (invalid_at IS NOT NULL) = $3
-		ORDER BY embedding <=> $2::halfvec(1024)
+		  AND embedding_model = $2
+		  AND (invalid_at IS NOT NULL) = $4
+		ORDER BY embedding <=> $3::halfvec(1024)
 		LIMIT 1
-	`, userID, embedding, forgotten).Scan(&hit.ID, &hit.Trust, &hit.Cosine)
+	`, userID, model, embedding, forgotten).Scan(&hit.ID, &hit.Trust, &hit.Cosine)
 	if errors.Is(err, pgx.ErrNoRows) {
 		return nil, nil
 	}

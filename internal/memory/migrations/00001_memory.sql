@@ -49,6 +49,11 @@ CREATE INDEX facts_embedding_hnsw ON memory.facts USING hnsw (embedding halfvec_
 
 CREATE INDEX facts_claim_fts ON memory.facts USING gin (claim_tsv);
 
+CREATE TABLE memory.fact_vectors_next (
+  fact_id uuid PRIMARY KEY REFERENCES memory.facts (id) ON DELETE CASCADE,
+  embedding halfvec(1024) NOT NULL
+);
+
 CREATE TABLE memory.extracts (
   user_id uuid NOT NULL,
   source_kind text NOT NULL,
@@ -70,7 +75,7 @@ BEGIN
     RETURN NEW;
   END IF;
   IF NEW.embedding_model IS DISTINCT FROM (SELECT model FROM identity.embedding_model()) THEN
-    RAISE EXCEPTION 'mixed embedding_model';
+    RAISE EXCEPTION 'mixed embedding_model' USING CONSTRAINT = 'one_embedding_model';
   END IF;
   RETURN NEW;
 END;
@@ -88,6 +93,8 @@ ALTER TABLE memory.facts ENABLE ROW LEVEL SECURITY;
 ALTER TABLE memory.facts FORCE ROW LEVEL SECURITY;
 ALTER TABLE memory.extracts ENABLE ROW LEVEL SECURITY;
 ALTER TABLE memory.extracts FORCE ROW LEVEL SECURITY;
+ALTER TABLE memory.fact_vectors_next ENABLE ROW LEVEL SECURITY;
+ALTER TABLE memory.fact_vectors_next FORCE ROW LEVEL SECURITY;
 
 CREATE POLICY profiles_own ON memory.profiles
   USING (user_id = NULLIF(current_setting('upmo.user_id', true), '')::uuid)
@@ -170,6 +177,7 @@ REVOKE ALL ON FUNCTION memory.erase(uuid, uuid) FROM PUBLIC;
 
 DROP FUNCTION IF EXISTS memory.erase(uuid, uuid);
 DROP TABLE IF EXISTS memory.extracts;
+DROP TABLE IF EXISTS memory.fact_vectors_next;
 DROP TABLE IF EXISTS memory.facts;
 DROP TABLE IF EXISTS memory.profiles;
 DROP FUNCTION IF EXISTS memory.one_embedding_model();

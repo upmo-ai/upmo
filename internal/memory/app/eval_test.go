@@ -99,7 +99,7 @@ func (s *evalStore) InRetrieve(_ context.Context, _ string, fn func(RetrievalTx)
 	return fn(s)
 }
 
-func (s *evalStore) NearText(context.Context, time.Time, []float32, int) ([]Candidate, error) {
+func (s *evalStore) NearText(context.Context, time.Time, string, []float32, int) ([]Candidate, error) {
 	return nil, nil
 }
 

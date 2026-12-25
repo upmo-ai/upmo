@@ -28,6 +28,7 @@ var (
 	_ app.IDRoutes           = Store{}
 	_ app.ChatAccounts       = Store{}
 	_ app.WorkspaceEmbedding = Store{}
+	_ app.ReindexEmbedding   = Store{}
 )
 
 // EmbeddingLink reads the workspace setting and only returns an account that
@@ -66,6 +67,43 @@ func (s Store) EmbeddingLink(ctx context.Context) (domain.Link, error) {
 		return domain.Link{}, domain.ErrNoEmbeddingModel
 	}
 	return domain.Link{}, domain.ErrEmbeddingAccount
+}
+
+// ReindexLink reads the running reindex target and applies the same usable
+// account checks as the workspace embedding setting.
+func (s Store) ReindexLink(ctx context.Context) (domain.Link, error) {
+	var link domain.Link
+	err := s.Pool.QueryRow(ctx, `
+		SELECT a.id::text, COALESCE(NULLIF(a.provider, ''), a.adapter), a.adapter,
+		       a.credential_ref, a.plan_kind, NOT a.enabled, a.house, a.base_url,
+		       `+accountReach("a")+`, reindex.model
+		FROM gateway.embedding_reindex AS reindex
+		JOIN gateway.provider_accounts AS a ON a.id = reindex.account_id
+		WHERE reindex.id AND reindex.state = 'running'
+		  AND a.enabled
+		  AND (a.house OR a.visibility = 'everyone')
+		  AND NOT EXISTS (
+		    SELECT 1 FROM gateway.provider_models AS pm
+		    WHERE pm.account_id = a.id AND pm.model = reindex.model AND pm.retired
+		  )`).Scan(
+		&link.Account.ID, &link.Account.Provider, &link.Account.Adapter, &link.Account.CredentialRef,
+		&link.Account.PlanKind, &link.Account.Disabled, &link.Account.House, &link.Account.BaseURL,
+		&link.Account.OwnerUserID, &link.Account.Visibility, &link.Account.TeamIDs, &link.Model,
+	)
+	if err == nil {
+		return link, nil
+	}
+	if !errors.Is(err, pgx.ErrNoRows) {
+		return domain.Link{}, err
+	}
+	var running bool
+	if err := s.Pool.QueryRow(ctx, `SELECT EXISTS (SELECT 1 FROM gateway.embedding_reindex WHERE id AND state = 'running')`).Scan(&running); err != nil {
+		return domain.Link{}, err
+	}
+	if !running {
+		return domain.Link{}, domain.ErrNoReindex
+	}
+	return domain.Link{}, domain.ErrReindexEmbeddingAccount
 }
 
 // accountTeams is the ids of the teams an account is shared with, as text. It

@@ -118,7 +118,17 @@ type embedBody struct {
 	Route         string   `json:"route"`
 	Inputs        []string `json:"inputs"`
 	CredentialRef string   `json:"credential_ref"`
+	Reindex       bool     `json:"reindex"`
 	actorBody
+}
+
+func (b embedBody) check() error {
+	if b.Reindex {
+		if b.Route != "" || b.CredentialRef != "" || b.UserID != "" || b.Source != domain.SourceSystem {
+			return domain.ErrReindexEmbedBody
+		}
+	}
+	return b.actorBody.check()
 }
 
 type chatBody struct {
@@ -643,6 +653,10 @@ func (h Handler) failDispatch(w http.ResponseWriter, who domain.Principal, err e
 	switch {
 	case errors.Is(err, domain.ErrNoEmbeddingModel):
 		httpserver.Fail(w, nil, err.Error(), http.StatusConflict, err)
+	case errors.Is(err, domain.ErrNoReindex):
+		httpserver.Fail(w, nil, err.Error(), http.StatusConflict, err)
+	case errors.Is(err, domain.ErrReindexEmbeddingAccount):
+		httpserver.Fail(w, nil, domain.ErrEmbeddingAccount.Error(), http.StatusForbidden, err)
 	case errors.As(err, &limitErr):
 		logLimitReached(h.Log, who, limitErr)
 		httpserver.Fail(w, nil, limitErr.Error(), http.StatusTooManyRequests, err)
@@ -737,7 +751,14 @@ func (h Handler) embed(w http.ResponseWriter, r *http.Request) {
 		httpserver.Fail(w, nil, err.Error(), http.StatusBadRequest, err)
 		return
 	}
-	model, vectors, err := h.Dispatch.EmbedCall(r.Context(), body.Route, body.CredentialRef, body.principal(), body.Inputs)
+	var model string
+	var vectors [][]float32
+	var err error
+	if body.Reindex {
+		model, vectors, err = h.Dispatch.ReindexEmbedCall(r.Context(), body.principal(), body.Inputs)
+	} else {
+		model, vectors, err = h.Dispatch.EmbedCall(r.Context(), body.Route, body.CredentialRef, body.principal(), body.Inputs)
+	}
 	if err != nil {
 		h.failDispatch(w, body.principal(), err)
 		return

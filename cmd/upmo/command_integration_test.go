@@ -377,6 +377,10 @@ func TestMigrateCommandAppliesAllSchemasAndAgents(t *testing.T) {
 			Insert: []string{"ciphertext", "created_at", "key_id", "nonce", "ref", "wrap_nonce", "wrapped_key"},
 			Update: []string{"ciphertext", "created_at", "key_id", "nonce", "wrap_nonce", "wrapped_key"},
 		},
+		"gateway.embedding_reindex": {
+			Table:  []string{"SELECT"},
+			Select: []string{"account_id", "done", "error", "failing_since", "finished_at", "id", "model", "progress_at", "run_id", "started_at", "started_by", "state", "total"},
+		},
 		"gateway.goose_checksums":  {},
 		"gateway.goose_db_version": {},
 		"gateway.ledger": {
@@ -504,6 +508,7 @@ func TestMigrateCommandAppliesAllSchemasAndAgents(t *testing.T) {
 			Select: []string{"body", "body_tsv", "context_prefix", "embedding", "embedding_model", "folder_id", "heading_path", "language", "prefix_tsv", "revision", "seq", "source_id", "trust"},
 			Insert: []string{"body", "body_tsv", "context_prefix", "embedding", "embedding_model", "folder_id", "heading_path", "language", "prefix_tsv", "revision", "seq", "source_id", "trust"},
 		},
+		"knowledge.chunk_vectors_next": {},
 		"knowledge.folders": {
 			Table:  []string{"DELETE", "INSERT", "SELECT"},
 			Select: []string{"id", "name", "object_type", "owner_user_id", "visibility", "visibility_team_id"},
@@ -529,8 +534,9 @@ func TestMigrateCommandAppliesAllSchemasAndAgents(t *testing.T) {
 			Insert: []string{"claim", "claim_hash", "claim_tsv", "created_at", "embedding", "embedding_model", "id", "invalid_at", "last_confirmed_at", "source_id", "source_kind", "source_seq", "superseded_by", "trust", "user_id", "valid_from"},
 			Update: []string{"embedding", "embedding_model", "invalid_at", "last_confirmed_at", "superseded_by"},
 		},
-		"memory.goose_checksums":  {},
-		"memory.goose_db_version": {},
+		"memory.fact_vectors_next": {},
+		"memory.goose_checksums":   {},
+		"memory.goose_db_version":  {},
 		"memory.profiles": {
 			Table:  []string{"INSERT", "SELECT"},
 			Select: []string{"body", "updated_at", "user_id"},

@@ -38,6 +38,27 @@ func TestPersonalUserID(t *testing.T) {
 	}
 }
 
+// UPM-565 7.a: a person erase cascades to the reindex staging row.
+func TestReindexStagingCascades(t *testing.T) {
+	owner, _ := up(t)
+	ctx := context.Background()
+	if _, err := owner.Exec(ctx, insertEmbedded, personA, bytes32("ab"), "Ada prefers tea", half(), "model-a"); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := owner.Exec(ctx, `
+		INSERT INTO memory.fact_vectors_next (fact_id, embedding)
+		SELECT id, embedding FROM memory.facts WHERE user_id = $1::uuid`, personA); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := owner.Exec(ctx, `SELECT set_config('upmo.user_id', $1, false), memory.erase($1::uuid, NULL)`, personA); err != nil {
+		t.Fatal(err)
+	}
+	var staged int
+	if err := owner.QueryRow(ctx, `SELECT count(*) FROM memory.fact_vectors_next`).Scan(&staged); err != nil || staged != 0 {
+		t.Fatalf("staged facts = %d %v, want 0", staged, err)
+	}
+}
+
 func TestProtectIsNotUsed(t *testing.T) {
 	owner, app := up(t)
 	ctx := context.Background()
