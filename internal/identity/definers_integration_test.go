@@ -39,6 +39,8 @@ var actorDefiners = []string{
 	"identity.passkey_add(bytea, bytea, bytea, bigint, uuid, text[], boolean, boolean, text, text, timestamptz)",
 	"identity.passkey_rename(bytea, uuid, text)",
 	"identity.passkey_remove(bytea, uuid)",
+	"identity.connector_grant_save(bytea, text, text, text[], text, boolean)",
+	"identity.connector_grant_delete(bytea, text)",
 }
 
 // definerWorld is the cast the actor definer tests share: a joined owner
@@ -168,9 +170,21 @@ func TestActorDefinersRefuseABadHash(t *testing.T) {
 			[]any{[]byte("stray")}},
 		"passkey_rename": {`SELECT identity.passkey_rename($1, $2::uuid, 'Stray')`, []any{passkey}},
 		"passkey_remove": {`SELECT identity.passkey_remove($1, $2::uuid)`, []any{passkey}},
+		"connector_grant_save create": {`SELECT * FROM identity.connector_grant_save($1, 'slack', 'all', '{}', 'allow', false)`, nil},
+		"connector_grant_save edit":   {`SELECT * FROM identity.connector_grant_save($1, 'github', 'all', '{}', 'allow', true)`, nil},
+		"connector_grant_delete":      {`SELECT identity.connector_grant_delete($1, 'github')`, nil},
 	}
-	if len(calls) != len(actorDefiners) {
-		t.Fatalf("calls cover %d definers, want all %d", len(calls), len(actorDefiners))
+	covered := map[string]bool{}
+	for fn := range calls {
+		covered[strings.Fields(fn)[0]] = true
+	}
+	if len(covered) != len(actorDefiners) {
+		t.Fatalf("calls cover %d definers, want all %d", len(covered), len(actorDefiners))
+	}
+	if _, err := w.owner.Exec(w.ctx, `
+		INSERT INTO identity.connector_grants (user_id, connector, resource_scope, resource_ids, changes)
+		VALUES ($1::uuid, 'github', 'all', '{}', 'ask')`, w.ownerID); err != nil {
+		t.Fatal(err)
 	}
 	shares, members := w.count(t, "identity.shares"), w.count(t, "identity.team_members")
 	for fn, call := range calls {
@@ -195,6 +209,12 @@ func TestActorDefinersRefuseABadHash(t *testing.T) {
 	}
 	if got := w.count(t, "identity.passkeys WHERE name = 'Passkey'"); got != 1 {
 		t.Fatalf("passkeys = %d, want the one seeded, unchanged", got)
+	}
+	if got := w.count(t, "identity.connector_grants WHERE connector = 'github' AND changes = 'ask'"); got != 1 {
+		t.Fatalf("connector grants = %d, want the one seeded, unchanged", got)
+	}
+	if got := w.count(t, "identity.connector_grants"); got != 1 {
+		t.Fatalf("connector grants = %d, want 1", got)
 	}
 }
 
