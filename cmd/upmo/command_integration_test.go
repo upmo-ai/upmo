@@ -535,8 +535,8 @@ func TestMigrateCommandAppliesAllSchemasAndAgents(t *testing.T) {
 			Update: []string{"embedding", "embedding_model", "invalid_at", "last_confirmed_at", "superseded_by"},
 		},
 		"memory.fact_vectors_next": {},
-		"memory.goose_checksums":  {},
-		"memory.goose_db_version": {},
+		"memory.goose_checksums":   {},
+		"memory.goose_db_version":  {},
 		"memory.profiles": {
 			Table:  []string{"INSERT", "SELECT"},
 			Select: []string{"body", "updated_at", "user_id"},

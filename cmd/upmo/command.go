@@ -718,7 +718,9 @@ func openWorkerJobs(owner *pgxpool.Pool, cfg config.Config, secrets secretchain.
 		_, err = notices.InsertTx(ctx, tx, uid, notices.KindFailed, title, nil)
 		return err
 	}
-	var reindexEmbedder interface{ Embed(context.Context, []string) (string, [][]float32, error) }
+	var reindexEmbedder interface {
+		Embed(context.Context, []string) (string, [][]float32, error)
+	}
 	if cfg.GatewayURL != "" && cfg.GatewayKey != "" {
 		client, err := knowledgegateway.Open(cfg.GatewayURL, cfg.GatewayKey, cfg.Env == config.EnvDevelopment, cfg.TLSCAFile)
 		if err != nil {
