@@ -95,8 +95,9 @@ func EventType(kind Kind) string {
 	return string(kind)
 }
 
-// ResultText renders a stored result as text: a JSON string as itself, any
-// other JSON as compact JSON, and nothing for no result.
+// ResultText renders a stored result as text: a {summary, detail} object as
+// the summary, then a blank line and the detail when there is one; a JSON
+// string as itself; any other JSON as compact JSON; nothing for no result.
 func ResultText(raw []byte) string {
 	raw = bytes.TrimSpace(raw)
 	if len(raw) == 0 || bytes.Equal(raw, []byte("null")) {
@@ -105,6 +106,18 @@ func ResultText(raw []byte) string {
 	var text string
 	if json.Unmarshal(raw, &text) == nil {
 		return text
+	}
+	var result struct {
+		Summary any    `json:"summary"`
+		Detail  string `json:"detail"`
+	}
+	if json.Unmarshal(raw, &result) == nil {
+		if summary, ok := result.Summary.(string); ok && summary != "" {
+			if result.Detail == "" {
+				return summary
+			}
+			return summary + "\n\n" + result.Detail
+		}
 	}
 	var out bytes.Buffer
 	if json.Compact(&out, raw) != nil {
