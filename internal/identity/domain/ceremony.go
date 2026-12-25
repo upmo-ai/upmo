@@ -59,22 +59,6 @@ func LinkLifetime(purpose string) (time.Duration, bool) {
 	}
 }
 
-// Refill adds tokens for the time since updated, capped at the burst.
-func Refill(tokens float64, updated, now time.Time, burst, perSecond float64) float64 {
-	if perSecond <= 0 {
-		return tokens
-	}
-	elapsed := now.Sub(updated).Seconds()
-	if elapsed < 0 {
-		elapsed = 0
-	}
-	tokens += elapsed * perSecond
-	if tokens > burst {
-		return burst
-	}
-	return tokens
-}
-
 // RetryAfter is how long a caller must wait before one token is available.
 func RetryAfter(tokens, perSecond float64) time.Duration {
 	if tokens >= 1 || perSecond <= 0 {

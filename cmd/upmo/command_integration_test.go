@@ -453,10 +453,8 @@ func TestMigrateCommandAppliesAllSchemasAndAgents(t *testing.T) {
 		"identity.goose_checksums":  {},
 		"identity.goose_db_version": {},
 		"identity.passkeys": {
-			Table:  []string{"DELETE", "INSERT", "SELECT", "UPDATE"},
+			Table:  []string{"SELECT"},
 			Select: []string{"aaguid", "attestation", "backup_eligible", "backup_state", "created_at", "credential_id", "id", "last_used_at", "name", "public_key", "sign_count", "transports", "user_id"},
-			Insert: []string{"aaguid", "attestation", "backup_eligible", "backup_state", "created_at", "credential_id", "id", "last_used_at", "name", "public_key", "sign_count", "transports", "user_id"},
-			Update: []string{"aaguid", "attestation", "backup_eligible", "backup_state", "created_at", "credential_id", "id", "last_used_at", "name", "public_key", "sign_count", "transports", "user_id"},
 		},
 		"identity.password_verify_window": {},
 		"identity.provision_nonces":       {},
@@ -488,21 +486,15 @@ func TestMigrateCommandAppliesAllSchemasAndAgents(t *testing.T) {
 			Table:  []string{"SELECT"},
 			Select: []string{"external_id", "id", "name"},
 		},
-		"identity.throttle": {
-			Table:  []string{"DELETE", "INSERT", "SELECT", "UPDATE"},
-			Select: []string{"key", "tokens", "updated_at"},
-			Insert: []string{"key", "tokens", "updated_at"},
-			Update: []string{"key", "tokens", "updated_at"},
-		},
+		"identity.throttle": {},
 		"identity.users": {
 			Select: []string{"avatar_key", "disabled_at", "email_hash", "email_hash_key_id", "external_id", "id", "invited_at", "joined_at", "locale", "name", "passkey_offered_at", "role_id", "time_zone", "webauthn_handle"},
 			Update: []string{"joined_at", "passkey_offered_at", "password_hash", "webauthn_handle"},
 		},
 		"identity.webauthn_challenges": {
-			Table:  []string{"DELETE", "INSERT", "UPDATE"},
+			Table:  []string{"DELETE"},
 			Select: []string{"expires_at", "purpose", "user_id"},
 			Insert: []string{"expires_at", "purpose", "session", "token_hash", "user_id"},
-			Update: []string{"expires_at", "purpose", "session", "token_hash", "user_id"},
 		},
 		"identity.workspace": {
 			Table:  []string{"SELECT"},
