@@ -24,7 +24,7 @@ import (
 	"github.com/upmo-ai/upmo/internal/agents"
 	"github.com/upmo-ai/upmo/internal/gateway"
 	"github.com/upmo-ai/upmo/internal/identity"
-	knowledgegateway "github.com/upmo-ai/upmo/internal/knowledge/adapters/gateway"
+	"github.com/upmo-ai/upmo/internal/knowledge"
 	"github.com/upmo-ai/upmo/internal/platform/audit"
 	"github.com/upmo-ai/upmo/internal/platform/backup"
 	"github.com/upmo-ai/upmo/internal/platform/brainops"
@@ -722,7 +722,7 @@ func openWorkerJobs(owner *pgxpool.Pool, cfg config.Config, secrets secretchain.
 		Embed(context.Context, []string) (string, [][]float32, error)
 	}
 	if cfg.GatewayURL != "" && cfg.GatewayKey != "" {
-		client, err := knowledgegateway.Open(cfg.GatewayURL, cfg.GatewayKey, cfg.Env == config.EnvDevelopment, cfg.TLSCAFile)
+		client, err := knowledge.OpenEmbedder(cfg.GatewayURL, cfg.GatewayKey, cfg.Env == config.EnvDevelopment, cfg.TLSCAFile)
 		if err != nil {
 			return nil, err
 		}

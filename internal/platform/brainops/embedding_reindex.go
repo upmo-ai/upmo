@@ -16,9 +16,7 @@ import (
 	"github.com/riverqueue/river"
 	"github.com/riverqueue/river/rivertype"
 
-	knowledgegateway "github.com/upmo-ai/upmo/internal/knowledge/adapters/gateway"
-	knowledgeapp "github.com/upmo-ai/upmo/internal/knowledge/app"
-	knowledgedomain "github.com/upmo-ai/upmo/internal/knowledge/domain"
+	"github.com/upmo-ai/upmo/internal/knowledge"
 	"github.com/upmo-ai/upmo/internal/platform/audit"
 )
 
@@ -158,17 +156,17 @@ func RunEmbeddingReindex(ctx context.Context, deps EmbeddingReindexDeps) error {
 func embedReindexBatch(ctx context.Context, deps EmbeddingReindexDeps, run reindexRun, items []reindexItem) (bool, error) {
 	texts := make([]string, len(items))
 	for i, item := range items {
-		texts[i] = knowledgeapp.EmbedText(item.Prefix, item.Body)
+		texts[i] = knowledge.EmbedText(item.Prefix, item.Body)
 	}
 	call, cancel := context.WithTimeout(ctx, reindexSlice)
 	defer cancel()
 	model, vectors, err := deps.Embedder.Embed(call, texts)
-	var gatewayErr knowledgegateway.HTTPError
+	var gatewayErr knowledge.EmbedError
 	if errors.As(err, &gatewayErr) && gatewayErr.Status == http.StatusForbidden {
 		return false, failEmbeddingReindex(ctx, deps, run.ID, reindexAccountRefused)
 	}
 	usable := err == nil && model == run.Model && len(vectors) == len(items) &&
-		!slices.ContainsFunc(vectors, func(v []float32) bool { return knowledgedomain.VectorOK(v) != nil })
+		!slices.ContainsFunc(vectors, func(v []float32) bool { return knowledge.VectorOK(v) != nil })
 	now := reindexNow(deps)
 	if !usable {
 		logReindexBatchFailure(deps.Log, run.ID, gatewayErr.Status)
@@ -247,7 +245,9 @@ func reindexBatch(ctx context.Context, owner *pgxpool.Pool) ([]reindexItem, erro
 	}
 	rows.Close()
 	rows, err = owner.Query(ctx, `
-		SELECT fact.id::text, fact.claim
+		-- A typed fact has no length limit. One the provider refuses would end
+		-- every run, so the job sends at most what memory keeps of a message.
+		SELECT fact.id::text, left(fact.claim, 4000)
 		FROM memory.facts AS fact
 		LEFT JOIN memory.fact_vectors_next AS next ON next.fact_id = fact.id
 		WHERE next.fact_id IS NULL
@@ -295,20 +295,25 @@ func storeReindexBatch(ctx context.Context, owner *pgxpool.Pool, runID string, i
 		sources := make([]string, len(items))
 		revisions := make([]int, len(items))
 		seqs := make([]int, len(items))
+		prefixes := make([]string, len(items))
+		bodies := make([]string, len(items))
 		for i, item := range items {
 			sources[i], revisions[i], seqs[i] = item.SourceID, item.Revision, item.Seq
+			prefixes[i], bodies[i] = item.Prefix, item.Body
 		}
 		tag, err = tx.Exec(ctx, `
 			WITH input AS (
-				SELECT * FROM unnest($1::uuid[], $2::int[], $3::int[], $4::text[])
-				  AS x(source_id, revision, seq, embedding)
+				SELECT * FROM unnest($1::uuid[], $2::int[], $3::int[], $4::text[], $5::text[], $6::text[])
+				  AS x(source_id, revision, seq, prefix, body, embedding)
 			)
 			INSERT INTO knowledge.chunk_vectors_next (source_id, revision, seq, embedding)
 			SELECT input.source_id, input.revision, input.seq, input.embedding::halfvec(1024)
 			FROM input JOIN knowledge.chunks AS chunk
 			  ON (chunk.source_id, chunk.revision, chunk.seq) = (input.source_id, input.revision, input.seq)
+			 -- A source deleted and added again under its id reuses the key.
+			 AND (chunk.context_prefix, chunk.body) = (input.prefix, input.body)
 			FOR KEY SHARE OF chunk SKIP LOCKED
-			ON CONFLICT DO NOTHING`, sources, revisions, seqs, encoded)
+			ON CONFLICT DO NOTHING`, sources, revisions, seqs, prefixes, bodies, encoded)
 	} else {
 		facts := make([]string, len(items))
 		for i, item := range items {
@@ -470,10 +475,15 @@ func failEmbeddingReindex(ctx context.Context, deps EmbeddingReindexDeps, runID,
 	if err != nil {
 		return err
 	}
-	if _, err := tx.Exec(ctx, `DELETE FROM knowledge.chunk_vectors_next`); err != nil {
+	// A row that an open deletion holds goes with it: waiting could deadlock.
+	if _, err := tx.Exec(ctx, `
+		DELETE FROM knowledge.chunk_vectors_next
+		WHERE ctid = ANY(ARRAY(SELECT ctid FROM knowledge.chunk_vectors_next FOR UPDATE SKIP LOCKED))`); err != nil {
 		return err
 	}
-	if _, err := tx.Exec(ctx, `DELETE FROM memory.fact_vectors_next`); err != nil {
+	if _, err := tx.Exec(ctx, `
+		DELETE FROM memory.fact_vectors_next
+		WHERE ctid = ANY(ARRAY(SELECT ctid FROM memory.fact_vectors_next FOR UPDATE SKIP LOCKED))`); err != nil {
 		return err
 	}
 	for _, userID := range managers {

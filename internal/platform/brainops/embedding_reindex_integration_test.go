@@ -8,6 +8,7 @@ import (
 	"errors"
 	"fmt"
 	"slices"
+	"strings"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -16,9 +17,7 @@ import (
 	"github.com/jackc/pgx/v5/pgconn"
 	"github.com/jackc/pgx/v5/pgxpool"
 
-	knowledgegateway "github.com/upmo-ai/upmo/internal/knowledge/adapters/gateway"
-	knowledgepg "github.com/upmo-ai/upmo/internal/knowledge/adapters/postgres"
-	knowledgeapp "github.com/upmo-ai/upmo/internal/knowledge/app"
+	"github.com/upmo-ai/upmo/internal/knowledge"
 	"github.com/upmo-ai/upmo/internal/testutil/pgtest"
 )
 
@@ -180,7 +179,7 @@ func tickReindex(t *testing.T, owner *pgxpool.Pool, embedder *reindexEmbedder) {
 }
 
 func gatewayStatus(call, status int) map[int]error {
-	return map[int]error{call: knowledgegateway.HTTPError{Status: status}}
+	return map[int]error{call: knowledge.EmbedError{Status: status}}
 }
 
 // waitReindex polls until ok, for the two sides of a race to overlap.
@@ -203,8 +202,8 @@ func TestReindexKeepsOldVectors(t *testing.T) {
 		State: "running", Account: pgtest.EmbedAccount, Model: "old",
 		Done: 64, Total: 73, OldRows: 72, Bare: 1, Staged: 64,
 	})
-	store := knowledgepg.Store{Pool: pgtest.App(t, owner)}
-	hits, err := store.Near(t.Context(), knowledgeapp.Access{UserID: reindexPerson, Allow: "folder:view"}, reindexFolder, "old", reindexAxis(0), 5)
+	store := knowledge.NewStore(pgtest.App(t, owner), nil)
+	hits, err := store.Near(t.Context(), knowledge.Access{UserID: reindexPerson, Allow: "folder:view"}, reindexFolder, "old", reindexAxis(0), 5)
 	if err != nil || len(hits) != 5 {
 		t.Fatalf("old vector hits = %d %v, want 5", len(hits), err)
 	}
@@ -223,7 +222,7 @@ func TestReindexSwitches(t *testing.T) {
 	if got := embedder.sizes(); !slices.Equal(got, []int{64, 6, 3}) {
 		t.Fatalf("batches = %v, want [64 6 3]", got)
 	}
-	if embedder.texts[0][0] != knowledgeapp.EmbedText("About tea", "chunk 0") || embedder.texts[0][0] == "chunk 0" {
+	if embedder.texts[0][0] != knowledge.EmbedText("About tea", "chunk 0") || embedder.texts[0][0] == "chunk 0" {
 		t.Fatalf("first text = %q, want the prefix and the body", embedder.texts[0][0])
 	}
 	var first, second, third int
@@ -362,6 +361,74 @@ func TestReindexSwitchAndWriter(t *testing.T) {
 			wantReindex(t, owner, reindexState{State: "done", Account: target, Model: "next", Done: 4, Total: 4, NewRows: 4, Events: 1})
 		},
 	})
+}
+
+// UPM-565 5.b: the switch counts the rows again under its lock, so a row saved
+// after the last read stops it.
+func TestReindexSwitchCountsUnderTheLock(t *testing.T) {
+	owner, target := reindexWorld(t)
+	seedReindexRows(t, owner, 1)
+	startReindexRun(t, owner, target, time.Now())
+	run, found, err := reindexRunning(t.Context(), owner)
+	if err != nil || !found {
+		t.Fatal(found, err)
+	}
+	if err := switchEmbeddingReindex(t.Context(), EmbeddingReindexDeps{Owner: owner}, run, time.Now()); err != nil {
+		t.Fatal(err)
+	}
+	wantReindex(t, owner, reindexState{State: "running", Account: pgtest.EmbedAccount, Model: "old", OldRows: 3, Bare: 1})
+}
+
+// UPM-565: a very long fact is cut, so the provider cannot refuse it forever.
+func TestReindexCutsLongFacts(t *testing.T) {
+	owner, target := reindexWorld(t)
+	seedReindexRows(t, owner, 0)
+	reindexExec(t, owner, `UPDATE memory.facts SET claim = repeat('é', 100000) WHERE claim = 'fact 0'`)
+	startReindexRun(t, owner, target, time.Now())
+	embedder := &reindexEmbedder{}
+	tickReindex(t, owner, embedder)
+	if len(embedder.texts) != 1 || !slices.Contains(embedder.texts[0], strings.Repeat("é", 4000)) {
+		t.Fatalf("batches = %v, want one with the first 4000 letters of the long fact", embedder.sizes())
+	}
+	wantReindex(t, owner, reindexState{State: "done", Account: target, Model: "next", Done: 3, Total: 3, NewRows: 3, Events: 1})
+}
+
+// UPM-565: a vector of deleted text never lands on the text that replaced it
+// under the same key.
+func TestReindexDropsReplacedText(t *testing.T) {
+	owner, target := reindexWorld(t)
+	seedReindexRows(t, owner, 1)
+	startReindexRun(t, owner, target, time.Now())
+	embedder := &reindexEmbedder{hook: func(int) {
+		if _, err := owner.Exec(t.Context(), `UPDATE knowledge.chunks SET body = 'other text'`); err != nil {
+			t.Error(err)
+		}
+	}}
+	tickReindex(t, owner, embedder)
+	wantReindex(t, owner, reindexState{State: "running", Account: pgtest.EmbedAccount, Model: "old", Total: 4, OldRows: 3, Bare: 1})
+}
+
+// UPM-565: failing a run never waits on an open deletion.
+func TestReindexFailsDuringADeletion(t *testing.T) {
+	owner, target := reindexWorld(t)
+	seedReindexRows(t, owner, 1)
+	startReindexRun(t, owner, target, time.Now())
+	tickReindex(t, owner, &reindexEmbedder{errAt: gatewayStatus(2, 400)})
+	deletion, err := owner.Begin(t.Context())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = deletion.Rollback(t.Context()) }()
+	reindexExec(t, deletion, `DELETE FROM knowledge.chunks`)
+	soon, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+	defer cancel()
+	if err := RunEmbeddingReindex(soon, EmbeddingReindexDeps{Owner: owner, Embedder: &reindexEmbedder{errAt: gatewayStatus(1, 403)}}); err != nil {
+		t.Fatal(err)
+	}
+	if err := deletion.Commit(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+	wantReindex(t, owner, reindexState{State: "failed", Error: "The new embedding account can no longer be used.", Account: pgtest.EmbedAccount, Model: "old", Done: 1, Total: 4, OldRows: 2, Bare: 1})
 }
 
 // UPM-565 8.a: a batch of an older run is not stored for the run after it.

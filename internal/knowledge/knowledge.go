@@ -17,6 +17,7 @@ import (
 	httpapi "github.com/upmo-ai/upmo/internal/knowledge/adapters/http"
 	"github.com/upmo-ai/upmo/internal/knowledge/adapters/postgres"
 	"github.com/upmo-ai/upmo/internal/knowledge/app"
+	"github.com/upmo-ai/upmo/internal/knowledge/domain"
 	"github.com/upmo-ai/upmo/internal/platform/jobs"
 )
 
@@ -65,6 +66,7 @@ type (
 	Fetcher         = fetch.HTTPFetcher
 	Volume          = blob.Volume
 	EmbedClient     = gateway.Client
+	EmbedError      = gateway.HTTPError
 )
 
 // NewStore returns the knowledge Store on pool. A nil enqueuer enqueues no jobs.
@@ -98,3 +100,9 @@ func ListFolders(ctx context.Context, book FolderLister, access Access) ([]Folde
 func Search(ctx context.Context, finder Finder, embedder Embedder, reranker app.Reranker, access Access, folderID, query string) ([]Hit, error) {
 	return app.Search(ctx, finder, embedder, reranker, access, folderID, query)
 }
+
+// EmbedText is the exact text a stored chunk sends to the embedding model.
+func EmbedText(prefix, body string) string { return app.EmbedText(prefix, body) }
+
+// VectorOK refuses a vector that a chunk cannot store.
+func VectorOK(v []float32) error { return domain.VectorOK(v) }
