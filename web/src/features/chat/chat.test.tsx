@@ -4,6 +4,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
 import { App } from "../../App";
 import { BrainError, createStubApi, type ApiClient, type Chat, type ChatSummary } from "../../app/api";
+import { toChatLine } from "../../app/brain-api";
 import { AppProviders } from "../../theme";
 import type { ChatAttempt } from "./types";
 
@@ -1308,6 +1309,58 @@ describe("UPM-318 chat attachments", () => {
     expect(sent[0]?.body).toBe("Please summarize");
     expect(sent[0]?.files?.map((file) => file.name)).toEqual(["notes.md"]);
     expect(await within(messageLog()).findByText("notes.md")).toBeTruthy();
+  });
+
+  it("UPM-573 accepts images, blocks an over-5 MB image, and notes GIF limits", async () => {
+    renderChat("/chat");
+    await screen.findByRole("button", { name: "Copy reply" });
+    const fileInput = screen.getByLabelText("Attach files") as HTMLInputElement;
+    expect(fileInput.accept).toBe(".txt,.md,.pdf,.docx,.html,.htm,.png,.jpg,.jpeg,.webp,.gif");
+    fireEvent.change(fileInput, { target: { files: [new File(["gif"], "motion.gif", { type: "image/gif" })] } });
+    expect(screen.getByText("The model may only see the first frame of an animated GIF.")).toBeTruthy();
+    fireEvent.click(screen.getByRole("button", { name: /remove.*motion\.gif/i }));
+    expect(screen.queryByText("The model may only see the first frame of an animated GIF.")).toBeNull();
+    fireEvent.change(fileInput, { target: { files: [new File([new Uint8Array((5 << 20) + 1)], "large.png", { type: "image/png" })] } });
+    expect(screen.getByText("Each image must be 5 MB or smaller.")).toBeTruthy();
+  });
+
+  it("UPM-573 keeps image_id from the chat wire response", () => {
+    const line = toChatLine({
+      id: "line-1",
+      role: "user",
+      body: "see this",
+      model: null,
+      tokens: 0,
+      cost_usd: null,
+      at: "2026-12-25T00:00:00Z",
+      attachments: [{ image_id: "image-1", name: "photo.png", mime: "image/png", size_bytes: 3 }],
+    });
+    expect(line.attachments?.[0]?.image_id).toBe("image-1");
+  });
+
+  it("UPM-573 renders an image preview that opens its protected image", async () => {
+    const base = quick();
+    const chat: Chat = {
+      id: "chat-image",
+      title: "Images",
+      lines: [{
+        id: "line-image", role: "user", body: "look", model: null, tokens: 0, cost_usd: null, at: "2026-12-25T00:00:00Z",
+        attachments: [{ image_id: "image-1", name: "photo.png", mime: "image/png", size_bytes: 3 }],
+      }],
+    };
+    const client: ApiClient = {
+      ...base,
+      chats: {
+        ...base.chats,
+        async list() { return [{ id: chat.id, title: chat.title, preview: "look", last_activity: "2026-12-25T00:00:00Z" }]; },
+        async get() { return chat; },
+      },
+    };
+    renderChat("/chat", client);
+    const preview = await screen.findByRole("img", { name: "photo.png" });
+    expect(preview.getAttribute("loading")).toBe("lazy");
+    expect(preview.closest("a")?.getAttribute("href")).toBe("/api/chats/chat-image/images/image-1");
+    expect(preview.closest("a")?.getAttribute("target")).toBe("_blank");
   });
 
   it("blocks send and shows an error when more than 10 files are selected", async () => {

@@ -16,6 +16,11 @@ import (
 	"github.com/upmo-ai/upmo/internal/platform/audit"
 )
 
+// LoadImages is reserved for reply-time image loading.
+func (s Store) LoadImages(context.Context, app.Access, string, []string) (map[string][]byte, error) {
+	return nil, app.ErrGone
+}
+
 // lockChat locks the chat row for a write and tells a chat that is gone from
 // one this person can only view. The lock is FOR NO KEY UPDATE, so it never
 // blocks the key share the foreign keys of deltas, lines and turns take on the

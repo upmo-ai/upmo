@@ -3,11 +3,105 @@ package domain
 import (
 	"archive/zip"
 	"bytes"
+	"encoding/base64"
 	"encoding/binary"
 	"errors"
+	"image"
+	"image/color"
+	"image/gif"
+	"image/jpeg"
+	"image/png"
 	"strings"
 	"testing"
 )
+
+func encodedImage(t *testing.T, format string, width, height int) []byte {
+	t.Helper()
+	img := image.NewNRGBA(image.Rect(0, 0, width, height))
+	img.Set(0, 0, color.NRGBA{R: 0x33, G: 0x66, B: 0x99, A: 0xff})
+	var buf bytes.Buffer
+	var err error
+	switch format {
+	case "png":
+		err = png.Encode(&buf, img)
+	case "jpeg":
+		err = jpeg.Encode(&buf, img, nil)
+	case "gif":
+		err = gif.Encode(&buf, img, nil)
+	case "webp":
+		// This is a valid 1px WebP; the standard library has no WebP encoder.
+		return mustBase64(t, "UklGRiIAAABXRUJQVlA4IBYAAABwAQCdASoBAAEAAUAmJaQAA3AA/vuUAAA=")
+	default:
+		t.Fatalf("unknown image format %q", format)
+	}
+	if err != nil {
+		t.Fatal(err)
+	}
+	return buf.Bytes()
+}
+
+func mustBase64(t *testing.T, text string) []byte {
+	t.Helper()
+	got, err := base64.StdEncoding.DecodeString(text)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return got
+}
+
+func TestCheckAttachmentsImages(t *testing.T) {
+	for _, format := range []string{"png", "jpeg", "gif", "webp"} {
+		t.Run(format+" by content", func(t *testing.T) {
+			name := "photo." + format
+			if format == "jpeg" {
+				name = "photo.jpg"
+			}
+			got, err := CheckAttachments([]RawAttachment{{Name: name, Bytes: encodedImage(t, format, 1, 1)}})
+			if err != nil || len(got) != 1 {
+				t.Fatalf("%s image = %+v, %v; want one accepted image", format, got, err)
+			}
+		})
+	}
+	t.Run("content wins over name", func(t *testing.T) {
+		got, err := CheckAttachments([]RawAttachment{{Name: "x.jpg", Bytes: encodedImage(t, "png", 1, 1)}})
+		if err != nil || len(got) != 1 || got[0].Mime != "image/png" || len(got[0].Bytes) == 0 {
+			t.Fatalf("png named jpg = %+v, %v; want image/png with bytes", got, err)
+		}
+	})
+	for _, raw := range []RawAttachment{
+		{Name: "text.png", Bytes: []byte("text")},
+		{Name: "vector.svg", Bytes: []byte("<svg/>")},
+		{Name: "short.png", Bytes: []byte{0x89, 'P', 'N', 'G'}},
+		{Name: "photo.png", DeclaredMime: "text/html", Bytes: encodedImage(t, "png", 1, 1)},
+	} {
+		t.Run("refuses "+raw.Name, func(t *testing.T) {
+			if _, err := CheckAttachments([]RawAttachment{raw}); !errors.Is(err, ErrAttachment) {
+				t.Fatalf("CheckAttachments(%s) = %v, want ErrAttachment", raw.Name, err)
+			}
+		})
+	}
+	t.Run("size and dimensions", func(t *testing.T) {
+		ok := encodedImage(t, "png", 1, 1)
+		ok = append(ok, make([]byte, MaxImageBytes-len(ok))...)
+		if _, err := CheckAttachments([]RawAttachment{{Name: "ok.png", Bytes: ok}}); err != nil {
+			t.Fatalf("5 MiB image = %v, want accepted", err)
+		}
+		tooLarge := append(append([]byte(nil), ok...), 0)
+		if _, err := CheckAttachments([]RawAttachment{{Name: "large.png", Bytes: tooLarge}}); !errors.Is(err, ErrImageSize) {
+			t.Fatalf("5 MiB + 1 image = %v, want ErrImageSize", err)
+		}
+		for _, size := range [][2]int{{8000, 1}, {8001, 1}, {1, 8001}} {
+			_, err := CheckAttachments([]RawAttachment{{Name: "dimensions.png", Bytes: encodedImage(t, "png", size[0], size[1])}})
+			want := error(nil)
+			if size[0] > MaxImageSide || size[1] > MaxImageSide {
+				want = ErrImageDimensions
+			}
+			if !errors.Is(err, want) {
+				t.Fatalf("%dx%d image = %v, want %v", size[0], size[1], err, want)
+			}
+		}
+	})
+}
 
 func buildZip(t *testing.T, files map[string][]byte) []byte {
 	t.Helper()

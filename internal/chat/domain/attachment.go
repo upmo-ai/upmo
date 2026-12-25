@@ -17,6 +17,10 @@ const (
 	MaxAttachments = 10
 	// MaxAttachmentBytes is the 20 MiB total cap across all files on one line.
 	MaxAttachmentBytes = 20 << 20
+	// MaxImageBytes is the largest accepted image upload.
+	MaxImageBytes = 5 << 20
+	// MaxImageSide is the largest width or height accepted for an image upload.
+	MaxImageSide = 8000
 	// MaxExtractedRunes caps the extracted text of a single attachment.
 	MaxExtractedRunes = 64000
 	// MaxDocxArchiveEntries caps the number of ZIP entries in a .docx upload.
@@ -32,6 +36,10 @@ var (
 	ErrAttachment = errors.New("chat: attachment")
 	// ErrAttachmentSize is attachments whose combined raw size exceeds MaxAttachmentBytes.
 	ErrAttachmentSize = errors.New("chat: attachment size")
+	// ErrImageSize is an image whose raw bytes exceed MaxImageBytes.
+	ErrImageSize = errors.New("chat: image size")
+	// ErrImageDimensions is an image whose width or height exceeds MaxImageSide.
+	ErrImageDimensions = errors.New("chat: image dimensions")
 )
 
 // RawAttachment is one uploaded file before validation and text extraction.
@@ -48,6 +56,8 @@ type Attachment struct {
 	Mime      string `json:"mime"`
 	SizeBytes int    `json:"size_bytes"`
 	SHA256    string `json:"sha256"`
+	// Bytes stays in memory until Say stores an image outside line metadata.
+	Bytes []byte `json:"-"`
 	// Extracted holds the trustfence-wrapped markdown in memory and in chat.findings
 	// (kind='attachment'); json:"-" guarantees it is never stored in chat.lines.attachments JSONB.
 	Extracted string `json:"-"`

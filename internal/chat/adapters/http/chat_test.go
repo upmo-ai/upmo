@@ -45,6 +45,7 @@ type fakeBook struct {
 	allowances []app.Allowance
 	revokes    int
 	revoked    string
+	image      app.Image
 }
 
 func (f *fakeBook) Open(context.Context, app.Access) (app.ChatSummary, error) {
@@ -109,6 +110,54 @@ func (f *fakeBook) Read(context.Context, app.Access, string) (app.Chat, error) {
 		return app.Chat{}, f.err
 	}
 	return app.Chat{ID: chatID, Lines: f.lines}, nil
+}
+func (f *fakeBook) Image(context.Context, app.Access, string, string) (app.Image, error) {
+	return f.image, f.err
+}
+
+func TestImageAccess(t *testing.T) {
+	book := &fakeBook{image: app.Image{ID: "018f3b2c-7a10-7c4a-8e11-cccccccccccc", MIME: "image/png", Bytes: []byte("png")}}
+	path := "/api/chats/" + chatID + "/images/018f3b2c-7a10-7c4a-8e11-cccccccccccc"
+	rec := call(t, book, http.MethodGet, path, "", true)
+	if rec.Code != http.StatusOK || rec.Body.String() != "png" || rec.Header().Get("Content-Type") != "image/png" || rec.Header().Get("X-Content-Type-Options") != "nosniff" || rec.Header().Get("Content-Security-Policy") != "default-src 'none'; sandbox" || rec.Header().Get("Content-Disposition") != `inline; filename="image"` || rec.Header().Get("ETag") == "" || rec.Header().Get("Cache-Control") != "private, no-cache" {
+		t.Fatalf("image = status %d headers=%v body=%q, want protected PNG response", rec.Code, rec.Header(), rec.Body.String())
+	}
+	request := httptest.NewRequest(http.MethodGet, path, nil)
+	request.Header.Set("If-None-Match", rec.Header().Get("ETag"))
+	notModified := httptest.NewRecorder()
+	handler(book, true).ServeHTTP(notModified, request)
+	if notModified.Code != http.StatusNotModified {
+		t.Fatalf("If-None-Match = %d, want 304", notModified.Code)
+	}
+	for _, denied := range []struct {
+		path string
+		book *fakeBook
+	}{
+		{path: path, book: &fakeBook{err: app.ErrGone}},
+		{path: "/api/chats/" + chatID + "/images/x", book: book},
+		{path: "/api/chats/" + chatID + "/images/018f3b2c-7a10-7c4a-8e11-dddddddddddd", book: &fakeBook{err: app.ErrGone}},
+	} {
+		if got := call(t, denied.book, http.MethodGet, denied.path, "", true); got.Code != http.StatusNotFound || got.Body.String() != "{\"error\":\"no such image\"}\n" {
+			t.Fatalf("denied image %q = %d %q, want 404 no such image", denied.path, got.Code, got.Body.String())
+		}
+	}
+}
+
+func TestImageRefusals(t *testing.T) {
+	for _, tc := range []struct {
+		err  error
+		want string
+	}{
+		{domain.ErrImageSize, "Each image must be 5 MB or smaller."},
+		{domain.ErrImageDimensions, "Each image must be at most 8,000 pixels wide and high."},
+		{domain.ErrAttachment, "the chat input was refused"},
+	} {
+		rec := httptest.NewRecorder()
+		refuse(rec, tc.err)
+		if rec.Code != http.StatusBadRequest || rec.Body.String() != `{"error":"`+tc.want+`"}`+"\n" {
+			t.Fatalf("refusal %v = %d %q, want 400 %q", tc.err, rec.Code, rec.Body.String(), tc.want)
+		}
+	}
 }
 func (f *fakeBook) ApproveHold(context.Context, app.Access, string, string, bool) error { return nil }
 func (f *fakeBook) DenyHold(context.Context, app.Access, string, string) error          { return nil }
@@ -572,6 +621,30 @@ func makeTestZip(t *testing.T, entries map[string][]byte) []byte {
 		t.Fatal(err)
 	}
 	return buf.Bytes()
+}
+
+func TestImageNeedsNoConverter(t *testing.T) {
+	raw, err := base64.StdEncoding.DecodeString("iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVQIHWP4z8DwHwAFgAI/ScL7sAAAAABJRU5ErkJggg==")
+	if err != nil {
+		t.Fatal(err)
+	}
+	req, err := makeMultipartSay(t, "check this", []struct {
+		name, mime string
+		raw        []byte
+	}{{"photo.png", "image/png", raw}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	book := &fakeBook{}
+	mux := http.NewServeMux()
+	Handler{Book: book, Access: func(*http.Request) (app.Access, bool) {
+		return app.Access{UserID: userID, Allow: "chat:create,chat:view,chat:edit"}, true
+	}}.Mount(mux, nil)
+	rec := httptest.NewRecorder()
+	mux.ServeHTTP(rec, req)
+	if rec.Code != http.StatusAccepted || len(book.picks.Attachments) != 1 || book.picks.Attachments[0].Mime != "image/png" || len(book.picks.Attachments[0].Bytes) != len(raw) {
+		t.Fatalf("image without converter = status %d attachment=%+v, want 202 with image bytes", rec.Code, book.picks.Attachments)
+	}
 }
 
 func TestAttachmentsMagicBytesZipBombAndLimitsAreEnforced(t *testing.T) {

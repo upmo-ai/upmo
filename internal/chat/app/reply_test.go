@@ -4,12 +4,71 @@ import (
 	"context"
 	"errors"
 	"reflect"
+	"slices"
 	"testing"
 
 	"github.com/riverqueue/river"
 
 	"github.com/upmo-ai/upmo/internal/chat/domain"
+	"github.com/upmo-ai/upmo/internal/platform/agentloop"
 )
+
+type recordingModel struct{ seen []agentloop.PromptRequest }
+
+func (m *recordingModel) Complete(_ context.Context, req agentloop.PromptRequest) (agentloop.PromptResponse, error) {
+	m.seen = append(m.seen, req)
+	return agentloop.PromptResponse{Text: "ok"}, nil
+}
+
+func TestImageModel(t *testing.T) {
+	messages := []agentloop.Message{{Role: agentloop.RoleUser, Text: "look", Images: []agentloop.Image{{ID: "image-1", MIME: "image/png", SizeBytes: 3}}}}
+	fresh := Access{UserID: "fresh"}
+	allowed := func(context.Context) (Access, error) { return fresh, nil }
+	found := func(_ context.Context, access Access, ids []string) (map[string][]byte, error) {
+		if access != fresh || !slices.Equal(ids, []string{"image-1"}) {
+			t.Fatalf("load as %+v of %v, want the fresh access and image-1", access, ids)
+		}
+		return map[string][]byte{"image-1": []byte("png")}, nil
+	}
+
+	inner := &recordingModel{}
+	if _, err := (imageModel{inner: inner, access: allowed, load: found}).Complete(context.Background(), agentloop.PromptRequest{Messages: messages}); err != nil {
+		t.Fatal(err)
+	}
+	if len(inner.seen) != 1 || string(inner.seen[0].Messages[0].Images[0].Data) != "png" {
+		t.Fatalf("model saw %+v, want the image bytes", inner.seen)
+	}
+	if messages[0].Images[0].Data != nil {
+		t.Fatalf("the loop's message now holds %q, want no image data", messages[0].Images[0].Data)
+	}
+
+	for name, tc := range map[string]struct {
+		access func(context.Context) (Access, error)
+		load   func(context.Context, Access, []string) (map[string][]byte, error)
+		want   error
+	}{
+		"missing image": {allowed, func(context.Context, Access, []string) (map[string][]byte, error) { return map[string][]byte{}, nil }, ErrGone},
+		"revoked": {func(context.Context) (Access, error) { return Access{}, errRevoked }, func(context.Context, Access, []string) (map[string][]byte, error) {
+			t.Fatal("loaded an image without access")
+			return nil, nil
+		}, errRevoked},
+	} {
+		inner := &recordingModel{}
+		_, err := imageModel{inner: inner, access: tc.access, load: tc.load}.Complete(context.Background(), agentloop.PromptRequest{Messages: messages})
+		if !errors.Is(err, tc.want) || len(inner.seen) != 0 {
+			t.Fatalf("%s: err %v and %d model calls, want %v and none", name, err, len(inner.seen), tc.want)
+		}
+	}
+
+	// Without an image nothing is looked up.
+	plain := imageModel{inner: &recordingModel{}, access: func(context.Context) (Access, error) {
+		t.Fatal("looked up access for a prompt without images")
+		return Access{}, nil
+	}}
+	if _, err := plain.Complete(context.Background(), agentloop.PromptRequest{Messages: []agentloop.Message{{Role: agentloop.RoleUser, Text: "hi"}}}); err != nil {
+		t.Fatal(err)
+	}
+}
 
 func TestCloseAttemptsDoesNotListTheLastFailureTwice(t *testing.T) {
 	notices := []domain.Attempt{{Model: "m1", Class: "rate_limit"}, {Model: "m2", Class: "transient"}}

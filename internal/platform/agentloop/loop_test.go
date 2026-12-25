@@ -24,6 +24,15 @@ import (
 
 func int64Ptr(v int64) *int64 { return &v }
 
+func TestCloneMessagesCopiesImages(t *testing.T) {
+	original := []Message{{Role: RoleUser, Images: []Image{{ID: "image-1", MIME: "image/png", SizeBytes: 3, Data: []byte("png")}}}}
+	cloned := cloneMessages(original)
+	cloned[0].Images[0].Data = []byte("other")
+	if string(original[0].Images[0].Data) != "png" {
+		t.Fatalf("clone changed original image data to %q, want png", original[0].Images[0].Data)
+	}
+}
+
 // orderOutputs records every save on the order slice the turn store also
 // records its commit on, so a test can tell which came first.
 type orderOutputs struct {

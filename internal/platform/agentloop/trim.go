@@ -9,6 +9,9 @@ import (
 
 const trimPreviewBytes = 120
 
+// ImageTokenEstimate reserves prompt room for one image.
+const ImageTokenEstimate = 2500
+
 // PostTurnThreshold returns the message budget after reserving 20% headroom,
 // the system and tool tokens, and the caller's safety margin.
 func PostTurnThreshold(contextWindow, systemTokens, toolTokens, margin int) int {

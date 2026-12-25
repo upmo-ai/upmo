@@ -161,6 +161,8 @@ type ReplyRows interface {
 	// left. ErrGone and ErrSay mean the person can no longer write to the
 	// chat; ErrNoLine that the run or its line is not there.
 	Claim(ctx context.Context, access Access, job ReplyJobArgs, token string) (Claim, error)
+	// LoadImages reads prompt image bytes under the author's current access.
+	LoadImages(ctx context.Context, access Access, chatID string, ids []string) (map[string][]byte, error)
 	// PutDelta stores one row of the reply as it streams, fenced by the claim.
 	PutDelta(ctx context.Context, access Access, claim Claim, seq int, kind, body string) error
 	// CommitRound stores one round: its turns, the run's history and its

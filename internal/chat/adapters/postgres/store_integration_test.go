@@ -3,9 +3,13 @@
 package postgres_test
 
 import (
+	"bytes"
+	"cmp"
 	"context"
 	"encoding/json"
 	"errors"
+	"image"
+	"image/png"
 	"net/http"
 	"net/http/httptest"
 	"strings"
@@ -36,6 +40,140 @@ var (
 	ownerAccess = app.Access{UserID: ownerUser, Allow: "chat:create,chat:view,chat:edit"}
 	otherAccess = app.Access{UserID: otherUser, Allow: "chat:view,chat:edit"}
 )
+
+func pngBytes(t *testing.T) []byte {
+	t.Helper()
+	var buf bytes.Buffer
+	if err := png.Encode(&buf, image.NewNRGBA(image.Rect(0, 0, 1, 1))); err != nil {
+		t.Fatal(err)
+	}
+	return buf.Bytes()
+}
+
+func TestImageRowsFollowTheChatsAccess(t *testing.T) {
+	owner := up(t)
+	store := quietStore(t, owner)
+	ctx := context.Background()
+	chats := make([]string, 2)
+	images := make([]string, 2)
+	for i := range chats {
+		opened, err := app.Open(ctx, store, ownerAccess)
+		if err != nil {
+			t.Fatal(err)
+		}
+		chats[i] = opened.ID
+		if err := app.Say(ctx, store, ownerAccess, opened.ID, "image", app.Picks{Attachments: []domain.Attachment{
+			{Name: "photo.png", Mime: "image/png", SizeBytes: 3, Bytes: []byte{'p', 'n', byte('0' + i)}},
+		}}); err != nil {
+			t.Fatal(err)
+		}
+		if err := owner.QueryRow(ctx, `SELECT id::text FROM chat.images WHERE chat_id = $1::uuid`, opened.ID).Scan(&images[i]); err != nil {
+			t.Fatalf("stored image row: %v", err)
+		}
+	}
+	viewer := otherAccess
+	viewer.SharedView = "{" + chats[0] + "}"
+	for name, access := range map[string]app.Access{"owner": ownerAccess, "viewer": viewer} {
+		got, err := store.Image(ctx, access, chats[0], images[0])
+		if err != nil || got.ID != images[0] || got.MIME != "image/png" || string(got.Bytes) != "pn0" {
+			t.Fatalf("%s image = %+v %v, want image/png pn0", name, got, err)
+		}
+	}
+	for name, tc := range map[string]struct {
+		access app.Access
+		chat   string
+		image  string
+	}{
+		"stranger, or a share taken back": {otherAccess, chats[0], images[0]},
+		"viewer of another chat":          {viewer, chats[1], images[1]},
+		"image of another chat":           {ownerAccess, chats[0], images[1]},
+		"unknown image":                   {ownerAccess, chats[0], chats[0]},
+	} {
+		if _, err := store.Image(ctx, tc.access, tc.chat, tc.image); !errors.Is(err, app.ErrGone) {
+			t.Fatalf("%s: err = %v, want ErrGone", name, err)
+		}
+		if got, err := store.LoadImages(ctx, tc.access, tc.chat, []string{tc.image}); len(got) != 0 || (err != nil && !errors.Is(err, app.ErrGone)) {
+			t.Fatalf("%s: loaded %d images, err %v, want none", name, len(got), err)
+		}
+	}
+
+	// The database itself refuses what the store never asks for.
+	pool := pgtest.App(t, owner)
+	exec := func(access app.Access, sql string, args ...any) error {
+		tx, err := pool.Begin(ctx)
+		if err != nil {
+			return err
+		}
+		defer func() { _ = tx.Rollback(ctx) }()
+		if _, err := tx.Exec(ctx, `
+			SELECT set_config('upmo.user_id', $1, true), set_config('upmo.allow', $2, true), set_config('upmo.teams', '{}', true),
+			       set_config('upmo.shared_view', $3, true), set_config('upmo.shared_edit', '{}', true)`,
+			access.UserID, access.Allow, cmp.Or(access.SharedView, "{}")); err != nil {
+			return err
+		}
+		_, err = tx.Exec(ctx, sql, args...)
+		return err
+	}
+	const insert = `INSERT INTO chat.images (chat_id, line_id, author_id, mime, bytes) VALUES ($1::uuid, uuidv7(), $2::uuid, 'image/png', 'x')`
+	for name, tc := range map[string]struct {
+		access app.Access
+		author string
+		want   string
+	}{
+		"owner":                   {ownerAccess, ownerUser, ""},
+		"owner in another's name": {ownerAccess, otherUser, "row-level security"},
+		"viewer":                  {viewer, otherUser, "row-level security"},
+	} {
+		err := exec(tc.access, insert, chats[0], tc.author)
+		if (tc.want == "") != (err == nil) || (err != nil && !strings.Contains(err.Error(), tc.want)) {
+			t.Fatalf("%s insert = %v, want %q", name, err, tc.want)
+		}
+	}
+	for _, sql := range []string{`UPDATE chat.images SET mime = 'image/gif'`, `DELETE FROM chat.images`} {
+		if err := exec(ownerAccess, sql); err == nil || !strings.Contains(err.Error(), "permission denied") {
+			t.Fatalf("%s = %v, want permission denied", sql, err)
+		}
+	}
+}
+
+func TestSayStoresImages(t *testing.T) {
+	owner := up(t)
+	store := quietStore(t, owner)
+	ctx := context.Background()
+	opened, err := app.Open(ctx, store, ownerAccess)
+	if err != nil {
+		t.Fatal(err)
+	}
+	raw := pngBytes(t)
+	if err := app.Say(ctx, store, ownerAccess, opened.ID, "image and notes", app.Picks{Attachments: []domain.Attachment{
+		{Name: "photo.png", Mime: "image/png", SizeBytes: len(raw), Bytes: raw},
+		{Name: "notes.md", Mime: "text/markdown", SizeBytes: 2, Extracted: "hi"},
+	}}); err != nil {
+		t.Fatal(err)
+	}
+	var stored []byte
+	if err := owner.QueryRow(ctx, `SELECT bytes FROM chat.images WHERE chat_id = $1::uuid`, opened.ID).Scan(&stored); err != nil {
+		t.Fatalf("stored image row = %v, want exact image bytes", err)
+	}
+	if !bytes.Equal(stored, raw) {
+		t.Fatalf("stored image bytes = %x, want %x", stored, raw)
+	}
+	var findings int
+	if err := owner.QueryRow(ctx, `SELECT count(*) FROM chat.findings WHERE chat_id = $1::uuid`, opened.ID).Scan(&findings); err != nil || findings != 1 {
+		t.Fatalf("findings = %d err=%v, want one non-image finding", findings, err)
+	}
+	got, err := app.Read(ctx, store, ownerAccess, opened.ID)
+	if err != nil || len(got.Lines) != 1 || len(got.Lines[0].Attachments) != 2 || len(got.Lines[0].Attachments[0].Bytes) != 0 || !got.Tainted {
+		t.Fatalf("stored line = %+v err=%v, want tainted metadata without image bytes", got, err)
+	}
+	if err := app.Delete(ctx, store, app.Access{UserID: ownerUser, Allow: "chat:delete"}, opened.ID); err != nil {
+		t.Fatal(err)
+	}
+	var count int
+	if err := owner.QueryRow(ctx, `SELECT count(*) FROM chat.images WHERE chat_id = $1::uuid`, opened.ID).Scan(&count); err != nil || count != 0 {
+		t.Fatalf("images after chat delete = %d err=%v, want 0", count, err)
+	}
+}
 
 func TestOpenLeavesTheSession(t *testing.T) {
 	owner := up(t)

@@ -39,6 +39,70 @@ func TestSayQueuesNoReplyWhenRepliesAreOff(t *testing.T) {
 	}
 }
 
+// imagePart is the data of each image part of each message of one gateway call.
+func imageParts(call stubCall) []string {
+	var data []string
+	for _, message := range call.Messages {
+		for _, part := range message.Parts {
+			data = append(data, part.Kind+" "+part.MIMEType+" "+part.Data)
+		}
+	}
+	return data
+}
+
+func sayImage(t *testing.T, r *rig, access app.Access, chatID string) {
+	t.Helper()
+	if err := app.Say(context.Background(), r.store, access, chatID, "see image", app.Picks{Attachments: []domain.Attachment{{
+		Name: "photo.png", Mime: "image/png", SizeBytes: 3, Bytes: []byte("png"),
+	}}}); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func TestReplySendsImages(t *testing.T) {
+	r := newRig(t, app.ReplyConfig{})
+	chatID := r.open()
+	sayImage(t, r, ownerAccess, chatID)
+	r.stub.reply(func(call int, s *frames) {
+		if call == 1 {
+			s.doneCalls("vision", 1, 1, nil, stubTool{ID: "c1", Name: "no_such_tool", Args: `{}`})
+			return
+		}
+		s.delta("seen")
+		s.done("vision", 1, 1, nil)
+	})
+	for range 2 {
+		if err := r.run(r.lastJob(), 1); err != nil {
+			t.Fatal(err)
+		}
+	}
+	r.completed(r.lastJob())
+	r.say(chatID, "and now?", "")
+	if err := r.run(r.lastJob(), 1); err != nil {
+		t.Fatal(err)
+	}
+	calls := r.stub.seen()
+	if len(calls) != 3 {
+		t.Fatalf("gateway calls = %d, want round 1, round 2 and the follow-up", len(calls))
+	}
+	for i, call := range calls {
+		if got := imageParts(call); len(got) != 1 || got[0] != "image image/png cG5n" {
+			t.Fatalf("call %d image parts = %v, want one image/png cG5n", i+1, got)
+		}
+	}
+	var imageID string
+	if err := r.owner.QueryRow(context.Background(), `SELECT id::text FROM chat.images WHERE chat_id = $1::uuid`, chatID).Scan(&imageID); err != nil {
+		t.Fatal(err)
+	}
+	var history string
+	if err := r.owner.QueryRow(context.Background(), `SELECT string_agg(history::text, ' ') FROM chat.runs WHERE chat_id = $1::uuid`, chatID).Scan(&history); err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(history, imageID) || strings.Contains(history, "cG5n") {
+		t.Fatalf("run history = %q, want the image id %s and no image data", history, imageID)
+	}
+}
+
 func TestReplyStreamsDeltasThenStoresTheLineAndDropsTheDeltas(t *testing.T) {
 	r := newRig(t, app.ReplyConfig{FlushEvery: 20 * time.Millisecond})
 	release, closeRelease := holdRound(t)
@@ -358,7 +422,7 @@ func TestDeleteChatCascadesAndKeepsDirectLineDeleteBlocked(t *testing.T) {
 	if err := r.owner.QueryRow(ctx, `SELECT EXISTS (SELECT 1 FROM chat.chats WHERE id = $1::uuid)`, chatID).Scan(&exists); err != nil || exists {
 		t.Fatalf("chat exists=%v err=%v", exists, err)
 	}
-	for _, table := range []string{"chat.lines", "chat.runs", "chat.deltas", "chat.findings", "chat.turns"} {
+	for _, table := range []string{"chat.lines", "chat.runs", "chat.deltas", "chat.findings", "chat.images", "chat.turns"} {
 		var count int
 		if err := r.owner.QueryRow(ctx, `SELECT count(*) FROM `+table+` WHERE chat_id = $1::uuid`, chatID).Scan(&count); err != nil || count != 0 {
 			t.Fatalf("%s count=%d err=%v", table, count, err)
@@ -1079,6 +1143,46 @@ func TestAnAuthorWhoLostAccessBeforeTheJobStartedStillGetsAFailedReply(t *testin
 				t.Fatalf("the model was asked: %+v", calls)
 			}
 		})
+	}
+}
+
+func TestReplyImagesAfterRevokedApproval(t *testing.T) {
+	r, _ := newToolsRig(t)
+	seedToolsIdentity(t, r)
+	ctx := context.Background()
+	ownerFull := chat.Access{
+		UserID: ownerUser,
+		Allow:  "chat:create,chat:view,chat:edit,task:create,task:view,task:edit",
+		Teams:  "{" + toolsTeamA + "}",
+	}
+	r.setAccess(ownerUser, ownerFull)
+	chatID := r.open()
+	sayImage(t, r, ownerFull, chatID)
+	r.stub.reply(func(_ int, s *frames) {
+		s.doneCalls("vision", 1, 1, nil, stubTool{ID: "open1", Name: "open_task", Args: `{"goal":"Bug"}`})
+	})
+	if err := r.run(r.lastJob(), 1); err != nil {
+		t.Fatal(err)
+	}
+	if calls := r.stub.seen(); len(calls) != 1 || len(imageParts(calls[0])) != 1 {
+		t.Fatalf("calls before the approval = %+v, want one with the image", calls)
+	}
+	var holdID string
+	if err := r.owner.QueryRow(ctx, `SELECT id::text FROM chat.holds WHERE chat_id = $1::uuid AND state = 'pending'`, chatID).Scan(&holdID); err != nil {
+		t.Fatal(err)
+	}
+	if err := app.ApproveHold(ctx, r.store, ownerFull, chatID, holdID, false); err != nil {
+		t.Fatal(err)
+	}
+	r.setAccess(ownerUser, chat.Access{UserID: ownerUser, Allow: "chat:view"})
+	if err := r.run(r.lastJob(), 1); err != nil {
+		t.Fatal(err)
+	}
+	if reply := failedReply(t, r, chatID); reasonOf(reply) != "you no longer have access to this chat" {
+		t.Fatalf("reply after revoked access = %+v, want access failure", reply)
+	}
+	if calls := r.stub.seen(); len(calls) != 1 {
+		t.Fatalf("gateway calls after revoked access = %d, want no call after the approval", len(calls))
 	}
 }
 

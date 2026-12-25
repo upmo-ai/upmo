@@ -40,6 +40,11 @@ type Store struct {
 	betweenReads func()
 }
 
+// Image is reserved for chat image reads.
+func (s Store) Image(context.Context, app.Access, string, string) (app.Image, error) {
+	return app.Image{}, app.ErrGone
+}
+
 // Open inserts one private chat. It does not touch a login session or the profile.
 func (s Store) Open(ctx context.Context, access app.Access) (app.ChatSummary, error) {
 	tx, err := s.begin(ctx, access)

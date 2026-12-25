@@ -610,6 +610,24 @@ try {
   await messageLog(page).getByText("Review attached notes", { exact: true }).waitFor();
   await messageLog(page).getByText("notes.md", { exact: true }).waitFor();
 
+  // UPM-573: image metadata survives a reload and serves a preview through the
+  // protected chat image route.
+  await page.locator('input[type="file"][aria-label="Attach files"]').setInputFiles({
+    name: "photo.png",
+    mimeType: "image/png",
+    buffer: Buffer.from("iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVQIHWP4z8DwHwAFgAI/ScL7sAAAAABJRU5ErkJggg==", "base64"),
+  });
+  await page.getByRole("list", { name: "Selected attachments" }).getByText("photo.png", { exact: true }).waitFor();
+  await send(page, "Review attached image");
+  const imagePreview = messageLog(page).getByRole("img", { name: "photo.png" });
+  const previewLoads = async () => {
+    const naturalWidth = await imagePreview.evaluate((image) => image.naturalWidth);
+    return { ok: naturalWidth > 0, naturalWidth };
+  };
+  await until("UPM-573 image preview", previewLoads);
+  await page.reload({ waitUntil: "domcontentloaded", timeout: 30_000 });
+  await until("UPM-573 image preview after a reload", previewLoads);
+
   // UPM-472: with no chats at all, typing is enough. Send is open, and pressing
   // it starts a chat that takes the line, without a click on New chat. Last in
   // the flow, because it removes the person's chats.
