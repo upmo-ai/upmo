@@ -151,6 +151,24 @@ func LoginURL(t *testing.T, owner *pgxpool.Pool, role string) string {
 	return loginURL(t, owner, role, loginPassword)
 }
 
+// EmbedAccount is the account SetEmbeddingModel names for a test that does
+// not care which account embeds.
+const EmbedAccount = "018f3b2c-7a10-7c4a-8e11-eeeeeeeeeeee"
+
+// SetEmbeddingModel sets the workspace embedding account and model through
+// owner, as the worker does. An empty model clears both.
+func SetEmbeddingModel(t *testing.T, owner *pgxpool.Pool, account, model string) {
+	t.Helper()
+	if model == "" {
+		account = ""
+	}
+	if _, err := owner.Exec(context.Background(), `
+		UPDATE identity.workspace SET embed_account_id = NULLIF($1, '')::uuid, embed_model = $2 WHERE id`,
+		account, model); err != nil {
+		t.Fatal(err)
+	}
+}
+
 // loginURL builds a URL for user with password on owner's own database. The
 // pool's ConnString points at the base database, so the path is set from the
 // pool's live config.

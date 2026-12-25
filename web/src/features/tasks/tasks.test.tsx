@@ -1407,6 +1407,24 @@ describe("UPM-540 task detail polish", () => {
     expect(screen.getByRole("tab", { name: "Activity" }).getAttribute("aria-selected")).toBe("true");
   });
 
+  it("UPM-227 draws a Done result as markdown, and keeps its markup as text", async () => {
+    const base = createStubApi();
+    const result = "The **receipts** are filed.\n\n```\ntotal 31\n```\n\n<img src=x onerror=alert(1)>";
+    renderAt("/tasks/aster-done", {
+      ...base,
+      async getTask(id) {
+        return { ...(await base.getTask(id)), result };
+      },
+    });
+    expect(await screen.findByRole("heading", { level: 1, name: "File the receipts" })).toBeTruthy();
+    const shown = screen.getByTestId("task-result");
+    expect(shown.tagName).not.toBe("P");
+    expect(shown.querySelector("strong")?.textContent).toBe("receipts");
+    expect(shown.querySelector("pre")?.textContent).toBe("total 31");
+    expect(shown.textContent).toContain("<img src=x onerror=alert(1)>");
+    expect(shown.querySelector("img")).toBeNull();
+  });
+
   it("leaves out a detail that only repeats the status, and keeps any other detail", async () => {
     renderAt("/tasks/aster-done", client({ detail: "done" }));
     expect(await screen.findByRole("heading", { level: 1, name: "File the receipts" })).toBeTruthy();

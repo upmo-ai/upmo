@@ -86,7 +86,11 @@ func TestResultText(t *testing.T) {
 		{"no result", nil, ""},
 		{"json null", []byte("null"), ""},
 		{"a string is used as is", []byte(`"All filed"`), "All filed"},
-		{"an object is compact json", []byte(`{ "summary": "All filed",  "detail": "" }`), `{"summary":"All filed","detail":""}`},
+		{"a summary with an empty detail reads as the summary", []byte(`{ "summary": "All filed",  "detail": "" }`), "All filed"},
+		{"a summary and a detail are split by a blank line", []byte(`{"summary":"All filed","detail":"See **two** files."}`), "All filed\n\nSee **two** files."},
+		{"a summary without a detail reads as the summary", []byte(`{"summary":"All filed"}`), "All filed"},
+		{"an object without a summary is compact json", []byte(`{ "other": 1 }`), `{"other":1}`},
+		{"a summary that is not a string is compact json", []byte(`{ "summary": 7 }`), `{"summary":7}`},
 		{"a number is compact json", []byte(` 42 `), "42"},
 		{"not json", []byte(`{`), ""},
 	}

@@ -43,7 +43,6 @@ type Config struct {
 	WorkerBrainKeyPrevious string
 	ProvisionKeys          []string
 	GatewayURL             string
-	EmbedRoute             string
 	ChatRoute              string
 	ChatWorkers            int
 	TaskWorkers            int
@@ -111,7 +110,6 @@ func fromInternalConfig(cfg config.Config) Config {
 		WorkerBrainKeyPrevious: cfg.WorkerBrainKeyPrevious,
 		ProvisionKeys:          cfg.ProvisionKeys,
 		GatewayURL:             cfg.GatewayURL,
-		EmbedRoute:             cfg.EmbedRoute,
 		ChatRoute:              cfg.ChatRoute,
 		ChatWorkers:            cfg.ChatWorkers,
 		TaskWorkers:            cfg.TaskWorkers,
@@ -168,7 +166,6 @@ func toInternalConfig(cfg Config) config.Config {
 		WorkerBrainKeyPrevious: cfg.WorkerBrainKeyPrevious,
 		ProvisionKeys:          cfg.ProvisionKeys,
 		GatewayURL:             cfg.GatewayURL,
-		EmbedRoute:             cfg.EmbedRoute,
 		ChatRoute:              cfg.ChatRoute,
 		ChatWorkers:            cfg.ChatWorkers,
 		TaskWorkers:            cfg.TaskWorkers,

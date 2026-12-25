@@ -1,0 +1,233 @@
+//go:build integration
+
+package postgres_test
+
+import (
+	"context"
+	"encoding/json"
+	"net/http"
+	"net/http/httptest"
+	"strings"
+	"testing"
+
+	"github.com/jackc/pgx/v5/pgxpool"
+
+	"github.com/upmo-ai/upmo/internal/gateway"
+	httpapi "github.com/upmo-ai/upmo/internal/gateway/adapters/http"
+	"github.com/upmo-ai/upmo/internal/gateway/adapters/postgres"
+	"github.com/upmo-ai/upmo/internal/gateway/app"
+	"github.com/upmo-ai/upmo/internal/gateway/domain"
+	"github.com/upmo-ai/upmo/internal/platform/migrate"
+	"github.com/upmo-ai/upmo/internal/platform/secretchain"
+	"github.com/upmo-ai/upmo/internal/testutil/pgtest"
+)
+
+const (
+	wsPerson = "018f3b2c-7a10-7c4a-8e11-a0000000000a"
+	wsHouse  = "018f3b2c-7a10-7c4a-8e11-a00000000001" // house account H, model m1
+	wsShared = "018f3b2c-7a10-7c4a-8e11-a00000000002" // a person's account shared with everyone, model m1
+	wsOther  = "018f3b2c-7a10-7c4a-8e11-a00000000003" // another house account, model m-other
+)
+
+// wsWorld is the gateway as it runs: the store and the key read on a real
+// upmo_gateway login, the HTTP handler in front, and a recording adapter
+// behind it.
+type wsWorld struct {
+	owner   *pgxpool.Pool
+	gw      *pgxpool.Pool
+	mux     *http.ServeMux
+	adapter *pinAdapter
+}
+
+func newWSWorld(t *testing.T) wsWorld {
+	t.Helper()
+	t.Setenv("UPMO_CREDENTIAL_ws_house", "sk-house")
+	t.Setenv("UPMO_CREDENTIAL_ws_shared", "sk-shared")
+	t.Setenv("UPMO_CREDENTIAL_ws_other", "sk-other")
+	ctx := context.Background()
+	owner := pgtest.New(t)
+	if err := migrate.Up(ctx, owner, gateway.Schema, gateway.Migrations()); err != nil {
+		t.Fatal(err)
+	}
+	for _, a := range []struct{ id, owner, name, ref, model string }{
+		{wsHouse, "", "ws-house", "ws_house", "m1"},
+		{wsShared, wsPerson, "ws-shared", "ws_shared", "m1"},
+		{wsOther, "", "ws-other", "ws_other", "m-other"},
+	} {
+		if _, err := owner.Exec(ctx, `
+			INSERT INTO gateway.provider_accounts (id, owner_user_id, name, adapter, credential_ref, plan_kind, house, visibility)
+			VALUES ($1::uuid, NULLIF($2, '')::uuid, $3, 'fake', $4, 'local', $2 = '', 'everyone')`,
+			a.id, a.owner, a.name, a.ref); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := owner.Exec(ctx, `
+			INSERT INTO gateway.provider_models (account_id, model, position) VALUES ($1::uuid, $2, 1)`, a.id, a.model); err != nil {
+			t.Fatal(err)
+		}
+	}
+	gw := pgtest.Login(t, owner, "upmo_gateway")
+	store := postgres.Store{Pool: gw}
+	adapter := &pinAdapter{}
+	mux := http.NewServeMux()
+	httpapi.Handler{Dispatch: app.Dispatch{
+		Routes:    store,
+		Workspace: store,
+		Ledger:    store,
+		Limits:    store,
+		Secrets:   gateway.DispatchKeys{Pool: gw, Env: secretchain.EnvSecrets{}},
+		Embed:     map[string]app.Embedder{domain.AdapterFake: adapter},
+	}}.Mount(mux)
+	return wsWorld{owner: owner, gw: gw, mux: mux, adapter: adapter}
+}
+
+func (w wsWorld) embed(t *testing.T, body string) (int, string, map[string]any) {
+	t.Helper()
+	rec := httptest.NewRecorder()
+	w.mux.ServeHTTP(rec, httptest.NewRequest(http.MethodPost, httpapi.PathEmbed, strings.NewReader(body)))
+	var out map[string]any
+	if rec.Code == http.StatusOK {
+		if err := json.Unmarshal(rec.Body.Bytes(), &out); err != nil {
+			t.Fatal(err)
+		}
+	}
+	return rec.Code, strings.TrimSpace(rec.Body.String()), out
+}
+
+type wsLedgerRow struct{ route, account, user, source, model string }
+
+func (w wsWorld) ledger(t *testing.T) []wsLedgerRow {
+	t.Helper()
+	rows, err := w.owner.Query(context.Background(), `
+		SELECT route || '#' || link_position, COALESCE(provider_account_id::text, ''), COALESCE(user_id::text, ''), source, model
+		FROM gateway.ledger ORDER BY at, id`)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer rows.Close()
+	var out []wsLedgerRow
+	for rows.Next() {
+		var r wsLedgerRow
+		if err := rows.Scan(&r.route, &r.account, &r.user, &r.source, &r.model); err != nil {
+			t.Fatal(err)
+		}
+		out = append(out, r)
+	}
+	if err := rows.Err(); err != nil {
+		t.Fatal(err)
+	}
+	return out
+}
+
+func vectorCount(out map[string]any) int {
+	vectors, _ := out["vectors"].([]any)
+	return len(vectors)
+}
+
+// UPM-338 3.a, 3.b and 3.d: a call without a route embeds with the
+// workspace's account and model, and books it under route
+// workspace:embedding at position 0 for its person and source.
+func TestEmbedUsesWorkspaceModel(t *testing.T) {
+	w := newWSWorld(t)
+	pgtest.SetEmbeddingModel(t, w.owner, wsHouse, "m1")
+
+	status, body, out := w.embed(t, `{"inputs":["Ada prefers tea","Lee prefers coffee"],"user_id":"`+wsPerson+`","source":"knowledge"}`)
+	if status != http.StatusOK || out["model"] != "m1" || vectorCount(out) != 2 {
+		t.Fatalf("person call = %d %q model=%v vectors=%d, want 200 m1 2", status, body, out["model"], vectorCount(out))
+	}
+	status, body, out = w.embed(t, `{"inputs":["system text"],"source":"system"}`)
+	if status != http.StatusOK || out["model"] != "m1" || vectorCount(out) != 1 {
+		t.Fatalf("system call = %d %q model=%v vectors=%d, want 200 m1 1", status, body, out["model"], vectorCount(out))
+	}
+	status, body, out = w.embed(t, `{"inputs":["named"],"user_id":"`+wsPerson+`","source":"memory","account_id":"`+wsOther+`","model":"m-other"}`)
+	if status != http.StatusOK || out["model"] != "m1" || vectorCount(out) != 1 {
+		t.Fatalf("call naming another account = %d %q model=%v vectors=%d, want 200 m1 1", status, body, out["model"], vectorCount(out))
+	}
+	if got := w.adapter.models() + " " + w.adapter.keysSpent(); got != "m1,m1,m1 sk-house,sk-house,sk-house" {
+		t.Fatalf("adapter calls = %s, want m1 three times on sk-house", got)
+	}
+	want := []wsLedgerRow{
+		{"workspace:embedding#0", wsHouse, wsPerson, "knowledge", "m1"},
+		{"workspace:embedding#0", wsHouse, "", "system", "m1"},
+		{"workspace:embedding#0", wsHouse, wsPerson, "memory", "m1"},
+	}
+	got := w.ledger(t)
+	if len(got) != len(want) {
+		t.Fatalf("ledger = %+v, want %+v", got, want)
+	}
+	for i := range want {
+		if got[i] != want[i] {
+			t.Fatalf("ledger = %+v, want %+v", got, want)
+		}
+	}
+}
+
+// UPM-338 3.a through the real mount: the gateway process wires the
+// workspace model into its own dispatch.
+func TestMountedEmbedUsesWorkspaceModel(t *testing.T) {
+	w := newWSWorld(t)
+	pgtest.SetEmbeddingModel(t, w.owner, wsHouse, "m1")
+	w.mux = http.NewServeMux()
+	gateway.Mount(w.mux, w.gw, gateway.DispatchKeys{Pool: w.gw, Env: secretchain.EnvSecrets{}}, nil)
+	status, body, out := w.embed(t, `{"inputs":["Ada prefers tea"],"user_id":"`+wsPerson+`","source":"knowledge"}`)
+	if status != http.StatusOK || out["model"] != "m1" || vectorCount(out) != 1 {
+		t.Fatalf("mounted embed = %d %q model=%v vectors=%d, want 200 m1 1", status, body, out["model"], vectorCount(out))
+	}
+	want := wsLedgerRow{"workspace:embedding#0", wsHouse, wsPerson, "knowledge", "m1"}
+	if got := w.ledger(t); len(got) != 1 || got[0] != want {
+		t.Fatalf("ledger = %+v, want %+v", got, want)
+	}
+}
+
+// UPM-338 3.c: with no setting the call is 409 and nothing is called or booked.
+func TestEmbedWithoutWorkspaceModel(t *testing.T) {
+	w := newWSWorld(t)
+	status, body, _ := w.embed(t, `{"inputs":["Ada prefers tea"],"user_id":"`+wsPerson+`","source":"knowledge"}`)
+	if status != http.StatusConflict || body != "No embedding model is set." {
+		t.Fatalf("embed = %d %q, want 409 No embedding model is set.", status, body)
+	}
+	if len(w.adapter.calls) != 0 || len(w.ledger(t)) != 0 {
+		t.Fatalf("adapter calls = %d, ledger rows = %d, want 0 0", len(w.adapter.calls), len(w.ledger(t)))
+	}
+}
+
+// UPM-338 3.e: a call without a route cannot name a credential.
+func TestEmbedWithoutRouteRefusesACredential(t *testing.T) {
+	w := newWSWorld(t)
+	pgtest.SetEmbeddingModel(t, w.owner, wsHouse, "m1")
+	status, body, _ := w.embed(t, `{"inputs":["Ada prefers tea"],"credential_ref":"x","user_id":"`+wsPerson+`","source":"knowledge"}`)
+	if status != http.StatusBadRequest || body != "An embed call without a route takes no credential." {
+		t.Fatalf("embed = %d %q, want 400 An embed call without a route takes no credential.", status, body)
+	}
+	if len(w.adapter.calls) != 0 || len(w.ledger(t)) != 0 {
+		t.Fatalf("adapter calls = %d, ledger rows = %d, want 0 0", len(w.adapter.calls), len(w.ledger(t)))
+	}
+}
+
+// UPM-338 4.c and 4.d: once the setting's account is private, disabled or
+// deleted, or its model is retired, the call is 400 with no provider call
+// and no ledger row.
+func TestEmbedRefusesAnUnusableWorkspaceAccount(t *testing.T) {
+	for _, tc := range []struct {
+		name, account, change string
+	}{
+		{"made private", wsShared, `UPDATE gateway.provider_accounts SET visibility = 'private' WHERE id = '` + wsShared + `'`},
+		{"disabled", wsShared, `UPDATE gateway.provider_accounts SET enabled = false WHERE id = '` + wsShared + `'`},
+		{"deleted", wsShared, `DELETE FROM gateway.provider_accounts WHERE id = '` + wsShared + `'`},
+		{"m1 retired", wsHouse, `UPDATE gateway.provider_models SET retired = true WHERE account_id = '` + wsHouse + `' AND model = 'm1'`},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			w := newWSWorld(t)
+			pgtest.SetEmbeddingModel(t, w.owner, tc.account, "m1")
+			if _, err := w.owner.Exec(context.Background(), tc.change); err != nil {
+				t.Fatal(err)
+			}
+			status, body, _ := w.embed(t, `{"inputs":["Ada prefers tea"],"user_id":"`+wsPerson+`","source":"knowledge"}`)
+			if status != http.StatusBadRequest || body != "The workspace embedding model cannot be used." {
+				t.Fatalf("embed = %d %q, want 400 The workspace embedding model cannot be used.", status, body)
+			}
+			if len(w.adapter.calls) != 0 || len(w.ledger(t)) != 0 {
+				t.Fatalf("adapter calls = %d, ledger rows = %d, want 0 0", len(w.adapter.calls), len(w.ledger(t)))
+			}
+		})
+	}
+}

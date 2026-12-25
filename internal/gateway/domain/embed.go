@@ -13,6 +13,22 @@ const EmbedDim = 1024
 // MaxEmbedInputs is the most texts one embed call accepts.
 const MaxEmbedInputs = 64
 
+// WorkspaceEmbedRoute is the ledger route of an embed call that names no
+// route: it uses the workspace embedding model. A route name holds no colon,
+// so it never mixes with a real route.
+const WorkspaceEmbedRoute = "workspace:embedding"
+
+// Refusals of an embed call that names no route.
+var (
+	// ErrNoEmbeddingModel is a workspace that names no embedding model.
+	ErrNoEmbeddingModel error = Invalid("No embedding model is set.")
+	// ErrEmbeddingAccount is a setting whose account is deleted, disabled,
+	// not shared with everyone, or has retired the model.
+	ErrEmbeddingAccount error = Invalid("The workspace embedding model cannot be used.")
+	// ErrEmbedCredential is a credential ref on such a call.
+	ErrEmbedCredential error = Invalid("An embed call without a route takes no credential.")
+)
+
 // CheckEmbedInputs rejects an empty batch, a blank text, or a batch over the cap.
 func CheckEmbedInputs(inputs []string) error {
 	if len(inputs) == 0 {

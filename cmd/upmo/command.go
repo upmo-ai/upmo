@@ -719,6 +719,9 @@ func openWorkerJobs(owner *pgxpool.Pool, cfg config.Config, secrets secretchain.
 	}
 	gateway.AddSpendChecker(workers, owner, workspaceZone, reg, log)
 	gateway.AddHoldSweeper(workers, owner, log)
+	if cfg.EmbedRoute != "" {
+		gateway.AddEmbeddingSeeder(workers, owner, cfg.EmbedRoute, log)
+	}
 	gateway.AddLimitNotifier(workers, gateway.LimitNoticeDeps{
 		Owner:    owner,
 		TimeZone: workspaceZone,
@@ -770,6 +773,9 @@ func openWorkerJobs(owner *pgxpool.Pool, cfg config.Config, secrets secretchain.
 		gateway.HoldSweepPeriodic(), gateway.LimitNoticePeriodic(),
 		gateway.ProviderCheckPeriodic(), gateway.CatalogRefreshPeriodic(),
 		gateway.UsageRollupPeriodic(),
+	}
+	if cfg.EmbedRoute != "" {
+		periodic = append(periodic, gateway.EmbeddingSeedPeriodic())
 	}
 	if cfg.AuditWebhookURL != "" || cfg.AuditSyslogAddr != "" {
 		audit.AddPusher(workers, owner, audit.PushConfig{

@@ -641,6 +641,8 @@ func failStored(w http.ResponseWriter, err error) {
 func (h Handler) failDispatch(w http.ResponseWriter, who domain.Principal, err error) {
 	var limitErr domain.LimitReached
 	switch {
+	case errors.Is(err, domain.ErrNoEmbeddingModel):
+		httpserver.Fail(w, nil, err.Error(), http.StatusConflict, err)
 	case errors.As(err, &limitErr):
 		logLimitReached(h.Log, who, limitErr)
 		httpserver.Fail(w, nil, limitErr.Error(), http.StatusTooManyRequests, err)

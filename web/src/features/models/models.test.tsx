@@ -470,7 +470,7 @@ describe("UPM-483 Models settings", () => {
     chat,
     { role: "summarize", source: "reply", state: "same_as_reply", route: null, model: null },
     { role: "memory_extract", source: "configured", state: "ready", route: { id: "x1", name: "memory-extract" }, model: null },
-    { role: "memory_embed", source: "configured", state: "memory_off", route: { id: null, name: "memory-embed" }, model: null },
+    { role: "memory_embed", source: "configured", state: "memory_off", route: null, model: null },
   ];
   const automatic: ModelRole = { role: "chat", source: "automatic", state: "ready", route: { id: "r1", name: "chat" }, model: null };
 

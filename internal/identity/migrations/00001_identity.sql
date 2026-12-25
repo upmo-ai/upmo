@@ -324,9 +324,12 @@ CREATE TABLE identity.workspace (
   audit_client_details bool NOT NULL DEFAULT true,
   sso_required bool NOT NULL DEFAULT false,
   spend_ceiling_micro_usd bigint,
+  embed_account_id uuid,
+  embed_model text NOT NULL DEFAULT '',
   updated_at timestamptz NOT NULL DEFAULT now(),
   CONSTRAINT workspace_name_check CHECK (btrim(name) <> ''),
-  CONSTRAINT workspace_spend_ceiling_check CHECK (spend_ceiling_micro_usd IS NULL OR spend_ceiling_micro_usd >= 0)
+  CONSTRAINT workspace_spend_ceiling_check CHECK (spend_ceiling_micro_usd IS NULL OR spend_ceiling_micro_usd >= 0),
+  CONSTRAINT workspace_embed_pair_check CHECK ((embed_account_id IS NULL AND embed_model = '') OR (embed_account_id IS NOT NULL AND embed_model <> ''))
 );
 
 INSERT INTO identity.workspace (id) VALUES (true) ON CONFLICT (id) DO NOTHING;
@@ -391,9 +394,9 @@ GRANT SELECT (id, email_hash, email_hash_key_id, name, external_id, role_id, inv
 GRANT UPDATE (password_hash, webauthn_handle, joined_at, passkey_offered_at) ON identity.users TO upmo_app;
 GRANT SELECT ON identity.teams TO upmo_app;
 GRANT SELECT ON identity.passkeys TO upmo_app;
--- An edit changes the values only, never whose grant or which connector.
-GRANT SELECT, INSERT, DELETE ON identity.connector_grants TO upmo_app;
-GRANT UPDATE (resource_scope, resource_ids, changes) ON identity.connector_grants TO upmo_app;
+-- upmo_app only reads grants. It writes them only through
+-- connector_grant_save and connector_grant_delete, bound to the session.
+GRANT SELECT ON identity.connector_grants TO upmo_app;
 -- upmo_app only reads shares and team members. It writes them only through
 -- a definer that checks the actor's session.
 GRANT SELECT ON identity.team_members, identity.shares TO upmo_app;
@@ -2515,6 +2518,21 @@ REVOKE ALL ON FUNCTION identity.workspace_time_zone() FROM PUBLIC;
 GRANT EXECUTE ON FUNCTION identity.workspace_time_zone() TO upmo_app, upmo_gateway;
 
 -- +goose StatementBegin
+CREATE FUNCTION identity.embedding_model()
+RETURNS TABLE (account_id uuid, model text)
+LANGUAGE sql
+STABLE
+SECURITY DEFINER
+SET search_path = pg_catalog, pg_temp
+AS $$
+  SELECT embed_account_id, embed_model FROM identity.workspace WHERE id
+$$;
+-- +goose StatementEnd
+
+REVOKE ALL ON FUNCTION identity.embedding_model() FROM PUBLIC;
+GRANT EXECUTE ON FUNCTION identity.embedding_model() TO upmo_app, upmo_gateway;
+
+-- +goose StatementBegin
 CREATE FUNCTION identity.audit_client_details_allowed()
 RETURNS boolean
 LANGUAGE sql
@@ -2651,6 +2669,118 @@ $$;
 REVOKE ALL ON FUNCTION identity.has_password_of(uuid) FROM PUBLIC;
 GRANT EXECUTE ON FUNCTION identity.has_password_of(uuid) TO upmo_app;
 
+-- connector_grant_save writes the session's own grant: a create only when
+-- none is saved, an edit only when one is. It answers whether a row was
+-- written and the values it held before, so the caller audits only a change.
+-- +goose StatementBegin
+CREATE FUNCTION identity.connector_grant_save(actor_token_hash bytea, p_connector text,
+  p_resource_scope text, p_resource_ids text[], p_changes text, p_edit boolean)
+RETURNS TABLE (written boolean, old_resource_scope text, old_resource_ids text[], old_changes text)
+LANGUAGE plpgsql
+VOLATILE
+SECURITY DEFINER
+SET search_path = pg_catalog
+AS $$
+DECLARE
+  v_user_id uuid;
+  v_prev text := pg_catalog.current_setting('upmo.user_id', true);
+BEGIN
+  IF actor_token_hash IS NULL THEN
+    RAISE EXCEPTION 'identity: invalid actor session' USING ERRCODE = '42501';
+  END IF;
+  -- The person lock also puts one person's saves in order.
+  SELECT person.id INTO v_user_id
+  FROM identity.sessions AS session
+  JOIN identity.users AS person ON person.id = session.user_id
+  WHERE session.token_hash = actor_token_hash
+    AND session.expires_at > pg_catalog.now()
+    AND person.disabled_at IS NULL
+    AND person.joined_at IS NOT NULL
+  FOR NO KEY UPDATE OF person;
+  IF NOT FOUND THEN
+    RAISE EXCEPTION 'identity: invalid actor session' USING ERRCODE = '42501';
+  END IF;
+  -- The session may have ended while this call waited for the lock.
+  PERFORM 1 FROM identity.sessions AS session
+  WHERE session.token_hash = actor_token_hash;
+  IF NOT FOUND THEN
+    RAISE EXCEPTION 'identity: invalid actor session' USING ERRCODE = '42501';
+  END IF;
+
+  -- An owner held to FORCE row security needs the policy to see this person;
+  -- the WHERE and VALUES below fence the person whatever the owner.
+  PERFORM pg_catalog.set_config('upmo.user_id', v_user_id::text, true);
+  IF p_edit THEN
+    UPDATE identity.connector_grants AS grant_row
+    SET resource_scope = p_resource_scope, resource_ids = p_resource_ids, changes = p_changes
+    WHERE grant_row.user_id = v_user_id AND grant_row.connector = p_connector
+    RETURNING old.resource_scope, old.resource_ids, old.changes
+    INTO old_resource_scope, old_resource_ids, old_changes;
+  ELSE
+    INSERT INTO identity.connector_grants (user_id, connector, resource_scope, resource_ids, changes)
+    VALUES (v_user_id, p_connector, p_resource_scope, p_resource_ids, p_changes)
+    ON CONFLICT (user_id, connector) DO NOTHING;
+  END IF;
+  written := FOUND;
+  -- The policy reads '' and unset the same.
+  PERFORM pg_catalog.set_config('upmo.user_id', COALESCE(v_prev, ''), true);
+  RETURN NEXT;
+END;
+$$;
+-- +goose StatementEnd
+
+REVOKE ALL ON FUNCTION identity.connector_grant_save(bytea, text, text, text[], text, boolean) FROM PUBLIC;
+GRANT EXECUTE ON FUNCTION identity.connector_grant_save(bytea, text, text, text[], text, boolean) TO upmo_app;
+
+-- connector_grant_delete removes the session's own grant and answers whether
+-- a row went.
+-- +goose StatementBegin
+CREATE FUNCTION identity.connector_grant_delete(actor_token_hash bytea, p_connector text)
+RETURNS boolean
+LANGUAGE plpgsql
+VOLATILE
+SECURITY DEFINER
+SET search_path = pg_catalog
+AS $$
+DECLARE
+  v_user_id uuid;
+  v_prev text := pg_catalog.current_setting('upmo.user_id', true);
+  v_removed boolean;
+BEGIN
+  IF actor_token_hash IS NULL THEN
+    RAISE EXCEPTION 'identity: invalid actor session' USING ERRCODE = '42501';
+  END IF;
+  SELECT person.id INTO v_user_id
+  FROM identity.sessions AS session
+  JOIN identity.users AS person ON person.id = session.user_id
+  WHERE session.token_hash = actor_token_hash
+    AND session.expires_at > pg_catalog.now()
+    AND person.disabled_at IS NULL
+    AND person.joined_at IS NOT NULL
+  FOR NO KEY UPDATE OF person;
+  IF NOT FOUND THEN
+    RAISE EXCEPTION 'identity: invalid actor session' USING ERRCODE = '42501';
+  END IF;
+  -- The session may have ended while this call waited for the lock.
+  PERFORM 1 FROM identity.sessions AS session
+  WHERE session.token_hash = actor_token_hash;
+  IF NOT FOUND THEN
+    RAISE EXCEPTION 'identity: invalid actor session' USING ERRCODE = '42501';
+  END IF;
+
+  PERFORM pg_catalog.set_config('upmo.user_id', v_user_id::text, true);
+  DELETE FROM identity.connector_grants AS grant_row
+  WHERE grant_row.user_id = v_user_id AND grant_row.connector = p_connector;
+  v_removed := FOUND;
+  PERFORM pg_catalog.set_config('upmo.user_id', COALESCE(v_prev, ''), true);
+  RETURN v_removed;
+END;
+$$;
+-- +goose StatementEnd
+
+REVOKE ALL ON FUNCTION identity.connector_grant_delete(bytea, text) FROM PUBLIC;
+GRANT EXECUTE ON FUNCTION identity.connector_grant_delete(bytea, text) TO upmo_app;
+
 REVOKE EXECUTE ON ALL FUNCTIONS IN SCHEMA identity FROM PUBLIC;
 
 -- +goose StatementBegin
@@ -2665,6 +2795,8 @@ $$;
 
 -- +goose Down
 
+DROP FUNCTION IF EXISTS identity.connector_grant_delete(bytea, text);
+DROP FUNCTION IF EXISTS identity.connector_grant_save(bytea, text, text, text[], text, boolean);
 DROP FUNCTION IF EXISTS identity.has_password_of(uuid);
 DROP FUNCTION IF EXISTS identity.has_password(bytea);
 DROP FUNCTION IF EXISTS identity.account_by_credential(bytea, bytea);
@@ -2672,6 +2804,7 @@ DROP FUNCTION IF EXISTS identity.password_account(bytea[]);
 DROP FUNCTION IF EXISTS identity.settings_manager_ids();
 DROP FUNCTION IF EXISTS identity.audit_client_details_allowed();
 DROP FUNCTION IF EXISTS identity.workspace_time_zone();
+DROP FUNCTION IF EXISTS identity.embedding_model();
 DROP FUNCTION IF EXISTS identity.sso_sign_in_state(uuid);
 DROP POLICY IF EXISTS workspace_update ON identity.workspace;
 DROP POLICY IF EXISTS workspace_select ON identity.workspace;
