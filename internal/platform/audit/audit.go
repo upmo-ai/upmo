@@ -220,7 +220,26 @@ func Record(ctx context.Context, q Execer, event Event) error {
 	if err != nil {
 		return fmt.Errorf("audit: encode changes: %w", err)
 	}
-	if _, err := q.Exec(ctx, `
+	if sourceIP != "" || userAgent != "" {
+		if _, err := q.Exec(ctx, `
+			INSERT INTO audit.pending (
+				service, action, outcome, reason,
+				actor_type, actor_id, actor_role_id, credential_type, credential_id,
+				target_type, target_id, changes, request_id, source_ip, user_agent
+			) VALUES (
+				$1, $2, $3, $4,
+				$5, NULLIF($6, '')::uuid, NULLIF($7, '')::uuid, $8, NULLIF($9, '')::uuid,
+				$10, $11, $12::jsonb, NULLIF($13, '')::uuid,
+				CASE WHEN (SELECT identity.audit_client_details_allowed()) THEN NULLIF($14, '')::inet ELSE NULL END,
+				CASE WHEN (SELECT identity.audit_client_details_allowed()) THEN $15 ELSE '' END
+			)`,
+			service, event.Action, event.Outcome, event.Reason,
+			actor.Type, actor.ID, actor.RoleID, actor.CredentialType, actor.CredentialID,
+			event.TargetType, event.TargetID, encoded, requestID, sourceIP, userAgent,
+		); err != nil {
+			return err
+		}
+	} else if _, err := q.Exec(ctx, `
 		INSERT INTO audit.pending (
 			service, action, outcome, reason,
 			actor_type, actor_id, actor_role_id, credential_type, credential_id,
