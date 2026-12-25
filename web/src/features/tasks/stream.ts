@@ -13,7 +13,7 @@ import {
 } from "../../app/api";
 import { toEvent } from "../../app/brain-api";
 import type { ArtifactRecord } from "../artifacts/types";
-import { phases, taskStatuses, type Phase, type Task, type TaskEvent, type TaskStatus } from "./types";
+import { phases, taskStatuses, turnEventType, type Phase, type Task, type TaskEvent, type TaskStatus } from "./types";
 
 /** A stream that says nothing for this long is treated as dead and polling takes over. */
 export const STREAM_SILENCE_MS = 30_000;
@@ -49,6 +49,18 @@ export function parseStatus(data: string): { status: TaskStatus; phase: Phase } 
   if (!(taskStatuses as readonly string[]).includes(String(source.status))) return null;
   if (!(phases as readonly string[]).includes(String(source.phase))) return null;
   return { status: source.status as TaskStatus, phase: source.phase as Phase };
+}
+
+/** The data of a `live` event: the whole text so far, "" when cleared, or null when bad. */
+export function parseLive(data: string): string | null {
+  try {
+    const value: unknown = JSON.parse(data);
+    if (typeof value !== "object" || value === null) return null;
+    const text = (value as Record<string, unknown>).text;
+    return typeof text === "string" ? text : null;
+  } catch {
+    return null;
+  }
 }
 
 /** The task with the event appended, or unchanged when its id is already there. */
@@ -114,12 +126,16 @@ export function streamUrl(taskId: string, after: string | undefined): string {
  * list, the approvals, the bell and the artifacts again. An end for lost
  * access drops the task from the cache and answers "lost" instead.
  *
+ * live is the whole text so far of the agent turn in flight. It is kept apart
+ * from the cached task, so a task read cannot drop it, and reads nothing. The
+ * saved turn's line, an empty text, the end and the fallback to polling clear it.
+ *
  * The hook is called before the page's detail query and reads the cache itself:
  * the stream opens only once the task has loaded (it resumes after the newest
  * event the page has), and the query's refetchInterval callback already runs
  * during the first render, before anything declared after the query would exist.
  */
-export function useTaskStream(taskId: string): StreamState {
+export function useTaskStream(taskId: string): { state: StreamState; live: string | undefined } {
   const api = useApi();
   const queryClient = useQueryClient();
   const [state, setState] = useState<StreamState>("polling");
@@ -127,6 +143,7 @@ export function useTaskStream(taskId: string): StreamState {
   const [lostId, setLostId] = useState<string>();
   // Bumped when a fallback's retry falls due, so the effect opens a new stream.
   const [attempt, setAttempt] = useState(0);
+  const [live, setLive] = useState<{ taskId: string; text: string }>();
   // The task page owns the detail query; this is only whether it has data.
   const loaded = useSyncExternalStore(
     useCallback(
@@ -168,6 +185,7 @@ export function useTaskStream(taskId: string): StreamState {
       if (stopped) return;
       stop();
       setState("polling");
+      setLive(undefined);
       // Polling keeps the page live while the stream waits for another try.
       // The retry bumps the attempt this run opened, so the effect reopens.
       retry = setTimeout(() => setAttempt(attempt + 1), STREAM_RETRY_MS);
@@ -192,7 +210,15 @@ export function useTaskStream(taskId: string): StreamState {
       // A task read still in flight would land later and drop the line.
       await queryClient.cancelQueries({ queryKey: taskQueryKey(taskId) });
       queryClient.setQueryData<Task>(taskQueryKey(taskId), (cached) => withEvent(cached, line));
+      // The saved turn takes the live text's place.
+      if (line.type === turnEventType) setLive(undefined);
       void queryClient.invalidateQueries({ queryKey: tasksQueryKey(), exact: true });
+    });
+    source.addEventListener("live", (event) => {
+      heard();
+      const text = parseLive(event.data);
+      if (text === null) return;
+      setLive(text === "" ? undefined : { taskId, text });
     });
     source.addEventListener("status", async (event) => {
       heard();
@@ -211,6 +237,7 @@ export function useTaskStream(taskId: string): StreamState {
     source.addEventListener("end", (event) => {
       // Nothing follows: close before the browser reconnects.
       stop();
+      setLive(undefined);
       if (endedForAccess(event.data)) {
         setLostId(taskId);
         void evictTask(queryClient, taskId);
@@ -234,5 +261,8 @@ export function useTaskStream(taskId: string): StreamState {
     };
   }, [api, loaded, queryClient, taskId, attempt]);
 
-  return lostId === taskId ? "lost" : state;
+  return {
+    state: lostId === taskId ? "lost" : state,
+    live: live?.taskId === taskId ? live.text : undefined,
+  };
 }
