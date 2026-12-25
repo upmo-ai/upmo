@@ -8,6 +8,14 @@ import (
 	"github.com/upmo-ai/upmo/internal/tasks/domain"
 )
 
+func TestSaveAutomationRejectsAnUnknownZone(t *testing.T) {
+	book := &fakeAutomations{}
+	in := domain.NewAutomation{TemplateID: "018f3b2c-7a10-7c4a-8e11-bbbbbbbbbbbb", Name: "Morning digest", Kind: domain.KindCron, Spec: "daily", TimeZone: "Mars/Base"}
+	if _, err := SaveAutomation(context.Background(), book, Access{UserID: userID, Allow: "task:create"}, in); !errors.Is(err, domain.ErrInput) || book.saves != 0 {
+		t.Fatalf("zone error = %v with %d saves", err, book.saves)
+	}
+}
+
 func TestSaveAutomationRejectsAnUnknownKind(t *testing.T) {
 	book := &fakeAutomations{}
 	access := Access{UserID: userID, Allow: "task:create"}

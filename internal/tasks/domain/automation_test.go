@@ -55,3 +55,14 @@ func TestAutomationTextRefusesNUL(t *testing.T) {
 		t.Fatalf("spec error = %v", err)
 	}
 }
+
+func TestAutomationName(t *testing.T) {
+	for _, name := range []string{"", "  ", strings.Repeat("n", NameRunes+1)} {
+		if _, err := AutomationName(name); !errors.Is(err, ErrInput) {
+			t.Fatalf("AutomationName(%q) = %v, want ErrInput", name, err)
+		}
+	}
+	if got, err := AutomationName(" " + strings.Repeat("n", NameRunes) + " "); err != nil || got != strings.Repeat("n", NameRunes) {
+		t.Fatalf("longest name = %q %v", got, err)
+	}
+}

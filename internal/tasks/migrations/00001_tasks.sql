@@ -2342,9 +2342,9 @@ CREATE POLICY chat_events_owner_budget_insert ON tasks.chat_events
 -- needs this policy for the SECURITY DEFINER function to see rows across
 -- owners. Setting upmo.automation_probe transaction-locally around the EXISTS
 -- check and clearing it before returning limits the owner policy to that single
--- probed id; without the setting, the table owner sees no automation rows.
--- Nothing outside tasks.automation_exists reads automations as the table owner;
--- upmo_app holds EXECUTE only on the function.
+-- probed id. tasks.automations_due below is the one other function that reads
+-- automations across owners as the table owner, through its own setting and
+-- policy. upmo_app holds EXECUTE only on this function.
 -- +goose StatementBegin
 CREATE FUNCTION tasks.automation_exists(p_id uuid)
 RETURNS boolean
