@@ -319,6 +319,7 @@ CREATE TABLE identity.workspace (
   allow_member_routes bool NOT NULL DEFAULT true,
   allow_member_connectors bool NOT NULL DEFAULT true,
   allow_member_agents bool NOT NULL DEFAULT true,
+  audit_client_details bool NOT NULL DEFAULT true,
   sso_required bool NOT NULL DEFAULT false,
   spend_ceiling_micro_usd bigint,
   embed_account_id uuid,
@@ -424,6 +425,7 @@ GRANT UPDATE (
   allow_member_routes,
   allow_member_connectors,
   allow_member_agents,
+  audit_client_details,
   sso_required,
   updated_at
 ) ON identity.workspace TO upmo_app;
@@ -2228,6 +2230,21 @@ REVOKE ALL ON FUNCTION identity.embedding_model() FROM PUBLIC;
 GRANT EXECUTE ON FUNCTION identity.embedding_model() TO upmo_app, upmo_gateway;
 
 -- +goose StatementBegin
+CREATE FUNCTION identity.audit_client_details_allowed()
+RETURNS boolean
+LANGUAGE sql
+STABLE
+SECURITY DEFINER
+SET search_path = pg_catalog, pg_temp
+AS $$
+  SELECT COALESCE((SELECT w.audit_client_details FROM identity.workspace AS w WHERE w.id), false)
+$$;
+-- +goose StatementEnd
+
+REVOKE ALL ON FUNCTION identity.audit_client_details_allowed() FROM PUBLIC;
+GRANT EXECUTE ON FUNCTION identity.audit_client_details_allowed() TO upmo_app;
+
+-- +goose StatementBegin
 CREATE FUNCTION identity.settings_manager_ids()
 RETURNS SETOF uuid
 LANGUAGE sql
@@ -2368,6 +2385,7 @@ DROP FUNCTION IF EXISTS identity.has_password(bytea);
 DROP FUNCTION IF EXISTS identity.account_by_credential(bytea, bytea);
 DROP FUNCTION IF EXISTS identity.password_account(bytea[]);
 DROP FUNCTION IF EXISTS identity.settings_manager_ids();
+DROP FUNCTION IF EXISTS identity.audit_client_details_allowed();
 DROP FUNCTION IF EXISTS identity.workspace_time_zone();
 DROP FUNCTION IF EXISTS identity.embedding_model();
 DROP FUNCTION IF EXISTS identity.sso_sign_in_state(uuid);

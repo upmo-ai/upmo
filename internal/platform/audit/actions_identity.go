@@ -98,7 +98,7 @@ func init() {
 	register(WorkspaceUpdate, "workspace", classAPIActivity, activityUnknown,
 		"time_zone", "locale", "default_route", "default_agent_id",
 		"allow_member_providers", "allow_member_routes",
-		"allow_member_connectors", "allow_member_agents", "sso_required")
+		"allow_member_connectors", "allow_member_agents", "audit_client_details", "sso_required")
 	register(EmbeddingUpdate, "workspace", classAPIActivity, activityUnknown, "account_id", "model")
 
 	register(TeamCreate, "team", classUserAccessManagement, activityUnknown)

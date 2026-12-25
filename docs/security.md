@@ -42,6 +42,8 @@ Untrusted text is wrapped in a marked fence before it enters a prompt. Control s
 
 Security-relevant changes are written to an append-only audit log. Each record is linked to the one before it. A verify step walks the chain and reports the first gap or changed record (`internal/platform/audit`). Restore also checks the chain.
 
+Workspace administrators can turn off recording IP addresses and user agents for new audit events; existing audit events do not change.
+
 ## Your data stays yours
 
 Postgres row-level security enforces who can see each row: the owner, the team, the whole workspace or people with an explicit share.
