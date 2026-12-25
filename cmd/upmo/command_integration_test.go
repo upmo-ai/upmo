@@ -695,6 +695,10 @@ func TestMigrateCommandAppliesAllSchemasAndAgents(t *testing.T) {
 			Table:  []string{"SELECT"},
 			Select: []string{"actor", "body", "cost_micro_usd", "created_at", "id", "input_tokens", "is_error", "model", "offloaded", "output_tokens", "private_read", "role", "run_id", "seq", "tainted", "task_id", "tool_calls", "tool_id", "tool_name"},
 		},
+		"tasks.live_turns": {
+			Table:  []string{"SELECT"},
+			Select: []string{"body", "id", "private_read", "task_id", "updated_at"},
+		},
 	}
 
 	gotPrivs := grantMap(t, owner, "upmo_app", wantSchemas)
@@ -979,6 +983,8 @@ func TestRunnerGrantMap(t *testing.T) {
 	want["tasks.findings"] = rolePrivs{Table: []string{"INSERT", "SELECT"}, Select: findingsTableCols, Insert: findingsTableCols}
 	turnCols := []string{"actor", "body", "cost_micro_usd", "created_at", "id", "input_tokens", "is_error", "model", "offloaded", "output_tokens", "private_read", "role", "run_id", "seq", "tainted", "task_id", "tool_calls", "tool_id", "tool_name"}
 	want["tasks.turns"] = rolePrivs{Table: []string{"INSERT", "SELECT"}, Select: turnCols, Insert: turnCols}
+	liveCols := []string{"body", "id", "private_read", "task_id", "updated_at"}
+	want["tasks.live_turns"] = rolePrivs{Table: []string{"INSERT", "SELECT", "UPDATE"}, Select: liveCols, Insert: liveCols, Update: liveCols}
 	approvalCols := []string{"action", "answer", "calls", "created_at", "decided_at", "from_status", "id", "preview", "reason", "state", "task_id", "tool", "untrusted_origin", "user_id"}
 	want["tasks.approvals"] = rolePrivs{Table: []string{"INSERT", "SELECT"}, Select: approvalCols, Insert: approvalCols, Update: []string{"decided_at", "state"}}
 	eventCols := []string{"actor", "at", "from_status", "id", "input", "seq", "task_id", "to_status"}

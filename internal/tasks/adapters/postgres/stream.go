@@ -104,10 +104,10 @@ func lastPhase(ctx context.Context, tx pgx.Tx, taskID, upTo string) (domain.Stat
 	return domain.Status(phase), nil
 }
 
-// readEntriesAfter returns the rows of both event tables with an id after
-// the cursor in id order, at most limit of them. Ids are time ordered across
-// the two tables, so the first limit of the union are within the first limit
-// of each.
+// readEntriesAfter returns the rows of both event tables, the saved turn
+// text and the live text with an id after the cursor in id order, at most
+// limit of them. Ids are time ordered across the tables, so the first limit
+// of the union are within the first limit of each.
 func readEntriesAfter(ctx context.Context, tx pgx.Tx, taskID, after string, limit int) ([]entry, error) {
 	var entries []entry
 	rows, err := tx.Query(ctx, `
@@ -142,7 +142,7 @@ func readEntriesAfter(ctx context.Context, tx pgx.Tx, taskID, after string, limi
 		return nil, fmt.Errorf("tasks: tail chat events: %w", err)
 	}
 	for rows.Next() {
-		e := entry{isChat: true}
+		e := entry{typ: app.MessageType}
 		if err := rows.Scan(&e.id, &e.at, &e.body, &e.fromParent); err != nil {
 			rows.Close()
 			return nil, fmt.Errorf("tasks: tail chat events: %w", err)
@@ -152,6 +152,22 @@ func readEntriesAfter(ctx context.Context, tx pgx.Tx, taskID, after string, limi
 	rows.Close()
 	if err := rows.Err(); err != nil {
 		return nil, fmt.Errorf("tasks: tail chat events: %w", err)
+	}
+
+	entries, err = readText(ctx, tx, entries, app.TurnType, turnTextSQL+`
+		  AND ($2::text = '' OR id > NULLIF($2::text, '')::uuid)
+		ORDER BY id
+		LIMIT $3`, taskID, after, limit)
+	if err != nil {
+		return nil, err
+	}
+	// The live row has a new id at every write, so it comes once per write.
+	entries, err = readText(ctx, tx, entries, app.LiveType, `
+		SELECT id::text, updated_at, body
+		FROM tasks.live_turns
+		WHERE task_id = $1::uuid AND ($2::text = '' OR id > NULLIF($2::text, '')::uuid)`, taskID, after)
+	if err != nil {
+		return nil, err
 	}
 
 	sort.Slice(entries, func(i, j int) bool { return entries[i].id < entries[j].id })
