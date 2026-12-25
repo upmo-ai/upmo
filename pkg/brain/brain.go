@@ -1193,23 +1193,24 @@ func buildHandler(
 		return identity.RequireSession(sessions, next)
 	})
 
+	embeddingSettings := gateway.NewEmbeddingSettings(pool)
+	embeddingSettings.Allow = func(ctx context.Context, user string) (string, error) {
+		person, err := identity.ParseUserID(user)
+		if err != nil {
+			return "", err
+		}
+		return members.SettingsAllow(ctx, person)
+	}
+	embeddingSettings.Test = embeddingTest
 	gateway.EmbeddingSettingsHandler{
-		Pool:   pool,
-		StepUp: stepUp,
-		Test:   embeddingTest,
+		Service: embeddingSettings,
+		StepUp:  stepUp,
 		Access: func(r *http.Request) (string, bool) {
 			person, ok := identity.SessionFrom(r.Context())
 			if !ok {
 				return "", false
 			}
 			return person.UserID.String(), true
-		},
-		Allow: func(ctx context.Context, user string) (string, error) {
-			person, err := identity.ParseUserID(user)
-			if err != nil {
-				return "", err
-			}
-			return members.SettingsAllow(ctx, person)
 		},
 	}.MountEmbeddingSettings(mux, func(next http.Handler) http.Handler {
 		return identity.RequireSession(sessions, next)

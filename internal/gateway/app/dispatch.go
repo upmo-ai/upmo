@@ -231,6 +231,11 @@ type ReindexEmbedding interface {
 	ReindexLink(ctx context.Context) (domain.Link, error)
 }
 
+// TestEmbedding reads one candidate account and model for a fixed test call.
+type TestEmbedding interface {
+	TestEmbeddingLink(ctx context.Context, accountID, model string) (domain.Link, error)
+}
+
 // KeyRequest is one key read before one completion request. Link carries
 // the account id, ref, adapter, base URL and plan kind the attempt will use.
 // Person and TeamID are set in person mode only.
@@ -1673,9 +1678,7 @@ func (d Dispatch) TestEmbedCall(ctx context.Context, who domain.Principal, accou
 	if who.User == "" || who.Source != domain.SourceSystem {
 		return "", nil, domain.ErrTestEmbedBody
 	}
-	state, ok := d.Workspace.(interface {
-		TestEmbeddingLink(context.Context, string, string) (domain.Link, error)
-	})
+	state, ok := d.Workspace.(TestEmbedding)
 	if !ok {
 		return "", nil, domain.ErrEmbeddingAccount
 	}
@@ -1687,35 +1690,21 @@ func (d Dispatch) TestEmbedCall(ctx context.Context, who domain.Principal, accou
 	if embedder == nil {
 		return "", nil, domain.ErrEmbeddingAccount
 	}
-	input := []string{"Upmo embedding test"}
-	key, err := d.Secrets.Read(ctx, keyRequest(link, "", who, true))
-	if err != nil {
-		return "", nil, err
-	}
-	attempt := Attempt{Adapter: link.Account.Adapter, BaseURL: link.Account.BaseURL, Model: link.Model, PlanKind: link.Account.PlanKind, Secret: key.Secret}
+	link.RetryBudget = 0
+	input := []string{domain.TestEmbeddingText}
 	ctx, cancel := context.WithTimeout(ctx, 10*time.Second)
 	defer cancel()
-	vectors, usage, class, err := embedder.Embed(ctx, attempt, input)
-	if err != nil || class != domain.ClassOK {
-		if err == nil {
-			err = fmt.Errorf("gateway: test embed %s", class)
-		}
-		return "", nil, err
-	}
-	if err := domain.CheckEmbeddings(1, vectors); err != nil {
+	model, vectors, err := d.embedLinks(ctx, domain.TestEmbeddingRoute, []domain.Link{link}, "", KeyPerson, who, input)
+	if errors.Is(err, domain.ErrEmbedVector) {
 		return "", nil, domain.ErrTestEmbedding
 	}
-	if _, _, _, err := d.recordAttempt(ctx, "embedding:test", key.billed(link), key.ViaTeam, who, class, usage, len(input[0]), 0, time.Now(), true, false, Reservation{}, true); err != nil {
-		return "", nil, err
-	}
-	return link.Model, vectors, nil
+	return model, vectors, err
 }
 
 func (d Dispatch) embedCall(ctx context.Context, routeName, credentialRef string, who domain.Principal, inputs []string, reindex bool) (string, [][]float32, error) {
 	if err := domain.CheckEmbedInputs(inputs); err != nil {
 		return "", nil, err
 	}
-	inputBytes := embedInputBytes(inputs)
 	workspace := routeName == ""
 	var links []domain.Link
 	if workspace {
@@ -1757,6 +1746,21 @@ func (d Dispatch) embedCall(ctx context.Context, routeName, credentialRef string
 			return "", nil, err
 		}
 	}
+	return d.embedLinks(ctx, routeName, links, credentialRef, func() KeyMode {
+		if reindex {
+			return KeyReindex
+		}
+		if workspace {
+			return KeyWorkspace
+		}
+		return ""
+	}(), who, inputs)
+}
+
+// embedLinks performs the common provider loop after routing chose the links.
+// An empty mode preserves keyRequest's route-call behavior.
+func (d Dispatch) embedLinks(ctx context.Context, routeName string, links []domain.Link, credentialRef string, mode KeyMode, who domain.Principal, inputs []string) (string, [][]float32, error) {
+	inputBytes := embedInputBytes(inputs)
 	var last error
 	for _, link := range links {
 		embedder := d.Embed[link.Account.Adapter]
@@ -1778,10 +1782,12 @@ func (d Dispatch) embedCall(ctx context.Context, routeName, credentialRef string
 			// The key is read, and access re-checked, before every request.
 			started := time.Now()
 			req := keyRequest(link, credentialRef, who, false)
-			if reindex {
-				req.Mode = KeyReindex
-			} else if workspace {
-				req.Mode = KeyWorkspace
+			if mode != "" {
+				req.Mode = mode
+				if mode == KeyPerson {
+					req.Person = who.User
+					req.TeamID = who.TeamID
+				}
 			}
 			key, kerr := d.Secrets.Read(ctx, req)
 			if errors.Is(kerr, ErrKeyRefused) {
@@ -1839,7 +1845,7 @@ func (d Dispatch) embedCall(ctx context.Context, routeName, credentialRef string
 			break
 		}
 	}
-	if reindex && errors.Is(last, ErrKeyRefused) {
+	if mode == KeyReindex && errors.Is(last, ErrKeyRefused) {
 		return "", nil, domain.ErrReindexEmbeddingAccount
 	}
 	if last == nil {

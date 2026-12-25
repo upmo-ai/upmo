@@ -777,13 +777,27 @@ func (h Handler) embed(w http.ResponseWriter, r *http.Request) {
 	}
 	if err != nil {
 		if body.Test != nil && errors.Is(err, domain.ErrTestEmbedding) {
+			if h.Log != nil {
+				h.Log.Warn("gateway embedding test failed", "status", http.StatusUnprocessableEntity)
+			}
 			httpserver.Fail(w, nil, err.Error(), http.StatusUnprocessableEntity, err)
 			return
+		}
+		if body.Test != nil && h.Log != nil {
+			h.Log.Warn("gateway embedding test failed", "status", dispatchStatus(err))
 		}
 		h.failDispatch(w, body.principal(), err)
 		return
 	}
 	httpserver.WriteJSON(w, http.StatusOK, map[string]any{"model": model, "vectors": vectors})
+}
+
+func dispatchStatus(err error) int {
+	var limitErr domain.LimitReached
+	if errors.As(err, &limitErr) {
+		return http.StatusTooManyRequests
+	}
+	return http.StatusBadRequest
 }
 
 func (h Handler) models(w http.ResponseWriter, r *http.Request) {
