@@ -549,21 +549,24 @@ func TestArmClearsNextFire(t *testing.T) {
 	if err := owner.QueryRow(context.Background(), `SELECT armed_at::text, next_fire_at::text FROM tasks.automations WHERE id = $1::uuid`, id).Scan(&armed, &next); err != nil {
 		t.Fatal(err)
 	}
-	if armed == nil || next != nil {
-		t.Fatalf("armed=%v next=%v", armed, next)
+	if armed == nil || next != nil || *armed == firstArmed {
+		t.Fatalf("armed=%v (first %s) next=%v", armed, firstArmed, next)
 	}
-	if _, err := owner.Exec(context.Background(), `SELECT pg_sleep(0.001)`); err != nil {
-		t.Fatal(err)
-	}
-	if _, err := owner.Exec(context.Background(), `UPDATE tasks.automations SET spec = 'weekly' WHERE id = $1::uuid`, id); err != nil {
-		t.Fatal(err)
-	}
-	var later bool
-	if err := owner.QueryRow(context.Background(), `SELECT armed_at > $2::timestamptz AND next_fire_at IS NULL FROM tasks.automations WHERE id = $1::uuid`, id, firstArmed).Scan(&later); err != nil {
-		t.Fatal(err)
-	}
-	if !later {
-		t.Fatal("trigger change did not re-arm and clear next fire")
+	for _, change := range []string{`spec = 'weekly'`, `time_zone = 'Europe/Berlin'`, `kind = 'webhook'`} {
+		if _, err := owner.Exec(context.Background(), `UPDATE tasks.automations SET next_fire_at = now() WHERE id = $1::uuid`, id); err != nil {
+			t.Fatal(err)
+		}
+		var rearmed bool
+		if err := owner.QueryRow(context.Background(), `
+			WITH before AS (SELECT armed_at FROM tasks.automations WHERE id = $1::uuid)
+			UPDATE tasks.automations AS a SET `+change+` FROM before
+			WHERE a.id = $1::uuid
+			RETURNING a.armed_at > before.armed_at AND a.next_fire_at IS NULL AND a.mode = 'on'`, id).Scan(&rearmed); err != nil {
+			t.Fatal(err)
+		}
+		if !rearmed {
+			t.Fatalf("%s while on did not re-arm and clear next fire", change)
+		}
 	}
 }
 
