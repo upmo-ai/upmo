@@ -4,6 +4,8 @@ import (
 	"context"
 	"errors"
 	"log/slog"
+	"net/http"
+	"slices"
 	"strconv"
 	"strings"
 	"time"
@@ -29,15 +31,17 @@ const (
 var errEmbeddingReindexLock = errors.New("embedding reindex switch lock")
 
 // EmbeddingReindexArgs is the periodic worker job that advances a running
-// embedding reindex by one bounded batch.
+// embedding reindex by one bounded slice.
 type EmbeddingReindexArgs struct{}
 
 func (EmbeddingReindexArgs) Kind() string { return "embedding_reindex" }
 
 // EmbeddingReindexDeps are the worker-owned dependencies of the reindex job.
 type EmbeddingReindexDeps struct {
-	Owner            *pgxpool.Pool
-	Embedder         interface{ Embed(context.Context, []string) (string, [][]float32, error) }
+	Owner    *pgxpool.Pool
+	Embedder interface {
+		Embed(context.Context, []string) (string, [][]float32, error)
+	}
 	SettingsManagers func(context.Context) ([]string, error)
 	Notify           func(context.Context, pgx.Tx, string, string) error
 	Now              func() time.Time
@@ -76,7 +80,7 @@ func EmbeddingReindexPeriodic() *river.PeriodicJob {
 	return river.NewPeriodicJob(
 		river.PeriodicInterval(10*time.Second),
 		func() (river.JobArgs, *river.InsertOpts) {
-			return EmbeddingReindexArgs{}, &river.InsertOpts{UniqueOpts: river.UniqueOpts{
+			return EmbeddingReindexArgs{}, &river.InsertOpts{MaxAttempts: 1, UniqueOpts: river.UniqueOpts{
 				ByState: []rivertype.JobState{
 					rivertype.JobStateAvailable, rivertype.JobStatePending, rivertype.JobStateRunning,
 					rivertype.JobStateRetryable, rivertype.JobStateScheduled,
@@ -92,71 +96,94 @@ func (w *embeddingReindexWorker) Timeout(*river.Job[EmbeddingReindexArgs]) time.
 }
 
 func (w *embeddingReindexWorker) Work(ctx context.Context, _ *river.Job[EmbeddingReindexArgs]) error {
-	err := runEmbeddingReindex(ctx, w.deps)
-	if errors.Is(err, errEmbeddingReindexLock) {
-		return river.JobSnooze(time.Second)
-	}
-	return err
+	return RunEmbeddingReindex(ctx, w.deps)
 }
 
-// RunEmbeddingReindex advances a running reindex once. Gateway failures other
-// than a refused account are intentionally retried by the next periodic tick.
+// RunEmbeddingReindex embeds batch after batch for one slice, and switches
+// when no row is left. The slice limits when a batch or a switch may start,
+// never a switch that has started. A failure is tried again on the next tick.
 func RunEmbeddingReindex(ctx context.Context, deps EmbeddingReindexDeps) error {
-	err := runEmbeddingReindex(ctx, deps)
-	if errors.Is(err, errEmbeddingReindexLock) {
-		return nil
-	}
-	return err
-}
-
-func runEmbeddingReindex(ctx context.Context, deps EmbeddingReindexDeps) error {
-	if deps.Owner == nil {
-		return errors.New("brain: embedding reindex has no owner pool")
-	}
 	run, found, err := reindexRunning(ctx, deps.Owner)
 	if err != nil || !found {
 		return err
 	}
-	now := time.Now()
-	if deps.Now != nil {
-		now = deps.Now()
-	}
 	if deps.Embedder == nil {
 		return failEmbeddingReindex(ctx, deps, run.ID, "The worker needs UPMO_GATEWAY_URL and UPMO_GATEWAY_KEY.")
 	}
-	if now.Sub(run.ProgressAt) > reindexStalled {
-		return failEmbeddingReindex(ctx, deps, run.ID, "No text could be embedded for 30 minutes.")
+	for started := time.Now(); time.Since(started) < reindexSlice; {
+		current, found, err := reindexRunning(ctx, deps.Owner)
+		if err != nil || !found || current.ID != run.ID {
+			return err
+		}
+		items, err := reindexBatch(ctx, deps.Owner)
+		if err != nil {
+			return err
+		}
+		if len(items) > 0 {
+			stored, err := embedReindexBatch(ctx, deps, current, items)
+			if err != nil || !stored {
+				return err
+			}
+			continue
+		}
+		err = switchEmbeddingReindex(ctx, deps, current, reindexNow(deps))
+		if err != nil && !errors.Is(err, errEmbeddingReindexLock) {
+			return err
+		}
+		if err != nil {
+			select {
+			case <-ctx.Done():
+				return ctx.Err()
+			case <-time.After(time.Second):
+			}
+		}
 	}
-	items, err := reindexBatch(ctx, deps.Owner)
-	if err != nil {
-		return err
-	}
-	if len(items) == 0 {
-		return switchEmbeddingReindex(ctx, deps, run, now)
-	}
+	return nil
+}
+
+// embedReindexBatch embeds and stages one batch. It reports false when the
+// batch could not be embedded, which ends the slice.
+func embedReindexBatch(ctx context.Context, deps EmbeddingReindexDeps, run reindexRun, items []reindexItem) (bool, error) {
 	texts := make([]string, len(items))
 	for i, item := range items {
 		texts[i] = knowledgeapp.EmbedText(item.Prefix, item.Body)
 	}
-	slice, cancel := context.WithTimeout(ctx, reindexSlice)
+	call, cancel := context.WithTimeout(ctx, reindexSlice)
 	defer cancel()
-	model, vectors, err := deps.Embedder.Embed(slice, texts)
+	model, vectors, err := deps.Embedder.Embed(call, texts)
 	var gatewayErr knowledgegateway.HTTPError
-	if errors.As(err, &gatewayErr) && gatewayErr.Status == 403 {
-		return failEmbeddingReindex(ctx, deps, run.ID, "The new embedding account can no longer be used.")
+	if errors.As(err, &gatewayErr) && gatewayErr.Status == http.StatusForbidden {
+		return false, failEmbeddingReindex(ctx, deps, run.ID, "The new embedding account can no longer be used.")
 	}
-	if err != nil || model != run.Model || len(vectors) != len(items) {
-		return nil
-	}
-	for _, vector := range vectors {
-		if knowledgedomain.VectorOK(vector) != nil {
-			return nil
+	usable := err == nil && model == run.Model && len(vectors) == len(items) &&
+		!slices.ContainsFunc(vectors, func(v []float32) bool { return knowledgedomain.VectorOK(v) != nil })
+	now := reindexNow(deps)
+	if !usable {
+		logReindexBatchFailure(deps.Log, run.ID, gatewayErr.Status)
+		if now.Sub(run.ProgressAt) > reindexStalled {
+			return false, failEmbeddingReindex(ctx, deps, run.ID, "No text could be embedded for 30 minutes.")
 		}
+		return false, nil
 	}
-	if err := storeReindexBatch(ctx, deps.Owner, run.ID, items, vectors, now); err != nil {
-		return err
+	return true, storeReindexBatch(ctx, deps.Owner, run.ID, items, vectors, now)
+}
+
+func reindexNow(deps EmbeddingReindexDeps) time.Time {
+	if deps.Now != nil {
+		return deps.Now()
 	}
-	return switchEmbeddingReindex(ctx, deps, run, now)
+	return time.Now()
+}
+
+func logReindexBatchFailure(log *slog.Logger, runID string, status int) {
+	if log == nil {
+		return
+	}
+	if status != 0 {
+		log.Warn("embedding reindex batch failed", "run_id", runID, "status", status)
+		return
+	}
+	log.Warn("embedding reindex batch failed", "run_id", runID)
 }
 
 func reindexRunning(ctx context.Context, owner *pgxpool.Pool) (reindexRun, bool, error) {
@@ -226,7 +253,7 @@ func storeReindexBatch(ctx context.Context, owner *pgxpool.Pool, runID string, i
 	var held bool
 	err = tx.QueryRow(ctx, `
 		SELECT true FROM gateway.embedding_reindex
-		WHERE id AND run_id = $1::uuid AND state = 'running' FOR SHARE`, runID).Scan(&held)
+		WHERE id AND run_id = $1::uuid AND state = 'running' FOR UPDATE`, runID).Scan(&held)
 	if errors.Is(err, pgx.ErrNoRows) {
 		return nil
 	}
@@ -283,6 +310,11 @@ func storeReindexBatch(ctx context.Context, owner *pgxpool.Pool, runID string, i
 	return tx.Commit(ctx)
 }
 
+// switchEmbeddingReindex moves the setting and every vector to the new model
+// in one transaction. Rows without a staged vector end it without a change.
+// shortcut: writers wait about 1 ms per row during the switch, and 10 minutes
+// caps it near 500,000 rows; use a second vector column with its own index
+// when an install gets there.
 func switchEmbeddingReindex(ctx context.Context, deps EmbeddingReindexDeps, run reindexRun, now time.Time) error {
 	tx, err := deps.Owner.Begin(ctx)
 	if err != nil {
@@ -318,8 +350,8 @@ func switchEmbeddingReindex(ctx context.Context, deps EmbeddingReindexDeps, run 
 	if missing != 0 {
 		return nil
 	}
-	var oldAccount, oldModel string
-	if err := tx.QueryRow(ctx, `SELECT COALESCE(embed_account_id::text, ''), embed_model FROM identity.workspace WHERE id`).Scan(&oldAccount, &oldModel); err != nil {
+	var oldAccount, oldModel *string
+	if err := tx.QueryRow(ctx, `SELECT embed_account_id::text, NULLIF(embed_model, '') FROM identity.workspace WHERE id`).Scan(&oldAccount, &oldModel); err != nil {
 		return err
 	}
 	if _, err := tx.Exec(ctx, `UPDATE identity.workspace SET embed_account_id = $1::uuid, embed_model = $2 WHERE id`, run.AccountID, run.Model); err != nil {

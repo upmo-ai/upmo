@@ -6,7 +6,9 @@ import (
 	"errors"
 	"io/fs"
 	"testing"
+	"time"
 
+	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgconn"
 	"github.com/jackc/pgx/v5/pgxpool"
 
@@ -104,21 +106,75 @@ func TestStartReindexOnce(t *testing.T) {
 	}
 }
 
+// UPM-565 1.b: of two starts at once exactly one wins.
+func TestStartReindexTogether(t *testing.T) {
+	owner := reindexPool(t)
+	app := pgtest.AppLogin(t, owner)
+	ctx := t.Context()
+	begin := func() (pgx.Tx, int32) {
+		tx, err := app.Begin(ctx)
+		if err != nil {
+			t.Fatal(err)
+		}
+		var pid int32
+		if err := tx.QueryRow(ctx, `
+			SELECT pg_backend_pid() FROM (
+				SELECT set_config('upmo.user_id', '018f3b2c-7a10-7c4a-8e11-565000000002', true), set_config('upmo.allow', 'settings:manage', true)
+			) AS caller`).Scan(&pid); err != nil {
+			t.Fatal(err)
+		}
+		return tx, pid
+	}
+	const start = `SELECT gateway.start_embedding_reindex($1::uuid, 'next')`
+	first, firstPID := begin()
+	defer func() { _ = first.Rollback(ctx) }()
+	second, _ := begin()
+	defer func() { _ = second.Rollback(ctx) }()
+	if _, err := first.Exec(ctx, start, reindexAccount); err != nil {
+		t.Fatal(err)
+	}
+	lost := make(chan error, 1)
+	go func() {
+		_, err := second.Exec(ctx, start, reindexAccount)
+		lost <- err
+	}()
+	deadline := time.Now().Add(10 * time.Second)
+	for {
+		blocked, err := pgtest.BlockedBy(ctx, owner, firstPID)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if blocked {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatal("the second start never waited on the first")
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	if err := first.Commit(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if err := <-lost; !reindexConstraint(err, "embedding_reindex_running") {
+		t.Fatalf("second start = %v, want embedding_reindex_running", err)
+	}
+}
+
 // UPM-565 2.a: only enabled house or everyone accounts with a live target model work.
 func TestStartReindexAccount(t *testing.T) {
-	owner := reindexPool(t)
 	cases := []struct {
 		name, stmt, account, model string
 	}{
 		{"missing", "", "018f3b2c-7a10-7c4a-8e11-565000000099", "next"},
 		{"blank model", "", reindexAccount, " "},
 		{"private", `UPDATE gateway.provider_accounts SET house = false, owner_user_id = '018f3b2c-7a10-7c4a-8e11-565000000009'::uuid, visibility = 'private' WHERE id = '` + reindexAccount + `'`, reindexAccount, "next"},
-		{"team", `UPDATE gateway.provider_accounts SET visibility = 'team', team_ids = ARRAY['018f3b2c-7a10-7c4a-8e11-565000000009'::uuid] WHERE id = '` + reindexAccount + `'`, reindexAccount, "next"},
+		{"team", `UPDATE gateway.provider_accounts SET house = false, owner_user_id = '018f3b2c-7a10-7c4a-8e11-565000000009'::uuid, visibility = 'team', team_ids = ARRAY['018f3b2c-7a10-7c4a-8e11-565000000009'::uuid] WHERE id = '` + reindexAccount + `'`, reindexAccount, "next"},
 		{"disabled", `UPDATE gateway.provider_accounts SET enabled = false WHERE id = '` + reindexAccount + `'`, reindexAccount, "next"},
 		{"retired", `UPDATE gateway.provider_models SET retired = true WHERE account_id = '` + reindexAccount + `' AND model = 'next'`, reindexAccount, "next"},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
+			owner := reindexPool(t)
 			if tc.stmt != "" {
 				if _, err := owner.Exec(t.Context(), tc.stmt); err != nil {
 					t.Fatal(err)
@@ -129,5 +185,33 @@ func TestStartReindexAccount(t *testing.T) {
 				t.Fatalf("start = %v, want embedding_reindex_account", err)
 			}
 		})
+	}
+}
+
+// UPM-565: starting after a failed run clears vectors staged for that run.
+func TestStartReindexAfterFailureClearsStagedRows(t *testing.T) {
+	owner := reindexPool(t)
+	if err := startReindex(t, owner, "settings:manage", reindexAccount, "next"); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := owner.Exec(t.Context(), `UPDATE gateway.embedding_reindex SET state = 'failed' WHERE id`); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := owner.Exec(t.Context(), `INSERT INTO memory.facts (user_id, trust, claim, claim_hash, valid_from, last_confirmed_at, source_kind, source_id, source_seq, created_at) VALUES ('018f3b2c-7a10-7c4a-8e11-565000000002'::uuid, 'user', 'staged', decode(repeat('ab', 32), 'hex'), now(), now(), 'person', '018f3b2c-7a10-7c4a-8e11-565000000003'::uuid, 0, now())`); err != nil {
+		t.Fatal(err)
+	}
+	var fact string
+	if err := owner.QueryRow(t.Context(), `SELECT id::text FROM memory.facts WHERE claim = 'staged'`).Scan(&fact); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := owner.Exec(t.Context(), `INSERT INTO memory.fact_vectors_next (fact_id, embedding) VALUES ($1::uuid, ('[' || repeat('1,', 1023) || '1]')::halfvec(1024))`, fact); err != nil {
+		t.Fatal(err)
+	}
+	if err := startReindex(t, owner, "settings:manage", reindexAccount, "next"); err != nil {
+		t.Fatal(err)
+	}
+	var staged int
+	if err := owner.QueryRow(t.Context(), `SELECT count(*) FROM memory.fact_vectors_next`).Scan(&staged); err != nil || staged != 0 {
+		t.Fatalf("staged = %d %v, want 0", staged, err)
 	}
 }
