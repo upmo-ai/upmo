@@ -181,7 +181,8 @@ func TestManagerCannotSwitchOn(t *testing.T) {
 	owner := up(t)
 	store := postgres.Store{Pool: pgtest.App(t, owner)}
 	id := saveSchemaAutomation(t, store, "Manager guard", domain.KindCron)
-	manager := app.Access{UserID: adminUser, Allow: "members:manage"}
+	// The manager holds every name, so only the owner check can refuse the switch-on.
+	manager := app.Access{UserID: adminUser, Allow: ownerAccess.Allow + ",members:manage"}
 	if err := app.SetMode(context.Background(), store, manager, id, domain.ModeOn); !errors.Is(err, app.ErrAccess) {
 		t.Fatalf("manager switch on = %v, want %v", err, app.ErrAccess)
 	}
