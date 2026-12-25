@@ -244,28 +244,35 @@ func TestFakeTaskScriptsEachStageOnlyWithTheFlag(t *testing.T) {
 		req      domain.Request
 		id, tool string
 		args     string
+		text     string
 	}{
 		{"verifying", domain.Request{Tools: tools("submit_verdict"), Messages: user}, "call_task_verdict", "submit_verdict",
-			`{"verdicts":[{"unit":1,"criterion":1,"verdict":"pass","reason":"Summary checked"},{"unit":1,"criterion":2,"verdict":"pass","reason":"Detail checked"}]}`},
+			`{"verdicts":[{"unit":1,"criterion":1,"verdict":"pass","reason":"Summary checked"},{"unit":1,"criterion":2,"verdict":"pass","reason":"Detail checked"}]}`, ""},
 		{"working", domain.Request{Tools: tools("submit_plan", "task_done", "ask_person", "spawn_subtask", "await_subtasks"), Messages: user}, "call_task_done", "task_done",
-			`{"summary":"Completed the e2e auto-run task","detail":"Plan approved and work finished."}`},
+			`{"summary":"Completed the e2e auto-run task","detail":"Plan approved and work finished."}`, ""},
 		{"planning", domain.Request{Tools: planning, Messages: user}, "call_task_plan", "submit_plan",
-			`{"has_impact":true,"units":[{"unit":1,"title":"Execute the e2e plan","criteria":[{"criterion":1,"text":"Summary describes the completed work","kind":"rule"},{"criterion":2,"text":"Detail confirms the plan ran","kind":"rule"}]}]}`},
+			`{"has_impact":true,"units":[{"unit":1,"title":"Execute the e2e plan","criteria":[{"criterion":1,"text":"Summary describes the completed work","kind":"rule"},{"criterion":2,"text":"Detail confirms the plan ran","kind":"rule"}]}]}`,
+			"I am planning the e2e task. "},
 		// After plan approval the history ends with the plan's tool result; the
 		// script still calls task_done instead of answering it in text.
 		{"working after the plan", domain.Request{Tools: tools("submit_plan", "task_done", "ask_person", "spawn_subtask"), Messages: append(slices.Clone(user),
 			domain.Message{Role: domain.RoleTool, ToolID: "call_task_plan", ToolName: "submit_plan", Text: "plan accepted"})}, "call_task_done", "task_done",
-			`{"summary":"Completed the e2e auto-run task","detail":"Plan approved and work finished."}`},
+			`{"summary":"Completed the e2e auto-run task","detail":"Plan approved and work finished."}`, ""},
 	}
 	for _, c := range cases {
 		words, res := run(held, c.req)
-		if len(words) != 0 || len(res.ToolCalls) != 1 || res.StopReason != "tool_calls" {
-			t.Fatalf("%s: fake-task sent %q, calls %+v, stop %q", c.name, words, res.ToolCalls, res.StopReason)
+		if strings.Join(words, "") != c.text || res.Text != c.text || len(res.ToolCalls) != 1 || res.StopReason != "tool_calls" {
+			t.Fatalf("%s: fake-task sent %q, text %q, calls %+v, stop %q; want text %q", c.name, words, res.Text, res.ToolCalls, res.StopReason, c.text)
 		}
 		call := res.ToolCalls[0]
 		if call.ID != c.id || call.Name != c.tool || string(call.Arguments) != c.args {
 			t.Fatalf("%s: fake-task call = %s %s %s, want %s %s %s", c.name, call.ID, call.Name, call.Arguments, c.id, c.tool, c.args)
 		}
+	}
+
+	// The planning text streams slowly, so a browser check sees it live.
+	if got := held.script(ModelTask, domain.Request{Tools: planning, Messages: user}).StreamDelay; got != slowDelay {
+		t.Fatalf("fake-task planning delay = %s, want %s", got, slowDelay)
 	}
 
 	words, res = run(held, domain.Request{Messages: user})
