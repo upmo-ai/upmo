@@ -50,7 +50,7 @@ func TestCallProposeAndEmbed(t *testing.T) {
 		}
 	})))
 	t.Cleanup(srv.Close)
-	client, err := Open(srv.URL, secret, "memory-extract", "memory-embed", true, "")
+	client, err := Open(srv.URL, secret, "memory-extract", true, "")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -77,7 +77,7 @@ func TestCallRetriesGatewayOutage(t *testing.T) {
 		http.Error(w, "unavailable", http.StatusServiceUnavailable)
 	})))
 	t.Cleanup(srv.Close)
-	client, err := Open(srv.URL, secret, "memory-extract", "memory-embed", true, "")
+	client, err := Open(srv.URL, secret, "memory-extract", true, "")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -93,7 +93,7 @@ func TestCallDoesNotRetryCallerFault(t *testing.T) {
 		http.Error(w, "bad request", http.StatusBadRequest)
 	})))
 	t.Cleanup(srv.Close)
-	client, err := Open(srv.URL, secret, "memory-extract", "memory-embed", true, "")
+	client, err := Open(srv.URL, secret, "memory-extract", true, "")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -104,7 +104,7 @@ func TestCallDoesNotRetryCallerFault(t *testing.T) {
 }
 
 func TestOpenRejectsRelativeURL(t *testing.T) {
-	if _, err := Open("gateway:8080", serviceKey(t, 'k'), "memory-extract", "memory-embed", true, ""); err == nil {
+	if _, err := Open("gateway:8080", serviceKey(t, 'k'), "memory-extract", true, ""); err == nil {
 		t.Fatal("relative url")
 	}
 }
@@ -149,7 +149,7 @@ func TestMemoryGatewayServiceTLS(t *testing.T) {
 			url, handled := servicetls.Serve(t, tc.cert, mustGateway(t, secret, http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
 				_ = json.NewEncoder(w).Encode(map[string]string{"text": "known reply"})
 			})))
-			client, err := Open(url, secret, "memory-extract", "memory-embed", false, ca1.File)
+			client, err := Open(url, secret, "memory-extract", false, ca1.File)
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -176,7 +176,7 @@ func TestMemoryGatewayServiceTLS(t *testing.T) {
 				target = plain + "/elsewhere"
 			}
 			url, handled := servicetls.Serve(t, ca1.Leaf(t, "localhost"), http.RedirectHandler(target, http.StatusTemporaryRedirect))
-			client, err := Open(url, secret, "memory-extract", "memory-embed", false, ca1.File)
+			client, err := Open(url, secret, "memory-extract", false, ca1.File)
 			if err != nil {
 				t.Fatal(err)
 			}

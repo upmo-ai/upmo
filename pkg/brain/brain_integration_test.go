@@ -89,7 +89,7 @@ func TestBrainNewNormalizesEnvForEveryClient(t *testing.T) {
 	}
 	cfg := Config{
 		Env: "Development ", PublicURL: "http://localhost:5173", WebAuthnRPID: "localhost",
-		GatewayURL: "http://gateway:8082", GatewayKey: key("gateway"), ChatRoute: "test", EmbedRoute: "embed", TaskWorkers: 1,
+		GatewayURL: "http://gateway:8082", GatewayKey: key("gateway"), ChatRoute: "test", TaskWorkers: 1,
 		SandboxdURL: "http://sandboxd:8083", SandboxdKey: key("sandboxd"),
 		MarkitdownURL: "http://markitdown:8000", MarkitdownKey: key("markitdown"),
 	}

@@ -61,6 +61,14 @@ func (p personTx) Already(ctx context.Context, key app.Key) (bool, error) {
 	return done, nil
 }
 
+func (p personTx) EmbeddingModel(ctx context.Context) (string, error) {
+	var model string
+	if err := p.tx.QueryRow(ctx, `SELECT model FROM identity.embedding_model()`).Scan(&model); err != nil {
+		return "", fmt.Errorf("memory: embedding model: %w", err)
+	}
+	return model, nil
+}
+
 func (p personTx) Recent(ctx context.Context, kind, id string, since time.Time) (int, error) {
 	var count int
 	err := p.tx.QueryRow(ctx, `

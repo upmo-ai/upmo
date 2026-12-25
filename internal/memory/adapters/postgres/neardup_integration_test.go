@@ -96,6 +96,8 @@ func up(t *testing.T) *pgxpool.Pool {
 	if err := migrate.Up(ctx, pool, memory.Schema, memory.Migrations()); err != nil {
 		t.Fatal(err)
 	}
+	// The facts and embedders below use model-a, the workspace model.
+	pgtest.SetEmbeddingModel(t, pool, pgtest.EmbedAccount, "model-a")
 	return pool
 }
 

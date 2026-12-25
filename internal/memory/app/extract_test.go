@@ -82,6 +82,7 @@ func oneHot(i int) []float32 {
 
 type memStore struct {
 	done       bool
+	model      string
 	active     [][32]byte
 	forgotten  [][32]byte
 	added      []Fact
@@ -103,6 +104,13 @@ func (m *memStore) InTx(_ context.Context, _ string, fn func(Tx) error) error {
 }
 
 func (m *memStore) Already(context.Context, Key) (bool, error) { return m.done, nil }
+
+func (m *memStore) EmbeddingModel(context.Context) (string, error) {
+	if m.model == "" {
+		return "model-a", nil
+	}
+	return m.model, nil
+}
 
 func (m *memStore) Record(context.Context, Key, time.Time) error {
 	m.done = true

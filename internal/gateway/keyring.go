@@ -176,7 +176,7 @@ func (d DispatchKeys) Read(ctx context.Context, req app.KeyRequest) (app.Key, er
 				team = t.String()
 			}
 		}
-	case app.KeyBYO, app.KeyHouse:
+	case app.KeyBYO, app.KeyHouse, app.KeyWorkspace:
 	default:
 		return app.Key{}, app.ErrKeyRefused
 	}

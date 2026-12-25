@@ -1167,7 +1167,7 @@ describe("createBrainApi models", () => {
     { role: "chat", source: "saved", state: "ready", route: null, model: { account_id: "a1", model_id: "m1" } },
     { role: "summarize", source: "reply", state: "same_as_reply", route: null, model: null },
     { role: "memory_extract", source: "configured", state: "route_missing", route: { id: null, name: "memory-extract" }, model: null },
-    { role: "memory_embed", source: "configured", state: "memory_off", route: { id: null, name: "memory-embed" }, model: null },
+    { role: "memory_embed", source: "configured", state: "memory_off", route: null, model: null },
   ];
 
   it("reads the roles, saves and clears the chat default, and has no decisions client", async () => {
