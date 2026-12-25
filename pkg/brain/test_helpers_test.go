@@ -15,6 +15,7 @@ import (
 	"github.com/upmo-ai/upmo/internal/chat"
 	"github.com/upmo-ai/upmo/internal/gateway"
 	"github.com/upmo-ai/upmo/internal/identity"
+	"github.com/upmo-ai/upmo/internal/platform/account"
 	"github.com/upmo-ai/upmo/internal/platform/brainops"
 	"github.com/upmo-ai/upmo/internal/platform/buildinfo"
 	"github.com/upmo-ai/upmo/internal/platform/config"
@@ -49,6 +50,25 @@ func routes(
 // routesAt is routes with the identity clock pinned to now; nil keeps time.Now.
 func routesAt(
 	now func() time.Time,
+	pool *pgxpool.Pool,
+	cfg config.Config,
+	log *slog.Logger,
+	boxes *runtime.TaskSandboxes,
+	work *jobs.Client,
+	noticeStore notices.Store,
+	streams *tasks.StreamHub,
+	chatStreams *chat.StreamHub,
+	schemaVersions func(context.Context) (map[string]int64, error),
+	reg *metrics.Registry,
+	opts ...Option,
+) (http.Handler, error) {
+	return routesWith(now, nil, pool, cfg, log, boxes, work, noticeStore, streams, chatStreams, schemaVersions, reg, opts...)
+}
+
+// routesWith is routesAt with an account stream hub; nil serves none.
+func routesWith(
+	now func() time.Time,
+	accounts *account.Hub[identity.UserID],
 	pool *pgxpool.Pool,
 	cfg config.Config,
 	log *slog.Logger,
@@ -159,7 +179,7 @@ func routesAt(
 	for _, opt := range opts {
 		opt(&o)
 	}
-	return buildHandler(deps, ideps, boxes, work, streams, chatStreams, o)
+	return buildHandler(deps, ideps, boxes, work, streams, chatStreams, accounts, o)
 }
 
 // servingPools injects the two pools brain runs on as the roles brain logs in

@@ -32,6 +32,26 @@ GRANT SELECT, INSERT ON notices.notifications TO upmo_app;
 -- A person dismisses a notification and changes nothing else about it. The
 -- own-rows policy still decides which rows that is.
 GRANT UPDATE (dismissed_at) ON notices.notifications TO upmo_app;
+
+-- A new or dismissed notification wakes its person's account streams. The
+-- payload holds the person's id alone, and a rollback wakes nobody.
+-- +goose StatementBegin
+CREATE FUNCTION notices.account_notify()
+RETURNS trigger
+LANGUAGE plpgsql
+SET search_path = pg_catalog
+AS $$
+BEGIN
+  PERFORM pg_notify('account_stream', json_build_object('person', NEW.user_id)::text);
+  RETURN NULL;
+END;
+$$;
+-- +goose StatementEnd
+
+CREATE TRIGGER notifications_account_notify
+  AFTER INSERT OR UPDATE OF dismissed_at ON notices.notifications
+  FOR EACH ROW
+  EXECUTE FUNCTION notices.account_notify();
 REVOKE ALL ON notices.goose_db_version FROM upmo_app;
 
 -- The gateway tells settings managers about an unpriced model. It may write a
@@ -71,5 +91,7 @@ GRANT EXECUTE ON FUNCTION notices.insert_for_manager(uuid, text, text) TO upmo_g
 -- +goose Down
 
 DROP FUNCTION IF EXISTS notices.insert_for_manager(uuid, text, text);
+DROP TRIGGER IF EXISTS notifications_account_notify ON notices.notifications;
+DROP FUNCTION IF EXISTS notices.account_notify();
 DROP TABLE IF EXISTS notices.notifications;
 REVOKE USAGE ON SCHEMA notices FROM upmo_app;

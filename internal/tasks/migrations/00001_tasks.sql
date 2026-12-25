@@ -2495,6 +2495,68 @@ CREATE POLICY approvals_owner_reason ON tasks.approvals
     AND task_id = NULLIF(current_setting('upmo.approval_probe', true), '')::uuid
   );
 
+-- A change a person's task list or approvals list shows wakes that person's
+-- account streams. The payload holds the person's id alone: the hub reads the
+-- lists again with that person's own access. NOTIFY is sent on commit, so a
+-- rollback wakes nobody. A lease renewal moves no listed field and wakes
+-- nobody; a change of tasks.runs alone is left to the hub's timer.
+
+-- +goose StatementBegin
+CREATE FUNCTION tasks.account_notify_task()
+RETURNS trigger
+LANGUAGE plpgsql
+SET search_path = pg_catalog
+AS $$
+BEGIN
+  PERFORM pg_notify('account_stream', json_build_object('person', NEW.owner_user_id)::text);
+  IF TG_OP = 'UPDATE' AND OLD.owner_user_id IS DISTINCT FROM NEW.owner_user_id THEN
+    PERFORM pg_notify('account_stream', json_build_object('person', OLD.owner_user_id)::text);
+  END IF;
+  RETURN NULL;
+END;
+$$;
+-- +goose StatementEnd
+
+CREATE TRIGGER tasks_account_notify_insert
+  AFTER INSERT ON tasks.tasks
+  FOR EACH ROW
+  EXECUTE FUNCTION tasks.account_notify_task();
+
+CREATE TRIGGER tasks_account_notify_update
+  AFTER UPDATE ON tasks.tasks
+  FOR EACH ROW
+  WHEN (
+    OLD.goal IS DISTINCT FROM NEW.goal
+    OR OLD.status IS DISTINCT FROM NEW.status
+    OR OLD.budget IS DISTINCT FROM NEW.budget
+    OR OLD.spent IS DISTINCT FROM NEW.spent
+    OR OLD.pause_reason IS DISTINCT FROM NEW.pause_reason
+    OR OLD.awaiting IS DISTINCT FROM NEW.awaiting
+    OR OLD.agent_id IS DISTINCT FROM NEW.agent_id
+    OR OLD.visibility IS DISTINCT FROM NEW.visibility
+    OR OLD.visibility_team_id IS DISTINCT FROM NEW.visibility_team_id
+    OR OLD.owner_user_id IS DISTINCT FROM NEW.owner_user_id
+  )
+  EXECUTE FUNCTION tasks.account_notify_task();
+
+-- +goose StatementBegin
+CREATE FUNCTION tasks.account_notify_approval()
+RETURNS trigger
+LANGUAGE plpgsql
+SET search_path = pg_catalog
+AS $$
+BEGIN
+  PERFORM pg_notify('account_stream', json_build_object('person', NEW.user_id)::text);
+  RETURN NULL;
+END;
+$$;
+-- +goose StatementEnd
+
+CREATE TRIGGER approvals_account_notify
+  AFTER INSERT OR UPDATE OF state ON tasks.approvals
+  FOR EACH ROW
+  EXECUTE FUNCTION tasks.account_notify_approval();
+
 CREATE TABLE tasks.findings (
   id uuid PRIMARY KEY DEFAULT uuidv7(),
   task_id uuid NOT NULL REFERENCES tasks.tasks (id) ON DELETE CASCADE,
@@ -3117,6 +3179,11 @@ DROP TABLE IF EXISTS tasks.settlements;
 DROP TABLE IF EXISTS tasks.action_logs;
 DROP TABLE IF EXISTS tasks.turns;
 DROP TABLE IF EXISTS tasks.findings;
+DROP TRIGGER IF EXISTS approvals_account_notify ON tasks.approvals;
+DROP FUNCTION IF EXISTS tasks.account_notify_approval();
+DROP TRIGGER IF EXISTS tasks_account_notify_update ON tasks.tasks;
+DROP TRIGGER IF EXISTS tasks_account_notify_insert ON tasks.tasks;
+DROP FUNCTION IF EXISTS tasks.account_notify_task();
 DROP POLICY IF EXISTS approvals_owner_reason ON tasks.approvals;
 DROP FUNCTION IF EXISTS tasks.waiting_reason(uuid);
 DROP TRIGGER IF EXISTS approvals_owner_decides ON tasks.approvals;
