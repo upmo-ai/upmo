@@ -38,6 +38,7 @@ import {
 } from "../../app/api";
 import { LIVE_POLL_MS } from "../../app/live";
 import { ArtifactsTab } from "../artifacts/artifacts";
+import { MarkdownView } from "../artifacts/markdown-view";
 import { ShareDialog } from "../identity/share-dialog";
 import { usdToMicro } from "../providers/models";
 import { CaretIcon, ShellIcon } from "../../ui/icons";
@@ -581,7 +582,6 @@ export function TaskPage() {
                         }}
                         onKeyDown={(e) => {
                           // Enter confirms an IME candidate; it must not send the message.
-                          // Enter confirms an IME candidate; it must not send the message.
                           if (e.key === "Enter" && !e.shiftKey && !e.nativeEvent.isComposing) {
                             e.preventDefault();
                             send();
@@ -640,10 +640,15 @@ export function TaskPage() {
                     Summary
                   </Title>
                   <div className="u-card task-result-card">
-                    <Text data-testid="task-result">
-                      {task.status === "Done" ? task.result || noResult
-                        : task.status === "Failed" ? failedResult : pendingResult}
-                    </Text>
+                    <div data-testid="task-result">
+                      {task.status === "Done" && task.result ? (
+                        <MarkdownView source={task.result} />
+                      ) : (
+                        <Text>
+                          {task.status === "Done" ? noResult : task.status === "Failed" ? failedResult : pendingResult}
+                        </Text>
+                      )}
+                    </div>
                   </div>
                 </section>
               </Stack>

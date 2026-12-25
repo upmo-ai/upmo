@@ -262,6 +262,9 @@ async function taskFlow(page, { checkBadges, theme }) {
   for (const stored of ["The accounts reconcile.", "All 31 ledger entries matched the bank statement."]) {
     if (!result.includes(stored)) throw new Error(`result ${JSON.stringify(result)} misses ${stored}`);
   }
+  if (result.includes("{") || result.includes('"summary"')) {
+    throw new Error(`result ${JSON.stringify(result)} shows the stored JSON`);
+  }
   await expectNoPlaceholderText(page, "the Done task");
 }
 
