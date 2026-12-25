@@ -447,17 +447,30 @@ func TestGatewayRoutesCapTheBodyAndAcceptThePreviousKey(t *testing.T) {
 	}
 
 	const path = "/upmo.gateway.v1.Gateway/Chat"
-	big := bytes.Repeat([]byte{'a'}, 8<<20+1)
-	tok, err := svcsig.SignRequest(mustDerived(t, current), svcsig.AudienceGateway, http.MethodPost, path, "", big, time.Now())
+	inside := bytes.Repeat([]byte{'a'}, 28<<20) // 20 MiB of images as base64, with room for text
+	tok, err := svcsig.SignRequest(mustDerived(t, current), svcsig.AudienceGateway, http.MethodPost, path, "", inside, time.Now())
 	if err != nil {
 		t.Fatal(err)
 	}
-	req := httptest.NewRequest(http.MethodPost, path, bytes.NewReader(big))
+	req := httptest.NewRequest(http.MethodPost, path, bytes.NewReader(inside))
 	req.Header.Set("Authorization", "Bearer "+tok)
 	rec := httptest.NewRecorder()
 	handler.ServeHTTP(rec, req)
+	if rec.Code == http.StatusRequestEntityTooLarge {
+		t.Fatalf("28 MiB request = %d, want a status other than 413", rec.Code)
+	}
+
+	big := bytes.Repeat([]byte{'a'}, 36<<20+1)
+	tok, err = svcsig.SignRequest(mustDerived(t, current), svcsig.AudienceGateway, http.MethodPost, path, "", big, time.Now())
+	if err != nil {
+		t.Fatal(err)
+	}
+	req = httptest.NewRequest(http.MethodPost, path, bytes.NewReader(big))
+	req.Header.Set("Authorization", "Bearer "+tok)
+	rec = httptest.NewRecorder()
+	handler.ServeHTTP(rec, req)
 	if rec.Code != http.StatusRequestEntityTooLarge {
-		t.Fatalf("8 MiB + 1 byte = %d, want 413", rec.Code)
+		t.Fatalf("36 MiB + 1 byte = %d, want 413", rec.Code)
 	}
 }
 

@@ -16,6 +16,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"net/url"
+	"reflect"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -159,6 +160,48 @@ func TestTokenMintJWTClaimsAndIgnoresJSONTokenURI(t *testing.T) {
 	if claims.Iss != "bot@demo.iam.gserviceaccount.com" || claims.Scope != oauthScope || claims.Aud != DefaultTokenURL ||
 		claims.Iat != fixedNow.Unix() || claims.Exp != fixedNow.Add(time.Hour).Unix() {
 		t.Fatalf("JWT claims = %+v", claims)
+	}
+}
+
+func TestVertexSendsImageParts(t *testing.T) {
+	serviceAccount, _ := testServiceAccount(t, "bot@demo.iam.gserviceaccount.com", "keyid1234567890", "")
+	token := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		_, _ = fmt.Fprint(w, `{"access_token":"test-minted-token","expires_in":3600}`)
+	}))
+	t.Cleanup(token.Close)
+	var content any
+	api := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		var body struct {
+			Messages []struct {
+				Content any `json:"content"`
+			} `json:"messages"`
+		}
+		if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
+			t.Fatal(err)
+		}
+		if len(body.Messages) == 1 {
+			content = body.Messages[0].Content
+		}
+		_, _ = fmt.Fprint(w, `{"choices":[{"message":{"content":"ok"}}]}`)
+	}))
+	t.Cleanup(api.Close)
+
+	a := NewAdapter()
+	a.Client, a.TokenURL = api.Client(), token.URL
+	_, class, err := a.Chat(t.Context(), app.Attempt{
+		Adapter: domain.AdapterVertex, BaseURL: api.URL, Model: "google/gemini-2.5-flash", Secret: serviceAccount, PlanKind: domain.PlanLocal,
+	}, domain.Request{Messages: []domain.Message{{
+		Role: domain.RoleUser, Text: "What is this?", Parts: []domain.Part{{Kind: domain.InputImage, MIMEType: "image/png", Data: "YWJj"}},
+	}}})
+	if err != nil || class != domain.ClassOK {
+		t.Fatalf("Chat class=%s err=%v", class, err)
+	}
+	want := []any{
+		map[string]any{"type": "image_url", "image_url": map[string]any{"url": "data:image/png;base64,YWJj", "detail": "high"}},
+		map[string]any{"type": "text", "text": "What is this?"},
+	}
+	if !reflect.DeepEqual(content, want) {
+		t.Fatalf("content = %#v, want %#v", content, want)
 	}
 }
 
