@@ -39,6 +39,7 @@ type workspaceJSON struct {
 	AllowMemberRoutes     bool      `json:"allow_member_routes"`
 	AllowMemberConnectors bool      `json:"allow_member_connectors"`
 	AllowMemberAgents     bool      `json:"allow_member_agents"`
+	AuditClientDetails    bool      `json:"audit_client_details"`
 	SSORequired           bool      `json:"sso_required"`
 	UpdatedAt             time.Time `json:"updated_at"`
 }
@@ -60,6 +61,7 @@ func toWorkspaceJSON(w domain.Workspace) workspaceJSON {
 		AllowMemberRoutes:     w.AllowMemberRoutes,
 		AllowMemberConnectors: w.AllowMemberConnectors,
 		AllowMemberAgents:     w.AllowMemberAgents,
+		AuditClientDetails:    w.AuditClientDetails,
 		SSORequired:           w.SSORequired,
 		UpdatedAt:             w.UpdatedAt,
 	}
@@ -93,6 +95,7 @@ func (h Workspace) put(w http.ResponseWriter, r *http.Request) {
 		AllowMemberRoutes     *bool   `json:"allow_member_routes"`
 		AllowMemberConnectors *bool   `json:"allow_member_connectors"`
 		AllowMemberAgents     *bool   `json:"allow_member_agents"`
+		AuditClientDetails    *bool   `json:"audit_client_details"`
 		SSORequired           *bool   `json:"sso_required"`
 	}
 	dec := json.NewDecoder(io.LimitReader(r.Body, 1<<16))
@@ -110,6 +113,7 @@ func (h Workspace) put(w http.ResponseWriter, r *http.Request) {
 		input.AllowMemberRoutes == nil ||
 		input.AllowMemberConnectors == nil ||
 		input.AllowMemberAgents == nil ||
+		input.AuditClientDetails == nil ||
 		input.SSORequired == nil {
 		writeJSON(w, http.StatusUnprocessableEntity, map[string]string{"error": "missing workspace setting"})
 		return
@@ -137,6 +141,7 @@ func (h Workspace) put(w http.ResponseWriter, r *http.Request) {
 		AllowMemberRoutes:     *input.AllowMemberRoutes,
 		AllowMemberConnectors: *input.AllowMemberConnectors,
 		AllowMemberAgents:     *input.AllowMemberAgents,
+		AuditClientDetails:    *input.AuditClientDetails,
 		SSORequired:           *input.SSORequired,
 	})
 	if refuseWorkspace(w, err) {

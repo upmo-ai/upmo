@@ -17,14 +17,14 @@ import (
 const workspaceColumns = `
 	name, logo_url, time_zone, locale, default_route, default_agent_id,
 	allow_member_providers, allow_member_routes, allow_member_connectors,
-	allow_member_agents, sso_required, updated_at`
+	allow_member_agents, audit_client_details, sso_required, updated_at`
 
 func scanWorkspace(row pgx.Row) (domain.Workspace, error) {
 	var w domain.Workspace
 	err := row.Scan(
 		&w.Name, &w.LogoURL, &w.TimeZone, &w.Locale, &w.DefaultRoute, &w.DefaultAgentID,
 		&w.AllowMemberProviders, &w.AllowMemberRoutes, &w.AllowMemberConnectors,
-		&w.AllowMemberAgents, &w.SSORequired, &w.UpdatedAt,
+		&w.AllowMemberAgents, &w.AuditClientDetails, &w.SSORequired, &w.UpdatedAt,
 	)
 	return w, err
 }
@@ -160,6 +160,19 @@ func (p Passkeys) UpdateWorkspace(ctx context.Context, actor domain.UserID, allo
 		return before, nil
 	}
 
+	// Record before the update so a switch event uses the value it replaces.
+	if err := audit.Record(ctx, tx, audit.Event{
+		Action:   audit.WorkspaceUpdate,
+		Outcome:  audit.Success,
+		TargetID: "workspace",
+		Changes: audit.Changes{
+			Fields: fields,
+			Values: values,
+		},
+	}); err != nil {
+		return domain.Workspace{}, err
+	}
+
 	var updatedAt time.Time
 	err = tx.QueryRow(ctx, `
 		UPDATE identity.workspace
@@ -173,28 +186,17 @@ func (p Passkeys) UpdateWorkspace(ctx context.Context, actor domain.UserID, allo
 		    allow_member_routes = $8,
 		    allow_member_connectors = $9,
 		    allow_member_agents = $10,
-		    sso_required = $11,
-		    updated_at = $12
+		    audit_client_details = $11,
+		    sso_required = $12,
+		    updated_at = $13
 		WHERE id = true
 		RETURNING updated_at`,
 		next.Name, next.LogoURL, next.TimeZone, next.Locale, next.DefaultRoute, next.DefaultAgentID,
 		next.AllowMemberProviders, next.AllowMemberRoutes, next.AllowMemberConnectors,
-		next.AllowMemberAgents, next.SSORequired, now,
+		next.AllowMemberAgents, next.AuditClientDetails, next.SSORequired, now,
 	).Scan(&updatedAt)
 	if err != nil {
 		return domain.Workspace{}, mapWorkspaceWrite(err)
-	}
-
-	if err := audit.Record(ctx, tx, audit.Event{
-		Action:   audit.WorkspaceUpdate,
-		Outcome:  audit.Success,
-		TargetID: "workspace",
-		Changes: audit.Changes{
-			Fields: fields,
-			Values: values,
-		},
-	}); err != nil {
-		return domain.Workspace{}, err
 	}
 	if err := tx.Commit(ctx); err != nil {
 		return domain.Workspace{}, err
@@ -211,6 +213,7 @@ func (p Passkeys) UpdateWorkspace(ctx context.Context, actor domain.UserID, allo
 		AllowMemberRoutes:     next.AllowMemberRoutes,
 		AllowMemberConnectors: next.AllowMemberConnectors,
 		AllowMemberAgents:     next.AllowMemberAgents,
+		AuditClientDetails:    next.AuditClientDetails,
 		SSORequired:           next.SSORequired,
 		UpdatedAt:             updatedAt,
 	}, nil
@@ -256,6 +259,9 @@ func workspaceChanges(before domain.Workspace, next domain.WorkspaceUpdate) ([]s
 	}
 	if before.AllowMemberAgents != next.AllowMemberAgents {
 		values["allow_member_agents"] = audit.Change{From: before.AllowMemberAgents, To: next.AllowMemberAgents}
+	}
+	if before.AuditClientDetails != next.AuditClientDetails {
+		values["audit_client_details"] = audit.Change{From: before.AuditClientDetails, To: next.AuditClientDetails}
 	}
 	if before.SSORequired != next.SSORequired {
 		values["sso_required"] = audit.Change{From: before.SSORequired, To: next.SSORequired}
