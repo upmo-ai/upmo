@@ -6,13 +6,16 @@ import (
 	"context"
 	"encoding/json"
 	"net/http"
+	"strings"
 	"testing"
 
+	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgxpool"
 	"github.com/jackc/pgx/v5/stdlib"
 	"github.com/pressly/goose/v3"
 
 	"github.com/upmo-ai/upmo/internal/identity"
+	"github.com/upmo-ai/upmo/internal/identity/adapters/postgres"
 	"github.com/upmo-ai/upmo/internal/identity/domain"
 	"github.com/upmo-ai/upmo/internal/testutil/pgtest"
 	"github.com/upmo-ai/upmo/internal/testutil/sealer"
@@ -230,11 +233,11 @@ func TestConnectorGrantsAppWithoutUserSeesNothing(t *testing.T) {
 	if _, err := asPerson(ctx, app, "", `INSERT INTO identity.connector_grants (user_id, connector, resource_scope, resource_ids, changes) VALUES ($1, 'slack', 'all', '{}', 'ask')`, ids["viewer"]); pgCode(err) != "42501" {
 		t.Fatalf("insert without upmo.user_id = %v, want 42501", err)
 	}
-	if n, err := asPerson(ctx, app, "", `UPDATE identity.connector_grants SET changes = 'allow'`); err != nil || n != 0 {
-		t.Fatalf("update without upmo.user_id = %d %v, want 0 rows", n, err)
+	if _, err := asPerson(ctx, app, "", `UPDATE identity.connector_grants SET changes = 'allow'`); pgCode(err) != "42501" {
+		t.Fatalf("update without upmo.user_id = %v, want 42501", err)
 	}
-	if n, err := asPerson(ctx, app, "", `DELETE FROM identity.connector_grants`); err != nil || n != 0 {
-		t.Fatalf("delete without upmo.user_id = %d %v, want 0 rows", n, err)
+	if _, err := asPerson(ctx, app, "", `DELETE FROM identity.connector_grants`); pgCode(err) != "42501" {
+		t.Fatalf("delete without upmo.user_id = %v, want 42501", err)
 	}
 	if n := grantCount(t, ctx, owner); n != 4 {
 		t.Fatalf("owner count after = %d, want 4", n)
@@ -259,8 +262,18 @@ func TestConnectorGrantsAppCannotReachAnotherPerson(t *testing.T) {
 	if _, err := asPerson(ctx, app, member, `INSERT INTO identity.connector_grants (user_id, connector, resource_scope, resource_ids, changes) VALUES ($1, 'slack', 'all', '{}', 'ask')`, admin); pgCode(err) != "42501" {
 		t.Fatalf("member inserts for admin = %v, want 42501", err)
 	}
-	if n, err := asPerson(ctx, app, member, `UPDATE identity.connector_grants SET changes = 'allow' WHERE user_id = $1`, admin); err != nil || n != 0 {
-		t.Fatalf("member updates admin = %d %v, want 0 rows", n, err)
+	if _, err := asPerson(ctx, app, member, `UPDATE identity.connector_grants SET changes = 'allow' WHERE user_id = $1`, admin); pgCode(err) != "42501" {
+		t.Fatalf("member updates admin = %v, want 42501", err)
+	}
+	// upmo_app writes no grant directly, not even the person's own.
+	if _, err := asPerson(ctx, app, member, `INSERT INTO identity.connector_grants (user_id, connector, resource_scope, resource_ids, changes) VALUES ($1, 'slack', 'all', '{}', 'ask')`, member); pgCode(err) != "42501" {
+		t.Fatalf("member inserts own row = %v, want 42501", err)
+	}
+	if _, err := asPerson(ctx, app, member, `UPDATE identity.connector_grants SET changes = 'allow' WHERE user_id = $1`, member); pgCode(err) != "42501" {
+		t.Fatalf("member updates own row = %v, want 42501", err)
+	}
+	if _, err := asPerson(ctx, app, member, `DELETE FROM identity.connector_grants WHERE user_id = $1`, member); pgCode(err) != "42501" {
+		t.Fatalf("member deletes own row = %v, want 42501", err)
 	}
 	if _, err := asPerson(ctx, app, member, `UPDATE identity.connector_grants SET user_id = $1 WHERE user_id = $2`, admin, member); pgCode(err) != "42501" {
 		t.Fatalf("member moves own row to admin = %v, want 42501", err)
@@ -271,6 +284,9 @@ func TestConnectorGrantsAppCannotReachAnotherPerson(t *testing.T) {
 	var adminChanges string
 	if err := owner.QueryRow(ctx, `SELECT changes FROM identity.connector_grants WHERE user_id = $1`, admin).Scan(&adminChanges); err != nil || adminChanges != "ask" {
 		t.Fatalf("admin row = %q %v, want ask", adminChanges, err)
+	}
+	if n := grantCount(t, ctx, owner); n != 2 {
+		t.Fatalf("owner count after = %d, want 2", n)
 	}
 }
 
@@ -330,11 +346,337 @@ func TestConnectorGrantsDownUp(t *testing.T) {
 	if err := owner.QueryRow(ctx, `SELECT count(*) FROM pg_policy WHERE polname = 'connector_grants_owner'`).Scan(&policies); err != nil || policies != 0 {
 		t.Fatalf("connector_grants_owner after down = %d %v, want 0", policies, err)
 	}
+	for _, fn := range []string{
+		"identity.connector_grant_save(bytea, text, text, text[], text, boolean)",
+		"identity.connector_grant_delete(bytea, text)",
+	} {
+		var proc *string
+		if err := owner.QueryRow(ctx, `SELECT to_regprocedure($1)::text`, fn).Scan(&proc); err != nil || proc != nil {
+			t.Fatalf("%s after down = %v %v, want absent", fn, proc, err)
+		}
+	}
 	if _, err := provider.Up(ctx); err != nil {
 		t.Fatalf("re-up: %v", err)
 	}
 	var forced bool
 	if err := owner.QueryRow(ctx, `SELECT relforcerowsecurity FROM pg_class WHERE oid = 'identity.connector_grants'::regclass`).Scan(&forced); err != nil || !forced {
 		t.Fatalf("relforcerowsecurity after re-up = %v, %v, want true", forced, err)
+	}
+}
+
+const (
+	grantSaveSQL   = `SELECT * FROM identity.connector_grant_save($1, $2, $3, $4::text[], $5, $6)`
+	grantDeleteSQL = `SELECT identity.connector_grant_delete($1, $2)`
+	readUserID     = `SELECT COALESCE(current_setting('upmo.user_id', true), '')`
+	adaGithubGrant = `INSERT INTO identity.connector_grants (user_id, connector, resource_scope, resource_ids, changes) VALUES ($1, 'github', 'all', '{}', 'ask')`
+)
+
+// savedGrant is one connector_grant_save answer: whether a row was written,
+// and the values it held before as storedGrant writes them, or "" for none.
+type savedGrant struct {
+	written bool
+	old     string
+}
+
+// grantDefiner calls one grant definer on its own app connection, in a
+// transaction with upmo.user_id set to prev, or never set when prev is nil.
+// It answers upmo.user_id right after the call and the definer's error. The
+// next transaction on the same connection must read upmo.user_id as empty.
+func (r *passkeyRig) grantDefiner(t *testing.T, prev *string, scan func(pgx.Tx) error) (string, error) {
+	t.Helper()
+	conn, err := r.app.Acquire(r.ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer conn.Release()
+	tx, err := conn.Begin(r.ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = tx.Rollback(r.ctx) }()
+	if prev != nil {
+		if _, err := tx.Exec(r.ctx, `SELECT set_config('upmo.user_id', $1, true)`, *prev); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := scan(tx); err != nil {
+		return "", err
+	}
+	var after string
+	if err := tx.QueryRow(r.ctx, readUserID).Scan(&after); err != nil {
+		t.Fatal(err)
+	}
+	if err := tx.Commit(r.ctx); err != nil {
+		t.Fatal(err)
+	}
+	var next string
+	if err := conn.QueryRow(r.ctx, readUserID).Scan(&next); err != nil || next != "" {
+		t.Fatalf("upmo.user_id in the next transaction = %q %v, want empty", next, err)
+	}
+	return after, nil
+}
+
+func (r *passkeyRig) saveGrant(t *testing.T, prev *string, hash []byte, connector, scope string, ids []string, changes string, edit bool) (savedGrant, string, error) {
+	t.Helper()
+	var got savedGrant
+	after, err := r.grantDefiner(t, prev, func(q pgx.Tx) error {
+		var oldScope, oldChanges *string
+		var oldIDs []string
+		if err := q.QueryRow(r.ctx, grantSaveSQL, hash, connector, scope, ids, changes, edit).Scan(&got.written, &oldScope, &oldIDs, &oldChanges); err != nil {
+			return err
+		}
+		if oldScope != nil && oldChanges != nil {
+			got.old = *oldScope + " " + strings.Join(oldIDs, ",") + " " + *oldChanges
+		}
+		return nil
+	})
+	return got, after, err
+}
+
+func (r *passkeyRig) deleteGrant(t *testing.T, prev *string, hash []byte, connector string) (bool, string, error) {
+	t.Helper()
+	var removed bool
+	after, err := r.grantDefiner(t, prev, func(q pgx.Tx) error {
+		return q.QueryRow(r.ctx, grantDeleteSQL, hash, connector).Scan(&removed)
+	})
+	return removed, after, err
+}
+
+// grantOwnerHeldToForce hands the grant table and both definers to a role
+// with no superuser and no BYPASSRLS, so row security binds the definers.
+func grantOwnerHeldToForce(t *testing.T, r *passkeyRig) {
+	t.Helper()
+	const role = "connector_grant_owner"
+	if _, err := r.owner.Exec(r.ctx, `DROP ROLE IF EXISTS `+role); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := r.owner.Exec(r.ctx, `CREATE ROLE `+role+` NOSUPERUSER NOBYPASSRLS NOLOGIN`); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() {
+		for _, stmt := range []string{`REASSIGN OWNED BY ` + role + ` TO CURRENT_USER`, `DROP OWNED BY ` + role, `DROP ROLE ` + role} {
+			_, _ = r.owner.Exec(context.Background(), stmt)
+		}
+	})
+	for _, stmt := range []string{
+		`ALTER TABLE identity.connector_grants OWNER TO ` + role,
+		`ALTER FUNCTION identity.connector_grant_save(bytea, text, text, text[], text, boolean) OWNER TO ` + role,
+		`ALTER FUNCTION identity.connector_grant_delete(bytea, text) OWNER TO ` + role,
+		`GRANT USAGE ON SCHEMA identity TO ` + role,
+		`GRANT SELECT ON identity.sessions TO ` + role,
+		`GRANT SELECT, UPDATE ON identity.users TO ` + role,
+	} {
+		if _, err := r.owner.Exec(r.ctx, stmt); err != nil {
+			t.Fatalf("%s: %v", stmt, err)
+		}
+	}
+}
+
+// Bob's session acts on Bob's grants only, whatever upmo.user_id says, and
+// every normal return puts upmo.user_id back. The owner may skip row
+// security or be held to it: both must hold.
+func TestConnectorGrantDefinersOwnRowOnly(t *testing.T) {
+	for name, force := range map[string]bool{"superuser owner": false, "owner held to FORCE": true} {
+		t.Run(name, func(t *testing.T) {
+			r := newPasskeyRig(t)
+			if force {
+				grantOwnerHeldToForce(t, r)
+			}
+			var super, bypass bool
+			if err := r.owner.QueryRow(r.ctx, `
+				SELECT role.rolsuper, role.rolbypassrls FROM pg_proc AS proc JOIN pg_roles AS role ON role.oid = proc.proowner
+				WHERE proc.oid = 'identity.connector_grant_save(bytea, text, text, text[], text, boolean)'::regprocedure`).Scan(&super, &bypass); err != nil {
+				t.Fatal(err)
+			}
+			if force && (super || bypass) || !force && !super {
+				t.Fatalf("definer owner superuser=%v bypassrls=%v, want %s", super, bypass, name)
+			}
+			for _, user := range []domain.UserID{r.ada, r.bob} {
+				if _, err := r.owner.Exec(r.ctx, adaGithubGrant, user); err != nil {
+					t.Fatal(err)
+				}
+			}
+			ada := r.ada.String()
+			adaSame := func(step string) {
+				t.Helper()
+				if got := storedGrant(t, r.ctx, r.owner, r.ada, "github"); got != "all  ask" {
+					t.Fatalf("%s: Ada's github = %q, want all  ask", step, got)
+				}
+				if got := storedGrant(t, r.ctx, r.owner, r.ada, "slack"); got != "" {
+					t.Fatalf("%s: Ada's slack = %q, want none", step, got)
+				}
+			}
+			bobHas := func(step, connector, want string) {
+				t.Helper()
+				if got := storedGrant(t, r.ctx, r.owner, r.bob, connector); got != want {
+					t.Fatalf("%s: Bob's %s = %q, want %q", step, connector, got, want)
+				}
+			}
+			saved := func(step string, got savedGrant, after string, err error, want savedGrant, wantAfter string) {
+				t.Helper()
+				if err != nil || got != want || after != wantAfter {
+					t.Fatalf("%s = %+v, upmo.user_id %q, %v; want %+v, %q", step, got, after, err, want, wantAfter)
+				}
+			}
+			removed := func(step string, got bool, after string, err error, want bool, wantAfter string) {
+				t.Helper()
+				if err != nil || got != want || after != wantAfter {
+					t.Fatalf("%s = %v, upmo.user_id %q, %v; want %v, %q", step, got, after, err, want, wantAfter)
+				}
+			}
+
+			got, after, err := r.saveGrant(t, &ada, r.bobSess, "github", "these", []string{"bob/r"}, "block", true)
+			saved("edit", got, after, err, savedGrant{true, "all  ask"}, ada)
+			bobHas("edit", "github", "these bob/r block")
+			adaSame("edit")
+
+			got, after, err = r.saveGrant(t, &ada, r.bobSess, "slack", "all", []string{}, "allow", false)
+			saved("create", got, after, err, savedGrant{true, ""}, ada)
+			bobHas("create", "slack", "all  allow")
+			adaSame("create")
+
+			got, after, err = r.saveGrant(t, &ada, r.bobSess, "slack", "all", []string{}, "block", false)
+			saved("create over a saved grant", got, after, err, savedGrant{false, ""}, ada)
+			bobHas("create over a saved grant", "slack", "all  allow")
+
+			gone, after, err := r.deleteGrant(t, &ada, r.bobSess, "github")
+			removed("delete", gone, after, err, true, ada)
+			bobHas("delete", "github", "")
+			adaSame("delete")
+
+			got, after, err = r.saveGrant(t, &ada, r.bobSess, "github", "all", []string{}, "allow", true)
+			saved("edit of a missing grant", got, after, err, savedGrant{false, ""}, ada)
+			bobHas("edit of a missing grant", "github", "")
+
+			gone, after, err = r.deleteGrant(t, &ada, r.bobSess, "github")
+			removed("delete of a missing grant", gone, after, err, false, ada)
+			adaSame("refusals")
+
+			empty := ""
+			for label, prev := range map[string]*string{"never set": nil, "empty": &empty} {
+				got, after, err := r.saveGrant(t, prev, r.bobSess, "linear", "all", []string{}, "ask", false)
+				saved(label+" create", got, after, err, savedGrant{true, ""}, "")
+				bobHas(label+" create", "linear", "all  ask")
+				gone, after, err := r.deleteGrant(t, prev, r.bobSess, "linear")
+				removed(label+" delete", gone, after, err, true, "")
+				bobHas(label+" delete", "linear", "")
+			}
+
+			// Inside a caller's savepoint the outer transaction keeps its
+			// upmo.user_id after a save, and after a save that raises.
+			tx, err := r.app.Begin(r.ctx)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer func() { _ = tx.Rollback(r.ctx) }()
+			if _, err := tx.Exec(r.ctx, `SELECT set_config('upmo.user_id', $1, true)`, ada); err != nil {
+				t.Fatal(err)
+			}
+			outer := func(step string) {
+				t.Helper()
+				var got string
+				if err := tx.QueryRow(r.ctx, readUserID).Scan(&got); err != nil || got != ada {
+					t.Fatalf("%s: upmo.user_id = %q %v, want Ada", step, got, err)
+				}
+			}
+			for _, c := range []struct {
+				step, code string
+				hash       []byte
+				scope      string
+				ids        []string
+			}{
+				{"save", "", r.bobSess, "all", []string{}},
+				{"save by a bad hash", "42501", randomHash(t), "all", []string{}},
+				{"save that breaks a check", "23514", r.bobSess, "these", []string{}},
+			} {
+				if _, err := tx.Exec(r.ctx, `SAVEPOINT grant_call`); err != nil {
+					t.Fatal(err)
+				}
+				_, err := tx.Exec(r.ctx, grantSaveSQL, c.hash, "notion", c.scope, c.ids, "ask", false)
+				if pgCode(err) != c.code || (c.code == "" && err != nil) {
+					t.Fatalf("%s = %v, want SQLSTATE %q", c.step, err, c.code)
+				}
+				if err != nil {
+					if _, err := tx.Exec(r.ctx, `ROLLBACK TO SAVEPOINT grant_call`); err != nil {
+						t.Fatal(err)
+					}
+				}
+				outer(c.step)
+			}
+		})
+	}
+}
+
+// A session that ends while a grant change waits for the person lock
+// changes nothing.
+func TestConnectorGrantDefinersRecheckTheSession(t *testing.T) {
+	for name, change := range map[string]func(*passkeyRig) error{
+		"create": func(r *passkeyRig) error {
+			_, err := r.app.Exec(r.ctx, grantSaveSQL, r.adaSess, "slack", "all", []string{}, "allow", false)
+			return err
+		},
+		"edit": func(r *passkeyRig) error {
+			_, err := r.app.Exec(r.ctx, grantSaveSQL, r.adaSess, "github", "all", []string{}, "block", true)
+			return err
+		},
+		"delete": func(r *passkeyRig) error {
+			_, err := r.app.Exec(r.ctx, grantDeleteSQL, r.adaSess, "github")
+			return err
+		},
+	} {
+		t.Run(name, func(t *testing.T) {
+			r := newPasskeyRig(t)
+			if _, err := r.owner.Exec(r.ctx, adaGithubGrant, r.ada); err != nil {
+				t.Fatal(err)
+			}
+			err := holdAndRace(t, r,
+				func(tx pgx.Tx) error {
+					if _, err := tx.Exec(r.ctx, `SELECT true FROM identity.users WHERE id = $1 FOR NO KEY UPDATE`, r.ada); err != nil {
+						return err
+					}
+					_, err := tx.Exec(r.ctx, `DELETE FROM identity.sessions WHERE user_id = $1`, r.ada)
+					return err
+				},
+				func() error { return change(r) })
+			assertDenied(t, name+" by a session that ended", err)
+			if got := storedGrant(t, r.ctx, r.owner, r.ada, "github"); got != "all  ask" {
+				t.Fatalf("github = %q, want all  ask", got)
+			}
+			if got := storedGrant(t, r.ctx, r.owner, r.ada, "slack"); got != "" {
+				t.Fatalf("slack = %q, want none", got)
+			}
+		})
+	}
+}
+
+// Two edits to the same new values wait on the person lock in turn: the
+// second sees what the first wrote, so one connector_grant.set is recorded.
+func TestConnectorGrantConcurrentEditAudit(t *testing.T) {
+	r := newPasskeyRig(t)
+	if _, err := r.owner.Exec(r.ctx, adaGithubGrant, r.ada); err != nil {
+		t.Fatal(err)
+	}
+	grant, err := domain.ParseConnectorGrant("github", "these", []string{"upmo-ai/upmo"}, "allow")
+	if err != nil {
+		t.Fatal(err)
+	}
+	store := postgres.Passkeys{Pool: r.app}
+	const events = `SELECT count(*) FROM audit.pending WHERE action = 'connector_grant.set'`
+	before := r.count(t, events)
+	edit := func() error { return store.EditConnectorGrant(r.ctx, r.adaSess, grant) }
+	err = holdAndRace(t, r,
+		func(tx pgx.Tx) error {
+			_, err := tx.Exec(r.ctx, `SELECT true FROM identity.users WHERE id = $1 FOR NO KEY UPDATE`, r.ada)
+			return err
+		},
+		func() error { return atOnce(edit, edit) })
+	if err != nil {
+		t.Fatalf("two edits at once = %v, want both to succeed", err)
+	}
+	if got := r.count(t, events) - before; got != 1 {
+		t.Fatalf("connector_grant.set events from two equal edits = %d, want 1", got)
+	}
+	if got := storedGrant(t, r.ctx, r.owner, r.ada, "github"); got != "these upmo-ai/upmo allow" {
+		t.Fatalf("github = %q, want these upmo-ai/upmo allow", got)
 	}
 }

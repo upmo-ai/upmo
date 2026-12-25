@@ -79,7 +79,7 @@ func (h ConnectorGrants) put(w http.ResponseWriter, r *http.Request) {
 		writeGrantError(w, domain.ErrGrantMissing)
 		return
 	}
-	grant, err := h.Grants.Put(r.Context(), session.UserID, connector, body.ResourceScope, body.ResourceIDs, body.Changes, edit)
+	grant, err := h.Grants.Put(r.Context(), session.TokenHash, connector, body.ResourceScope, body.ResourceIDs, body.Changes, edit)
 	if err != nil {
 		writeGrantError(w, err)
 		return
@@ -116,7 +116,7 @@ func (h ConnectorGrants) remove(w http.ResponseWriter, r *http.Request) {
 	if !ok || !allowStepUp(w, r, h.Pass, session) {
 		return
 	}
-	if err := h.Grants.Remove(r.Context(), session.UserID, r.PathValue("connector")); err != nil {
+	if err := h.Grants.Remove(r.Context(), session.TokenHash, r.PathValue("connector")); err != nil {
 		writeGrantError(w, err)
 		return
 	}
