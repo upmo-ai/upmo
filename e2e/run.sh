@@ -14,6 +14,7 @@ node /src/e2e/brand.mjs
 node /src/e2e/shell.mjs
 node /src/e2e/chat.mjs
 node /src/e2e/bell.mjs
+node /src/e2e/account-stream.mjs
 node /src/e2e/usage.mjs
 node /src/e2e/connectors.mjs
 node /src/e2e/providers.mjs

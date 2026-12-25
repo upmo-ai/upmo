@@ -132,7 +132,8 @@ class FakeEventSource {
   constructor(url: string, init?: { withCredentials?: boolean }) {
     this.url = url;
     this.withCredentials = init?.withCredentials ?? false;
-    FakeEventSource.instances.push(this);
+    // The shell's account stream never opens here, so the lists keep polling.
+    if (url !== "/api/stream") FakeEventSource.instances.push(this);
   }
 
   addEventListener(type: string, listener: (event: MessageEvent) => void) {

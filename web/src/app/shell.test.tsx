@@ -781,6 +781,7 @@ describe("app shell", () => {
       },
       live: false,
       taskEventsStream: false,
+      accountStream: false,
       chatStream: false,
       approvals: {
         async list() {
@@ -1064,6 +1065,7 @@ describe("app shell", () => {
       },
       live: false,
       taskEventsStream: false,
+      accountStream: false,
       chatStream: false,
       approvals: {
         async list() {
