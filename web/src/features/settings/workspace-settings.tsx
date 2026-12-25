@@ -77,10 +77,10 @@ export function WorkspaceSettingsPage() {
     }
   }
 
-  function save(name: string, agentId: string, allowMemberRoutes: boolean | undefined, auditClientDetails: boolean | undefined) {
+  function save(name: string, agentId: string, allowMemberRoutes: boolean | undefined, recordClientDetails: boolean | undefined) {
     return async () => {
       // A fresh read, so a change someone else made to a field this page does not edit is kept.
-      const body = workspaceUpdate(await api.workspace(), name, agentId, allowMemberRoutes, auditClientDetails);
+      const body = workspaceUpdate(await api.workspace(), name, agentId, allowMemberRoutes, recordClientDetails);
       if (api.live) await memberWrite("/api/workspace", "PUT", body);
       else await api.updateWorkspace(body);
       setMemberRoutes(undefined);
