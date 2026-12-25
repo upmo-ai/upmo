@@ -19,7 +19,7 @@ const sourceID = "018f3b2c-7a10-7c4a-8e11-444444444444"
 func TestExtractInsertsToolFactOnce(t *testing.T) {
 	owner := up(t)
 	store := postgres.Facts{Pool: pgtest.App(t, owner)}
-	prop := &scriptPropose{bodies: []string{`[{"claim":"Ada prefers tea","changes_behavior":true}]`}}
+	prop := &scriptPropose{bodies: []string{`[{"claim":"Ada prefers tea","changes_behavior":true,"subject":"me","mention":"Ada","attribute":"drink","many":false}]`}}
 	emb := &scriptEmbed{model: "model-a"}
 	src := canned(1, "Ada prefers tea every morning")
 	rep, err := app.Extract(context.Background(), store, prop, emb, src)
@@ -66,7 +66,7 @@ func TestExtractReinforcesUserFactWithoutInvalidating(t *testing.T) {
 		t.Fatal(err)
 	}
 	store := postgres.Facts{Pool: pgtest.App(t, owner)}
-	prop := &scriptPropose{bodies: []string{`[{"claim":"Ada prefers tea","changes_behavior":true}]`}}
+	prop := &scriptPropose{bodies: []string{`[{"claim":"Ada prefers tea","changes_behavior":true,"subject":"me","mention":"Ada","attribute":"drink","many":false}]`}}
 	emb := &scriptEmbed{model: "model-a", vecs: [][]float32{axisVec(0)}}
 	rep, err := app.Extract(ctx, store, prop, emb, canned(2, "Ada prefers tea every morning"))
 	if err != nil {
@@ -106,7 +106,7 @@ func TestExtractHashReinforceKeepsUserRow(t *testing.T) {
 		t.Fatal(err)
 	}
 	store := postgres.Facts{Pool: pgtest.App(t, owner)}
-	prop := &scriptPropose{bodies: []string{`[{"claim":"Ada prefers tea","changes_behavior":true}]`}}
+	prop := &scriptPropose{bodies: []string{`[{"claim":"Ada prefers tea","changes_behavior":true,"subject":"me","mention":"Ada","attribute":"drink","many":false}]`}}
 	emb := &scriptEmbed{model: "model-a"}
 	rep, err := app.Extract(ctx, store, prop, emb, canned(6, "Ada prefers tea every morning"))
 	if err != nil {
@@ -144,7 +144,7 @@ func TestExtractDoesNotReinsertForgotten(t *testing.T) {
 		t.Fatal(err)
 	}
 	store := postgres.Facts{Pool: pgtest.App(t, owner)}
-	prop := &scriptPropose{bodies: []string{`[{"claim":"Ada prefers tea","changes_behavior":true}]`}}
+	prop := &scriptPropose{bodies: []string{`[{"claim":"Ada prefers tea","changes_behavior":true,"subject":"me","mention":"Ada","attribute":"drink","many":false}]`}}
 	emb := &scriptEmbed{model: "model-a", vecs: [][]float32{axisVec(0)}}
 	rep, err := app.Extract(ctx, store, prop, emb, canned(3, "Ada prefers tea every morning"))
 	if err != nil {
@@ -154,7 +154,7 @@ func TestExtractDoesNotReinsertForgotten(t *testing.T) {
 		t.Fatalf("report=%+v embed=%d", rep, emb.calls)
 	}
 
-	prop.bodies = []string{`[{"claim":"Ada drinks tea","changes_behavior":true}]`}
+	prop.bodies = []string{`[{"claim":"Ada drinks tea","changes_behavior":true,"subject":"me","mention":"Ada","attribute":"drink","many":false}]`}
 	emb.calls = 0
 	emb.vecs = [][]float32{axisVec(0)}
 	rep, err = app.Extract(ctx, store, prop, emb, canned(4, "Ada drinks tea every morning"))
@@ -180,7 +180,7 @@ func TestExtractTransientEmbedStoresNothing(t *testing.T) {
 	owner := up(t)
 	ctx := context.Background()
 	store := postgres.Facts{Pool: pgtest.App(t, owner)}
-	prop := &scriptPropose{bodies: []string{`[{"claim":"Ada prefers tea","changes_behavior":true}]`}}
+	prop := &scriptPropose{bodies: []string{`[{"claim":"Ada prefers tea","changes_behavior":true,"subject":"me","mention":"Ada","attribute":"drink","many":false}]`}}
 	emb := &scriptEmbed{err: errors.Join(app.ErrRetry, errors.New("timeout"))}
 	_, err := app.Extract(ctx, store, prop, emb, canned(5, "Ada prefers tea every morning"))
 	if !errors.Is(err, app.ErrRetry) {
@@ -222,11 +222,13 @@ func canned(seq int, text string) app.Source {
 
 type scriptPropose struct {
 	calls  int
+	prompt string
 	bodies []string
 }
 
-func (s *scriptPropose) Propose(context.Context, string) (string, error) {
+func (s *scriptPropose) Propose(_ context.Context, prompt string) (string, error) {
 	s.calls++
+	s.prompt = prompt
 	i := s.calls - 1
 	if i >= len(s.bodies) {
 		return s.bodies[len(s.bodies)-1], nil

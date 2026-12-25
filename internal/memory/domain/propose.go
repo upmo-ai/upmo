@@ -14,6 +14,10 @@ const MaxFacts = 5
 type Proposal struct {
 	Claim           string `json:"claim"`
 	ChangesBehavior bool   `json:"changes_behavior"`
+	Subject         string `json:"subject"`
+	Mention         string `json:"mention"`
+	Attribute       string `json:"attribute"`
+	Many            bool   `json:"many"`
 }
 
 // ParseProposals reads a strict JSON array of proposals. One bad element

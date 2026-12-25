@@ -28,6 +28,19 @@ func TestErasePersonRemovesOnlyTheirMemory(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
+	for _, subject := range []struct {
+		user string
+		name string
+	}{
+		{person, "Ada"},
+		{otherPerson, "Lee"},
+	} {
+		if _, err := owner.Exec(ctx, `
+			INSERT INTO memory.subjects (user_id, name, aliases, created_at)
+			VALUES ($1, $2, '{}', now())`, subject.user, subject.name); err != nil {
+			t.Fatal(err)
+		}
+	}
 	if _, err := owner.Exec(ctx, insertEraseEmbedded,
 		person, bytes32(1), "Ada prefers tea", axis(0), "model-a", eraseSourceOne); err != nil {
 		t.Fatal(err)
@@ -50,19 +63,20 @@ func TestErasePersonRemovesOnlyTheirMemory(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	var profiles, facts, embeddings, extracts int
+	var profiles, facts, embeddings, extracts, subjects int
 	if err := owner.QueryRow(ctx, `
 		SELECT
 		  (SELECT count(*) FROM memory.profiles WHERE user_id = $1),
 		  (SELECT count(*) FROM memory.facts WHERE user_id = $1),
 		  (SELECT count(*) FROM memory.facts WHERE user_id = $1 AND embedding IS NOT NULL),
-		  (SELECT count(*) FROM memory.extracts WHERE user_id = $1)`,
-		person).Scan(&profiles, &facts, &embeddings, &extracts); err != nil {
+		  (SELECT count(*) FROM memory.extracts WHERE user_id = $1),
+		  (SELECT count(*) FROM memory.subjects WHERE user_id = $1)`,
+		person).Scan(&profiles, &facts, &embeddings, &extracts, &subjects); err != nil {
 		t.Fatal(err)
 	}
-	if profiles != 0 || facts != 0 || embeddings != 0 || extracts != 0 {
-		t.Fatalf("erased person: profiles=%d facts=%d embeddings=%d extracts=%d",
-			profiles, facts, embeddings, extracts)
+	if profiles != 0 || facts != 0 || embeddings != 0 || extracts != 0 || subjects != 0 {
+		t.Fatalf("erased person: profiles=%d facts=%d embeddings=%d extracts=%d subjects=%d",
+			profiles, facts, embeddings, extracts, subjects)
 	}
 
 	var body, claim, model string
@@ -86,6 +100,12 @@ func TestErasePersonRemovesOnlyTheirMemory(t *testing.T) {
 	}
 	if extracts != 1 {
 		t.Fatalf("other person extracts=%d", extracts)
+	}
+	if err := owner.QueryRow(ctx, `SELECT count(*) FROM memory.subjects WHERE user_id = $1`, otherPerson).Scan(&subjects); err != nil {
+		t.Fatal(err)
+	}
+	if subjects != 1 {
+		t.Fatalf("other person subjects=%d", subjects)
 	}
 }
 
@@ -211,6 +231,7 @@ func TestErase_UPM252_WorksForAnOwnerThatIsNeitherSuperuserNorBypassRLS(t *testi
 	for _, stmt := range []string{
 		`ALTER TABLE memory.profiles OWNER TO ` + role,
 		`ALTER TABLE memory.facts OWNER TO ` + role,
+		`ALTER TABLE memory.subjects OWNER TO ` + role,
 		`ALTER TABLE memory.extracts OWNER TO ` + role,
 		`ALTER FUNCTION memory.erase(uuid, uuid) OWNER TO ` + role,
 		`GRANT USAGE ON SCHEMA memory TO ` + role,

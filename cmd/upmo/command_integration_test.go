@@ -535,8 +535,8 @@ func TestMigrateCommandAppliesAllSchemasAndAgents(t *testing.T) {
 		},
 		"memory.facts": {
 			Table:  []string{"INSERT", "SELECT"},
-			Select: []string{"claim", "claim_hash", "claim_tsv", "created_at", "embedding", "embedding_model", "id", "invalid_at", "last_confirmed_at", "source_id", "source_kind", "source_seq", "superseded_by", "trust", "user_id", "valid_from"},
-			Insert: []string{"claim", "claim_hash", "claim_tsv", "created_at", "embedding", "embedding_model", "id", "invalid_at", "last_confirmed_at", "source_id", "source_kind", "source_seq", "superseded_by", "trust", "user_id", "valid_from"},
+			Select: []string{"attribute", "claim", "claim_hash", "claim_tsv", "created_at", "embedding", "embedding_model", "id", "invalid_at", "last_confirmed_at", "many", "source_id", "source_kind", "source_seq", "subject_id", "superseded_by", "trust", "user_id", "valid_from"},
+			Insert: []string{"attribute", "claim", "claim_hash", "claim_tsv", "created_at", "embedding", "embedding_model", "id", "invalid_at", "last_confirmed_at", "many", "source_id", "source_kind", "source_seq", "subject_id", "superseded_by", "trust", "user_id", "valid_from"},
 			Update: []string{"embedding", "embedding_model", "invalid_at", "last_confirmed_at", "superseded_by"},
 		},
 		"memory.fact_vectors_next": {},
@@ -547,6 +547,12 @@ func TestMigrateCommandAppliesAllSchemasAndAgents(t *testing.T) {
 			Select: []string{"body", "updated_at", "user_id"},
 			Insert: []string{"body", "updated_at", "user_id"},
 			Update: []string{"body", "updated_at"},
+		},
+		"memory.subjects": {
+			Table:  []string{"INSERT", "SELECT"},
+			Select: []string{"aliases", "created_at", "id", "identity_id", "identity_kind", "name", "user_id"},
+			Insert: []string{"aliases", "created_at", "id", "identity_id", "identity_kind", "name", "user_id"},
+			Update: []string{"aliases", "name"},
 		},
 		"notices.goose_checksums":  {},
 		"notices.goose_db_version": {},

@@ -1,0 +1,32 @@
+package domain
+
+import "testing"
+
+func TestResolveSubject(t *testing.T) {
+	me := Subject{ID: "me", Name: "Ada", IdentityID: "ada"}
+	rana := Subject{ID: "rana", Name: "Rana Ahmed", Aliases: []string{"Rana A."}, IdentityID: "rana"}
+	for _, tc := range []struct {
+		name string
+		input string
+		subjects []Subject
+		listed []Subject
+		wantID string
+		wantName string
+	}{
+		{"me", "me", []Subject{me}, nil, "me", "Ada"},
+		{"stored name", "Ada", []Subject{me}, nil, "me", "Ada"},
+		{"alias", "Rana A.", []Subject{rana}, nil, "rana", "Rana Ahmed"},
+		{"member prefix", "Rana", nil, []Subject{rana}, "rana", "Rana Ahmed"},
+		{"member initials", "Rana A.", nil, []Subject{rana}, "rana", "Rana Ahmed"},
+		{"member mention", "@rana", nil, []Subject{rana}, "rana", "Rana Ahmed"},
+		{"ambiguous member", "Rana", nil, []Subject{rana, Subject{ID: "aziz", Name: "Rana Aziz", IdentityID: "aziz"}}, "", "Rana"},
+		{"unknown", "Acme Ltd", nil, nil, "", "Acme Ltd"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			got := ResolveSubject("ada", "Ada", tc.subjects, tc.listed, tc.input)
+			if got.ID != tc.wantID || got.Name != tc.wantName {
+				t.Fatalf("ResolveSubject(%q) = %+v, want id=%q name=%q", tc.input, got, tc.wantID, tc.wantName)
+			}
+		})
+	}
+}
