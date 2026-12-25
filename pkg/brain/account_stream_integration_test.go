@@ -129,7 +129,7 @@ func newAccountRig(t *testing.T, cfg stream.Config) *accountRig {
 		Config: owner.Config().ConnConfig, Log: log, Channel: "account_stream", Subject: "person",
 		ApplicationName: "upmo-account-stream", MinBackoff: 50 * time.Millisecond,
 	}
-	hub := newAccountHub(pool, runner, r.notices, listener, log, cfg)
+	hub := newAccountHub(pool, runner, identity.Members(pool, nil, conf.PublicURL, nil, log), r.notices, listener, log, cfg)
 	hub.Start(ctx)
 	handler, err := routesWith(nil, hub, pool, conf, log, boxes, work, r.notices, nil, nil, nil, nil)
 	if err != nil {
@@ -416,6 +416,73 @@ func TestAccountStreamIgnoresLease(t *testing.T) {
 
 	r.exec(r.runner, "ann", `UPDATE tasks.tasks SET spent = spent + 1 WHERE id = $1::uuid`, older)
 	s.want("tasks")
+}
+
+// within expects exactly these changed events, in this order, each within d.
+func (s *accountSSE) within(d time.Duration, lists ...string) {
+	s.t.Helper()
+	for _, list := range lists {
+		want := "event: changed\ndata: {\"list\":\"" + list + "\"}\n\n"
+		if raw, ok, ended := s.frame(d); !ok || raw != want {
+			s.t.Fatalf("frame = %q (ended %v), want %q within %s", raw, ended, want, d)
+		}
+	}
+}
+
+// 3.d a task is shared with Ben, by name and through a team: Ben gets changed
+// tasks within one replay; unshared: again. Refresh is 1 h, so each read must
+// take the share in, not the access Ben opened with.
+func TestAccountStreamShare(t *testing.T) {
+	replay := 300 * time.Millisecond
+	r := newAccountRig(t, stream.Config{Replay: replay, Refresh: time.Hour, Heartbeat: time.Hour})
+	var team string
+	if err := r.owner.QueryRow(r.ctx, `INSERT INTO identity.teams (name) VALUES ('Share team') RETURNING id::text`).Scan(&team); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := r.owner.Exec(r.ctx, `INSERT INTO identity.team_members (team_id, user_id) VALUES ($1::uuid, $2::uuid)`, team, r.ids["ben"]); err != nil {
+		t.Fatal(err)
+	}
+	task := r.openTask("ann", "Shared work")
+	ben := r.open("ben")
+	ben.want("tasks", "approvals", "notifications")
+
+	for _, grantee := range []struct{ name, column, id string }{
+		{"named person", "user_id", r.ids["ben"]},
+		{"team", "team_id", team},
+	} {
+		t.Run(grantee.name, func(t *testing.T) {
+			ben.t = t
+			if _, err := r.owner.Exec(r.ctx, `INSERT INTO identity.shares (object_type, object_id, `+grantee.column+`, level, granted_by)
+				VALUES ('task', $1::uuid, $2::uuid, 'viewer', $3::uuid)`, task, grantee.id, r.ids["ann"]); err != nil {
+				t.Fatal(err)
+			}
+			ben.within(replay+accountQuiet, "tasks")
+			ben.none(accountQuiet)
+			if _, err := r.owner.Exec(r.ctx, `DELETE FROM identity.shares WHERE object_type = 'task' AND object_id = $1::uuid`, task); err != nil {
+				t.Fatal(err)
+			}
+			ben.within(replay+accountQuiet, "tasks")
+			ben.none(accountQuiet)
+		})
+	}
+}
+
+// Ben loses his task permission while his stream is open: he gets tasks
+// within one replay and the stream stays open. His empty approvals list turns
+// refused too, which is one more name.
+func TestAccountStreamLosesTaskPermission(t *testing.T) {
+	replay := 300 * time.Millisecond
+	r := newAccountRig(t, stream.Config{Replay: replay, Refresh: time.Hour, Heartbeat: time.Hour})
+	r.openTask("ben", "Ben's work")
+	ben := r.open("ben")
+	ben.want("tasks", "approvals", "notifications")
+	if _, err := r.owner.Exec(r.ctx, `UPDATE identity.users SET role_id = (SELECT id FROM identity.roles WHERE name = 'No permissions') WHERE id = $1::uuid`, r.ids["ben"]); err != nil {
+		t.Fatal(err)
+	}
+	ben.within(replay+accountQuiet, "tasks", "approvals")
+	ben.none(2 * replay)
+	r.notice("ben", "Still here")
+	ben.within(replay+accountQuiet, "notifications")
 }
 
 // listOrder is Ann's task ids in the order the tasks route lists them.

@@ -274,7 +274,7 @@ type App struct {
 	boxes       *runtime.TaskSandboxes
 	streams     *tasks.StreamHub
 	chatStreams *chat.StreamHub
-	accounts    *account.Hub[tasks.Access]
+	accounts    *account.Hub[identity.UserID]
 	runner      *pgxpool.Pool
 	ownsRunner  bool
 	ownsApp     bool
@@ -866,7 +866,7 @@ func New(ctx context.Context, cfg Config, opts ...Option) (*App, error) {
 	streams.Start(ctx)
 	chatStreams := chat.NewStreamHub(pool, listenConn, log, chat.StreamConfig{})
 	chatStreams.Start(ctx)
-	accounts := newAccountHub(pool, ideps.runner, ideps.notices, stream.Listener{
+	accounts := newAccountHub(pool, ideps.runner, ideps.members, ideps.notices, stream.Listener{
 		Config: listenConn, Log: log, Channel: "account_stream", Subject: "person", ApplicationName: "upmo-account-stream",
 	}, log, stream.Config{Replay: 15 * time.Second})
 	accounts.Start(ctx)
@@ -906,7 +906,7 @@ func buildHandler(
 	work *jobs.Client,
 	streams *tasks.StreamHub,
 	chatStreams *chat.StreamHub,
-	accounts *account.Hub[tasks.Access],
+	accounts *account.Hub[identity.UserID],
 	o options,
 ) (http.Handler, error) {
 	pool := deps.App
@@ -996,40 +996,24 @@ func buildHandler(
 		return identity.RequireSession(sessions, next)
 	})
 
-	// The account stream reads with the person's task access. A person without
-	// one still has notifications, so a missing task access is the user id
-	// alone and never a lost stream.
-	accountAccess := func(ctx context.Context, user identity.UserID) (tasks.Access, error) {
-		access, ok, err := taskAccess(ctx, user)
-		if err != nil {
-			return tasks.Access{}, err
-		}
-		if !ok {
-			return tasks.Access{UserID: user.String()}, nil
-		}
-		return access, nil
-	}
-	account.Handler[tasks.Access]{
+	// The account stream's access is the person alone: each read resolves the
+	// task access again, and only a lost session ends the stream.
+	account.Handler[identity.UserID]{
 		Hub:     accounts,
 		Metrics: reg,
-		Access: func(r *http.Request) (string, tasks.Access, bool) {
+		Access: func(r *http.Request) (string, identity.UserID, bool) {
 			person, ok := identity.SessionFrom(r.Context())
 			if !ok {
-				return "", tasks.Access{}, false
+				return "", identity.UserID{}, false
 			}
-			access, err := accountAccess(r.Context(), person.UserID)
-			if err != nil {
-				access = tasks.Access{UserID: person.UserID.String()}
-			}
-			return person.UserID.String(), access, true
+			return person.UserID.String(), person.UserID, true
 		},
-		Renew: func(ctx context.Context, r *http.Request) (tasks.Access, bool, error) {
+		Renew: func(ctx context.Context, r *http.Request) (identity.UserID, bool, error) {
 			person, ok, err := identity.Recheck(ctx, sessions, r)
 			if err != nil || !ok {
-				return tasks.Access{}, false, err
+				return identity.UserID{}, false, err
 			}
-			access, err := accountAccess(ctx, person.UserID)
-			return access, err == nil, err
+			return person.UserID, true, nil
 		},
 	}.Mount(mux, func(next http.Handler) http.Handler {
 		return identity.RequireSession(sessions, next)
@@ -1482,11 +1466,17 @@ func taskAccessFor(ctx context.Context, members identity.MemberService, user ide
 
 // newAccountHub is the account stream over the three lists the task pages and
 // the bell read, each through its existing read and with the person's own
-// access. A refused task or approvals read is an empty list.
-func newAccountHub(pool, runner *pgxpool.Pool, noticeStore notices.Store, feed stream.Feed, log *slog.Logger, cfg stream.Config) *account.Hub[tasks.Access] {
+// access. The task access is resolved on every read, so a share or a lost
+// permission counts within one replay. A refused task or approvals read is an
+// empty list.
+func newAccountHub(pool, runner *pgxpool.Pool, members identity.MemberService, noticeStore notices.Store, feed stream.Feed, log *slog.Logger, cfg stream.Config) *account.Hub[identity.UserID] {
 	book := tasks.NewStore(pool, runner, nil)
-	return account.NewHub([]account.Reader[tasks.Access]{
-		{List: "tasks", Read: func(ctx context.Context, access tasks.Access) (any, error) {
+	return account.NewHub([]account.Reader[identity.UserID]{
+		{List: "tasks", Read: func(ctx context.Context, person identity.UserID) (any, error) {
+			access, ok, err := taskAccessFor(ctx, members, person)
+			if err != nil || !ok {
+				return nil, err
+			}
 			list, err := tasks.ListTasks(ctx, book, access)
 			if errors.Is(err, tasks.ErrAccess) {
 				return nil, nil
@@ -1502,10 +1492,12 @@ func newAccountHub(pool, runner *pgxpool.Pool, noticeStore notices.Store, feed s
 			slices.SortFunc(list, func(a, b tasks.TaskSummary) int { return strings.Compare(a.ID, b.ID) })
 			return list, nil
 		}},
-		{List: "approvals", Read: func(ctx context.Context, access tasks.Access) (any, error) {
-			// The approvals route refuses an empty allow list the same way.
-			if access.Allow == "" {
-				return nil, nil
+		{List: "approvals", Read: func(ctx context.Context, person identity.UserID) (any, error) {
+			// No task access (an empty allow list too) is refused, as the
+			// approvals route refuses it.
+			access, ok, err := taskAccessFor(ctx, members, person)
+			if err != nil || !ok {
+				return nil, err
 			}
 			list, err := book.Approvals(ctx, access)
 			if errors.Is(err, tasks.ErrAccess) {
@@ -1513,12 +1505,8 @@ func newAccountHub(pool, runner *pgxpool.Pool, noticeStore notices.Store, feed s
 			}
 			return list, err
 		}},
-		{List: "notifications", Read: func(ctx context.Context, access tasks.Access) (any, error) {
-			person, err := uuid.Parse(access.UserID)
-			if err != nil {
-				return nil, err
-			}
-			return noticeStore.List(ctx, person, notices.MaxLimit)
+		{List: "notifications", Read: func(ctx context.Context, person identity.UserID) (any, error) {
+			return noticeStore.List(ctx, person.UUID, notices.MaxLimit)
 		}},
 	}, feed, log, cfg)
 }

@@ -727,6 +727,12 @@ export interface ApiClient {
    */
   readonly taskEventsStream: boolean;
   /**
+   * True when the brain tells the page which lists changed (GET /api/stream),
+   * so the tasks, approvals and bell polls stop while it is open. The stub
+   * brain has none: its pages keep polling.
+   */
+  readonly accountStream: boolean;
+  /**
    * True when the open chat's replies arrive on its event stream
    * (GET /api/chats/{id}/stream). The stub brain has none: its chat page polls.
    */
@@ -2146,6 +2152,7 @@ export function createStubApi(options: StubOptions = {}): ApiClient {
     },
     live: false,
     taskEventsStream: false,
+    accountStream: false,
     chatStream: false,
     approvals: {
       async list() {

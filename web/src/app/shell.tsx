@@ -31,6 +31,7 @@ import {
   type BreadcrumbItem,
 } from "@upmo-ai/components";
 
+import { AccountStreamProvider } from "./account-stream";
 import { membersQueryKey, sessionQueryKey, useApi, type ApiClient } from "./api";
 import { choicesFor, liveJSON, type LiveRole } from "../features/identity/members";
 import { PasskeyOffer } from "../features/identity/passkey-offer";
@@ -617,44 +618,47 @@ export function Shell() {
     );
   }
 
+  // The bell sits in the header, so the account stream wraps the whole frame.
   return (
-    <AppFrame
-      className="shell"
-      collapsed={collapsed}
-      onCollapsedChange={setCollapsed}
-      drawerOpened={drawerOpened}
-      onDrawerOpenedChange={setDrawerOpened}
-      fill={fillMain}
-      mainClassName={fillMain ? "shell-main-fill" : undefined}
-      header={<ShellHeader workspace={workspaceLabel} />}
-      navigation={<ShellNavigation pathname={pathname} adminPaths={user.adminPaths} />}
-      topBar={<ShellTopBar pathname={pathname} adminPaths={user.adminPaths} />}
-      footer={<ShellFooter user={user} workspace={workspaceLabel} onLogout={() => void logOut()} />}
-    >
-      {errorMessage ? (
-        <StatusAlert
-          tone="critical"
-          className="shell-message"
-          onDismiss={() => setDismissedAt(latestMutation.submittedAt)}
-        >
-          {errorMessage}
-        </StatusAlert>
-      ) : null}
-      {denied ? (
-        <StatusAlert tone="attention" className="shell-message" onDismiss={dismissDenied}>
-          {redirectNotice}
-        </StatusAlert>
-      ) : null}
-      {membersFailed ? <ReadError message="Failed to load members." onRetry={() => void members.refetch()} /> : null}
-      {api.live && roles.isError ? (
-        <ReadError message="Failed to load roles." onRetry={() => void roles.refetch()} />
-      ) : null}
-      {api.live && workspace.isError ? (
-        <ReadError message="Failed to load workspace." onRetry={() => void workspace.refetch()} />
-      ) : null}
-      <PasskeyOffer />
-      <PasswordConfirm />
-      <Outlet />
-    </AppFrame>
+    <AccountStreamProvider>
+      <AppFrame
+        className="shell"
+        collapsed={collapsed}
+        onCollapsedChange={setCollapsed}
+        drawerOpened={drawerOpened}
+        onDrawerOpenedChange={setDrawerOpened}
+        fill={fillMain}
+        mainClassName={fillMain ? "shell-main-fill" : undefined}
+        header={<ShellHeader workspace={workspaceLabel} />}
+        navigation={<ShellNavigation pathname={pathname} adminPaths={user.adminPaths} />}
+        topBar={<ShellTopBar pathname={pathname} adminPaths={user.adminPaths} />}
+        footer={<ShellFooter user={user} workspace={workspaceLabel} onLogout={() => void logOut()} />}
+      >
+        {errorMessage ? (
+          <StatusAlert
+            tone="critical"
+            className="shell-message"
+            onDismiss={() => setDismissedAt(latestMutation.submittedAt)}
+          >
+            {errorMessage}
+          </StatusAlert>
+        ) : null}
+        {denied ? (
+          <StatusAlert tone="attention" className="shell-message" onDismiss={dismissDenied}>
+            {redirectNotice}
+          </StatusAlert>
+        ) : null}
+        {membersFailed ? <ReadError message="Failed to load members." onRetry={() => void members.refetch()} /> : null}
+        {api.live && roles.isError ? (
+          <ReadError message="Failed to load roles." onRetry={() => void roles.refetch()} />
+        ) : null}
+        {api.live && workspace.isError ? (
+          <ReadError message="Failed to load workspace." onRetry={() => void workspace.refetch()} />
+        ) : null}
+        <PasskeyOffer />
+        <PasswordConfirm />
+        <Outlet />
+      </AppFrame>
+    </AccountStreamProvider>
   );
 }

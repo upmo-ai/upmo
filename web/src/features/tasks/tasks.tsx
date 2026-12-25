@@ -36,7 +36,7 @@ import {
   useWrite,
   type Approval,
 } from "../../app/api";
-import { LIVE_POLL_MS } from "../../app/live";
+import { useLivePollMs } from "../../app/account-stream";
 import { ArtifactsTab } from "../artifacts/artifacts";
 import { MarkdownView } from "../artifacts/markdown-view";
 import { ShareDialog } from "../identity/share-dialog";
@@ -114,16 +114,17 @@ export function TasksPage() {
   const api = useApi();
   const [filter, setFilter] = useState<TaskFilter>("All");
   const [creating, setCreating] = useState(false);
+  const livePollMs = useLivePollMs();
   const tasks = useQuery({
     queryKey: tasksQueryKey(),
     queryFn: () => api.listTasks(),
-    refetchInterval: LIVE_POLL_MS,
+    refetchInterval: livePollMs,
     refetchOnWindowFocus: "always",
   });
   const approvals = useQuery({
     queryKey: approvalsQueryKey(),
     queryFn: () => api.approvals.list(),
-    refetchInterval: LIVE_POLL_MS,
+    refetchInterval: livePollMs,
     refetchOnWindowFocus: "always",
   });
   const all = tasks.data ?? [];
@@ -343,6 +344,7 @@ export function TaskPage() {
   // The hook sits before the query because the refetchInterval callback
   // already runs during the first render.
   const { state: stream, live: liveText } = useTaskStream(taskId);
+  const livePollMs = useLivePollMs();
   const queryClient = useQueryClient();
   // A 403 or 404 on this task: its cached data is dropped and not read again.
   const [refused, setRefused] = useState<{ taskId: string; status: number }>();
@@ -369,7 +371,7 @@ export function TaskPage() {
   const approvals = useQuery({
     queryKey: approvalsQueryKey(),
     queryFn: () => api.approvals.list(),
-    refetchInterval: LIVE_POLL_MS,
+    refetchInterval: livePollMs,
     refetchOnWindowFocus: "always",
   });
   const fail = useWrite((id: string) => api.failTask(id), [TASKS_KEY, APPROVALS_KEY], {

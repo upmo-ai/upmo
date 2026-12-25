@@ -68,7 +68,7 @@ func routesAt(
 // routesWith is routesAt with an account stream hub; nil serves none.
 func routesWith(
 	now func() time.Time,
-	accounts *account.Hub[tasks.Access],
+	accounts *account.Hub[identity.UserID],
 	pool *pgxpool.Pool,
 	cfg config.Config,
 	log *slog.Logger,
