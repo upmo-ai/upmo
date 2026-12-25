@@ -6,6 +6,7 @@ import (
 	"log/slog"
 	"time"
 
+	"github.com/upmo-ai/upmo/internal/chat/domain"
 	"github.com/upmo-ai/upmo/internal/platform/stream"
 )
 
@@ -75,19 +76,42 @@ type StreamRows interface {
 }
 
 // MaskStreamEvent returns e as viewerID may see it: a line keeps its account
-// and agent picks only for its author. It fails closed on an empty viewer or
-// author. Only the copy's pointers are cleared, never what they point to, as
-// other viewers' events share those targets.
+// and agent picks only for its author, and its limit facts only for its asker.
+// It fails closed on an empty viewer or author. Only the copy's pointers are
+// cleared, never what they point to, as other viewers' events share those targets.
 func MaskStreamEvent(e StreamEvent, viewerID string) StreamEvent {
 	if e.Kind != EventLine {
 		return e
 	}
+	e.Line = MaskLimitFacts(e.Line, viewerID)
 	if viewerID != "" && e.Line.AuthorID != nil && *e.Line.AuthorID == viewerID {
 		return e
 	}
 	e.Line.PinAccount = nil
 	e.Line.AgentID = nil
 	return e
+}
+
+// MaskLimitFacts returns line as viewerID may see it: the limit and reset day
+// of its attempts are kept only for the asker. It fails closed on an empty
+// viewer or asker, and masks a copy of the attempts, which viewers share.
+func MaskLimitFacts(line Line, viewerID string) Line {
+	if viewerID != "" && line.AskerID == viewerID {
+		return line
+	}
+	masked := false
+	for _, attempt := range line.Attempts {
+		masked = masked || attempt.Limit != "" || attempt.ResetsOn != ""
+	}
+	if !masked {
+		return line
+	}
+	attempts := make([]domain.Attempt, len(line.Attempts))
+	for i, attempt := range line.Attempts {
+		attempts[i] = domain.Attempt{Model: attempt.Model, Class: attempt.Class}
+	}
+	line.Attempts = attempts
+	return line
 }
 
 // StreamFeed announces that a chat has new rows. Listen blocks until ctx

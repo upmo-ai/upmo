@@ -3,7 +3,7 @@ import { useQueryClient } from "@tanstack/react-query";
 
 import { chatQueryKey, chatsQueryKey, useApi } from "../../app/api";
 import { toChatLine } from "../../app/brain-api";
-import type { Chat, ChatAttempt, ChatLine, ChatNotice } from "./types";
+import type { Chat, ChatAttempt, ChatLimitKind, ChatLine, ChatNotice } from "./types";
 
 /** A stream that says nothing for this long is treated as dead and polling takes over. */
 export const STREAM_SILENCE_MS = 30_000;
@@ -184,6 +184,30 @@ export function attemptsText(attempts: readonly ChatAttempt[] = []): string {
   const tried = attempts.filter((attempt) => attempt.model !== "");
   if (tried.length === 0) return `${first.reason.charAt(0).toUpperCase()}${first.reason.slice(1)}.`;
   return `Tried ${tried.map((attempt) => `${attempt.model} (${attempt.reason})`).join(", then ")}.`;
+}
+
+/** The spend limit a failed reply stopped at: its last attempt, when that carries a limit. */
+export function stoppedAtLimit(attempts: readonly ChatAttempt[] = []): Required<ChatAttempt> | undefined {
+  const last = attempts.at(-1);
+  return last?.limit && last.resets_on ? (last as Required<ChatAttempt>) : undefined;
+}
+
+const limitWords: Record<ChatLimitKind, string> = {
+  person: "You reached your monthly spend limit.",
+  workspace: "The workspace reached its monthly spend limit.",
+  ceiling: "The workspace reached its monthly spend limit. This limit is set outside the workspace.",
+};
+
+/** Which spend limit stopped a reply. */
+export function limitText(limit: ChatLimitKind): string {
+  return limitWords[limit];
+}
+
+const resetDay = new Intl.DateTimeFormat("en-US", { month: "long", day: "numeric", timeZone: "UTC" });
+
+/** When a limit resets, from its YYYY-MM-DD day, read as a calendar day the browser's time zone never shifts. */
+export function resetText(day: string): string {
+  return `It resets on ${resetDay.format(new Date(`${day}T00:00:00Z`))}.`;
 }
 
 /**

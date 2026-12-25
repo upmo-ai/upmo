@@ -42,6 +42,10 @@ func Route(name string) (string, error) {
 type Attempt struct {
 	Model string `json:"model"`
 	Class string `json:"class"`
+	// Limit and ResetsOn name the spend limit that refused the attempt and the
+	// day it resets. Only the person who asked may read them.
+	Limit    string `json:"limit,omitempty"`
+	ResetsOn string `json:"resets_on,omitempty"`
 }
 
 // Reason is the phrase a person sees for a failure class. It never carries a

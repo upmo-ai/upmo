@@ -17,9 +17,11 @@ import { NOTIFICATION_LIMIT, type AppNotification, type NotificationKind } from 
 const kindOrder = {
   approval: 0,
   question: 1,
-  proposal: 2,
-  finished: 3,
-  failed: 4,
+  limit_reached: 2,
+  limit_near: 3,
+  proposal: 4,
+  finished: 5,
+  failed: 6,
 } as const satisfies Record<NotificationKind, number>;
 
 const kindCopy = {
@@ -28,6 +30,8 @@ const kindCopy = {
   proposal: { label: "Proposal", icon: "object.task" },
   finished: { label: "Finished", icon: "status.done" },
   failed: { label: "Failed", icon: "status.failed" },
+  limit_near: { label: "Near a spend limit", icon: "nav.usage" },
+  limit_reached: { label: "Spend limit reached", icon: "nav.usage" },
 } as const satisfies Record<NotificationKind, { label: string; icon: IconConcept }>;
 
 // How long the empty-state announcement stays in the status region.

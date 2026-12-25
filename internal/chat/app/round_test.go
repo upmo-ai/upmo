@@ -58,8 +58,8 @@ func TestATimedOutToolCallIsAnErrorResult(t *testing.T) {
 }
 
 func TestFailureOfNamesTheClass(t *testing.T) {
-	if got := failureOf(context.Background(), kernel.ErrExhausted); got.Class != "limit_reached" {
-		t.Fatalf("ErrExhausted = %q", got.Class)
+	if got := failureOf(context.Background(), kernel.ErrExhausted); *got != (ModelError{Class: "limit_reached"}) {
+		t.Fatalf("ErrExhausted = %+v, want the class with no limit facts", got)
 	}
 	if got := failureOf(context.Background(), ErrHold); got.Class != "hold" {
 		t.Fatalf("ErrHold = %q", got.Class)
