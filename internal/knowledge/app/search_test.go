@@ -137,9 +137,23 @@ func TestSearchTreatsEmptyProvenanceAsUntrusted(t *testing.T) {
 	}
 }
 
+// UPM-565 6.b: Search filters dense hits by the question embed's model,
+// rather than rereading the workspace setting after a switch.
+func TestSearchCrossesReindex(t *testing.T) {
+	finder := &searchFinder{lexical: []Lexical{{SourceID: sourceID, Body: "text hit"}}}
+	got, err := Search(context.Background(), finder, &scriptEmbed{model: "model-old", vector: hot(0)}, nil, allowAll, folderID, "text")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if finder.model != "model-old" || len(got) != 1 || got[0].Body != "text hit" {
+		t.Fatalf("model=%q hits=%+v, want model-old and text hit", finder.model, got)
+	}
+}
+
 type searchFinder struct {
 	lexicalCalls int
 	nearCalls    int
+	model        string
 	lexical      []Lexical
 	near         []Lexical
 }
@@ -149,8 +163,9 @@ func (f *searchFinder) Lexical(context.Context, Access, string, string, int) ([]
 	return f.lexical, nil
 }
 
-func (f *searchFinder) Near(context.Context, Access, string, []float32, int) ([]Lexical, error) {
+func (f *searchFinder) Near(_ context.Context, _ Access, _ string, model string, _ []float32, _ int) ([]Lexical, error) {
 	f.nearCalls++
+	f.model = model
 	return f.near, nil
 }
 

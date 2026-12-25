@@ -80,6 +80,33 @@ func TestRetrieveKeepsFusedOrderWhenRerankerFails(t *testing.T) {
 	assertRetrieveClaims(t, got, "Ada prefers oolong tea", "Lee drinks coffee")
 }
 
+// UPM-565 6.b: a query embedded before the switch gets text hits, never
+// vectors from the new model.
+func TestRetrieveCrossesReindex(t *testing.T) {
+	store, asOf := retrieveStore(t)
+	got, err := app.Retrieve(context.Background(), store, retrieveEmbedder{index: 0, model: "model-old"}, nil, person, "oolong", asOf)
+	if err != nil {
+		t.Fatal(err)
+	}
+	assertRetrieveClaims(t, got, "Ada prefers oolong tea")
+}
+
+// UPM-565 6.a: direct vector retrieval requires the matching model too.
+func TestNearNeedsTheSameModel(t *testing.T) {
+	store, asOf := retrieveStore(t)
+	var got []app.Candidate
+	vector := make([]float32, 1024)
+	vector[0] = 1
+	err := store.InRetrieve(context.Background(), person, func(tx app.RetrievalTx) error {
+		var err error
+		got, err = tx.NearText(context.Background(), asOf, "model-old", vector, 1)
+		return err
+	})
+	if err != nil || len(got) != 0 {
+		t.Fatalf("other-model near = %+v %v, want no rows", got, err)
+	}
+}
+
 func retrieveStore(t *testing.T) (postgres.Facts, time.Time) {
 	t.Helper()
 	owner := up(t)
@@ -122,12 +149,16 @@ func assertRetrieveClaims(t *testing.T, got []app.Candidate, want ...string) {
 
 type retrieveEmbedder struct {
 	index int
+	model string
 }
 
 func (e retrieveEmbedder) Embed(context.Context, []string) (string, [][]float32, error) {
 	vector := make([]float32, 1024)
 	vector[e.index] = 1
-	return "model-a", [][]float32{vector}, nil
+	if e.model == "" {
+		e.model = "model-a"
+	}
+	return e.model, [][]float32{vector}, nil
 }
 
 type reverseReranker struct{}
