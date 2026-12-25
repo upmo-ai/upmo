@@ -40,6 +40,10 @@ func (w SweepWorker) Work(ctx context.Context, job *river.Job[app.SweepJobArgs])
 	if !hasPermission(joined, "task:edit") {
 		return w.failQueuedLostAccess(ctx, userID)
 	}
+	// Paused tasks give their slots back before the queue is admitted.
+	if err := w.Store.ReleasePaused(ctx, userID); err != nil {
+		return err
+	}
 	if w.Store.Enqueuer == nil || w.Store.RunnerReady == nil || !w.Store.RunnerReady() {
 		return app.ErrRunnerUnavailable
 	}

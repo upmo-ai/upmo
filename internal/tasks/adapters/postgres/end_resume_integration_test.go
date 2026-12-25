@@ -2725,17 +2725,14 @@ func TestConcurrencyResumeVsFund(t *testing.T) {
 				go runFund()
 				waitUntilBlocked(t, owner, resumePID, "", fundDone)
 			} else {
-				// Holder holds owner advisory lock so Resume blocks on advisory lock; Fund grabs task lock? No, Fund finishes first while Resume is blocked on advisory lock!
+				// Fund and Resume both take the owner admission lock; Fund queues on it first.
 				if _, err := holderTx.Exec(ctx, `SELECT pg_advisory_xact_lock(hashtextextended('tasks:admit:' || $1::text, 0::bigint))`, ownerUser); err != nil {
 					t.Fatal(err)
 				}
-				go runResume()
-				waitUntilBlocked(t, owner, holderPID, "advisory", resumeDone)
 				go runFund()
-				if code := <-fundCh; code != http.StatusOK {
-					t.Fatalf("fund_first Fund = %d, want 200", code)
-				}
-				fundCh <- http.StatusOK
+				waitUntilBlocked(t, owner, holderPID, "advisory", fundDone)
+				go runResume()
+				waitUntilBlockedCount(t, owner, holderPID, 2, resumeDone)
 			}
 
 			if err := holderTx.Rollback(ctx); err != nil {

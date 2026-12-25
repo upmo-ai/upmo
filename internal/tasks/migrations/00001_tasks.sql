@@ -613,7 +613,8 @@ BEGIN
   END IF;
   SELECT task.id, task.status, task.owner_user_id, task.object_type,
          task.visibility, task.visibility_team_id,
-         task.claim_token, task.lease_until, task.reserved, task.awaiting
+         task.claim_token, task.lease_until, task.reserved, task.awaiting,
+         task.runner_owned, task.paused, task.pause_reason
     INTO task_rec
   FROM tasks.tasks AS task
   WHERE task.id = target
@@ -621,8 +622,11 @@ BEGIN
   IF NOT FOUND THEN
     RAISE EXCEPTION 'tasks: slot';
   END IF;
-  -- An awaiting Working task gives up its slot while its subtasks run.
-  IF task_rec.status NOT IN ('Needs approval', 'Done', 'Failed') AND NOT (task_rec.status = 'Working' AND task_rec.awaiting) THEN
+  -- An awaiting Working task gives up its slot while its subtasks run, and a
+  -- runner task paused on its budget or limit once no claim is held.
+  IF task_rec.status NOT IN ('Needs approval', 'Done', 'Failed') AND NOT (task_rec.status = 'Working' AND task_rec.awaiting)
+     AND NOT COALESCE(task_rec.runner_owned AND task_rec.paused AND task_rec.pause_reason IN ('budget', 'limit')
+                      AND task_rec.claim_token IS NULL, false) THEN
     RAISE EXCEPTION 'tasks: slot';
   END IF;
   caller_id := NULLIF(current_setting('upmo.user_id', true), '')::uuid;
@@ -1531,6 +1535,41 @@ CREATE TRIGGER tasks_release_escrow
   AFTER UPDATE OF status ON tasks.tasks
   FOR EACH ROW
   EXECUTE FUNCTION tasks.release_escrow();
+
+-- paused_sweep asks for a sweep when a runner task with a live run becomes
+-- paused on its budget or limit without a claim, or loses its claim while so
+-- paused; the sweep ends the run and frees the slot.
+-- +goose StatementBegin
+CREATE FUNCTION tasks.paused_sweep()
+RETURNS trigger
+LANGUAGE plpgsql
+SECURITY DEFINER
+SET search_path = pg_catalog
+AS $$
+BEGIN
+  IF NEW.runner_owned
+     AND NEW.paused
+     AND NEW.pause_reason IN ('budget', 'limit')
+     AND NEW.claim_token IS NULL
+     AND (NOT OLD.paused OR OLD.claim_token IS NOT NULL)
+     AND EXISTS (
+       SELECT 1 FROM tasks.runs AS run
+       WHERE run.task_id = NEW.id
+         AND run.state IN ('queued', 'admitted')
+     ) THEN
+    INSERT INTO platform.river_job (args, kind, max_attempts, queue)
+    VALUES (jsonb_build_object('user_id', NEW.owner_user_id::text), 'task_sweep', 25, 'task_run');
+    PERFORM pg_notify('platform.river_insert', '{"queue":"task_run"}');
+  END IF;
+  RETURN NULL;
+END;
+$$;
+-- +goose StatementEnd
+
+CREATE TRIGGER tasks_paused_sweep
+  AFTER UPDATE OF paused, claim_token ON tasks.tasks
+  FOR EACH ROW
+  EXECUTE FUNCTION tasks.paused_sweep();
 
 -- +goose StatementBegin
 CREATE FUNCTION tasks.clear_terminal_claim()
@@ -3413,6 +3452,7 @@ DROP TRIGGER IF EXISTS tasks_keep_grant ON tasks.tasks;
 DROP TRIGGER IF EXISTS tasks_budget_notice ON tasks.tasks;
 DROP TRIGGER IF EXISTS tasks_pause_reason_fill ON tasks.tasks;
 DROP TRIGGER IF EXISTS tasks_clear_terminal_claim ON tasks.tasks;
+DROP TRIGGER IF EXISTS tasks_paused_sweep ON tasks.tasks;
 DROP TRIGGER IF EXISTS tasks_release_escrow ON tasks.tasks;
 DROP TRIGGER IF EXISTS tasks_escrow_child ON tasks.tasks;
 DROP TRIGGER IF EXISTS tasks_keep_parent ON tasks.tasks;
@@ -3422,6 +3462,7 @@ DROP FUNCTION IF EXISTS tasks.keep_grant();
 DROP FUNCTION IF EXISTS tasks.budget_notice();
 DROP FUNCTION IF EXISTS tasks.pause_reason_fill();
 DROP FUNCTION IF EXISTS tasks.clear_terminal_claim();
+DROP FUNCTION IF EXISTS tasks.paused_sweep();
 DROP FUNCTION IF EXISTS tasks.release_escrow();
 DROP FUNCTION IF EXISTS tasks.escrow_child();
 DROP FUNCTION IF EXISTS tasks.allow_fits(text, text);

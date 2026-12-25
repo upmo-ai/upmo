@@ -201,7 +201,7 @@ func AddReconcileWorker(workers *river.Workers, store Store) {
 	river.AddWorker(workers, &ReconcileWorker{Store: store})
 }
 
-// Work reconciles each owner in turn and returns the joined errors so River retries.
+// Work reconciles each owner in turn, frees the slots of paused tasks, and returns the joined errors so River retries.
 func (w ReconcileWorker) Work(ctx context.Context, _ *river.Job[app.ReconcileJobArgs]) error {
 	if w.Store.Pool == nil {
 		return fmt.Errorf("tasks: no database")
@@ -217,6 +217,10 @@ func (w ReconcileWorker) Work(ctx context.Context, _ *river.Job[app.ReconcileJob
 	var errs []error
 	for _, owner := range owners {
 		if err := w.Store.ReconcileOwner(ctx, owner); err != nil {
+			errs = append(errs, fmt.Errorf("owner %s: %w", owner, err))
+		}
+		// A paused task whose claim died with its worker gives its slot back here.
+		if err := w.Store.ReleasePaused(ctx, owner); err != nil {
 			errs = append(errs, fmt.Errorf("owner %s: %w", owner, err))
 		}
 	}
