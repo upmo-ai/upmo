@@ -719,6 +719,23 @@ func openWorkerJobs(owner *pgxpool.Pool, cfg config.Config, secrets secretchain.
 	}
 	gateway.AddSpendChecker(workers, owner, workspaceZone, reg, log)
 	gateway.AddHoldSweeper(workers, owner, log)
+	gateway.AddLimitNotifier(workers, gateway.LimitNoticeDeps{
+		Owner:    owner,
+		TimeZone: workspaceZone,
+		ActiveUser: func(ctx context.Context, userID string) (bool, error) {
+			return identity.ActiveUser(ctx, owner, userID)
+		},
+		SettingsManagers: settingsManagers,
+		Notify: func(ctx context.Context, tx pgx.Tx, userID, kind, title string) error {
+			uid, err := uuid.Parse(userID)
+			if err != nil {
+				return err
+			}
+			_, err = notices.InsertTx(ctx, tx, uid, kind, title, nil)
+			return err
+		},
+		Log: log,
+	})
 	gateway.AddUsageRollup(workers, owner, workspaceZone, log)
 	gateway.AddProviderChecker(workers, gateway.ProviderCheckDeps{
 		Owner:   owner,
@@ -748,7 +765,7 @@ func openWorkerJobs(owner *pgxpool.Pool, cfg config.Config, secrets secretchain.
 	periodic := []*river.PeriodicJob{
 		audit.SealPeriodic(), audit.RetentionPeriodic(), audit.VerifyPeriodic(),
 		provision.NonceSweepPeriodic(), brainops.PasswordWindowSweepPeriodic(), gateway.SpendCheckPeriodic(),
-		gateway.HoldSweepPeriodic(),
+		gateway.HoldSweepPeriodic(), gateway.LimitNoticePeriodic(),
 		gateway.ProviderCheckPeriodic(), gateway.CatalogRefreshPeriodic(),
 		gateway.UsageRollupPeriodic(),
 	}

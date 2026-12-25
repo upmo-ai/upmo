@@ -356,6 +356,7 @@
 }
 
 .chat-attempts,
+.chat-limit,
 .chat-notice {
   color: var(--ink-muted);
   font-size: 13px;

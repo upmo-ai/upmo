@@ -10,7 +10,7 @@ CREATE TABLE notices.notifications (
   task_id uuid NULL,
   created_at timestamptz NOT NULL DEFAULT now(),
   dismissed_at timestamptz NULL,
-  CONSTRAINT notifications_kind_check CHECK (kind IN ('proposal', 'question', 'finished', 'failed')),
+  CONSTRAINT notifications_kind_check CHECK (kind IN ('proposal', 'question', 'finished', 'failed', 'limit_near', 'limit_reached')),
   CONSTRAINT notifications_title_check CHECK (title <> ''),
   CONSTRAINT notifications_proposal_task_check CHECK (kind <> 'proposal' OR task_id IS NULL)
 );

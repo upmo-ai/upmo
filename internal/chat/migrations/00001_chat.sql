@@ -1228,7 +1228,11 @@ BEGIN
     s.cost_micro_usd,
     s.status,
     parent.new_id,
-    s.attempts,
+    -- The copy makes the caller the asker of every line, so limit facts go.
+    CASE WHEN s.attempts IS NOT NULL THEN COALESCE(
+      (SELECT pg_catalog.jsonb_agg(attempt.value - 'limit' - 'resets_on' ORDER BY attempt.ordinality)
+       FROM pg_catalog.jsonb_array_elements(s.attempts) WITH ORDINALITY AS attempt(value, ordinality)),
+      '[]'::jsonb) END,
     CASE WHEN s.role = 'user' AND s.author_id = caller THEN s.agent_id END,
     CASE WHEN s.role = 'user' THEN s.route END,
     CASE WHEN s.role = 'user' AND s.author_id = caller THEN s.pin_account_id END,

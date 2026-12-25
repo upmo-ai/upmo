@@ -109,7 +109,7 @@ func (m turnModel) Complete(ctx context.Context, req agentloop.PromptRequest) (a
 func modelError(err error) error {
 	var failure *Failure
 	if errors.As(err, &failure) {
-		return &app.ModelError{Class: failure.Class, Model: failure.Model}
+		return &app.ModelError{Class: failure.Class, Model: failure.Model, Limit: failure.Limit, ResetsOn: failure.ResetsOn}
 	}
 	return err
 }
