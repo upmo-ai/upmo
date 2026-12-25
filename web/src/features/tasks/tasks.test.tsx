@@ -1049,6 +1049,38 @@ describe("tasks", () => {
     expect(within(stream).getByText("You: Skip the newsletters")).toBeTruthy();
   });
 
+  it("UPM-235 shows the newest saved turn under Agent as plain text, and each turn as Agent: in All events", async () => {
+    const stub = createStubApi();
+    renderAt("/tasks/aster-mail", {
+      ...stub,
+      async getTask(taskId) {
+        const task = await stub.getTask(taskId);
+        return {
+          ...task,
+          events: [
+            ...(task.events ?? []),
+            { id: "t1", time: "08:20:00", phase: "Planning", type: "turn", message: "First plan" },
+            { id: "t2", time: "08:21:00", phase: "Working", type: "turn", message: "**Not bold**\n<b>two</b>" },
+          ],
+        };
+      },
+    });
+    expect(await screen.findByRole("heading", { level: 1, name: "Mail triage" })).toBeTruthy();
+    expect(screen.getByRole("heading", { level: 2, name: "Agent" })).toBeTruthy();
+    const agent = screen.getByTestId("task-agent");
+    expect(agent.textContent).toBe("**Not bold**\n<b>two</b>");
+    expect(agent.querySelector("b, strong")).toBeNull();
+    expect(agent.getAttribute("aria-busy")).toBeNull();
+    expect(agent.closest("[aria-live]")).toBeNull();
+    expect(screen.queryByRole("list", { name: "Messages" })).toBeNull();
+
+    act(() => {
+      screen.getByRole("radio", { name: "All events" }).click();
+    });
+    const stream = screen.getByRole("region", { name: "Activity" });
+    expect(within(stream).getByText("Agent: First plan")).toBeTruthy();
+  });
+
   it("UPM-199 sends the message with Enter and keeps Shift+Enter for a new line", async () => {
     const stub = createStubApi();
     const postTaskMessage = vi.fn<ApiClient["postTaskMessage"]>(stub.postTaskMessage);

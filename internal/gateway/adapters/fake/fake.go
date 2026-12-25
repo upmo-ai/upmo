@@ -105,6 +105,10 @@ func (a Adapter) script(model string, req domain.Request) Adapter {
 		case hasTool(req.Tools, "submit_plan"):
 			a.ToolCalls = []domain.ToolCall{{ID: "call_task_plan", Name: "submit_plan", Arguments: json.RawMessage(
 				`{"has_impact":true,"units":[{"unit":1,"title":"Execute the e2e plan","criteria":[{"criterion":1,"text":"Summary describes the completed work","kind":"rule"},{"criterion":2,"text":"Detail confirms the plan ran","kind":"rule"}]}]}`)}}
+			// Planning also writes slow text, so a browser check sees it live.
+			a.Reply = "I am planning the e2e task."
+			a.StreamDelay = slowDelay
+			return a
 		default:
 			return a
 		}

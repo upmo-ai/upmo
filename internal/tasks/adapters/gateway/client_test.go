@@ -44,7 +44,7 @@ func TestClientUsesTaskSourceAndRejectsInvalidIdentity(t *testing.T) {
 		t.Fatal(err)
 	}
 	request := Request{TaskID: "018f3b2c-7a10-7c4a-8e11-aaaaaaaaaa01", ClaimToken: uuid.NewString(), RunID: "018f3b2c-7a10-7c4a-8e11-aaaaaaaaaa02", AgentID: "018f3b2c-7a10-7c4a-8e11-aaaaaaaaaa03", UserID: "018f3b2c-7a10-7c4a-8e11-aaaaaaaaaa04", TeamID: "018f3b2c-7a10-7c4a-8e11-aaaaaaaaaa05", Route: "work", PinProvider: "fake", PinModel: "model", Messages: []agentloop.Message{{Role: agentloop.RoleUser, Text: "hello"}}}
-	if _, err := client.Complete(t.Context(), request); err != nil {
+	if _, err := client.Complete(t.Context(), request, nil); err != nil {
 		t.Fatal(err)
 	}
 	if received["source"] != "task" || received["source_id"] != request.TaskID || received["run_id"] != request.RunID || received["agent_id"] != request.AgentID || received["user_id"] != request.UserID || received["team_id"] != request.TeamID || received["claim_token"] != request.ClaimToken {
@@ -60,12 +60,12 @@ func TestClientUsesTaskSourceAndRejectsInvalidIdentity(t *testing.T) {
 		bad := request
 		bad.ClaimToken = token
 		received = nil
-		if _, err := client.Complete(t.Context(), bad); err == nil || received != nil {
+		if _, err := client.Complete(t.Context(), bad, nil); err == nil || received != nil {
 			t.Fatalf("claim token %q: err = %v, request sent = %t", token, err, received != nil)
 		}
 	}
 	request.AgentID = "not-a-uuid"
-	if _, err := client.Complete(t.Context(), request); err == nil {
+	if _, err := client.Complete(t.Context(), request, nil); err == nil {
 		t.Fatal("invalid task identity accepted")
 	}
 }
@@ -104,7 +104,7 @@ func TestClientBodyShapes(t *testing.T) {
 			req := base
 			tc.edit(&req)
 			received = nil
-			if _, err := client.Complete(t.Context(), req); err != nil {
+			if _, err := client.Complete(t.Context(), req, nil); err != nil {
 				t.Fatal(err)
 			}
 			for key, want := range tc.want {
@@ -121,8 +121,38 @@ func TestClientBodyShapes(t *testing.T) {
 	both := base
 	both.PinAccount, both.PinProvider, both.PinModel = account, "openai", "m"
 	received = nil
-	if _, err := client.Complete(t.Context(), both); err == nil || received != nil {
+	if _, err := client.Complete(t.Context(), both, nil); err == nil || received != nil {
 		t.Fatalf("both pins: err = %v, request sent = %t", err, received != nil)
+	}
+}
+
+func TestCompleteReportsDeltas(t *testing.T) {
+	secret := svcsig.KeyPrefix + "gateway_" + base64.RawStdEncoding.EncodeToString([]byte(strings.Repeat("k", 32)))
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		_, _ = fmt.Fprintln(w, `{"delta":"Hel"}`)
+		_, _ = fmt.Fprintln(w, `{"delta":"lo"}`)
+		_, _ = fmt.Fprintln(w, `{"done":{"model":"fake","input_tokens":1,"output_tokens":2,"cost_micro_usd":17}}`)
+	}))
+	defer server.Close()
+	client, err := Open(server.URL, secret, true, "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	request := Request{TaskID: "018f3b2c-7a10-7c4a-8e11-aaaaaaaaaa01", ClaimToken: uuid.NewString(), RunID: "018f3b2c-7a10-7c4a-8e11-aaaaaaaaaa02", AgentID: "018f3b2c-7a10-7c4a-8e11-aaaaaaaaaa03", UserID: "018f3b2c-7a10-7c4a-8e11-aaaaaaaaaa04", Route: "work", Messages: []agentloop.Message{{Role: agentloop.RoleUser, Text: "hello"}}}
+	var deltas []string
+	done, err := client.Complete(t.Context(), request, func(delta string) { deltas = append(deltas, delta) })
+	if err != nil {
+		t.Fatal(err)
+	}
+	if strings.Join(deltas, "|") != "Hel|lo" || len(deltas) != 2 {
+		t.Fatalf("onDelta got %q, want [Hel lo]", deltas)
+	}
+	if done.Text != "Hello" {
+		t.Fatalf("Text = %q, want Hello", done.Text)
+	}
+	// A nil callback is allowed.
+	if done, err := client.Complete(t.Context(), request, nil); err != nil || done.Text != "Hello" {
+		t.Fatalf("nil onDelta: Text = %q, err = %v", done.Text, err)
 	}
 }
 
@@ -145,7 +175,7 @@ func TestClientWrapsTransportError(t *testing.T) {
 		Route:      "work",
 		Messages:   []agentloop.Message{{Role: agentloop.RoleUser, Text: "hello"}},
 	}
-	_, err = client.Complete(t.Context(), request)
+	_, err = client.Complete(t.Context(), request, nil)
 	if !errors.Is(err, ErrTransport) {
 		t.Fatalf("closed server err = %v, want ErrTransport", err)
 	}
@@ -183,7 +213,7 @@ func TestTasksGatewayServiceTLS(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
-			got, err := client.Complete(t.Context(), request)
+			got, err := client.Complete(t.Context(), request, nil)
 			if tc.wantErr == "" {
 				if err != nil || got.Model != "known-model" || handled.Load() != 1 {
 					t.Fatalf("Complete = %#v, %v, handler count %d", got, err, handled.Load())
@@ -210,7 +240,7 @@ func TestTasksGatewayServiceTLS(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
-			_, err = client.Complete(t.Context(), request)
+			_, err = client.Complete(t.Context(), request, nil)
 			if err == nil || handled.Load() != 1 || reached.Load() != 0 {
 				t.Fatalf("call err = %v, handler count %d, redirect target count %d; want an error, 1 and 0", err, handled.Load(), reached.Load())
 			}

@@ -56,6 +56,8 @@ DELETE FROM tasks.runs WHERE task_id IN (SELECT id FROM mine);
 DELETE FROM tasks.checks WHERE task_id IN (SELECT id FROM mine);
 DELETE FROM tasks.chat_events WHERE task_id IN (SELECT id FROM mine);
 DELETE FROM tasks.task_events WHERE task_id IN (SELECT id FROM mine);
+-- Replica mode skips ON DELETE CASCADE, so the live rows go by hand.
+DELETE FROM tasks.live_turns WHERE task_id IN (SELECT id FROM mine);
 DELETE FROM tasks.approvals WHERE task_id IN (SELECT id FROM mine);
 -- The shares of the seeded tasks live in identity, not under the task rows,
 -- so they go too: the e2e flow shares one of these tasks and puts it back.

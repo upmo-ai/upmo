@@ -2590,6 +2590,77 @@ CREATE POLICY turns_select ON tasks.turns
 
 GRANT SELECT ON tasks.turns TO upmo_app;
 
+-- A live row holds the whole text so far of the runner turn in flight, one
+-- row per task. Only the claim holder writes it (Store.WriteLiveText); every
+-- end of the claim blanks it (tasks.blank_live_turn), and the saved turn in
+-- tasks.turns takes its place. A private one is the owner's only, as in
+-- turns_select.
+CREATE TABLE tasks.live_turns (
+  task_id uuid PRIMARY KEY REFERENCES tasks.tasks (id) ON DELETE CASCADE,
+  id uuid NOT NULL DEFAULT uuidv7(),
+  body text NOT NULL DEFAULT '',
+  private_read boolean NOT NULL DEFAULT false,
+  updated_at timestamptz NOT NULL DEFAULT now(),
+  CONSTRAINT live_turns_body_check CHECK (octet_length(body) <= 262144)
+);
+
+ALTER TABLE tasks.live_turns ENABLE ROW LEVEL SECURITY;
+ALTER TABLE tasks.live_turns FORCE ROW LEVEL SECURITY;
+
+CREATE POLICY live_turns_owner ON tasks.live_turns
+  FOR ALL
+  USING (
+    current_user = pg_catalog.pg_get_userbyid(
+      (SELECT relowner FROM pg_catalog.pg_class WHERE oid = 'tasks.live_turns'::regclass))
+  )
+  WITH CHECK (
+    current_user = pg_catalog.pg_get_userbyid(
+      (SELECT relowner FROM pg_catalog.pg_class WHERE oid = 'tasks.live_turns'::regclass))
+  );
+
+CREATE POLICY live_turns_select ON tasks.live_turns
+  FOR SELECT
+  USING (EXISTS (
+    SELECT 1 FROM tasks.tasks AS task
+    WHERE task.id = task_id
+      AND identity.may('view', task.object_type, task.owner_user_id, task.visibility, task.visibility_team_id, task.id)
+      AND (NOT tasks.live_turns.private_read OR task.owner_user_id = NULLIF(current_setting('upmo.user_id', true), '')::uuid)
+  ));
+
+GRANT SELECT ON tasks.live_turns TO upmo_app;
+
+CREATE TRIGGER live_turns_stream_notify
+  AFTER INSERT OR UPDATE ON tasks.live_turns
+  FOR EACH ROW
+  EXECUTE FUNCTION tasks.stream_notify();
+
+-- Every end of a claim sets claim_token to NULL or to another token, so a
+-- change of it blanks the live text with a new id: no live text outlives its
+-- claim. It is an AFTER trigger on any update, not UPDATE OF claim_token,
+-- which would miss the change tasks_clear_terminal_claim makes.
+-- +goose StatementBegin
+CREATE FUNCTION tasks.blank_live_turn()
+RETURNS trigger
+LANGUAGE plpgsql
+SECURITY DEFINER
+SET search_path = pg_catalog
+AS $$
+BEGIN
+  UPDATE tasks.live_turns
+  SET id = uuidv7(), body = '', updated_at = now()
+  WHERE task_id = NEW.id AND body <> '';
+  RETURN NULL;
+END;
+$$;
+-- +goose StatementEnd
+REVOKE ALL ON FUNCTION tasks.blank_live_turn() FROM PUBLIC;
+
+CREATE TRIGGER tasks_blank_live_turn
+  AFTER UPDATE ON tasks.tasks
+  FOR EACH ROW
+  WHEN (OLD.claim_token IS DISTINCT FROM NEW.claim_token)
+  EXECUTE FUNCTION tasks.blank_live_turn();
+
 CREATE TABLE tasks.action_logs (
   scope_id uuid NOT NULL,
   call_id text NOT NULL,
@@ -2747,6 +2818,7 @@ GRANT INSERT (task_id, seq, unit, criterion, title, detail, evidence, blocking, 
 GRANT UPDATE (state, round) ON tasks.review_findings TO upmo_runner;
 GRANT SELECT, INSERT ON tasks.findings TO upmo_runner;
 GRANT SELECT, INSERT ON tasks.turns TO upmo_runner;
+GRANT SELECT, INSERT, UPDATE ON tasks.live_turns TO upmo_runner;
 GRANT SELECT, INSERT ON tasks.approvals TO upmo_runner;
 GRANT UPDATE (state, decided_at) ON tasks.approvals TO upmo_runner;
 GRANT SELECT, INSERT ON tasks.task_events TO upmo_runner;
@@ -2846,6 +2918,19 @@ CREATE POLICY findings_runner ON tasks.findings
   );
 
 CREATE POLICY turns_runner ON tasks.turns
+  FOR ALL TO upmo_runner
+  USING (EXISTS (
+    SELECT 1 FROM tasks.tasks AS task
+    WHERE task.id = task_id
+      AND task.owner_user_id = NULLIF(current_setting('upmo.user_id', true), '')::uuid
+  ))
+  WITH CHECK (EXISTS (
+    SELECT 1 FROM tasks.tasks AS task
+    WHERE task.id = task_id
+      AND task.owner_user_id = NULLIF(current_setting('upmo.user_id', true), '')::uuid
+  ));
+
+CREATE POLICY live_turns_runner ON tasks.live_turns
   FOR ALL TO upmo_runner
   USING (EXISTS (
     SELECT 1 FROM tasks.tasks AS task
@@ -3019,6 +3104,11 @@ CREATE POLICY run_history_runner_update ON tasks.run_history
 DROP POLICY IF EXISTS chat_events_runner_owner_only ON tasks.chat_events;
 DROP POLICY IF EXISTS chat_events_runner ON tasks.chat_events;
 REVOKE SELECT, INSERT ON tasks.chat_events FROM upmo_runner;
+
+DROP TRIGGER IF EXISTS tasks_blank_live_turn ON tasks.tasks;
+DROP FUNCTION IF EXISTS tasks.blank_live_turn();
+DROP TRIGGER IF EXISTS live_turns_stream_notify ON tasks.live_turns;
+DROP TABLE IF EXISTS tasks.live_turns;
 
 DROP TABLE IF EXISTS tasks.run_history;
 DROP TABLE IF EXISTS tasks.orphan_charges;

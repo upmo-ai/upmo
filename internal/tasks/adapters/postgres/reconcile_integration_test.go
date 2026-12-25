@@ -168,7 +168,7 @@ func TestClaimRunReconcilesBeforeMint(t *testing.T) {
 		if _, err := client.Complete(ctx, taskgateway.Request{
 			TaskID: task.ID, ClaimToken: claim.Token, RunID: run.ID, AgentID: agentID, UserID: ownerUser, Route: ledgerRoute,
 			Messages: []agentloop.Message{{Role: agentloop.RoleUser, Text: "Prepare a report"}},
-		}); err != nil {
+		}, nil); err != nil {
 			t.Fatalf("gateway call = %v", err)
 		}
 		if _, err := owner.Exec(ctx, `UPDATE tasks.tasks SET lease_until = now() - interval '1 second' WHERE id = $1::uuid`, task.ID); err != nil {
