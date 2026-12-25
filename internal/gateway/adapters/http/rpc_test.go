@@ -35,6 +35,13 @@ func (c *countingStream) ChatStream(_ context.Context, _ app.Attempt, _ domain.R
 	return domain.Usage{}, domain.ClassOK, emit("unexpected")
 }
 
+type countingLedger struct{ rows int }
+
+func (l *countingLedger) Record(context.Context, domain.Entry) error {
+	l.rows++
+	return nil
+}
+
 type fixedChatRoute struct{ route domain.Route }
 
 func (r fixedChatRoute) ByName(context.Context, string) (domain.Route, error) { return r.route, nil }
@@ -79,11 +86,13 @@ func TestChatStreamWithAKeyKeepsThePlainRefusal(t *testing.T) {
 
 func TestChatStreamRefusesABadImagePart(t *testing.T) {
 	provider := &countingStream{}
+	ledger := &countingLedger{}
 	account := domain.Account{ID: "a", Adapter: "recording", CredentialRef: "house", House: true}
 	d := app.Dispatch{
 		Routes:  fixedChatRoute{route: domain.Route{Name: "draft", Capability: domain.CapChat, Links: []domain.Link{{Position: 1, Account: account, Model: "m"}}}},
 		Secrets: fixedChatSecrets{},
 		Prices:  visionPrices{},
+		Ledger:  ledger,
 		Stream:  map[string]app.StreamChatter{"recording": provider},
 	}
 	mux := http.NewServeMux()
@@ -91,8 +100,8 @@ func TestChatStreamRefusesABadImagePart(t *testing.T) {
 	body := `{"route":"draft","source":"system","messages":[{"role":"user","parts":[{"kind":"image","mime_type":"image/png","data":"bad base64","name":"private.png","url":"https://bad.example/image"}]}]}`
 	rec := httptest.NewRecorder()
 	mux.ServeHTTP(rec, httptest.NewRequest(http.MethodPost, PathChatStream, strings.NewReader(body)))
-	if rec.Code != http.StatusBadRequest || provider.calls != 0 || strings.Contains(rec.Body.String(), "bad base64") || strings.Contains(rec.Body.String(), "private.png") || strings.Contains(rec.Body.String(), "bad.example") {
-		t.Fatalf("status=%d calls=%d body=%q, want 400 without image data", rec.Code, provider.calls, rec.Body.String())
+	if rec.Code != http.StatusBadRequest || provider.calls != 0 || ledger.rows != 0 || strings.Contains(rec.Body.String(), "bad base64") || strings.Contains(rec.Body.String(), "private.png") || strings.Contains(rec.Body.String(), "bad.example") {
+		t.Fatalf("status=%d calls=%d ledger rows=%d body=%q, want 400 without image data", rec.Code, provider.calls, ledger.rows, rec.Body.String())
 	}
 }
 

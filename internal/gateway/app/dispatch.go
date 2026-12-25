@@ -1889,6 +1889,9 @@ func (d Dispatch) filterSupportedInputs(ctx context.Context, links []domain.Link
 }
 
 func (d Dispatch) missingInput(ctx context.Context, link domain.Link, required []string) (string, error) {
+	if len(required) == 0 {
+		return "", nil
+	}
 	// A model with no catalog row counts as chat with text input only.
 	var inputs []string
 	if checker, ok := d.Prices.(InputSupport); ok {

@@ -1441,3 +1441,17 @@ func TestImageHoldRespectsTheLimit(t *testing.T) {
 		t.Fatalf("err=%v calls=%d hold=%d, want LimitReached, zero calls, and %d", err, provider.calls, limit.got, limit.want)
 	}
 }
+
+// brokenInputs fails every read of a model's inputs.
+type brokenInputs struct{ inputPrices }
+
+func (brokenInputs) ModelInputs(context.Context, string, string, string) ([]string, bool, error) {
+	return nil, false, errors.New("catalog is down")
+}
+
+func TestPinnedTextTurnDoesNotReadModelInputs(t *testing.T) {
+	d, _, _ := implicitDispatch(implicitProvider("own", domain.VisibilityPrivate, "own-1"))
+	d.Prices = brokenInputs{}
+	sink := callImplicit(t, d, implicitPerson(), implicitPin(&d, "own"))
+	requireImplicitModel(t, sink, "pinned")
+}
