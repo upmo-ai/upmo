@@ -233,12 +233,12 @@ async function identityFlow(page) {
   await page.getByRole("heading", { level: 1, name: "Workspace" }).waitFor();
   const clientDetails = page.getByRole("switch", { name: "Record IP address and user agent in audit events" });
   await clientDetails.click();
-  await page.getByRole("button", { name: "Save workspace" }).click();
+  await page.getByRole("button", { name: "Save workspace", exact: true }).click();
   await page.getByText("Workspace saved.", { exact: true }).waitFor();
   await page.reload({ waitUntil: "domcontentloaded" });
   if (await clientDetails.isChecked()) throw new Error("audit client details switch stayed on after saving off");
   await clientDetails.click();
-  await page.getByRole("button", { name: "Save workspace" }).click();
+  await page.getByRole("button", { name: "Save workspace", exact: true }).click();
   await page.getByText("Workspace saved.", { exact: true }).waitFor();
   await page.reload({ waitUntil: "domcontentloaded" });
   if (!(await clientDetails.isChecked())) throw new Error("audit client details switch stayed off after saving on");

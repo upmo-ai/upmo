@@ -262,7 +262,7 @@ describe("workspace settings on a live brain", () => {
     const state = brain();
     renderAt("/admin/workspace");
     await loaded();
-    const toggle = screen.getByRole("switch", { name: "Record IP address and user agent in audit events" }) as HTMLInputElement;
+    const toggle = screen.getByRole("switch", { name: /^Record IP address and user agent in audit events/ }) as HTMLInputElement;
     expect(toggle.checked).toBe(true);
 
     fireEvent.click(toggle);
@@ -291,7 +291,7 @@ describe("workspace settings on a live brain", () => {
     const state = brain();
     renderAt("/admin/workspace");
     await loaded();
-    expect((screen.getByRole("switch", { name: "Record IP address and user agent in audit events" }) as HTMLInputElement).checked).toBe(true);
+    expect((screen.getByRole("switch", { name: /^Record IP address and user agent in audit events/ }) as HTMLInputElement).checked).toBe(true);
 
     state.workspace = { ...state.workspace, audit_client_details: false, updated_at: "2026-12-22T00:00:00Z" };
     type("Name", "Acme Labs");
