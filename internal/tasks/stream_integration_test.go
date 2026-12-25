@@ -203,6 +203,7 @@ func (r *rig) notifyTriggers(on bool) {
 	for _, stmt := range []string{
 		"ALTER TABLE tasks.task_events " + verb + " TRIGGER task_events_stream_notify",
 		"ALTER TABLE tasks.chat_events " + verb + " TRIGGER chat_events_stream_notify",
+		"ALTER TABLE tasks.live_turns " + verb + " TRIGGER live_turns_stream_notify",
 	} {
 		if _, err := r.owner.Exec(context.Background(), stmt); err != nil {
 			r.t.Fatal(err)
@@ -1087,12 +1088,12 @@ func TestStreamMigrationGoesDownAndUpAgain(t *testing.T) {
 	}
 	triggers := func() int {
 		var n int
-		if err := owner.QueryRow(ctx, `SELECT count(*) FROM pg_trigger WHERE tgname IN ('task_events_stream_notify', 'chat_events_stream_notify')`).Scan(&n); err != nil {
+		if err := owner.QueryRow(ctx, `SELECT count(*) FROM pg_trigger WHERE tgname IN ('task_events_stream_notify', 'chat_events_stream_notify', 'live_turns_stream_notify', 'tasks_blank_live_turn')`).Scan(&n); err != nil {
 			t.Fatal(err)
 		}
 		return n
 	}
-	if got := triggers(); got != 2 {
+	if got := triggers(); got != 4 {
 		t.Fatalf("triggers after up = %d", got)
 	}
 	if err := migrate.Down(ctx, owner, tasks.Schema, tasks.Migrations()); err != nil {
@@ -1104,7 +1105,7 @@ func TestStreamMigrationGoesDownAndUpAgain(t *testing.T) {
 	if err := migrate.Up(ctx, owner, tasks.Schema, tasks.Migrations()); err != nil {
 		t.Fatal(err)
 	}
-	if got := triggers(); got != 2 {
+	if got := triggers(); got != 4 {
 		t.Fatalf("triggers after up again = %d", got)
 	}
 }
@@ -1129,4 +1130,182 @@ func TestStreamMetricsGauge(t *testing.T) {
 	eventually(t, "active tasks stream returns to 0", func() bool {
 		return strings.Contains(scrape(), `upmo_sse_streams_active{kind="tasks"} 0`)
 	})
+}
+
+// claim gives the task a live runner claim and returns its token.
+func (r *rig) claim(taskID string) string {
+	r.t.Helper()
+	var token string
+	if err := r.owner.QueryRow(context.Background(), `
+		UPDATE tasks.tasks SET claim_token = uuidv7(), lease_until = now() + interval '5 minutes'
+		WHERE id = $1::uuid RETURNING claim_token::text`, taskID).Scan(&token); err != nil {
+		r.t.Fatal(err)
+	}
+	return token
+}
+
+func (r *rig) writeLive(taskID, token, text string, private bool) {
+	r.t.Helper()
+	if err := r.store.WriteLiveText(context.Background(), ownerAccess, taskID, token, text, private); err != nil {
+		r.t.Fatalf("write live text: %v", err)
+	}
+}
+
+// liveID is the id of the task's live row.
+func (r *rig) liveID(taskID string) string {
+	r.t.Helper()
+	var id string
+	if err := r.owner.QueryRow(context.Background(), `SELECT id::text FROM tasks.live_turns WHERE task_id = $1::uuid`, taskID).Scan(&id); err != nil {
+		r.t.Fatal(err)
+	}
+	return id
+}
+
+// share lets the other person view the task.
+func (r *rig) share(taskID string) {
+	r.t.Helper()
+	if err := r.store.SaveVisibility(context.Background(), ownerAccess, taskID, "everyone", "", nil, nil); err != nil {
+		r.t.Fatal(err)
+	}
+}
+
+func (s *sse) expectLive(id, text string) {
+	s.t.Helper()
+	f := s.expect()
+	data, _ := json.Marshal(map[string]string{"text": text})
+	if f.event != "live" || f.id != id || f.data != string(data) {
+		s.t.Fatalf("frame = %s, want live %q %s", f, id, data)
+	}
+}
+
+func TestLiveTextPrivateOwnerOnly(t *testing.T) {
+	for _, order := range [][]string{{"owner", "other"}, {"other", "owner"}} {
+		t.Run(order[0]+" first", func(t *testing.T) {
+			r := newRig(t, quiet())
+			task := r.task("Private live text", domain.Working)
+			r.share(task.ID)
+			token := r.claim(task.ID)
+			streams := map[string]*sse{}
+			for _, user := range order {
+				s := r.open(user, "/api/tasks/"+task.ID+"/stream", nil)
+				s.expectHello()
+				s.expectStatus("Working", "Working")
+				streams[user] = s
+			}
+			r.writeLive(task.ID, token, "secret plan", true)
+			streams["owner"].expectLive(r.liveID(task.ID), "secret plan")
+			streams["other"].expectQuiet(500 * time.Millisecond)
+		})
+	}
+}
+
+func TestLiveTextSharedWithViewer(t *testing.T) {
+	r := newRig(t, quiet())
+	task := r.task("Shared live text", domain.Working)
+	r.share(task.ID)
+	token := r.claim(task.ID)
+	owner := r.open("owner", "/api/tasks/"+task.ID+"/stream", nil)
+	other := r.open("other", "/api/tasks/"+task.ID+"/stream", nil)
+	for _, s := range []*sse{owner, other} {
+		s.expectHello()
+		s.expectStatus("Working", "Working")
+	}
+	r.writeLive(task.ID, token, "shared plan", false)
+	id := r.liveID(task.ID)
+	owner.expectLive(id, "shared plan")
+	other.expectLive(id, "shared plan")
+}
+
+func TestLiveTextSendsNoStatus(t *testing.T) {
+	r := newRig(t, quiet())
+	task := r.task("No status", domain.Working)
+	token := r.claim(task.ID)
+	s := r.open("owner", "/api/tasks/"+task.ID+"/stream", nil)
+	s.expectHello()
+	s.expectStatus("Working", "Working")
+	r.writeLive(task.ID, token, "Reading", false)
+	s.expectLive(r.liveID(task.ID), "Reading")
+	s.expectQuiet(500 * time.Millisecond)
+}
+
+func TestLiveTextKeepsEventOrder(t *testing.T) {
+	r := newRig(t, quiet())
+	task := r.task("Order", domain.Working)
+	token := r.claim(task.ID)
+	s := r.open("owner", "/api/tasks/"+task.ID+"/stream", nil)
+	s.expectHello()
+	s.expectStatus("Working", "Working")
+	// The row exists, so the next write updates it and has no foreign key
+	// check that would wait for the task row.
+	r.writeLive(task.ID, token, "first", false)
+	s.expectLive(r.liveID(task.ID), "first")
+
+	// A chat line written the way every event writer writes: the task row
+	// locked first. Its transaction starts before the live write and commits
+	// after it was asked for.
+	ctx := context.Background()
+	tx, err := r.owner.Begin(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = tx.Rollback(ctx) }()
+	if _, err := tx.Exec(ctx, `SELECT 1 FROM tasks.tasks WHERE id = $1::uuid FOR UPDATE`, task.ID); err != nil {
+		t.Fatal(err)
+	}
+	var lineID string
+	if err := tx.QueryRow(ctx, `
+		INSERT INTO tasks.chat_events (task_id, seq, body)
+		VALUES ($1::uuid, (SELECT COALESCE(MAX(seq), 0) + 1 FROM tasks.chat_events WHERE task_id = $1::uuid), 'before the live text')
+		RETURNING id::text`, task.ID).Scan(&lineID); err != nil {
+		t.Fatal(err)
+	}
+	written := make(chan error, 1)
+	go func() { written <- r.store.WriteLiveText(ctx, ownerAccess, task.ID, token, "after the line", false) }()
+	time.Sleep(300 * time.Millisecond)
+	if err := tx.Commit(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if err := <-written; err != nil {
+		t.Fatal(err)
+	}
+
+	var got []string
+	for len(got) < 2 {
+		f := s.expect()
+		switch f.event {
+		case "line", "live":
+			got = append(got, f.event+":"+f.id)
+		}
+	}
+	if want := []string{"line:" + lineID, "live:" + r.liveID(task.ID)}; !reflect.DeepEqual(got, want) {
+		t.Fatalf("frames = %v, want %v", got, want)
+	}
+}
+
+func TestLiveTextOnLateOpen(t *testing.T) {
+	for _, tc := range []struct {
+		name    string
+		user    string
+		private bool
+	}{
+		{"owner", "owner", false},
+		{"private to a viewer", "other", true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			r := newRig(t, quiet())
+			task := r.task("Late open", domain.Working)
+			r.share(task.ID)
+			token := r.claim(task.ID)
+			r.writeLive(task.ID, token, "Reading the file", tc.private)
+			r.chat(task.ID, "a newer line")
+			ids := r.ids(task.ID)
+			s := r.open(tc.user, "/api/tasks/"+task.ID+"/stream?after="+ids[len(ids)-1], nil)
+			s.expectHello()
+			s.expectStatus("Working", "Working")
+			if !tc.private {
+				s.expectLive("", "Reading the file")
+			}
+			s.expectQuiet(500 * time.Millisecond)
+		})
+	}
 }

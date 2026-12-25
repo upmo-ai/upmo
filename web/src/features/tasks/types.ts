@@ -47,6 +47,9 @@ export interface TaskEvent {
 /** The event type of a message a person posted to the task. */
 export const messageEventType = "message";
 
+/** The event type of the text an agent turn saved. */
+export const turnEventType = "turn";
+
 /** The created task descriptor returned by the web client. */
 export interface NewTask {
   id: string;

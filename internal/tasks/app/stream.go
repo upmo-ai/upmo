@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"log/slog"
+	"strings"
 	"time"
 
 	"github.com/upmo-ai/upmo/internal/platform/stream"
@@ -96,6 +97,27 @@ type StreamSpec struct {
 	Access Access
 	Renew  Renewer
 	After  string
+	// Owner marks a stream of the task's owner. The owner's streams read on
+	// a hub key of their own, so one read never mixes the owner's access with
+	// another person's: a private live text reaches the owner and no one else.
+	Owner bool
+}
+
+// ownerSuffix ends the hub key of a task's owner streams.
+const ownerSuffix = "/owner"
+
+// keyTask is the task id of a hub key.
+func keyTask(key string) string { return strings.TrimSuffix(key, ownerSuffix) }
+
+// bothKeys hands each notification of a task to the plain key and the
+// owner's key.
+type bothKeys struct{ feed StreamFeed }
+
+func (b bothKeys) Listen(ctx context.Context, notify func(key string), resync func()) {
+	b.feed.Listen(ctx, func(key string) {
+		notify(key)
+		notify(key + ownerSuffix)
+	}, resync)
 }
 
 // StreamHub fans task events out to the open streams of one process. It reads
@@ -109,6 +131,9 @@ type StreamHub struct {
 // feed. A nil feed hears of none and relies on the replay timer. A nil log
 // logs nothing.
 func NewStreamHub(rows StreamRows, feed StreamFeed, log *slog.Logger, cfg StreamConfig) *StreamHub {
+	if feed != nil {
+		feed = bothKeys{feed: feed}
+	}
 	return &StreamHub{hub: stream.NewHub[Access, Event, statusSummary]("task", eventID, taskRows{rows: rows}, feed, log, cfg)}
 }
 
@@ -121,7 +146,7 @@ func eventID(event Event) string { return event.ID }
 type taskRows struct{ rows StreamRows }
 
 func (t taskRows) Check(ctx context.Context, access Access, key string) error {
-	if _, err := FindTask(ctx, t.rows, access, key); err != nil {
+	if _, err := FindTask(ctx, t.rows, access, keyTask(key)); err != nil {
 		if errors.Is(err, ErrGone) || errors.Is(err, ErrAccess) {
 			return stream.ErrDenied
 		}
@@ -131,7 +156,7 @@ func (t taskRows) Check(ctx context.Context, access Access, key string) error {
 }
 
 func (t taskRows) Tail(ctx context.Context, access Access, key, after string, limit int) (stream.Tail[Event, statusSummary], error) {
-	tail, err := t.rows.Tail(ctx, access, key, after, limit)
+	tail, err := t.rows.Tail(ctx, access, keyTask(key), after, limit)
 	if err != nil {
 		if errors.Is(err, ErrGone) || errors.Is(err, ErrAccess) {
 			return stream.Tail[Event, statusSummary]{}, stream.ErrDenied
@@ -141,10 +166,21 @@ func (t taskRows) Tail(ctx context.Context, access Access, key, after string, li
 	return stream.Tail[Event, statusSummary]{
 		Events:     tail.Events,
 		Summary:    statusSummary{Status: tail.Status, Phase: tail.Phase},
-		HasSummary: true,
+		HasSummary: !liveOnly(tail.Events),
 		Finished:   finished(tail.State),
 		More:       tail.More,
 	}, nil
+}
+
+// liveOnly reports a batch of live text alone. It sends no status: the page
+// reads the whole task again on a status, and live text comes twice a second.
+func liveOnly(events []Event) bool {
+	for _, event := range events {
+		if event.Type != LiveType {
+			return false
+		}
+	}
+	return len(events) > 0
 }
 
 func finished(state domain.Status) bool {
@@ -170,8 +206,12 @@ func (h *StreamHub) Close() { h.hub.Close() }
 // Subscribe opens a stream on a task the caller has already checked access
 // to. The stream is sent every event after spec.After, then each new one.
 func (h *StreamHub) Subscribe(spec StreamSpec) (*Stream, error) {
+	key := spec.TaskID
+	if spec.Owner {
+		key += ownerSuffix
+	}
 	return h.hub.Subscribe(stream.Spec[Access]{
-		Key:    spec.TaskID,
+		Key:    key,
 		Person: spec.Person,
 		Access: spec.Access,
 		Renew:  spec.Renew,
