@@ -13,11 +13,12 @@ import (
 // ConnectorGrantStore is the per-user connector grant table.
 type ConnectorGrantStore interface {
 	ListConnectorGrants(ctx context.Context, user domain.UserID) ([]domain.ConnectorGrant, error)
+	// The writes act on the person of the session with this token hash.
 	// CreateConnectorGrant adds a grant, or returns domain.ErrGrantExists.
-	CreateConnectorGrant(ctx context.Context, user domain.UserID, grant domain.ConnectorGrant) error
+	CreateConnectorGrant(ctx context.Context, actorTokenHash []byte, grant domain.ConnectorGrant) error
 	// EditConnectorGrant changes a saved grant, or returns domain.ErrGrantMissing.
-	EditConnectorGrant(ctx context.Context, user domain.UserID, grant domain.ConnectorGrant) error
-	DeleteConnectorGrant(ctx context.Context, user domain.UserID, connector string) error
+	EditConnectorGrant(ctx context.Context, actorTokenHash []byte, grant domain.ConnectorGrant) error
+	DeleteConnectorGrant(ctx context.Context, actorTokenHash []byte, connector string) error
 	LoadConnectorGrant(ctx context.Context, user domain.UserID, connector string) (domain.ConnectorGrant, bool, error)
 }
 
@@ -34,7 +35,7 @@ func (g ConnectorGrants) List(ctx context.Context, user domain.UserID) ([]domain
 
 // Put saves one grant for the signed-in person. A create never overwrites a
 // saved grant, and an edit never adds a missing one.
-func (g ConnectorGrants) Put(ctx context.Context, user domain.UserID, connector, scope string, resources []string, changes string, edit bool) (domain.ConnectorGrant, error) {
+func (g ConnectorGrants) Put(ctx context.Context, actorTokenHash []byte, connector, scope string, resources []string, changes string, edit bool) (domain.ConnectorGrant, error) {
 	grant, err := domain.ParseConnectorGrant(connector, scope, resources, changes)
 	if err != nil {
 		return domain.ConnectorGrant{}, err
@@ -43,19 +44,19 @@ func (g ConnectorGrants) Put(ctx context.Context, user domain.UserID, connector,
 	if edit {
 		save = g.Store.EditConnectorGrant
 	}
-	if err := save(ctx, user, grant); err != nil {
+	if err := save(ctx, actorTokenHash, grant); err != nil {
 		return domain.ConnectorGrant{}, err
 	}
 	return grant, nil
 }
 
 // Remove deletes a saved grant, so the connector is blocked again.
-func (g ConnectorGrants) Remove(ctx context.Context, user domain.UserID, connector string) error {
+func (g ConnectorGrants) Remove(ctx context.Context, actorTokenHash []byte, connector string) error {
 	name, err := domain.ParseConnector(connector)
 	if err != nil {
 		return err
 	}
-	return g.Store.DeleteConnectorGrant(ctx, user, name)
+	return g.Store.DeleteConnectorGrant(ctx, actorTokenHash, name)
 }
 
 var errNoGrantStore = errors.New("identity: no connector grant store")
