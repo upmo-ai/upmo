@@ -33,7 +33,7 @@ func (p Passkeys) enqueueSweep(ctx context.Context, tx pgx.Tx, userID string) er
 }
 
 func (p Passkeys) SweepChallenges(ctx context.Context, now time.Time) error {
-	_, err := p.Pool.Exec(ctx, `DELETE FROM identity.webauthn_challenges WHERE expires_at <= $1`, now)
+	_, err := p.Pool.Exec(ctx, `DELETE FROM identity.webauthn_challenges WHERE expires_at <= $1::timestamptz - interval '1 minute'`, now)
 	return err
 }
 
@@ -164,13 +164,12 @@ func (p Passkeys) credentials(ctx context.Context, user domain.UserID) ([]domain
 	return out, rows.Err()
 }
 
-func (p Passkeys) InsertPasskey(ctx context.Context, user domain.UserID, item domain.Credential, name string, now time.Time) (string, error) {
-	return p.AddPasskey(ctx, user, "", item, name, now)
-}
-
-func (p Passkeys) TouchPasskey(ctx context.Context, credentialID []byte, count uint32, now time.Time) error {
-	_, err := p.Pool.Exec(ctx, `
-		UPDATE identity.passkeys SET sign_count = $2, last_used_at = $3 WHERE credential_id = $1`, credentialID, count, now)
+func (p Passkeys) TouchPasskey(ctx context.Context, challengeHash, credentialID []byte, count uint32, now time.Time) error {
+	_, err := p.Pool.Exec(ctx, `SELECT identity.passkey_touch($1, $2, $3, $4)`, challengeHash, credentialID, count, now)
+	var pgErr *pgconn.PgError
+	if errors.As(err, &pgErr) && pgErr.Code == "42501" {
+		return app.ErrChallenge
+	}
 	return err
 }
 
@@ -195,17 +194,18 @@ func (p Passkeys) ListPasskeys(ctx context.Context, user domain.UserID) ([]app.P
 
 // RenamePasskey renames one passkey and records the passkey.rename event in
 // the same transaction. The new name is never recorded.
-func (p Passkeys) RenamePasskey(ctx context.Context, user domain.UserID, id, name string) error {
+func (p Passkeys) RenamePasskey(ctx context.Context, actorTokenHash []byte, id, name string) error {
 	tx, err := p.Pool.Begin(ctx)
 	if err != nil {
 		return err
 	}
 	defer func() { _ = tx.Rollback(ctx) }()
-	tag, err := tx.Exec(ctx, `UPDATE identity.passkeys SET name = $3 WHERE id = $1 AND user_id = $2`, id, user, name)
+	var renamed bool
+	err = tx.QueryRow(ctx, `SELECT identity.passkey_rename($1, $2::uuid, $3)`, actorTokenHash, id, name).Scan(&renamed)
 	if err != nil {
-		return err
+		return mapActorDefinerError(err)
 	}
-	if tag.RowsAffected() != 1 {
+	if !renamed {
 		return pgx.ErrNoRows
 	}
 	if err := audit.Record(ctx, tx, audit.Event{
@@ -218,10 +218,6 @@ func (p Passkeys) RenamePasskey(ctx context.Context, user domain.UserID, id, nam
 	return tx.Commit(ctx)
 }
 
-func (p Passkeys) DeletePasskey(ctx context.Context, user domain.UserID, id string) ([]byte, error) {
-	return p.RemovePasskey(ctx, user, "", id)
-}
-
 func (p Passkeys) Join(ctx context.Context, user domain.UserID, now time.Time) error {
 	_, err := p.Pool.Exec(ctx, `
 		UPDATE identity.users SET joined_at = $2
@@ -230,44 +226,15 @@ func (p Passkeys) Join(ctx context.Context, user domain.UserID, now time.Time) e
 }
 
 func (p Passkeys) Take(ctx context.Context, key string, now time.Time, burst, perSecond float64) (bool, time.Duration, error) {
-	if perSecond > 0 {
-		idle := time.Duration((2 * burst / perSecond) * float64(time.Second))
-		if _, err := p.Pool.Exec(ctx, `DELETE FROM identity.throttle WHERE updated_at <= $1`, now.Add(-idle)); err != nil {
-			return false, 0, err
-		}
-	}
-	tx, err := p.Pool.Begin(ctx)
-	if err != nil {
-		return false, 0, err
-	}
-	defer func() { _ = tx.Rollback(ctx) }()
-	if _, err := tx.Exec(ctx, `
-		INSERT INTO identity.throttle (key, tokens, updated_at)
-		VALUES ($1, $2, $3)
-		ON CONFLICT (key) DO NOTHING`, key, burst, now); err != nil {
-		return false, 0, err
-	}
+	var allowed bool
 	var tokens float64
-	var updated time.Time
-	if err := tx.QueryRow(ctx, `SELECT tokens, updated_at FROM identity.throttle WHERE key = $1 FOR UPDATE`, key).Scan(&tokens, &updated); err != nil {
+	if err := p.Pool.QueryRow(ctx, `SELECT allowed, tokens FROM identity.throttle_take($1, $2, $3, $4)`, key, now, burst, perSecond).Scan(&allowed, &tokens); err != nil {
 		return false, 0, err
 	}
-	tokens = domain.Refill(tokens, updated, now, burst, perSecond)
-	if tokens < 1 {
-		tokens--
-		if _, err := tx.Exec(ctx, `UPDATE identity.throttle SET tokens = $2, updated_at = $3 WHERE key = $1`, key, tokens, now); err != nil {
-			return false, 0, err
-		}
-		if err := tx.Commit(ctx); err != nil {
-			return false, 0, err
-		}
+	if !allowed {
 		return false, domain.RetryAfter(tokens, perSecond), nil
 	}
-	tokens--
-	if _, err := tx.Exec(ctx, `UPDATE identity.throttle SET tokens = $2, updated_at = $3 WHERE key = $1`, key, tokens, now); err != nil {
-		return false, 0, err
-	}
-	return true, 0, tx.Commit(ctx)
+	return true, 0, nil
 }
 
 func (p Passkeys) UserByEmail(ctx context.Context, email string) (domain.UserID, bool, error) {

@@ -22,7 +22,7 @@ var secretColumns = map[string][]string{
 	"sessions":            {"token_hash"},
 	"api_tokens":          {"token_hash"},
 	"sign_in_links":       {"token_hash"},
-	"webauthn_challenges": {"session", "token_hash"},
+	"webauthn_challenges": {"session", "spent_at", "token_hash"},
 }
 
 func TestAppCannotReadSecretColumns(t *testing.T) {
@@ -324,6 +324,9 @@ func TestLookupFunctionsRunAsDefiner(t *testing.T) {
 		"identity.link_find(bytea, timestamptz)",
 		"identity.link_spend(bytea, timestamptz)",
 		"identity.challenge_take(bytea, timestamptz)",
+		"identity.passkey_redeem(bytea, bytea, bytea, bigint, uuid, text[], boolean, boolean, text, text, timestamptz)",
+		"identity.passkey_touch(bytea, bytea, bigint, timestamptz)",
+		"identity.throttle_take(text, timestamptz, double precision, double precision)",
 		"identity.member_set_role(bytea, uuid, uuid)",
 		"identity.member_disable(bytea, uuid, timestamptz)",
 		"identity.avatar_set(bytea, text)",

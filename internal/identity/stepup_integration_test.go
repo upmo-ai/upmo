@@ -315,7 +315,7 @@ func TestRefreshPasswordRacesPasskeyAdd(t *testing.T) {
 	t.Cleanup(releaseAdd)
 	added := make(chan error, 1)
 	go func() {
-		added <- pgx.BeginFunc(r.ctx, r.pool, func(tx pgx.Tx) error {
+		added <- pgx.BeginFunc(r.ctx, r.owner, func(tx pgx.Tx) error {
 			if _, err := tx.Exec(r.ctx, `SELECT true FROM identity.users WHERE id = $1 AND disabled_at IS NULL FOR NO KEY UPDATE`, bob); err != nil {
 				return err
 			}

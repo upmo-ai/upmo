@@ -51,16 +51,17 @@ type PassStore interface {
 	OwnEmail(ctx context.Context, tokenHash []byte) (string, error)
 	LinkEmail(ctx context.Context, linkHash []byte) (string, error)
 	AccountByCredential(ctx context.Context, credentialID, userHandle []byte) (domain.Account, error)
-	InsertPasskey(ctx context.Context, user domain.UserID, item domain.Credential, name string, now time.Time) (string, error)
-	TouchPasskey(ctx context.Context, credentialID []byte, count uint32, now time.Time) error
+	AddPasskey(ctx context.Context, user domain.UserID, keep string, actorTokenHash []byte, item domain.Credential, name string, now time.Time) (string, error)
+	RedeemLink(ctx context.Context, user domain.UserID, linkHash []byte, credential domain.Credential, name string, now time.Time) error
+	TouchPasskey(ctx context.Context, challengeHash, credentialID []byte, count uint32, now time.Time) error
 	Join(ctx context.Context, user domain.UserID, now time.Time) error
 	Take(ctx context.Context, key string, now time.Time, burst, perSecond float64) (bool, time.Duration, error)
 	UserByEmail(ctx context.Context, email string) (domain.UserID, bool, error)
 	Bootstrap(ctx context.Context, email, name string, hash []byte, now, expires time.Time) (domain.UserID, error)
 	SignInPolicy(ctx context.Context, user domain.UserID) (ssoRequired bool, roleKey string, err error)
 	ListPasskeys(ctx context.Context, user domain.UserID) ([]PasskeyRecord, error)
-	RenamePasskey(ctx context.Context, user domain.UserID, id, name string) error
-	DeletePasskey(ctx context.Context, user domain.UserID, id string) ([]byte, error)
+	RenamePasskey(ctx context.Context, actorTokenHash []byte, id, name string) error
+	RemovePasskey(ctx context.Context, user domain.UserID, keep string, actorTokenHash []byte, id string) ([]byte, error)
 }
 
 // PasskeyRecord is one passkey a person can see.
@@ -96,7 +97,7 @@ func (p Passkeys) BeginSignIn(ctx context.Context) (cookie string, options []byt
 
 // FinishSignIn opens a session when the passkey checks out.
 func (p Passkeys) FinishSignIn(ctx context.Context, cookie string, body []byte, agent string) (text string, err error) {
-	session, _, _, err := p.take(ctx, cookie, "sign-in")
+	challengeHash, session, _, _, err := p.take(ctx, cookie, "sign-in")
 	if err != nil {
 		audit.Annotate(ctx, audit.Event{Reason: "bad_credential"})
 		return "", err
@@ -112,7 +113,7 @@ func (p Passkeys) FinishSignIn(ctx context.Context, cookie string, body []byte, 
 		return "", err
 	}
 	p.noteClone(credential)
-	if err := p.Store.TouchPasskey(ctx, credential.ID, credential.SignCount, p.now()); err != nil {
+	if err := p.Store.TouchPasskey(ctx, challengeHash, credential.ID, credential.SignCount, p.now()); err != nil {
 		return "", err
 	}
 	text, _, err = p.Sessions.Start(ctx, account.ID, "passkey", agent)
@@ -154,7 +155,7 @@ func (p Passkeys) FinishLink(ctx context.Context, cookie, token string, body []b
 		}
 		return "", ErrInvalidLink
 	}
-	ceremony, _, owner, err := p.take(ctx, cookie, "link")
+	_, ceremony, _, owner, err := p.take(ctx, cookie, "link")
 	if err != nil {
 		return "", err
 	}
@@ -173,25 +174,8 @@ func (p Passkeys) FinishLink(ctx context.Context, cookie, token string, body []b
 	if err != nil {
 		return "", err
 	}
-	if r, ok := p.Store.(interface {
-		RedeemLink(ctx context.Context, user domain.UserID, linkHash []byte, credential domain.Credential, name string, now time.Time) error
-	}); ok {
-		if err := r.RedeemLink(ctx, user, domain.Hash(raw), credential, domain.PasskeyName(credential.AAGUID), now); err != nil {
-			return "", err
-		}
-	} else {
-		if err := p.Store.SpendLink(ctx, domain.Hash(raw), now); err != nil {
-			return "", ErrInvalidLink
-		}
-		if _, err := p.Store.InsertPasskey(ctx, user, credential, domain.PasskeyName(credential.AAGUID), now); err != nil {
-			return "", err
-		}
-		if err := p.Store.Join(ctx, user, now); err != nil {
-			return "", err
-		}
-		if err := p.Sessions.EndSessions(ctx, user); err != nil {
-			return "", err
-		}
+	if err := p.Store.RedeemLink(ctx, user, domain.Hash(raw), credential, domain.PasskeyName(credential.AAGUID), now); err != nil {
+		return "", err
 	}
 	method := "link"
 	if isSSO {
@@ -307,8 +291,8 @@ func (p Passkeys) BeginAdd(ctx context.Context, user domain.UserID, tokenHash []
 }
 
 // FinishAdd stores the passkey and ends the person's other sessions.
-func (p Passkeys) FinishAdd(ctx context.Context, user domain.UserID, keep, cookie string, body []byte) error {
-	session, _, owner, err := p.take(ctx, cookie, "add")
+func (p Passkeys) FinishAdd(ctx context.Context, user domain.UserID, keep string, actorTokenHash []byte, cookie string, body []byte) error {
+	_, session, _, owner, err := p.take(ctx, cookie, "add")
 	if err != nil {
 		return err
 	}
@@ -323,32 +307,13 @@ func (p Passkeys) FinishAdd(ctx context.Context, user domain.UserID, keep, cooki
 	if err != nil {
 		return err
 	}
-	if a, ok := p.Store.(interface {
-		AddPasskey(ctx context.Context, user domain.UserID, keep string, item domain.Credential, name string, now time.Time) (string, error)
-	}); ok {
-		if _, err := a.AddPasskey(ctx, user, keep, credential, domain.PasskeyName(credential.AAGUID), p.now()); err != nil {
-			return err
-		}
-		return nil
-	}
-	if _, err := p.Store.InsertPasskey(ctx, user, credential, domain.PasskeyName(credential.AAGUID), p.now()); err != nil {
-		return err
-	}
-	return p.Sessions.EndOthers(ctx, user, keep)
+	_, err = p.Store.AddPasskey(ctx, user, keep, actorTokenHash, credential, domain.PasskeyName(credential.AAGUID), p.now())
+	return err
 }
 
 // RemovePasskey removes one passkey and ends other sessions.
-func (p Passkeys) RemovePasskey(ctx context.Context, user domain.UserID, keep, id string) ([]byte, error) {
-	if r, ok := p.Store.(interface {
-		RemovePasskey(ctx context.Context, user domain.UserID, keep, id string) ([]byte, error)
-	}); ok {
-		return r.RemovePasskey(ctx, user, keep, id)
-	}
-	credID, err := p.Store.DeletePasskey(ctx, user, id)
-	if err != nil {
-		return nil, err
-	}
-	return credID, p.Sessions.EndOthers(ctx, user, keep)
+func (p Passkeys) RemovePasskey(ctx context.Context, user domain.UserID, keep string, actorTokenHash []byte, id string) ([]byte, error) {
+	return p.Store.RemovePasskey(ctx, user, keep, actorTokenHash, id)
 }
 
 // BeginStepUp asks for one of the person's own passkeys again. The challenge
@@ -383,7 +348,7 @@ func (p Passkeys) FinishStepUp(ctx context.Context, user domain.UserID, sessionI
 	if _, err := p.Store.Account(ctx, user); err != nil {
 		return err
 	}
-	session, _, owner, err := p.take(ctx, cookie, "step-up")
+	challengeHash, session, _, owner, err := p.take(ctx, cookie, "step-up")
 	if err != nil {
 		audit.Annotate(ctx, audit.Event{Reason: "bad_credential"})
 		return err
@@ -407,7 +372,7 @@ func (p Passkeys) FinishStepUp(ctx context.Context, user domain.UserID, sessionI
 		return ErrChallenge
 	}
 	p.noteClone(credential)
-	if err := p.Store.TouchPasskey(ctx, credential.ID, credential.SignCount, p.now()); err != nil {
+	if err := p.Store.TouchPasskey(ctx, challengeHash, credential.ID, credential.SignCount, p.now()); err != nil {
 		return err
 	}
 	return p.Sessions.Refresh(ctx, sessionID, "passkey", p.now())
@@ -517,19 +482,20 @@ func (p Passkeys) save(ctx context.Context, session []byte, purpose string, user
 	return text, err
 }
 
-func (p Passkeys) take(ctx context.Context, cookie, purpose string) ([]byte, string, domain.UserID, error) {
+func (p Passkeys) take(ctx context.Context, cookie, purpose string) ([]byte, []byte, string, domain.UserID, error) {
 	token, err := domain.ParseChallengeID(cookie)
 	if err != nil {
-		return nil, "", domain.UserID{}, ErrChallenge
+		return nil, nil, "", domain.UserID{}, ErrChallenge
 	}
-	session, got, user, ok, err := p.Store.TakeChallenge(ctx, domain.Hash(token), p.now())
+	hash := domain.Hash(token)
+	session, got, user, ok, err := p.Store.TakeChallenge(ctx, hash, p.now())
 	if err != nil || !ok || got != purpose {
 		if err != nil {
-			return nil, "", domain.UserID{}, err
+			return nil, nil, "", domain.UserID{}, err
 		}
-		return nil, "", domain.UserID{}, ErrChallenge
+		return nil, nil, "", domain.UserID{}, ErrChallenge
 	}
-	return session, got, user, nil
+	return hash, session, got, user, nil
 }
 
 func (p Passkeys) account(ctx context.Context, user domain.UserID) (domain.Account, error) {
