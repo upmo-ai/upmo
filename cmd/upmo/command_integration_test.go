@@ -379,7 +379,7 @@ func TestMigrateCommandAppliesAllSchemasAndAgents(t *testing.T) {
 		},
 		"gateway.embedding_reindex": {
 			Table:  []string{"SELECT"},
-			Select: []string{"account_id", "done", "error", "finished_at", "id", "model", "progress_at", "run_id", "started_at", "started_by", "state", "total"},
+			Select: []string{"account_id", "done", "error", "failing_since", "finished_at", "id", "model", "progress_at", "run_id", "started_at", "started_by", "state", "total"},
 		},
 		"gateway.goose_checksums":  {},
 		"gateway.goose_db_version": {},

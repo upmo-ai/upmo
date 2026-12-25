@@ -656,7 +656,7 @@ func (h Handler) failDispatch(w http.ResponseWriter, who domain.Principal, err e
 	case errors.Is(err, domain.ErrNoReindex):
 		httpserver.Fail(w, nil, err.Error(), http.StatusConflict, err)
 	case errors.Is(err, domain.ErrReindexEmbeddingAccount):
-		httpserver.Fail(w, nil, err.Error(), http.StatusForbidden, err)
+		httpserver.Fail(w, nil, domain.ErrEmbeddingAccount.Error(), http.StatusForbidden, err)
 	case errors.As(err, &limitErr):
 		logLimitReached(h.Log, who, limitErr)
 		httpserver.Fail(w, nil, limitErr.Error(), http.StatusTooManyRequests, err)

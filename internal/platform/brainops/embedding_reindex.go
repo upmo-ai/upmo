@@ -28,7 +28,12 @@ const (
 	reindexSlice     = 40 * time.Second
 )
 
-var errEmbeddingReindexLock = errors.New("embedding reindex switch lock")
+var (
+	errEmbeddingReindexLock    = errors.New("embedding reindex switch lock")
+	errEmbeddingReindexAccount = errors.New("embedding reindex account refused")
+)
+
+const reindexAccountRefused = "The new embedding account can no longer be used."
 
 // EmbeddingReindexArgs is the periodic worker job that advances a running
 // embedding reindex by one bounded slice.
@@ -54,10 +59,9 @@ type embeddingReindexWorker struct {
 }
 
 type reindexRun struct {
-	ID         string
-	AccountID  string
-	Model      string
-	ProgressAt time.Time
+	ID        string
+	AccountID string
+	Model     string
 }
 
 type reindexItem struct {
@@ -127,22 +131,30 @@ func RunEmbeddingReindex(ctx context.Context, deps EmbeddingReindexDeps) error {
 			continue
 		}
 		err = switchEmbeddingReindex(ctx, deps, current, reindexNow(deps))
-		if err != nil && !errors.Is(err, errEmbeddingReindexLock) {
-			return err
-		}
-		if err != nil {
+		switch {
+		case err == nil:
+		case errors.Is(err, errEmbeddingReindexAccount):
+			return failEmbeddingReindex(ctx, deps, run.ID, reindexAccountRefused)
+		case errors.Is(err, errEmbeddingReindexLock):
 			select {
 			case <-ctx.Done():
 				return ctx.Err()
 			case <-time.After(time.Second):
 			}
+		case errors.Is(ctx.Err(), context.DeadlineExceeded):
+			// A next try would block writers just as long and end the same way.
+			late, cancel := context.WithTimeout(context.WithoutCancel(ctx), 30*time.Second)
+			defer cancel()
+			return failEmbeddingReindex(late, deps, run.ID, "The switch to the new model took too long.")
+		default:
+			return err
 		}
 	}
 	return nil
 }
 
-// embedReindexBatch embeds and stages one batch. It reports false when the
-// batch could not be embedded, which ends the slice.
+// embedReindexBatch embeds and stages one batch. It reports false when any row
+// of it is not staged, which ends the slice.
 func embedReindexBatch(ctx context.Context, deps EmbeddingReindexDeps, run reindexRun, items []reindexItem) (bool, error) {
 	texts := make([]string, len(items))
 	for i, item := range items {
@@ -153,19 +165,30 @@ func embedReindexBatch(ctx context.Context, deps EmbeddingReindexDeps, run reind
 	model, vectors, err := deps.Embedder.Embed(call, texts)
 	var gatewayErr knowledgegateway.HTTPError
 	if errors.As(err, &gatewayErr) && gatewayErr.Status == http.StatusForbidden {
-		return false, failEmbeddingReindex(ctx, deps, run.ID, "The new embedding account can no longer be used.")
+		return false, failEmbeddingReindex(ctx, deps, run.ID, reindexAccountRefused)
 	}
 	usable := err == nil && model == run.Model && len(vectors) == len(items) &&
 		!slices.ContainsFunc(vectors, func(v []float32) bool { return knowledgedomain.VectorOK(v) != nil })
 	now := reindexNow(deps)
 	if !usable {
 		logReindexBatchFailure(deps.Log, run.ID, gatewayErr.Status)
-		if now.Sub(run.ProgressAt) > reindexStalled {
+		var since time.Time
+		err := deps.Owner.QueryRow(ctx, `
+			UPDATE gateway.embedding_reindex SET failing_since = COALESCE(failing_since, $2)
+			WHERE id AND run_id = $1::uuid AND state = 'running'
+			RETURNING failing_since`, run.ID, now).Scan(&since)
+		if errors.Is(err, pgx.ErrNoRows) {
+			return false, nil
+		}
+		if err != nil {
+			return false, err
+		}
+		if now.Sub(since) > reindexStalled {
 			return false, failEmbeddingReindex(ctx, deps, run.ID, "No text could be embedded for 30 minutes.")
 		}
 		return false, nil
 	}
-	return true, storeReindexBatch(ctx, deps.Owner, run.ID, items, vectors, now)
+	return storeReindexBatch(ctx, deps.Owner, run.ID, items, vectors, now)
 }
 
 func reindexNow(deps EmbeddingReindexDeps) time.Time {
@@ -189,9 +212,9 @@ func logReindexBatchFailure(log *slog.Logger, runID string, status int) {
 func reindexRunning(ctx context.Context, owner *pgxpool.Pool) (reindexRun, bool, error) {
 	var run reindexRun
 	err := owner.QueryRow(ctx, `
-		SELECT run_id::text, account_id::text, model, progress_at
+		SELECT run_id::text, account_id::text, model
 		FROM gateway.embedding_reindex WHERE id AND state = 'running'`).Scan(
-		&run.ID, &run.AccountID, &run.Model, &run.ProgressAt)
+		&run.ID, &run.AccountID, &run.Model)
 	if errors.Is(err, pgx.ErrNoRows) {
 		return reindexRun{}, false, nil
 	}
@@ -244,10 +267,13 @@ func reindexBatch(ctx context.Context, owner *pgxpool.Pool) ([]reindexItem, erro
 	return items, rows.Err()
 }
 
-func storeReindexBatch(ctx context.Context, owner *pgxpool.Pool, runID string, items []reindexItem, vectors [][]float32, now time.Time) error {
+// storeReindexBatch stages the batch for its run and reports whether every row
+// was staged. A row that a deletion holds is skipped: waiting for it could
+// deadlock with the person who deletes.
+func storeReindexBatch(ctx context.Context, owner *pgxpool.Pool, runID string, items []reindexItem, vectors [][]float32, now time.Time) (bool, error) {
 	tx, err := owner.Begin(ctx)
 	if err != nil {
-		return err
+		return false, err
 	}
 	defer func() { _ = tx.Rollback(ctx) }()
 	var held bool
@@ -255,11 +281,12 @@ func storeReindexBatch(ctx context.Context, owner *pgxpool.Pool, runID string, i
 		SELECT true FROM gateway.embedding_reindex
 		WHERE id AND run_id = $1::uuid AND state = 'running' FOR UPDATE`, runID).Scan(&held)
 	if errors.Is(err, pgx.ErrNoRows) {
-		return nil
+		return false, nil
 	}
 	if err != nil {
-		return err
+		return false, err
 	}
+	var tag pgconn.CommandTag
 	encoded := make([]string, len(vectors))
 	for i, vector := range vectors {
 		encoded[i] = reindexVector(vector)
@@ -271,7 +298,7 @@ func storeReindexBatch(ctx context.Context, owner *pgxpool.Pool, runID string, i
 		for i, item := range items {
 			sources[i], revisions[i], seqs[i] = item.SourceID, item.Revision, item.Seq
 		}
-		_, err = tx.Exec(ctx, `
+		tag, err = tx.Exec(ctx, `
 			WITH input AS (
 				SELECT * FROM unnest($1::uuid[], $2::int[], $3::int[], $4::text[])
 				  AS x(source_id, revision, seq, embedding)
@@ -280,34 +307,36 @@ func storeReindexBatch(ctx context.Context, owner *pgxpool.Pool, runID string, i
 			SELECT input.source_id, input.revision, input.seq, input.embedding::halfvec(1024)
 			FROM input JOIN knowledge.chunks AS chunk
 			  ON (chunk.source_id, chunk.revision, chunk.seq) = (input.source_id, input.revision, input.seq)
+			FOR KEY SHARE OF chunk SKIP LOCKED
 			ON CONFLICT DO NOTHING`, sources, revisions, seqs, encoded)
 	} else {
 		facts := make([]string, len(items))
 		for i, item := range items {
 			facts[i] = item.FactID
 		}
-		_, err = tx.Exec(ctx, `
+		tag, err = tx.Exec(ctx, `
 			WITH input AS (
 				SELECT * FROM unnest($1::uuid[], $2::text[]) AS x(fact_id, embedding)
 			)
 			INSERT INTO memory.fact_vectors_next (fact_id, embedding)
 			SELECT input.fact_id, input.embedding::halfvec(1024)
 			FROM input JOIN memory.facts AS fact ON fact.id = input.fact_id
+			FOR KEY SHARE OF fact SKIP LOCKED
 			ON CONFLICT DO NOTHING`, facts, encoded)
 	}
 	if err != nil {
-		return err
+		return false, err
 	}
 	_, err = tx.Exec(ctx, `
 		UPDATE gateway.embedding_reindex
 		SET done = (SELECT count(*) FROM knowledge.chunk_vectors_next) + (SELECT count(*) FROM memory.fact_vectors_next),
 		    total = (SELECT count(*) FROM knowledge.chunks) + (SELECT count(*) FROM memory.facts),
-		    progress_at = $2
+		    progress_at = $2, failing_since = NULL
 		WHERE id AND run_id = $1::uuid AND state = 'running'`, runID, now)
 	if err != nil {
-		return err
+		return false, err
 	}
-	return tx.Commit(ctx)
+	return tag.RowsAffected() == int64(len(items)), tx.Commit(ctx)
 }
 
 // switchEmbeddingReindex moves the setting and every vector to the new model
@@ -349,6 +378,19 @@ func switchEmbeddingReindex(ctx context.Context, deps EmbeddingReindexDeps, run 
 	}
 	if missing != 0 {
 		return nil
+	}
+	var usable bool
+	if err := tx.QueryRow(ctx, `
+		SELECT EXISTS (
+			SELECT 1 FROM gateway.provider_accounts AS a
+			WHERE a.id = $1::uuid AND a.enabled AND (a.house OR a.visibility = 'everyone')
+			  AND NOT EXISTS (SELECT 1 FROM gateway.provider_models AS pm
+			                  WHERE pm.account_id = a.id AND pm.model = $2 AND pm.retired))`,
+		run.AccountID, run.Model).Scan(&usable); err != nil {
+		return err
+	}
+	if !usable {
+		return errEmbeddingReindexAccount
 	}
 	var oldAccount, oldModel *string
 	if err := tx.QueryRow(ctx, `SELECT embed_account_id::text, NULLIF(embed_model, '') FROM identity.workspace WHERE id`).Scan(&oldAccount, &oldModel); err != nil {

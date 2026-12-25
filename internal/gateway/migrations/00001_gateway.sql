@@ -1341,6 +1341,8 @@ CREATE TABLE gateway.embedding_reindex (
   started_by uuid NOT NULL,
   started_at timestamptz NOT NULL,
   progress_at timestamptz NOT NULL,
+  -- The first failed batch since the last stored one; NULL while batches work.
+  failing_since timestamptz,
   finished_at timestamptz
 );
 
@@ -1407,7 +1409,7 @@ BEGIN
     UPDATE gateway.embedding_reindex
     SET run_id = uuidv7(), account_id = p_account, model = v_model, state = 'running',
         total = 0, done = 0, error = '', started_by = v_user,
-        started_at = now(), progress_at = now(), finished_at = NULL
+        started_at = now(), progress_at = now(), failing_since = NULL, finished_at = NULL
     WHERE id;
   END IF;
   DELETE FROM knowledge.chunk_vectors_next;

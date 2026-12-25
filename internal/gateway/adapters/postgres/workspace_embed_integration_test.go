@@ -229,6 +229,12 @@ func TestReindexKeyMode(t *testing.T) {
 	if status != http.StatusForbidden || body != "The workspace embedding model cannot be used." || len(w.adapter.calls) != 1 {
 		t.Fatalf("private reindex = %d %q calls=%d, want 403 refusal and one call", status, body, len(w.adapter.calls))
 	}
+	_, err := w.gw.Exec(context.Background(), `
+		SELECT * FROM gateway.credential_for_dispatch($1::uuid, 'ws_shared', 'fake', '', 'local', 'reindex', NULL, NULL)`, wsShared)
+	var pgErr *pgconn.PgError
+	if !errors.As(err, &pgErr) || pgErr.Code != "42501" || pgErr.ConstraintName != "credential_for_dispatch" {
+		t.Fatalf("private target key read = %v, want marked 42501", err)
+	}
 	for _, body := range []string{
 		`{"reindex":true,"route":"x","inputs":["x"],"source":"system"}`,
 		`{"reindex":true,"credential_ref":"x","inputs":["x"],"source":"system"}`,
@@ -247,11 +253,38 @@ func TestReindexKeyMode(t *testing.T) {
 	if _, err := w.owner.Exec(context.Background(), `UPDATE gateway.provider_models SET retired = true WHERE account_id = $1::uuid AND model = 'm1'`, wsShared); err != nil {
 		t.Fatal(err)
 	}
-	_, err := w.gw.Exec(context.Background(), `
+	_, err = w.gw.Exec(context.Background(), `
 		SELECT * FROM gateway.credential_for_dispatch($1::uuid, 'ws_shared', 'fake', '', 'local', 'reindex', NULL, NULL)`, wsShared)
-	var pgErr *pgconn.PgError
+	pgErr = nil
 	if !errors.As(err, &pgErr) || pgErr.Code != "42501" || pgErr.ConstraintName != "credential_for_dispatch" {
 		t.Fatalf("retired target key read = %v, want marked 42501", err)
+	}
+}
+
+type refusedKeys struct{}
+
+func (refusedKeys) Read(context.Context, app.KeyRequest) (app.Key, error) {
+	return app.Key{}, app.ErrKeyRefused
+}
+
+// UPM-565 2.b: an account refused at the key read, after the target was read,
+// is the same 403.
+func TestReindexKeyRefusedIsForbidden(t *testing.T) {
+	w := newWSWorld(t)
+	if _, err := w.owner.Exec(context.Background(), `
+		INSERT INTO gateway.embedding_reindex (run_id, account_id, model, state, started_by, started_at, progress_at)
+		VALUES (uuidv7(), $1::uuid, 'm1', 'running', $2::uuid, now(), now())`, wsShared, wsPerson); err != nil {
+		t.Fatal(err)
+	}
+	store := postgres.Store{Pool: w.gw}
+	w.mux = http.NewServeMux()
+	httpapi.Handler{Dispatch: app.Dispatch{
+		Routes: store, Workspace: store, Ledger: store, Limits: store, Secrets: refusedKeys{},
+		Embed: map[string]app.Embedder{domain.AdapterFake: w.adapter},
+	}}.Mount(w.mux)
+	status, body, _ := w.embed(t, `{"reindex":true,"inputs":["Ada prefers tea"],"source":"system"}`)
+	if status != http.StatusForbidden || body != "The workspace embedding model cannot be used." || len(w.adapter.calls) != 0 {
+		t.Fatalf("reindex = %d %q calls=%d, want 403 and no call", status, body, len(w.adapter.calls))
 	}
 }
 

@@ -408,29 +408,121 @@ func TestReindexFails(t *testing.T) {
 	}
 }
 
-// UPM-565 10.b: only a run that cannot embed for 30 minutes fails.
+// UPM-565 10.b: only 30 minutes of failing batches fail the run. Time with the
+// worker off does not count.
 func TestReindexStalls(t *testing.T) {
+	failed := reindexState{State: "failed", Error: "No text could be embedded for 30 minutes.", Account: pgtest.EmbedAccount, Model: "old", OldRows: 3, Bare: 1}
+	running := reindexState{State: "running", Account: pgtest.EmbedAccount, Model: "old", OldRows: 3, Bare: 1}
 	for _, tc := range []struct {
 		name  string
-		quiet time.Duration
-		errAt map[int]error
+		ticks []time.Duration // since the start; every one is refused
 		want  reindexState
 	}{
-		{"refused for 5 minutes", 5 * time.Minute, gatewayStatus(1, 400), reindexState{State: "running", Account: pgtest.EmbedAccount, Model: "old", OldRows: 3, Bare: 1}},
-		{"refused for 31 minutes", 31 * time.Minute, gatewayStatus(1, 400), reindexState{State: "failed", Error: "No text could be embedded for 30 minutes.", Account: pgtest.EmbedAccount, Model: "old", OldRows: 3, Bare: 1}},
-		{"worker off for 31 minutes", 31 * time.Minute, nil, reindexState{State: "done", Model: "next", Done: 4, Total: 4, NewRows: 4, Events: 1}},
+		{"refused for 5 minutes", []time.Duration{0, 5 * time.Minute}, running},
+		{"refused for 31 minutes", []time.Duration{0, 31 * time.Minute}, failed},
+		{"off for 31 minutes, then refused once", []time.Duration{31 * time.Minute}, running},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			owner, target := reindexWorld(t)
 			seedReindexRows(t, owner, 1)
-			startReindexRun(t, owner, target, time.Now().Add(-tc.quiet))
-			tickReindex(t, owner, &reindexEmbedder{errAt: tc.errAt})
-			if tc.want.Account == "" {
-				tc.want.Account = target
+			start := time.Now()
+			startReindexRun(t, owner, target, start)
+			for _, after := range tc.ticks {
+				if err := RunEmbeddingReindex(t.Context(), EmbeddingReindexDeps{
+					Owner: owner, Embedder: &reindexEmbedder{errAt: gatewayStatus(1, 400)},
+					Now: func() time.Time { return start.Add(after) },
+				}); err != nil {
+					t.Fatal(err)
+				}
 			}
 			wantReindex(t, owner, tc.want)
+			if tc.want.State == "running" {
+				tickReindex(t, owner, &reindexEmbedder{})
+				wantReindex(t, owner, reindexState{State: "done", Account: target, Model: "next", Done: 4, Total: 4, NewRows: 4, Events: 1})
+			}
 		})
 	}
+}
+
+// UPM-565 10.b: a stored batch ends the count of failing time.
+func TestReindexStallRestarts(t *testing.T) {
+	owner, target := reindexWorld(t)
+	seedReindexRows(t, owner, 70)
+	start := time.Now()
+	startReindexRun(t, owner, target, start)
+	for _, tick := range []struct {
+		after time.Duration
+		errAt map[int]error
+	}{{0, gatewayStatus(1, 400)}, {20 * time.Minute, gatewayStatus(2, 400)}, {40 * time.Minute, gatewayStatus(1, 400)}} {
+		if err := RunEmbeddingReindex(t.Context(), EmbeddingReindexDeps{
+			Owner: owner, Embedder: &reindexEmbedder{errAt: tick.errAt},
+			Now: func() time.Time { return start.Add(tick.after) },
+		}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	wantReindex(t, owner, reindexState{State: "running", Account: pgtest.EmbedAccount, Model: "old", Done: 64, Total: 73, OldRows: 72, Bare: 1, Staged: 64})
+}
+
+// UPM-565: a batch never waits on an open deletion, and the rest of it is kept.
+func TestReindexSkipsRowsBeingDeleted(t *testing.T) {
+	owner, target := reindexWorld(t)
+	seedReindexRows(t, owner, 2)
+	startReindexRun(t, owner, target, time.Now())
+	deletion, err := owner.Begin(t.Context())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = deletion.Rollback(t.Context()) }()
+	reindexExec(t, deletion, `DELETE FROM knowledge.chunks WHERE seq = 0`)
+	embedder := &reindexEmbedder{}
+	tickReindex(t, owner, embedder)
+	wantReindex(t, owner, reindexState{State: "running", Account: pgtest.EmbedAccount, Model: "old", Done: 1, Total: 5, OldRows: 4, Bare: 1, Staged: 1})
+	if got := embedder.sizes(); !slices.Equal(got, []int{2}) {
+		t.Fatalf("batches = %v, want [2]", got)
+	}
+	if err := deletion.Commit(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+	tickReindex(t, owner, &reindexEmbedder{})
+	wantReindex(t, owner, reindexState{State: "done", Account: target, Model: "next", Done: 4, Total: 4, NewRows: 4, Events: 1})
+}
+
+// UPM-565: an account lost after the last batch fails the run at the switch.
+func TestReindexSwitchChecksTheAccount(t *testing.T) {
+	for name, change := range map[string]string{
+		"disabled":      `UPDATE gateway.provider_accounts SET enabled = false WHERE id = $1::uuid`,
+		"private":       `UPDATE gateway.provider_accounts SET house = false, owner_user_id = gen_random_uuid(), visibility = 'private' WHERE id = $1::uuid`,
+		"model retired": `INSERT INTO gateway.provider_models (account_id, model, position, retired) VALUES ($1::uuid, 'next', 1, true)`,
+	} {
+		t.Run(name, func(t *testing.T) {
+			owner, target := reindexWorld(t)
+			startReindexRun(t, owner, target, time.Now())
+			reindexExec(t, owner, change, target)
+			tickReindex(t, owner, &reindexEmbedder{})
+			wantReindex(t, owner, reindexState{State: "failed", Error: "The new embedding account can no longer be used.", Account: pgtest.EmbedAccount, Model: "old"})
+		})
+	}
+}
+
+// UPM-565: a switch cut off by the job timeout fails the run, so writers are
+// not blocked again on every tick.
+func TestReindexSwitchTimeout(t *testing.T) {
+	owner, target := reindexWorld(t)
+	seedReindexRows(t, owner, 1)
+	startReindexRun(t, owner, target, time.Now())
+	gate, err := owner.Begin(t.Context())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = gate.Rollback(t.Context()) }()
+	reindexExec(t, gate, `SELECT 1 FROM identity.workspace WHERE id FOR UPDATE`)
+	job, cancel := context.WithTimeout(t.Context(), 3*time.Second)
+	defer cancel()
+	if err := RunEmbeddingReindex(job, EmbeddingReindexDeps{Owner: owner, Embedder: &reindexEmbedder{}}); err != nil {
+		t.Fatal(err)
+	}
+	wantReindex(t, owner, reindexState{State: "failed", Error: "The switch to the new model took too long.", Account: pgtest.EmbedAccount, Model: "old", Done: 4, Total: 4, OldRows: 3, Bare: 1})
 }
 
 // UPM-565 10.c: a new job instance embeds only what is not staged yet.
