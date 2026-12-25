@@ -2,6 +2,7 @@ package domain
 
 import (
 	"bytes"
+	"encoding/base64"
 	"encoding/json"
 	"fmt"
 	"sort"
@@ -104,6 +105,16 @@ const (
 	InputImage = "image"
 	InputAudio = "audio"
 	InputFile  = "file"
+)
+
+// Limits on the image parts of one request, on decoded bytes.
+const (
+	MaxImageBytes  = 5 << 20
+	MaxImages      = 10
+	MaxImagesBytes = 20 << 20
+	// ImageHoldTokens is the spend hold for one image, whatever its size.
+	// shortcut: 10,000 tokens can under-hold gpt-4o-mini images; raise it when model-specific image holds exist.
+	ImageHoldTokens = 10_000
 )
 
 // Part is one typed content part of a message.
@@ -222,6 +233,7 @@ func Build(in Input) (Request, error) {
 	}
 	messages := make([]Message, 0, len(in.Messages))
 	offloaded := false
+	imageCount, imageBytes := 0, 0
 	for _, msg := range in.Messages {
 		if msg.Role == "" {
 			return Request{}, fmt.Errorf("gateway: message role is empty")
@@ -236,6 +248,40 @@ func Build(in Input) (Request, error) {
 				switch kind {
 				case InputText, InputImage, InputAudio, InputFile:
 					p.Kind = kind
+					if kind == InputImage {
+						if msg.Role != RoleUser {
+							return Request{}, fmt.Errorf("gateway: image parts require user role")
+						}
+						p.MIMEType = strings.ToLower(strings.TrimSpace(p.MIMEType))
+						if p.MIMEType != "image/png" && p.MIMEType != "image/jpeg" && p.MIMEType != "image/webp" && p.MIMEType != "image/gif" {
+							return Request{}, fmt.Errorf("gateway: image MIME type is invalid")
+						}
+						if p.URL != "" {
+							return Request{}, fmt.Errorf("gateway: image URL is not allowed")
+						}
+						if p.Data == "" {
+							return Request{}, fmt.Errorf("gateway: image data is empty")
+						}
+						if len(p.Data) > base64.StdEncoding.EncodedLen(MaxImageBytes) {
+							return Request{}, fmt.Errorf("gateway: image is too large")
+						}
+						decoded, err := base64.StdEncoding.DecodeString(p.Data)
+						// The decoder skips line breaks, but the data is sent on as it came.
+						if err != nil || strings.ContainsAny(p.Data, "\r\n") {
+							return Request{}, fmt.Errorf("gateway: image data is invalid")
+						}
+						if len(decoded) > MaxImageBytes {
+							return Request{}, fmt.Errorf("gateway: image is too large")
+						}
+						imageCount++
+						imageBytes += len(decoded)
+						if imageCount > MaxImages {
+							return Request{}, fmt.Errorf("gateway: too many images")
+						}
+						if imageBytes > MaxImagesBytes {
+							return Request{}, fmt.Errorf("gateway: image data is too large")
+						}
+					}
 					parts[i] = p
 				default:
 					return Request{}, fmt.Errorf("gateway: message part kind %q", p.Kind)

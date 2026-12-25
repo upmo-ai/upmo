@@ -775,6 +775,12 @@ func requestInputBytes(req domain.Request) int {
 	}
 	for _, message := range req.Messages {
 		n += len(message.Text)
+		for _, part := range message.Parts {
+			n += len(part.Text)
+			if part.Kind == domain.InputImage {
+				n += domain.ImageHoldTokens * 4
+			}
+		}
 		for _, tc := range message.ToolCalls {
 			n += len(tc.Name) + len(tc.Arguments)
 		}
@@ -954,7 +960,7 @@ func (d Dispatch) ChatCall(ctx context.Context, routeName, credentialRef string,
 			return domain.ChatResult{}, err
 		}
 	}
-	if links, err = d.filterSupportedInputs(ctx, links, built.RequiredInputs(), false); err != nil {
+	if links, err = d.filterSupportedInputs(ctx, links, built.RequiredInputs()); err != nil {
 		return domain.ChatResult{}, err
 	}
 	var last error
@@ -1382,7 +1388,7 @@ func (d Dispatch) chatStreamWith(ctx context.Context, routeName, credentialRef s
 				return err
 			}
 			var ferr error
-			if links, ferr = d.filterSupportedInputs(ctx, links, built.RequiredInputs(), false); ferr != nil {
+			if links, ferr = d.filterSupportedInputs(ctx, links, built.RequiredInputs()); ferr != nil {
 				return ferr
 			}
 			next := nextAt(0)
@@ -1400,8 +1406,32 @@ func (d Dispatch) chatStreamWith(ctx context.Context, routeName, credentialRef s
 	if err != nil {
 		return err
 	}
+	if pinFirst {
+		// A pin that cannot read the input is dropped before the walk, so it takes no part in the implicit route's caps.
+		pinned := links[0]
+		missing, ferr := d.missingInput(ctx, pinned, built.RequiredInputs())
+		if ferr != nil {
+			return ferr
+		}
+		if missing != "" {
+			refusal := d.unsupportedInputError(ctx, pinned, missing)
+			fallback, ferr := d.filterSupportedInputs(ctx, links[1:], built.RequiredInputs())
+			var unsupported domain.UnsupportedInputError
+			if ferr != nil && !errors.As(ferr, &unsupported) {
+				return ferr
+			}
+			if len(fallback) == 0 {
+				return refusal
+			}
+			links, pinFirst = fallback, false
+			last, lastModel, lastClass = refusal, pinned.Model, domain.ClassModelAccess
+			if nerr := sink.Notice(StreamNotice{FailedModel: pinned.Model, Class: domain.ClassModelAccess, NextModel: nextAt(0)}); nerr != nil {
+				return nerr
+			}
+		}
+	}
 	if (pin.IsZero() && !mode.stale) || pinFirst {
-		if links, err = d.filterSupportedInputs(ctx, links, built.RequiredInputs(), pinFirst); err != nil {
+		if links, err = d.filterSupportedInputs(ctx, links, built.RequiredInputs()); err != nil {
 			return err
 		}
 	}
@@ -1864,14 +1894,14 @@ func (d Dispatch) seen(ref string, class domain.FailureClass, started time.Time)
 	}
 }
 
-func (d Dispatch) filterSupportedInputs(ctx context.Context, links []domain.Link, required []string, pinFirst bool) ([]domain.Link, error) {
+func (d Dispatch) filterSupportedInputs(ctx context.Context, links []domain.Link, required []string) ([]domain.Link, error) {
 	if len(required) == 0 || len(links) == 0 {
 		return links, nil
 	}
 	supported := make([]domain.Link, 0, len(links))
 	var firstUnsupported domain.Link
 	var firstMissing string
-	for i, link := range links {
+	for _, link := range links {
 		missing, err := d.missingInput(ctx, link, required)
 		if err != nil {
 			return nil, err
@@ -1879,9 +1909,6 @@ func (d Dispatch) filterSupportedInputs(ctx context.Context, links []domain.Link
 		if missing == "" {
 			supported = append(supported, link)
 			continue
-		}
-		if pinFirst && i == 0 {
-			return nil, d.unsupportedInputError(ctx, link, missing)
 		}
 		if firstMissing == "" {
 			firstUnsupported = link
@@ -1895,6 +1922,9 @@ func (d Dispatch) filterSupportedInputs(ctx context.Context, links []domain.Link
 }
 
 func (d Dispatch) missingInput(ctx context.Context, link domain.Link, required []string) (string, error) {
+	if len(required) == 0 {
+		return "", nil
+	}
 	// A model with no catalog row counts as chat with text input only.
 	var inputs []string
 	if checker, ok := d.Prices.(InputSupport); ok {
