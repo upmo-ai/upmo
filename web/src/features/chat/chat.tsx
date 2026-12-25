@@ -16,6 +16,7 @@ import {
   chatsQueryKey,
   gatewayRoutesQueryKey,
   providersQueryKey,
+  sessionQueryKey,
   useApi,
   useWrite,
   type Chat,
@@ -23,6 +24,9 @@ import {
   type ChatPicks,
   type ChatSummary,
 } from "../../app/api";
+import { adminRolesQuery, membersQuery, signedInRow } from "../../app/shell";
+import { choicesFor } from "../identity/members";
+import { canAccessAdminPath, sampleAdminPermissions } from "../identity/rules";
 import { ShareDialog } from "../identity/share-dialog";
 import { ShellIcon } from "../../ui/icons";
 import { awaitingReply, formatCost, groupByDay, holdRefusal, sendRefusal } from "./format";
@@ -41,7 +45,8 @@ import {
   validPicks,
   type Picks,
 } from "./picks";
-import { attemptsText, keepPending, noticeText, useChatStream } from "./stream";
+import { attemptsText, keepPending, limitText, noticeText, resetText, stoppedAtLimit, useChatStream } from "./stream";
+import type { ChatAttempt } from "./types";
 
 import "./chat.css";
 
@@ -69,6 +74,44 @@ const noChats: ChatSummary[] = [];
 function byProvider<T extends { provider: string }>(items: readonly T[]): T[] {
   const order = [...new Set(items.map((item) => item.provider))];
   return [...items].sort((a, b) => order.indexOf(a.provider) - order.indexOf(b.provider));
+}
+
+/**
+ * Why a reply stopped at a spend limit, who can raise it and when it resets.
+ * Permissions are read as the shell reads them, from the same cached queries,
+ * and give no link until they are known.
+ */
+function LimitStop({ limit }: { limit: Required<ChatAttempt> }) {
+  const api = useApi();
+  const session = useQuery({ queryKey: sessionQueryKey(), queryFn: () => api.session.get() });
+  const members = useQuery(membersQuery(api));
+  const roles = useQuery({ ...adminRolesQuery(), enabled: api.live });
+  const row = members.isError ? null : signedInRow(members.data, session.data?.memberId);
+  const held = !api.live
+    ? session.data
+      ? sampleAdminPermissions(session.data.view)
+      : []
+    : roles.isError || row === null
+      ? []
+      : choicesFor(row.roleId, roles.data ?? []);
+  const canRaise = canAccessAdminPath(held, "/admin/workspace");
+  return (
+    <Text className="chat-limit">
+      {limitText(limit.limit)}{" "}
+      {limit.limit === "ceiling" ? null : canRaise ? (
+        <>
+          You can raise it in{" "}
+          <Anchor component={Link} to="/admin/workspace">
+            workspace settings
+          </Anchor>
+          .{" "}
+        </>
+      ) : (
+        "Someone who manages workspace settings can raise it. "
+      )}
+      {resetText(limit.resets_on)}
+    </Text>
+  );
 }
 
 // The guide a chat shows when nothing in the workspace can answer: a
@@ -842,11 +885,15 @@ export function ChatPage() {
                 );
               }
               if (line.status === "failed") {
+                const limit = stoppedAtLimit(line.attempts);
+                // The limit says itself; the models tried before it keep the tried line.
+                const tried = limit ? line.attempts?.slice(0, -1) : line.attempts;
                 return (
                   <ChatMessage key={line.id} role="assistant" copyable={false}>
                     <div className="chat-failed">
                       <StatusAlert tone="critical">{line.body}</StatusAlert>
-                      {line.attempts?.length ? <Text className="chat-attempts">{attemptsText(line.attempts)}</Text> : null}
+                      {tried?.length ? <Text className="chat-attempts">{attemptsText(tried)}</Text> : null}
+                      {limit ? <LimitStop limit={limit} /> : null}
                       {lineActions(line)}
                     </div>
                   </ChatMessage>

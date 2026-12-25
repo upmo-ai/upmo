@@ -1,6 +1,6 @@
 import { createMemoryHistory } from "@tanstack/react-router";
 import { act, cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
-import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
 
 import { App } from "../../App";
 import { createBrainApi } from "../../app/brain-api";
@@ -17,6 +17,7 @@ import {
   parseLine,
   parseNotice,
   reconcileLines,
+  resetText,
   resumeAfter,
   streamUrl,
   withDelta,
@@ -207,6 +208,22 @@ describe("chat stream rules", () => {
     ).toBe("No usable model yet: add a provider and enable a model.");
     expect(attemptsText([{ model: "a", reason: "x" }, { model: "", reason: "y" }])).toBe("Tried a (x).");
     expect(attemptsText([{ model: "a", reason: "x" }, { model: "b", reason: "y" }])).toBe("Tried a (x), then b (y).");
+  });
+});
+
+describe("UPM-356 the day a spend limit resets", () => {
+  beforeAll(() => {
+    vi.stubEnv("TZ", "America/Los_Angeles");
+  });
+  afterAll(() => {
+    vi.unstubAllEnvs();
+  });
+
+  it("reads resets_on as a calendar day, never shifted by the browser's time zone", () => {
+    // The browser is behind UTC, so UTC midnight of January 1 is still December 31 here.
+    expect(new Date(Date.UTC(2027, 0, 1)).getDate()).toBe(31);
+    expect(resetText("2027-01-01")).toBe("It resets on January 1.");
+    expect(resetText("2027-02-01")).toBe("It resets on February 1.");
   });
 });
 

@@ -21,6 +21,13 @@ func TestCloseAttemptsDoesNotListTheLastFailureTwice(t *testing.T) {
 	if !reflect.DeepEqual(got, notices) {
 		t.Fatalf("attempts = %+v", got)
 	}
+	// A closing limit failure replaces a notice of the same model and class, so its facts stay.
+	limited := []domain.Attempt{{Model: "m1", Class: "timeout"}, {Model: "m2", Class: "limit_reached"}}
+	got = closeAttempts(limited, &ModelError{Class: "limit_reached", Model: "m2", Limit: "person", ResetsOn: "2027-01-01"})
+	want := []domain.Attempt{{Model: "m1", Class: "timeout"}, {Model: "m2", Class: "limit_reached", Limit: "person", ResetsOn: "2027-01-01"}}
+	if !reflect.DeepEqual(got, want) || limited[1].Limit != "" {
+		t.Fatalf("attempts = %+v, notices = %+v", got, limited)
+	}
 }
 
 func TestTruncateCutsOnRunes(t *testing.T) {
