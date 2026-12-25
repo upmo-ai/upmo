@@ -112,6 +112,8 @@ func TestStartReindexAccount(t *testing.T) {
 	}{
 		{"missing", "", "018f3b2c-7a10-7c4a-8e11-565000000099", "next"},
 		{"blank model", "", reindexAccount, " "},
+		{"private", `UPDATE gateway.provider_accounts SET house = false, owner_user_id = '018f3b2c-7a10-7c4a-8e11-565000000009'::uuid, visibility = 'private' WHERE id = '` + reindexAccount + `'`, reindexAccount, "next"},
+		{"team", `UPDATE gateway.provider_accounts SET visibility = 'team', team_ids = ARRAY['018f3b2c-7a10-7c4a-8e11-565000000009'::uuid] WHERE id = '` + reindexAccount + `'`, reindexAccount, "next"},
 		{"disabled", `UPDATE gateway.provider_accounts SET enabled = false WHERE id = '` + reindexAccount + `'`, reindexAccount, "next"},
 		{"retired", `UPDATE gateway.provider_models SET retired = true WHERE account_id = '` + reindexAccount + `' AND model = 'next'`, reindexAccount, "next"},
 	}

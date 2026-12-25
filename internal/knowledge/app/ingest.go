@@ -4,6 +4,7 @@ import (
 	"context"
 	"crypto/sha256"
 	"errors"
+	"slices"
 	"strings"
 	"unicode/utf8"
 
@@ -146,6 +147,7 @@ func Ingest(
 	hash := sha256.Sum256([]byte(draft.Body))
 	var result Result
 	err = store.InTx(ctx, access, func(tx Tx) error {
+		result = Result{}
 		if draft.SourceID != "" {
 			current, err := tx.Current(ctx, draft.FolderID, draft.SourceID)
 			if err != nil {
@@ -156,7 +158,7 @@ func Ingest(
 				return nil
 			}
 		}
-		ready, err := prepare(ctx, summarizer, embedder, pieces)
+		ready, err := prepare(ctx, summarizer, embedder, slices.Clone(pieces))
 		if err != nil {
 			return err
 		}
@@ -218,7 +220,7 @@ func prepare(ctx context.Context, summarizer Summarizer, embedder Embedder, piec
 			}
 			pieces[i].Prefix = quarantine(prefix)
 		}
-		texts[i] = embedText(pieces[i].Prefix, pieces[i].Body)
+		texts[i] = EmbedText(pieces[i].Prefix, pieces[i].Body)
 	}
 	if embedder == nil {
 		return pieces, nil
@@ -260,7 +262,8 @@ func quarantine(prefix string) string {
 	return prefix
 }
 
-func embedText(prefix, body string) string {
+// EmbedText is the exact text stored sources send to the embedding model.
+func EmbedText(prefix, body string) string {
 	if prefix == "" {
 		return body
 	}

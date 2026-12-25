@@ -24,6 +24,7 @@ import (
 	"github.com/upmo-ai/upmo/internal/agents"
 	"github.com/upmo-ai/upmo/internal/gateway"
 	"github.com/upmo-ai/upmo/internal/identity"
+	knowledgegateway "github.com/upmo-ai/upmo/internal/knowledge/adapters/gateway"
 	"github.com/upmo-ai/upmo/internal/platform/audit"
 	"github.com/upmo-ai/upmo/internal/platform/backup"
 	"github.com/upmo-ai/upmo/internal/platform/brainops"
@@ -717,6 +718,17 @@ func openWorkerJobs(owner *pgxpool.Pool, cfg config.Config, secrets secretchain.
 		_, err = notices.InsertTx(ctx, tx, uid, notices.KindFailed, title, nil)
 		return err
 	}
+	var reindexEmbedder interface{ Embed(context.Context, []string) (string, [][]float32, error) }
+	if cfg.GatewayURL != "" && cfg.GatewayKey != "" {
+		client, err := knowledgegateway.Open(cfg.GatewayURL, cfg.GatewayKey, cfg.Env == config.EnvDevelopment, cfg.TLSCAFile)
+		if err != nil {
+			return nil, err
+		}
+		reindexEmbedder = client.Reindex()
+	}
+	brainops.AddEmbeddingReindex(workers, brainops.EmbeddingReindexDeps{
+		Owner: owner, Embedder: reindexEmbedder, SettingsManagers: settingsManagers, Notify: notify, Log: log,
+	})
 	gateway.AddSpendChecker(workers, owner, workspaceZone, reg, log)
 	gateway.AddHoldSweeper(workers, owner, log)
 	if cfg.EmbedRoute != "" {
@@ -770,7 +782,7 @@ func openWorkerJobs(owner *pgxpool.Pool, cfg config.Config, secrets secretchain.
 		provision.NonceSweepPeriodic(), brainops.PasswordWindowSweepPeriodic(), gateway.SpendCheckPeriodic(),
 		gateway.HoldSweepPeriodic(), gateway.LimitNoticePeriodic(),
 		gateway.ProviderCheckPeriodic(), gateway.CatalogRefreshPeriodic(),
-		gateway.UsageRollupPeriodic(),
+		gateway.UsageRollupPeriodic(), brainops.EmbeddingReindexPeriodic(),
 	}
 	if cfg.EmbedRoute != "" {
 		periodic = append(periodic, gateway.EmbeddingSeedPeriodic())

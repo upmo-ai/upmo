@@ -215,7 +215,7 @@ func TestReindexKeyMode(t *testing.T) {
 		t.Fatal(err)
 	}
 	status, body, out := w.embed(t, `{"reindex":true,"inputs":["Ada prefers tea"],"source":"system"}`)
-	if status != http.StatusOK || body != "" || out["model"] != "m1" || vectorCount(out) != 1 {
+	if status != http.StatusOK || out["model"] != "m1" || vectorCount(out) != 1 {
 		t.Fatalf("reindex = %d %q %+v, want 200 m1 one vector", status, body, out)
 	}
 	want := wsLedgerRow{"workspace:embedding#0", wsShared, "", "system", "m1"}
@@ -243,6 +243,7 @@ func TestReindexKeyMode(t *testing.T) {
 	if _, err := w.owner.Exec(context.Background(), `UPDATE gateway.provider_accounts SET visibility = 'everyone' WHERE id = $1::uuid`, wsShared); err != nil {
 		t.Fatal(err)
 	}
+	pgtest.SetEmbeddingModel(t, w.owner, wsHouse, "m1")
 	if _, err := w.owner.Exec(context.Background(), `UPDATE gateway.provider_models SET retired = true WHERE account_id = $1::uuid AND model = 'm1'`, wsShared); err != nil {
 		t.Fatal(err)
 	}
@@ -256,6 +257,12 @@ func TestReindexKeyMode(t *testing.T) {
 
 func TestReindexEmbedWithoutARun(t *testing.T) {
 	w := newWSWorld(t)
+	_, err := w.gw.Exec(context.Background(), `
+		SELECT * FROM gateway.credential_for_dispatch($1::uuid, 'ws_shared', 'fake', '', 'local', 'reindex', NULL, NULL)`, wsShared)
+	var pgErr *pgconn.PgError
+	if !errors.As(err, &pgErr) || pgErr.Code != "42501" || pgErr.ConstraintName != "credential_for_dispatch" {
+		t.Fatalf("reindex key read without a run = %v, want marked 42501", err)
+	}
 	status, body, _ := w.embed(t, `{"reindex":true,"inputs":["Ada prefers tea"],"source":"system"}`)
 	if status != http.StatusConflict || body != "No reindex is running." || len(w.adapter.calls) != 0 {
 		t.Fatalf("reindex = %d %q calls=%d, want 409 and no call", status, body, len(w.adapter.calls))

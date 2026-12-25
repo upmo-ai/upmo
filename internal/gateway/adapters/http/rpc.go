@@ -127,7 +127,7 @@ func (b embedBody) check() error {
 		if b.Route != "" || b.CredentialRef != "" || b.UserID != "" || b.Source != domain.SourceSystem {
 			return domain.ErrReindexEmbedBody
 		}
-		return nil
+		return b.actorBody.check()
 	}
 	return b.actorBody.check()
 }

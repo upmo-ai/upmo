@@ -1403,11 +1403,13 @@ BEGIN
     RAISE EXCEPTION 'gateway: embedding reindex is already running'
       USING CONSTRAINT = 'embedding_reindex_running';
   END IF;
-  UPDATE gateway.embedding_reindex
-  SET run_id = uuidv7(), account_id = p_account, model = v_model, state = 'running',
-      total = 0, done = 0, error = '', started_by = v_user,
-      started_at = now(), progress_at = now(), finished_at = NULL
-  WHERE id;
+  IF NOT COALESCE(v_inserted, false) THEN
+    UPDATE gateway.embedding_reindex
+    SET run_id = uuidv7(), account_id = p_account, model = v_model, state = 'running',
+        total = 0, done = 0, error = '', started_by = v_user,
+        started_at = now(), progress_at = now(), finished_at = NULL
+    WHERE id;
+  END IF;
   DELETE FROM knowledge.chunk_vectors_next;
   DELETE FROM memory.fact_vectors_next;
 END;

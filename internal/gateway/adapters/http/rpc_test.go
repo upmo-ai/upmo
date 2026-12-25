@@ -84,6 +84,17 @@ func TestChatStreamWithAKeyKeepsThePlainRefusal(t *testing.T) {
 	}
 }
 
+// UPM-565: a reindex request keeps the system-only shape check and still
+// validates the remaining actor fields.
+func TestReindexEmbedBodyChecksActor(t *testing.T) {
+	err := (embedBody{Reindex: true, actorBody: actorBody{
+		Source: domain.SourceSystem, SourceID: "not-a-uuid",
+	}}).check()
+	if err == nil || err.Error() != "Use valid IDs for the payer and source." {
+		t.Fatalf("reindex body = %v", err)
+	}
+}
+
 func TestChatStreamRefusesABadImagePart(t *testing.T) {
 	provider := &countingStream{}
 	ledger := &countingLedger{}

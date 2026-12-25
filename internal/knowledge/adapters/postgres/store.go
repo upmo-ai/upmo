@@ -32,21 +32,25 @@ type rowTx struct {
 
 func (s Store) InTx(ctx context.Context, access app.Access, fn func(app.Tx) error) error {
 	for attempt := 0; attempt < 2; attempt++ {
-		tx, err := s.begin(ctx, access)
-		if err != nil {
-			return err
-		}
-		err = fn(rowTx{tx: tx, store: &s, access: access})
-		if err == nil {
-			err = tx.Commit(ctx)
-		}
-		_ = tx.Rollback(ctx)
+		err := s.inTxAttempt(ctx, access, fn)
 		if attempt == 0 && oneEmbeddingModel(err) {
 			continue
 		}
 		return denied(err)
 	}
 	return nil
+}
+
+func (s Store) inTxAttempt(ctx context.Context, access app.Access, fn func(app.Tx) error) error {
+	tx, err := s.begin(ctx, access)
+	if err != nil {
+		return err
+	}
+	defer func() { _ = tx.Rollback(ctx) }()
+	if err := fn(rowTx{tx: tx, store: &s, access: access}); err != nil {
+		return err
+	}
+	return tx.Commit(ctx)
 }
 
 func oneEmbeddingModel(err error) bool {
