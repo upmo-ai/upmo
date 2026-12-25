@@ -8,11 +8,20 @@ import (
 	"github.com/upmo-ai/upmo/internal/tasks/domain"
 )
 
+func TestSaveAutomationRejectsAnUnknownZone(t *testing.T) {
+	book := &fakeAutomations{}
+	in := domain.NewAutomation{TemplateID: "018f3b2c-7a10-7c4a-8e11-bbbbbbbbbbbb", Name: "Morning digest", Kind: domain.KindCron, Spec: "daily", TimeZone: "Mars/Base"}
+	if _, err := SaveAutomation(context.Background(), book, Access{UserID: userID, Allow: "task:create"}, in); !errors.Is(err, domain.ErrInput) || book.saves != 0 {
+		t.Fatalf("zone error = %v with %d saves", err, book.saves)
+	}
+}
+
 func TestSaveAutomationRejectsAnUnknownKind(t *testing.T) {
 	book := &fakeAutomations{}
 	access := Access{UserID: userID, Allow: "task:create"}
 	templateID := "018f3b2c-7a10-7c4a-8e11-bbbbbbbbbbbb"
-	if _, err := SaveAutomation(context.Background(), book, access, templateID, "manual", "daily"); !errors.Is(err, domain.ErrInput) {
+	in := domain.NewAutomation{TemplateID: templateID, Name: "Morning digest", Kind: "manual", Spec: "daily", TimeZone: "UTC"}
+	if _, err := SaveAutomation(context.Background(), book, access, in); !errors.Is(err, domain.ErrInput) {
 		t.Fatalf("kind error = %v", err)
 	}
 	if book.saves != 0 {
@@ -60,7 +69,7 @@ type fakeAutomations struct {
 	values    map[string]string
 }
 
-func (f *fakeAutomations) SaveAutomation(context.Context, Access, string, string, string) (string, error) {
+func (f *fakeAutomations) SaveAutomation(context.Context, Access, domain.NewAutomation) (string, error) {
 	f.saves++
 	return "", nil
 }

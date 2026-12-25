@@ -605,15 +605,14 @@ func TestMigrateCommandAppliesAllSchemasAndAgents(t *testing.T) {
 			Update: []string{"answer", "decided_at", "state"},
 		},
 		"tasks.automation_fires": {
-			Table:  []string{"INSERT", "SELECT"},
-			Select: []string{"automation_id", "dedup_key", "task_id"},
-			Insert: []string{"automation_id", "dedup_key", "task_id"},
+			Table:  []string{"SELECT"},
+			Select: []string{"automation_id", "dedup_key", "fired_at", "outcome", "reason", "task_id"},
+			Insert: []string{"automation_id", "dedup_key", "outcome", "reason", "task_id"},
 		},
 		"tasks.automations": {
-			Table:  []string{"INSERT", "SELECT"},
-			Select: []string{"failures", "id", "kind", "mode", "owner_user_id", "reason", "spec", "template_id"},
-			Insert: []string{"failures", "id", "kind", "mode", "owner_user_id", "reason", "spec", "template_id"},
-			Update: []string{"failures", "mode", "owner_user_id", "reason"},
+			Select: []string{"armed_at", "failures", "id", "kind", "mode", "name", "next_fire_at", "notify", "owner_user_id", "reason", "spec", "template_id", "time_zone"},
+			Insert: []string{"kind", "name", "notify", "owner_user_id", "spec", "template_id", "time_zone"},
+			Update: []string{"mode", "owner_user_id", "reason"},
 		},
 		"tasks.chat_events": {
 			Table:  []string{"SELECT"},
@@ -770,6 +769,34 @@ func TestMigrateCommandAppliesAllSchemasAndAgents(t *testing.T) {
 	if !endAppExec || endRunnerExec || endPublicExec || endPublicACL || !endDefiner || !endPinned {
 		t.Fatalf("tasks.end_task: upmo_app=%t upmo_runner=%t public=%t public_acl=%t prosecdef=%t search_path=%t, want true/false/false/false/true/true",
 			endAppExec, endRunnerExec, endPublicExec, endPublicACL, endDefiner, endPinned)
+	}
+	for _, want := range []struct {
+		fn              string
+		appExec, runner bool
+	}{
+		{"tasks.count_automation_fire(uuid, boolean)", true, false},
+		{"tasks.automations_due(integer)", false, true},
+	} {
+		var appExec, runnerExec, publicExec, publicACL, definer, pinned bool
+		if err := owner.QueryRow(ctx, `
+			SELECT has_function_privilege('upmo_app', p.oid, 'EXECUTE'),
+			       has_function_privilege('upmo_runner', p.oid, 'EXECUTE'),
+			       has_function_privilege('public', p.oid, 'EXECUTE'),
+			       EXISTS (
+			         SELECT 1 FROM pg_catalog.aclexplode(COALESCE(p.proacl, pg_catalog.acldefault('f', p.proowner))) AS acl
+			         WHERE acl.grantee = 0 AND acl.privilege_type = 'EXECUTE'
+			       ),
+			       p.prosecdef,
+			       'search_path=pg_catalog' = ANY (COALESCE(p.proconfig, '{}'))
+			FROM pg_catalog.pg_proc AS p
+			WHERE p.oid = $1::regprocedure`, want.fn).Scan(
+			&appExec, &runnerExec, &publicExec, &publicACL, &definer, &pinned,
+		); err != nil {
+			t.Fatalf("%s: %v", want.fn, err)
+		}
+		if appExec != want.appExec || runnerExec != want.runner || publicExec || publicACL || !definer || !pinned {
+			t.Errorf("%s: app=%t runner=%t public=%t public_acl=%t definer=%t pinned=%t", want.fn, appExec, runnerExec, publicExec, publicACL, definer, pinned)
+		}
 	}
 	for _, fn := range []string{
 		"runtime.fill_task_sandbox(uuid, text, timestamptz, bytea)",
@@ -985,6 +1012,8 @@ func TestRunnerGrantMap(t *testing.T) {
 	want["tasks.settlements"] = rolePrivs{Table: []string{"INSERT", "SELECT"}, Select: settlementCols, Insert: settlementCols, Update: []string{"amount"}}
 	orphanChargeCols := []string{"amount", "created_at", "task_id", "token"}
 	want["tasks.orphan_charges"] = rolePrivs{Table: []string{"INSERT", "SELECT"}, Select: orphanChargeCols, Insert: orphanChargeCols}
+	automationCols := []string{"armed_at", "id", "kind", "mode", "next_fire_at", "owner_user_id", "spec", "time_zone"}
+	want["tasks.automations"] = rolePrivs{Select: automationCols, Update: []string{"next_fire_at"}}
 	want["audit.pending"] = rolePrivs{
 		Table:  []string{"INSERT"},
 		Insert: []string{"action", "actor_id", "actor_role_id", "actor_type", "changes", "credential_id", "credential_type", "id", "occurred_at", "outcome", "reason", "request_id", "service", "source_ip", "target_id", "target_type", "user_agent"},

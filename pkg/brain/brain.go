@@ -673,23 +673,11 @@ func New(ctx context.Context, cfg Config, opts ...Option) (*App, error) {
 		if err != nil {
 			return nil, err
 		}
-		access, ok, err := taskAccessFor(ctx, members, person)
-		if err != nil {
-			return nil, err
-		}
-		// The task allow list carries only task permissions. The automations
-		// policy also lets a person who manages members read every automation,
-		// so that permission is added here for this lookup.
 		allow, err := members.EffectiveAllow(ctx, person)
 		if err != nil {
 			return nil, err
 		}
-		if slices.Contains(strings.Split(allow, ","), "members:manage") {
-			access.UserID = person.String()
-			access.Allow = strings.Trim(access.Allow+",members:manage", ",")
-		} else if !ok {
-			return []string{}, nil
-		}
+		access := tasks.Access{UserID: person.String(), Allow: allow}
 		agentIDs, err := agents.SystemProviderAgentIDs(ctx, pool, provider, models, routes)
 		if err != nil {
 			return nil, err
@@ -1990,6 +1978,27 @@ func (t chatActionTools) CreateAutomation(ctx context.Context, current chat.Acce
 	if err != nil {
 		return "", "", err
 	}
+	person, err := identity.ParseUserID(current.UserID)
+	if err != nil {
+		return "", "", err
+	}
+	allow, err := t.members.EffectiveAllow(ctx, person)
+	if err != nil {
+		return "", "", err
+	}
+	// Refuse before the template is saved, so a refusal leaves none behind. The
+	// automation insert returns its id, so it needs the view name too.
+	held := strings.Split(allow, ",")
+	for _, name := range []string{"task:create", "automation:create", "automation:view"} {
+		if !slices.Contains(held, name) {
+			return "", "", tasks.ErrAccess
+		}
+	}
+	access.Allow = allow
+	zone, err := identity.PersonTimeZone(ctx, t.tasks.Pool, current.UserID)
+	if err != nil {
+		return "", "", err
+	}
 	templateID, err := tasks.SaveTemplate(ctx, t.tasks, access, "", tasks.Template{
 		Goal:    in.Goal,
 		AgentID: in.AgentID,
@@ -1998,7 +2007,7 @@ func (t chatActionTools) CreateAutomation(ctx context.Context, current chat.Acce
 	if err != nil {
 		return "", "", err
 	}
-	automationID, err := tasks.SaveAutomation(ctx, t.tasks, access, templateID, in.Kind, in.Spec)
+	automationID, err := tasks.SaveAutomation(ctx, t.tasks, access, tasks.NewAutomation{TemplateID: templateID, Name: in.Name, Kind: in.Kind, Spec: in.Spec, TimeZone: zone})
 	if err != nil {
 		return "", "", err
 	}
