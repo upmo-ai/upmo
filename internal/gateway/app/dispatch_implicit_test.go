@@ -268,6 +268,191 @@ func TestChatStreamDefaultPinNoticeNamesTheModelThatIsCalled(t *testing.T) {
 	}
 }
 
+func TestPinWithoutVisionFallsBackWithNotice(t *testing.T) {
+	d, _, ledger := implicitDispatch(
+		implicitProvider("own", domain.VisibilityPrivate, "own-text"),
+		implicitProvider("workspace", domain.VisibilityEveryone, "vision"),
+	)
+	d.Prices = inputPrices{inputs: map[string][]string{
+		"pinned":   {domain.InputText},
+		"own-text": {domain.InputText},
+		"vision":   {domain.InputText, domain.InputImage},
+	}}
+	pin := implicitPin(&d, "own")
+	in := domain.Input{Messages: []domain.Message{{Role: domain.RoleUser, Parts: []domain.Part{{Kind: domain.InputImage, MIMEType: "image/png", Data: "YWJj"}}}}}
+	sink := &recordingSink{}
+	if err := d.ChatStreamDefault(t.Context(), "chat", "", implicitPerson(), in, pin, 0, sink); err != nil {
+		t.Fatalf("ChatStreamDefault = %v", err)
+	}
+	requireImplicitModel(t, sink, "vision")
+	want := StreamNotice{FailedModel: "pinned", Class: domain.ClassModelAccess, NextModel: "vision"}
+	if len(sink.notices) != 1 || sink.notices[0] != want || d.Stream["own"].(*scriptStream).calls != 0 || len(ledger.rows) != 1 {
+		t.Fatalf("notices=%+v own=%d ledger=%+v", sink.notices, d.Stream["own"].(*scriptStream).calls, ledger.rows)
+	}
+}
+
+func TestPinWithoutVisionFallsBackWithNoticeWhenFirstVisionIsCooling(t *testing.T) {
+	d, _, _ := implicitDispatch(
+		implicitProvider("own", domain.VisibilityPrivate, "own-text"),
+		implicitProvider("vision-one", domain.VisibilityEveryone, "vision-one"),
+		implicitProvider("vision-two", domain.VisibilityEveryone, "vision-two"),
+	)
+	d.Gates = implicitGates(time.Unix(100, 0), "vision-one")
+	d.Prices = inputPrices{inputs: map[string][]string{
+		"pinned": {domain.InputText}, "own-text": {domain.InputText},
+		"vision-one": {domain.InputText, domain.InputImage}, "vision-two": {domain.InputText, domain.InputImage},
+	}}
+	pin := implicitPin(&d, "own")
+	in := domain.Input{Messages: []domain.Message{{Role: domain.RoleUser, Parts: []domain.Part{{Kind: domain.InputImage, MIMEType: "image/png", Data: "YWJj"}}}}}
+	sink := &recordingSink{}
+	if err := d.ChatStreamDefault(t.Context(), "chat", "", implicitPerson(), in, pin, 0, sink); err != nil {
+		t.Fatalf("ChatStreamDefault = %v", err)
+	}
+	requireImplicitModel(t, sink, "vision-two")
+	want := StreamNotice{FailedModel: "pinned", Class: domain.ClassModelAccess, NextModel: "vision-two"}
+	if len(sink.notices) != 1 || sink.notices[0] != want {
+		t.Fatalf("notices=%+v, want %+v", sink.notices, want)
+	}
+}
+
+func TestImplicitPinWithoutVisionKeepsTheCaps(t *testing.T) {
+	d, own, workspace := implicitCapDispatch()
+	inputs := map[string][]string{"pinned": {domain.InputText}, "ws-1": {domain.InputText, domain.InputImage}}
+	for i := 1; i <= 10; i++ {
+		inputs[fmt.Sprintf("own-%d", i)] = []string{domain.InputText}
+	}
+	d.Prices = inputPrices{inputs: inputs}
+	pin := implicitPin(&d, "own")
+	in := domain.Input{Messages: []domain.Message{{Role: domain.RoleUser, Parts: []domain.Part{{Kind: domain.InputImage, MIMEType: "image/png", Data: "YWJj"}}}}}
+	sink := &recordingSink{}
+	if err := d.ChatStreamDefault(t.Context(), "chat", "", implicitPerson(), in, pin, 0, sink); err != nil {
+		t.Fatalf("pinned walk = %v", err)
+	}
+	requireImplicitModel(t, sink, "ws-1")
+	want := StreamNotice{FailedModel: "pinned", Class: domain.ClassModelAccess, NextModel: "ws-1"}
+	if own.calls != 0 || workspace.calls != 1 || len(sink.notices) != 1 || sink.notices[0] != want {
+		t.Fatalf("own=%d workspace=%d notices=%+v, want 0, 1 and one notice", own.calls, workspace.calls, sink.notices)
+	}
+
+	// Every vision link fails: the dropped pin must not buy the walk one more call.
+	walk := func(pinned bool) (calls, notices int) {
+		var accounts []domain.Provider
+		inputs := map[string][]string{"pinned": {domain.InputText}}
+		for i := range 15 {
+			id := fmt.Sprintf("workspace-%d", i)
+			accounts = append(accounts, implicitProvider(id, domain.VisibilityEveryone, id))
+			inputs[id] = []string{domain.InputText, domain.InputImage}
+		}
+		d, _, _ := implicitDispatch(accounts...)
+		d.Prices = inputPrices{inputs: inputs}
+		stream := &scriptStream{failClass: domain.ClassRateLimit}
+		for adapter := range d.Stream {
+			d.Stream[adapter] = stream
+		}
+		d.Stream["pin"] = stream
+		var pin domain.Pin
+		if pinned {
+			pin = implicitPin(&d, "pin")
+		}
+		sink := &recordingSink{}
+		if err := d.ChatStreamDefault(t.Context(), "chat", "", implicitPerson(), in, pin, 0, sink); err != nil {
+			t.Fatalf("walk pinned=%v: %v", pinned, err)
+		}
+		return stream.calls, len(sink.notices)
+	}
+	freeCalls, freeNotices := walk(false)
+	if calls, notices := walk(true); calls != freeCalls || notices != freeNotices+1 {
+		t.Fatalf("pinned walk calls=%d notices=%d, want %d and %d", calls, notices, freeCalls, freeNotices+1)
+	}
+}
+
+func TestPinWithoutAnyVisionLinkIsRefused(t *testing.T) {
+	d, _, _ := implicitDispatch(implicitProvider("own", domain.VisibilityPrivate, "own-text"))
+	d.Prices = inputPrices{inputs: map[string][]string{"pinned": {domain.InputText}, "own-text": {domain.InputText}}}
+	pin := implicitPin(&d, "own")
+	in := domain.Input{Messages: []domain.Message{{Role: domain.RoleUser, Parts: []domain.Part{{Kind: domain.InputImage, MIMEType: "image/png", Data: "YWJj"}}}}}
+	sink := &recordingSink{}
+	err := d.ChatStreamDefault(t.Context(), "chat", "", implicitPerson(), in, pin, 0, sink)
+	var unsupported domain.UnsupportedInputError
+	if !errors.As(err, &unsupported) || unsupported.Model != "pinned" || len(sink.notices) != 0 || d.Stream["own"].(*scriptStream).calls != 0 {
+		t.Fatalf("err=%v notices=%+v, want a refusal naming the pinned model and no notice", err, sink.notices)
+	}
+}
+
+func TestOwnPinFallsBackInsideOwnLinks(t *testing.T) {
+	d, _, _ := implicitDispatch(implicitProvider("own", domain.VisibilityPrivate, "text", "vision"))
+	account := domain.Account{ID: "own", OwnerUserID: "u1", Adapter: "own", CredentialRef: "own", Visibility: domain.VisibilityPrivate}
+	d.Routes = memRoutes{r: domain.Route{Name: "chat", Capability: domain.CapChat, Links: []domain.Link{{Position: 1, Account: account, Model: "text"}, {Position: 2, Account: account, Model: "vision"}}}}
+	d.Pins = memPins{accounts: map[string]domain.Account{sharedPinID: {ID: sharedPinID, OwnerUserID: "u1", Adapter: "own", CredentialRef: "pin", Visibility: domain.VisibilityPrivate}}}
+	d.Secrets.(memSecrets).v["pin"] = "test-key"
+	d.Prices = inputPrices{inputs: map[string][]string{"pinned": {domain.InputText}, "text": {domain.InputText}, "vision": {domain.InputText, domain.InputImage}}}
+	in := domain.Input{Messages: []domain.Message{{Role: domain.RoleUser, Parts: []domain.Part{{Kind: domain.InputImage, MIMEType: "image/png", Data: "YWJj"}}}}}
+	sink := &recordingSink{}
+	if err := d.ChatStreamPinned(t.Context(), "chat", "", implicitPerson(), in, domain.Pin{AccountID: sharedPinID, Model: "pinned"}, 0, sink); err != nil {
+		t.Fatalf("ChatStreamPinned = %v", err)
+	}
+	requireImplicitModel(t, sink, "vision")
+	want := StreamNotice{FailedModel: "pinned", Class: domain.ClassModelAccess, NextModel: "vision"}
+	if len(sink.notices) != 1 || sink.notices[0] != want {
+		t.Fatalf("notices=%+v, want %+v", sink.notices, want)
+	}
+}
+
+func TestOwnPinWithoutVisionDoesNotFallBackToWorkspace(t *testing.T) {
+	d, _, _ := implicitDispatch(implicitProvider("own", domain.VisibilityPrivate, "text"), implicitProvider("workspace", domain.VisibilityEveryone, "vision"))
+	own := domain.Account{ID: "own", OwnerUserID: "u1", Adapter: "own", CredentialRef: "own", Visibility: domain.VisibilityPrivate}
+	workspace := domain.Account{ID: "workspace", Adapter: "workspace", CredentialRef: "workspace", House: true}
+	d.Routes = memRoutes{r: domain.Route{Name: "chat", Capability: domain.CapChat, Links: []domain.Link{{Position: 1, Account: own, Model: "text"}, {Position: 2, Account: workspace, Model: "vision"}}}}
+	d.Pins = memPins{accounts: map[string]domain.Account{sharedPinID: {ID: sharedPinID, OwnerUserID: "u1", Adapter: "own", CredentialRef: "pin", Visibility: domain.VisibilityPrivate}}}
+	d.Secrets.(memSecrets).v["pin"] = "test-key"
+	d.Prices = inputPrices{inputs: map[string][]string{"pinned": {domain.InputText}, "text": {domain.InputText}, "vision": {domain.InputText, domain.InputImage}}}
+	in := domain.Input{Messages: []domain.Message{{Role: domain.RoleUser, Parts: []domain.Part{{Kind: domain.InputImage, MIMEType: "image/png", Data: "YWJj"}}}}}
+	err := d.ChatStreamPinned(t.Context(), "chat", "", implicitPerson(), in, domain.Pin{AccountID: sharedPinID, Model: "pinned"}, 0, &recordingSink{})
+	var unsupported domain.UnsupportedInputError
+	if !errors.As(err, &unsupported) || d.Stream["workspace"].(*scriptStream).calls != 0 {
+		t.Fatalf("err=%v workspace calls=%d, want own-link input refusal", err, d.Stream["workspace"].(*scriptStream).calls)
+	}
+}
+
+func TestStoredModelWithoutVisionFallsBackWithNotice(t *testing.T) {
+	d, _, _ := implicitDispatch(implicitProvider("workspace", domain.VisibilityEveryone, "vision"))
+	d.Routes = memRoutes{r: domain.Route{Name: "chat", Capability: domain.CapChat, Links: []domain.Link{{
+		Position: 1, Account: domain.Account{ID: "workspace", Adapter: "workspace", CredentialRef: "workspace", House: true}, Model: "vision",
+	}}}}
+	d.Prices = inputPrices{inputs: map[string][]string{
+		"pinned": {domain.InputText}, "vision": {domain.InputText, domain.InputImage},
+	}}
+	pin := implicitPin(&d, "workspace")
+	in := domain.Input{Messages: []domain.Message{{Role: domain.RoleUser, Parts: []domain.Part{{Kind: domain.InputImage, MIMEType: "image/png", Data: "YWJj"}}}}}
+	sink := &recordingSink{}
+	if err := d.ChatStreamStored(t.Context(), "chat", implicitPerson(), in, pin, 0, false, sink); err != nil {
+		t.Fatalf("ChatStreamStored = %v", err)
+	}
+	requireImplicitModel(t, sink, "vision")
+	want := StreamNotice{FailedModel: "pinned", Class: domain.ClassModelAccess, NextModel: "vision"}
+	if len(sink.notices) != 1 || sink.notices[0] != want {
+		t.Fatalf("notices=%+v, want %+v", sink.notices, want)
+	}
+}
+
+func TestStrictPinWithoutVisionDoesNotFallBack(t *testing.T) {
+	d, _, _ := implicitDispatch(implicitProvider("workspace", domain.VisibilityEveryone, "vision"))
+	d.Routes = memRoutes{r: domain.Route{Name: "chat", Capability: domain.CapChat, Links: []domain.Link{{
+		Position: 1, Account: domain.Account{ID: "workspace", Adapter: "workspace", CredentialRef: "workspace", House: true}, Model: "vision",
+	}}}}
+	d.Prices = inputPrices{inputs: map[string][]string{
+		"pinned": {domain.InputText}, "vision": {domain.InputText, domain.InputImage},
+	}}
+	pin := implicitPin(&d, "workspace")
+	in := domain.Input{Messages: []domain.Message{{Role: domain.RoleUser, Parts: []domain.Part{{Kind: domain.InputImage, MIMEType: "image/png", Data: "YWJj"}}}}}
+	sink := &recordingSink{}
+	err := d.ChatStreamStored(t.Context(), "chat", implicitPerson(), in, pin, 0, true, sink)
+	var unsupported domain.UnsupportedInputError
+	if !errors.As(err, &unsupported) || unsupported.Model != "pinned" || d.Stream["workspace"].(*scriptStream).calls != 0 || len(sink.notices) != 0 {
+		t.Fatalf("err=%v calls=%d notices=%+v, want pinned input refusal without fallback", err, d.Stream["workspace"].(*scriptStream).calls, sink.notices)
+	}
+}
+
 func TestChatStreamDefaultKeepsInputAndSpendChecks(t *testing.T) {
 	t.Run("input", func(t *testing.T) {
 		d, _, ledger := implicitDispatch(
@@ -278,7 +463,7 @@ func TestChatStreamDefaultKeepsInputAndSpendChecks(t *testing.T) {
 			"own-text": {domain.InputText}, "ws-vision": {domain.InputText, domain.InputImage},
 		}}
 		in := domain.Input{Messages: []domain.Message{{
-			Role: domain.RoleUser, Parts: []domain.Part{{Kind: domain.InputImage, MIMEType: "image/png", Data: "abc"}},
+			Role: domain.RoleUser, Parts: []domain.Part{{Kind: domain.InputImage, MIMEType: "image/png", Data: "YWJj"}},
 		}}}
 		sink := &recordingSink{}
 		if err := d.ChatStreamDefault(t.Context(), "chat", "", implicitPerson(), in, domain.Pin{}, 0, sink); err != nil {

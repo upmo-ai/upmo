@@ -2590,7 +2590,7 @@ func TestFeature_UPM354_PricingVendorFollowsEndpointAndDiscovery(t *testing.T) {
 	_, imgErr := disp.ChatCall(ctx, "r-edited-or", "", who, domain.Input{
 		Messages: []domain.Message{{
 			Role:  domain.RoleUser,
-			Parts: []domain.Part{{Kind: domain.InputImage, MIMEType: "image/png", Data: "abc"}},
+			Parts: []domain.Part{{Kind: domain.InputImage, MIMEType: "image/png", Data: "YWJj"}},
 		}},
 	})
 	var unsupported domain.UnsupportedInputError

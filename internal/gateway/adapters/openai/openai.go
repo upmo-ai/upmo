@@ -348,9 +348,20 @@ type chatToolCall struct {
 
 type chatMsg struct {
 	Role       string         `json:"role"`
-	Content    *string        `json:"content,omitempty"`
+	Content    any            `json:"content,omitempty"`
 	ToolCalls  []chatToolCall `json:"tool_calls,omitempty"`
 	ToolCallID string         `json:"tool_call_id,omitempty"`
+}
+
+type contentPart struct {
+	Type     string    `json:"type"`
+	Text     string    `json:"text,omitempty"`
+	ImageURL *imageURL `json:"image_url,omitempty"`
+}
+
+type imageURL struct {
+	URL    string `json:"url"`
+	Detail string `json:"detail"`
 }
 
 type systemBlock struct {
@@ -454,7 +465,11 @@ func encodeMessage(msg domain.Message) chatMsg {
 			}
 			calls = append(calls, call)
 		}
-		return chatMsg{Role: "assistant", Content: content, ToolCalls: calls}
+		out := chatMsg{Role: "assistant", ToolCalls: calls}
+		if content != nil {
+			out.Content = content
+		}
+		return out
 	case domain.RoleTool:
 		text := msg.Text
 		if msg.IsError {
@@ -467,7 +482,24 @@ func encodeMessage(msg domain.Message) chatMsg {
 		return chatMsg{Role: "tool", Content: &text, ToolCallID: msg.ToolID}
 	default:
 		text := msg.Text
-		return chatMsg{Role: "user", Content: &text}
+		if len(msg.Parts) == 0 {
+			return chatMsg{Role: "user", Content: &text}
+		}
+		parts := make([]contentPart, 0, len(msg.Parts)+1)
+		for _, part := range msg.Parts {
+			switch part.Kind {
+			case domain.InputImage:
+				parts = append(parts, contentPart{Type: "image_url", ImageURL: &imageURL{URL: "data:" + part.MIMEType + ";base64," + part.Data, Detail: "high"}})
+			case domain.InputText:
+				if strings.TrimSpace(part.Text) != "" {
+					parts = append(parts, contentPart{Type: "text", Text: part.Text})
+				}
+			}
+		}
+		if strings.TrimSpace(text) != "" {
+			parts = append(parts, contentPart{Type: "text", Text: text})
+		}
+		return chatMsg{Role: "user", Content: parts}
 	}
 }
 

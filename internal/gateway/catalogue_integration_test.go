@@ -341,7 +341,7 @@ func TestFeature_UPM363_EmbeddingExcludedAndUnsupportedImageRefused(t *testing.T
 	_, err = disp.ChatCall(ctx, "text-only-route", "", domain.Principal{User: ada}, domain.Input{
 		Messages: []domain.Message{{
 			Role:  domain.RoleUser,
-			Parts: []domain.Part{{Kind: domain.InputImage, MIMEType: "image/png", Data: "base64"}},
+			Parts: []domain.Part{{Kind: domain.InputImage, MIMEType: "image/png", Data: "YWJj"}},
 		}},
 	})
 

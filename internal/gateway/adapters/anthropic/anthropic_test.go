@@ -157,6 +157,45 @@ func TestChatSendsHeadersAndTheMessagesShape(t *testing.T) {
 	}
 }
 
+func TestAnthropicSendsImageParts(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		msg  domain.Message
+		want string
+	}{
+		{
+			name: "image then message text",
+			msg:  domain.Message{Role: domain.RoleUser, Text: "What is this?", Parts: []domain.Part{{Kind: domain.InputImage, MIMEType: "image/png", Data: "YWJj"}}},
+			want: `[{"type":"image","source":{"type":"base64","media_type":"image/png","data":"YWJj"}},{"type":"text","text":"What is this?"}]`,
+		},
+		{
+			name: "image and blank text",
+			msg:  domain.Message{Role: domain.RoleUser, Text: " \n", Parts: []domain.Part{{Kind: domain.InputImage, MIMEType: "image/png", Data: "YWJj"}}},
+			want: `[{"type":"image","source":{"type":"base64","media_type":"image/png","data":"YWJj"}}]`,
+		},
+		{
+			name: "text parts preserve order",
+			msg:  domain.Message{Role: domain.RoleUser, Parts: []domain.Part{{Kind: domain.InputText, Text: "first"}, {Kind: domain.InputText, Text: "second"}}},
+			want: `[{"type":"text","text":"first"},{"type":"text","text":"second"}]`,
+		},
+		{
+			name: "no parts remains a string",
+			msg:  domain.Message{Role: domain.RoleUser, Text: "What is this?"},
+			want: `"What is this?"`,
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			got, err := json.Marshal(buildPayload("m", domain.Request{Messages: []domain.Message{tc.msg}}, false).Messages[0].Content)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if string(got) != tc.want {
+				t.Fatalf("content = %s, want %s", got, tc.want)
+			}
+		})
+	}
+}
+
 func TestChatCapComesFromTheRequest(t *testing.T) {
 	rec := newRecorder(t, jsonReply(fixture(t, "message.json")))
 	a := Adapter{Client: rec.srv.Client()}
