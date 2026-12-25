@@ -106,21 +106,38 @@ func TestForgetIsATombstone(t *testing.T) {
 	}
 }
 
+// UPM-338 5.b: every person's facts take the workspace model m1 only.
 func TestMixedEmbeddingModelRejected(t *testing.T) {
 	owner, _ := up(t)
+	pgtest.SetEmbeddingModel(t, owner, pgtest.EmbedAccount, "m1")
 	ctx := context.Background()
 	vec := half()
-	if _, err := owner.Exec(ctx, insertEmbedded, personA, bytes32("ab"), "one", vec, "model-a"); err != nil {
+	mixed := func(label string, err error) {
+		t.Helper()
+		if err == nil || !strings.Contains(err.Error(), "mixed embedding_model") {
+			t.Fatalf("%s = %v, want mixed embedding_model", label, err)
+		}
+	}
+	if _, err := owner.Exec(ctx, insertEmbedded, personA, bytes32("ab"), "one", vec, "m1"); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := owner.Exec(ctx, insertEmbedded, personA, bytes32("cd"), "two", vec, "model-b"); err == nil {
-		t.Fatal("mixed embedding_model was accepted")
-	}
-	if _, err := owner.Exec(ctx, insertEmbedded, personA, bytes32("cd"), "two", vec, "model-a"); err != nil {
+	_, err := owner.Exec(ctx, insertEmbedded, personA, bytes32("cd"), "two", vec, "m2")
+	mixed("person A with m2", err)
+	_, err = owner.Exec(ctx, insertEmbedded, personB, bytes32("ef"), "three", vec, "m2")
+	mixed("person B with m2", err)
+	if _, err := owner.Exec(ctx, insertEmbedded, personB, bytes32("ef"), "three", vec, "m1"); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := owner.Exec(ctx, insertEmbedded, personB, bytes32("ef"), "three", vec, "model-b"); err != nil {
-		t.Fatal(err)
+	pgtest.SetEmbeddingModel(t, owner, "", "")
+	_, err = owner.Exec(ctx, insertEmbedded, personB, bytes32("gh"), "four", vec, "m1")
+	mixed("person B with m1 and no workspace model", err)
+	var facts, vectors int
+	if err := owner.QueryRow(ctx, `SELECT count(*), count(embedding) FROM memory.facts`).Scan(&facts, &vectors); err != nil || facts != 2 || vectors != 2 {
+		t.Fatalf("facts=%d vectors=%d %v, want 2 2", facts, vectors, err)
+	}
+	var pinTable bool
+	if err := owner.QueryRow(ctx, `SELECT to_regclass('memory.embed_models') IS NOT NULL`).Scan(&pinTable); err != nil || pinTable {
+		t.Fatalf("memory.embed_models exists = %t %v, want false", pinTable, err)
 	}
 }
 
@@ -203,6 +220,8 @@ func up(t *testing.T) (owner, app *pgxpool.Pool) {
 	if err := migrate.Up(ctx, owner, memory.Schema, memory.Migrations()); err != nil {
 		t.Fatal(err)
 	}
+	// The facts below use model-a, the workspace model.
+	pgtest.SetEmbeddingModel(t, owner, pgtest.EmbedAccount, "model-a")
 	return owner, pgtest.App(t, owner)
 }
 

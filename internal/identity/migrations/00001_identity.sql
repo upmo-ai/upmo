@@ -324,9 +324,12 @@ CREATE TABLE identity.workspace (
   audit_client_details bool NOT NULL DEFAULT true,
   sso_required bool NOT NULL DEFAULT false,
   spend_ceiling_micro_usd bigint,
+  embed_account_id uuid,
+  embed_model text NOT NULL DEFAULT '',
   updated_at timestamptz NOT NULL DEFAULT now(),
   CONSTRAINT workspace_name_check CHECK (btrim(name) <> ''),
-  CONSTRAINT workspace_spend_ceiling_check CHECK (spend_ceiling_micro_usd IS NULL OR spend_ceiling_micro_usd >= 0)
+  CONSTRAINT workspace_spend_ceiling_check CHECK (spend_ceiling_micro_usd IS NULL OR spend_ceiling_micro_usd >= 0),
+  CONSTRAINT workspace_embed_pair_check CHECK ((embed_account_id IS NULL AND embed_model = '') OR (embed_account_id IS NOT NULL AND embed_model <> ''))
 );
 
 INSERT INTO identity.workspace (id) VALUES (true) ON CONFLICT (id) DO NOTHING;
@@ -2515,6 +2518,21 @@ REVOKE ALL ON FUNCTION identity.workspace_time_zone() FROM PUBLIC;
 GRANT EXECUTE ON FUNCTION identity.workspace_time_zone() TO upmo_app, upmo_gateway;
 
 -- +goose StatementBegin
+CREATE FUNCTION identity.embedding_model()
+RETURNS TABLE (account_id uuid, model text)
+LANGUAGE sql
+STABLE
+SECURITY DEFINER
+SET search_path = pg_catalog, pg_temp
+AS $$
+  SELECT embed_account_id, embed_model FROM identity.workspace WHERE id
+$$;
+-- +goose StatementEnd
+
+REVOKE ALL ON FUNCTION identity.embedding_model() FROM PUBLIC;
+GRANT EXECUTE ON FUNCTION identity.embedding_model() TO upmo_app, upmo_gateway;
+
+-- +goose StatementBegin
 CREATE FUNCTION identity.audit_client_details_allowed()
 RETURNS boolean
 LANGUAGE sql
@@ -2786,6 +2804,7 @@ DROP FUNCTION IF EXISTS identity.password_account(bytea[]);
 DROP FUNCTION IF EXISTS identity.settings_manager_ids();
 DROP FUNCTION IF EXISTS identity.audit_client_details_allowed();
 DROP FUNCTION IF EXISTS identity.workspace_time_zone();
+DROP FUNCTION IF EXISTS identity.embedding_model();
 DROP FUNCTION IF EXISTS identity.sso_sign_in_state(uuid);
 DROP POLICY IF EXISTS workspace_update ON identity.workspace;
 DROP POLICY IF EXISTS workspace_select ON identity.workspace;

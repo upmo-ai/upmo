@@ -3,9 +3,13 @@
 package postgres_test
 
 import (
+	"bytes"
 	"context"
+	"encoding/base64"
 	"errors"
 	"fmt"
+	"net/http"
+	"net/http/httptest"
 	"strings"
 	"testing"
 
@@ -14,11 +18,13 @@ import (
 
 	"github.com/upmo-ai/upmo/internal/identity"
 	"github.com/upmo-ai/upmo/internal/knowledge"
+	knowledgehttp "github.com/upmo-ai/upmo/internal/knowledge/adapters/http"
 	"github.com/upmo-ai/upmo/internal/knowledge/adapters/postgres"
 	"github.com/upmo-ai/upmo/internal/knowledge/app"
 	"github.com/upmo-ai/upmo/internal/knowledge/domain"
 	"github.com/upmo-ai/upmo/internal/platform/audit"
 	"github.com/upmo-ai/upmo/internal/platform/migrate"
+	"github.com/upmo-ai/upmo/internal/platform/svcsig"
 	"github.com/upmo-ai/upmo/internal/testutil/pgtest"
 )
 
@@ -222,7 +228,124 @@ func TestSearchRRFAddsDenseHitMissedByFTS(t *testing.T) {
 	}
 }
 
+// UPM-338 5.a: with the workspace model m1, a chunk with m1 is stored and
+// one with m2 is refused.
 func TestMixedEmbeddingModelIsRefused(t *testing.T) {
+	owner := up(t)
+	pgtest.SetEmbeddingModel(t, owner, pgtest.EmbedAccount, "m1")
+	store := postgres.Store{Pool: pgtest.App(t, owner)}
+	ctx := context.Background()
+	folder, err := app.CreateFolder(ctx, store, ownerAccess, "Tea")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := app.Ingest(ctx, store, ownerAccess, nil, &recordingEmbed{model: "m1"}, app.Draft{
+		FolderID: folder, Title: "A", Body: "Ada prefers oolong tea.",
+	}); err != nil {
+		t.Fatal(err)
+	}
+	_, err = app.Ingest(ctx, store, ownerAccess, nil, &recordingEmbed{model: "m2"}, app.Draft{
+		FolderID: folder, Title: "B", Body: "The kettle holds tea for the team.",
+	})
+	if err == nil || !strings.Contains(err.Error(), "mixed embedding_model") {
+		t.Fatalf("chunk with m2 = %v, want mixed embedding_model", err)
+	}
+	if got := countChunks(t, owner); got != [2]int{1, 1} {
+		t.Fatalf("chunks, vectors = %v, want [1 1]", got)
+	}
+	var pinTable bool
+	if err := owner.QueryRow(ctx, `SELECT to_regclass('knowledge.embed_models') IS NOT NULL`).Scan(&pinTable); err != nil || pinTable {
+		t.Fatalf("knowledge.embed_models exists = %t %v, want false", pinTable, err)
+	}
+}
+
+// UPM-338 5.c: with no workspace model, a vector is refused and a chunk
+// without one is stored.
+func TestVectorNeedsAWorkspaceModel(t *testing.T) {
+	owner := up(t)
+	pgtest.SetEmbeddingModel(t, owner, "", "")
+	store := postgres.Store{Pool: pgtest.App(t, owner)}
+	ctx := context.Background()
+	folder, err := app.CreateFolder(ctx, store, ownerAccess, "Tea")
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, err = app.Ingest(ctx, store, ownerAccess, nil, &recordingEmbed{model: "m1"}, app.Draft{
+		FolderID: folder, Title: "A", Body: "Ada prefers oolong tea.",
+	})
+	if err == nil || !strings.Contains(err.Error(), "mixed embedding_model") {
+		t.Fatalf("chunk with m1 and no workspace model = %v, want mixed embedding_model", err)
+	}
+	if _, err := app.Ingest(ctx, store, ownerAccess, nil, nil, app.Draft{
+		FolderID: folder, Title: "B", Body: "The kettle holds tea for the team.",
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if got := countChunks(t, owner); got != [2]int{1, 0} {
+		t.Fatalf("chunks, vectors = %v, want [1 0]", got)
+	}
+}
+
+// UPM-338 5.d: with no workspace model a source or clip added over HTTP is
+// ready and has no vector.
+func TestIngestWithoutWorkspaceModel(t *testing.T) {
+	owner := up(t)
+	pgtest.SetEmbeddingModel(t, owner, "", "")
+	secret := svcsig.KeyPrefix + svcsig.AudienceGateway + "_" + base64.RawStdEncoding.EncodeToString(bytes.Repeat([]byte{1}, 32))
+	embeds := 0
+	gatewaySrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		embeds++
+		http.Error(w, "No embedding model is set.", http.StatusConflict)
+	}))
+	t.Cleanup(gatewaySrv.Close)
+	client, err := knowledge.OpenEmbedder(gatewaySrv.URL, secret, true, "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	store := postgres.Store{Pool: pgtest.App(t, owner)}
+	folder, err := app.CreateFolder(context.Background(), store, ownerAccess, "Tea")
+	if err != nil {
+		t.Fatal(err)
+	}
+	mux := http.NewServeMux()
+	knowledgehttp.Handler{
+		Store:    store,
+		EmbedFor: func(userID string) app.Embedder { return client.For(userID) },
+		Access:   func(*http.Request) (app.Access, bool) { return ownerAccess, true },
+	}.Mount(mux, nil)
+	rec := httptest.NewRecorder()
+	mux.ServeHTTP(rec, httptest.NewRequest(http.MethodPost, "/api/knowledge/folders/"+folder+"/sources",
+		strings.NewReader(`{"title":"Notes","body":"Ada prefers oolong tea."}`)))
+	if rec.Code != http.StatusCreated || embeds != 1 {
+		t.Fatalf("add source = %d %q, embed calls = %d, want 201 and 1", rec.Code, rec.Body.String(), embeds)
+	}
+	rec = httptest.NewRecorder()
+	mux.ServeHTTP(rec, httptest.NewRequest(http.MethodPost, "/api/knowledge/folders/"+folder+"/sources/clip",
+		strings.NewReader(`{"url":"https://example.com/tea","title":"Clip","markdown":"The kettle holds tea."}`)))
+	if rec.Code != http.StatusCreated || embeds != 2 {
+		t.Fatalf("add clip = %d %q, embed calls = %d, want 201 and 2", rec.Code, rec.Body.String(), embeds)
+	}
+	var ready int
+	if err := owner.QueryRow(context.Background(), `SELECT count(*) FROM knowledge.sources WHERE status = 'ready'`).Scan(&ready); err != nil || ready != 2 {
+		t.Fatalf("ready sources = %d %v, want 2", ready, err)
+	}
+	if got := countChunks(t, owner); got != [2]int{2, 0} {
+		t.Fatalf("chunks, vectors = %v, want [2 0]", got)
+	}
+}
+
+type batchEmbed struct {
+	recordingEmbed
+	batches []int
+}
+
+func (b *batchEmbed) Embed(ctx context.Context, texts []string) (string, [][]float32, error) {
+	b.batches = append(b.batches, len(texts))
+	return b.recordingEmbed.Embed(ctx, texts)
+}
+
+// UPM-338 5.e: a source of 65 chunks is embedded in calls of 64 and 1.
+func TestIngestEmbedsInBatches(t *testing.T) {
 	owner := up(t)
 	store := postgres.Store{Pool: pgtest.App(t, owner)}
 	ctx := context.Background()
@@ -230,17 +353,31 @@ func TestMixedEmbeddingModelIsRefused(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if _, err := app.Ingest(ctx, store, ownerAccess, nil, &recordingEmbed{model: "model-a"}, app.Draft{
-		FolderID: folder, Title: "A", Body: "Ada prefers oolong tea.",
-	}); err != nil {
+	var body strings.Builder
+	for i := range 65 {
+		fmt.Fprintf(&body, "# Section %d\n\n%s\n\n", i, domainNumbered(300))
+	}
+	embed := &batchEmbed{recordingEmbed: recordingEmbed{model: "model-a"}}
+	got, err := app.Ingest(ctx, store, ownerAccess, nil, embed, app.Draft{FolderID: folder, Title: "Long", Body: body.String()})
+	if err != nil {
 		t.Fatal(err)
 	}
-	_, err = app.Ingest(ctx, store, ownerAccess, nil, &recordingEmbed{model: "model-b"}, app.Draft{
-		FolderID: folder, Title: "B", Body: "The kettle holds tea for the team.",
-	})
-	if err == nil {
-		t.Fatal("mixed embedding_model was accepted")
+	if got.Chunks != 65 || fmt.Sprint(embed.batches) != "[64 1]" {
+		t.Fatalf("chunks = %d, batches = %v, want 65 and [64 1]", got.Chunks, embed.batches)
 	}
+	if stored := countChunks(t, owner); stored != [2]int{65, 65} {
+		t.Fatalf("chunks, vectors = %v, want [65 65]", stored)
+	}
+}
+
+// countChunks is every chunk and every chunk with a vector.
+func countChunks(t *testing.T, owner *pgxpool.Pool) [2]int {
+	t.Helper()
+	var got [2]int
+	if err := owner.QueryRow(context.Background(), `SELECT count(*), count(embedding) FROM knowledge.chunks`).Scan(&got[0], &got[1]); err != nil {
+		t.Fatal(err)
+	}
+	return got
 }
 
 func TestEmptySourceStoresNothing(t *testing.T) {
@@ -556,6 +693,8 @@ func up(t *testing.T) *pgxpool.Pool {
 	if err := migrate.Up(ctx, pool, knowledge.Schema, knowledge.Migrations()); err != nil {
 		t.Fatal(err)
 	}
+	// The embedders below answer with model-a, the workspace model.
+	pgtest.SetEmbeddingModel(t, pool, pgtest.EmbedAccount, "model-a")
 	return pool
 }
 

@@ -23,11 +23,50 @@ type Store struct {
 }
 
 var (
-	_ app.Teams        = Store{}
-	_ app.UserRoutes   = Store{}
-	_ app.IDRoutes     = Store{}
-	_ app.ChatAccounts = Store{}
+	_ app.Teams              = Store{}
+	_ app.UserRoutes         = Store{}
+	_ app.IDRoutes           = Store{}
+	_ app.ChatAccounts       = Store{}
+	_ app.WorkspaceEmbedding = Store{}
 )
+
+// EmbeddingLink reads the workspace setting and only returns an account that
+// remains enabled, house or shared with everyone, and has not retired it.
+func (s Store) EmbeddingLink(ctx context.Context) (domain.Link, error) {
+	var link domain.Link
+	err := s.Pool.QueryRow(ctx, `
+		SELECT a.id::text, COALESCE(NULLIF(a.provider, ''), a.adapter), a.adapter,
+		       a.credential_ref, a.plan_kind, NOT a.enabled, a.house, a.base_url,
+		       `+accountReach("a")+`, setting.model
+		FROM identity.embedding_model() AS setting
+		JOIN gateway.provider_accounts AS a ON a.id = setting.account_id
+		WHERE setting.account_id IS NOT NULL
+		  AND setting.model <> ''
+		  AND a.enabled
+		  AND (a.house OR a.visibility = 'everyone')
+		  AND NOT EXISTS (
+		    SELECT 1 FROM gateway.provider_models AS pm
+		    WHERE pm.account_id = a.id AND pm.model = setting.model AND pm.retired
+		  )`).Scan(
+		&link.Account.ID, &link.Account.Provider, &link.Account.Adapter, &link.Account.CredentialRef,
+		&link.Account.PlanKind, &link.Account.Disabled, &link.Account.House, &link.Account.BaseURL,
+		&link.Account.OwnerUserID, &link.Account.Visibility, &link.Account.TeamIDs, &link.Model,
+	)
+	if err == nil {
+		return link, nil
+	}
+	if !errors.Is(err, pgx.ErrNoRows) {
+		return domain.Link{}, err
+	}
+	var model string
+	if err := s.Pool.QueryRow(ctx, `SELECT model FROM identity.embedding_model()`).Scan(&model); err != nil {
+		return domain.Link{}, err
+	}
+	if model == "" {
+		return domain.Link{}, domain.ErrNoEmbeddingModel
+	}
+	return domain.Link{}, domain.ErrEmbeddingAccount
+}
 
 // accountTeams is the ids of the teams an account is shared with, as text. It
 // is empty for a private account and for one shared with everyone.

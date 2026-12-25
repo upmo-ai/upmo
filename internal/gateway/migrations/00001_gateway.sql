@@ -1357,7 +1357,7 @@ BEGIN
      OR credential_for_dispatch.mode IS NULL
      OR credential_for_dispatch.ref IS NULL
      OR credential_for_dispatch.ref !~ '^[A-Za-z0-9_]+$'
-     OR credential_for_dispatch.mode NOT IN ('person', 'byo', 'house')
+     OR credential_for_dispatch.mode NOT IN ('person', 'byo', 'house', 'workspace')
      OR (credential_for_dispatch.mode = 'person' AND credential_for_dispatch.person IS NULL) THEN
     RAISE EXCEPTION 'gateway: dispatch credential refused' USING ERRCODE = '42501', CONSTRAINT = 'credential_for_dispatch';
   END IF;
@@ -1388,6 +1388,12 @@ BEGIN
       AND CASE credential_for_dispatch.mode
         WHEN 'house' THEN a.house
         WHEN 'byo' THEN NOT a.house
+        WHEN 'workspace' THEN a.id = (SELECT account_id FROM identity.embedding_model())
+          AND (a.house OR a.visibility = 'everyone')
+          AND NOT EXISTS (
+            SELECT 1 FROM gateway.provider_models AS pm
+            WHERE pm.account_id = a.id AND pm.model = (SELECT model FROM identity.embedding_model()) AND pm.retired
+          )
         ELSE identity.can_use(credential_for_dispatch.person, t.teams, a.owner_user_id, a.visibility, a.team_ids)
           AND (a.visibility <> 'private' OR identity.member_providers_allowed_for(credential_for_dispatch.person))
       END;

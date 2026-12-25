@@ -442,6 +442,39 @@ func TestWorkerRiverOwnSchema(t *testing.T) {
 	}
 }
 
+// UPM-338: the worker seeds the embedding model only when UPMO_EMBED_ROUTE is set.
+func TestWorkerSeedsTheEmbeddingModelOnlyWithARoute(t *testing.T) {
+	for _, route := range []string{"", "r"} {
+		t.Run("route "+route, func(t *testing.T) {
+			owner := migrated(t)
+			ctx := context.Background()
+			log := slog.New(slog.NewTextHandler(io.Discard, nil))
+			work, err := openWorkerJobs(owner, config.Config{PublicURL: "http://localhost:5173", AuditRetentionDays: 365, EmbedRoute: route}, nil, gateway.Keyring{}, nil, log)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if err := work.Start(ctx); err != nil {
+				t.Fatal(err)
+			}
+			t.Cleanup(func() { _ = work.Stop(context.Background()) })
+			done := func(kind string) bool {
+				var n int
+				err := owner.QueryRow(ctx, `SELECT count(*) FROM worker.river_job WHERE kind = $1 AND state = 'completed'`, kind).Scan(&n)
+				return err == nil && n > 0
+			}
+			if route != "" {
+				waitFor(t, "embedding seed job", func() bool { return done("gateway_embedding_seed") })
+				return
+			}
+			waitFor(t, "provision nonce sweep", func() bool { return done("provision_nonce_sweep") })
+			var n int
+			if err := owner.QueryRow(ctx, `SELECT count(*) FROM worker.river_job WHERE kind = 'gateway_embedding_seed'`).Scan(&n); err != nil || n != 0 {
+				t.Fatalf("seed jobs without a route = %d %v, want 0", n, err)
+			}
+		})
+	}
+}
+
 func waitFor(t *testing.T, what string, ok func() bool) {
 	t.Helper()
 	deadline := time.Now().Add(30 * time.Second)

@@ -90,6 +90,7 @@ type Store interface {
 // Tx is the person's facts inside that transaction.
 type Tx interface {
 	Already(ctx context.Context, key Key) (bool, error)
+	EmbeddingModel(ctx context.Context) (string, error)
 	Record(ctx context.Context, key Key, at time.Time) error
 	Recent(ctx context.Context, kind, id string, since time.Time) (int, error)
 	Hashes(ctx context.Context) (active, forgotten [][32]byte, err error)
@@ -123,6 +124,13 @@ func Extract(ctx context.Context, store Store, proposer Proposer, embedder Embed
 		}
 		if done {
 			rep.Duplicate = true
+			return nil
+		}
+		model, err := tx.EmbeddingModel(ctx)
+		if err != nil {
+			return err
+		}
+		if model == "" {
 			return nil
 		}
 		recent, err := tx.Recent(ctx, src.Kind, src.ID, src.At.Add(-ExtractWindow))

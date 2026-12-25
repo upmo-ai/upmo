@@ -39,6 +39,7 @@ Each process gets only the keys it signs or checks. A key for another service, o
 | `UPMO_EDITOR_BASE_URL` | `http://127.0.0.1:8084` | Public origin of the sandboxd editor gate in editor links, `http://host[:port]`. Production refuses a set value until the https editor ships; leave it unset. |
 | `UPMO_LISTEN_ADDR` | `:8080` (`sandboxd`: `:8083`; `compose.yml` sets gateway to `:8082`) | Listen address. |
 | `UPMO_TASK_WORKERS` | `4` | Maximum task turns running at once in one brain process; must be positive. |
+| `UPMO_EMBED_ROUTE` | unset | Worker-only route name used once to seed an empty workspace embedding model. It must resolve to a usable house embedding hop. Leaving it unset registers no seed job. |
 | `UPMO_PROXY_ADDR`, `UPMO_EDITOR_ADDR` | `:3128`, `:8084` | `sandboxd` egress proxy and editor listen addresses. The proxy port must match the port in `UPMO_EGRESS_PROXY_URL`. |
 | `UPMO_SANDBOX_DRIVER` | `auto` | `auto`, `docker`, `kubernetes` or `stub`. |
 | `UPMO_METRICS_ADDR` | unset | `[host]:port` for a separate listener that serves Prometheus metrics at `GET /metrics`. When unset, no metrics listener runs. Must differ from `UPMO_LISTEN_ADDR` (and, for `sandboxd`, `UPMO_PROXY_ADDR` and `UPMO_EDITOR_ADDR`). Bind it to loopback or an internal network only. |
