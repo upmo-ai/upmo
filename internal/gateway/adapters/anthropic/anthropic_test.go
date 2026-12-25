@@ -170,7 +170,7 @@ func TestAnthropicSendsImageParts(t *testing.T) {
 		},
 		{
 			name: "image and blank text",
-			msg:  domain.Message{Role: domain.RoleUser, Parts: []domain.Part{{Kind: domain.InputImage, MIMEType: "image/png", Data: "YWJj"}}},
+			msg:  domain.Message{Role: domain.RoleUser, Text: " \n", Parts: []domain.Part{{Kind: domain.InputImage, MIMEType: "image/png", Data: "YWJj"}}},
 			want: `[{"type":"image","source":{"type":"base64","media_type":"image/png","data":"YWJj"}}]`,
 		},
 		{

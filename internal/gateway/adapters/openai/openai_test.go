@@ -70,7 +70,7 @@ func TestOpenAISendsImageParts(t *testing.T) {
 		},
 		{
 			name: "image and blank text",
-			msg:  domain.Message{Role: domain.RoleUser, Parts: []domain.Part{{Kind: domain.InputImage, MIMEType: "image/png", Data: "YWJj"}}},
+			msg:  domain.Message{Role: domain.RoleUser, Text: " \n", Parts: []domain.Part{{Kind: domain.InputImage, MIMEType: "image/png", Data: "YWJj"}}},
 			want: `[{"type":"image_url","image_url":{"url":"data:image/png;base64,YWJj","detail":"high"}}]`,
 		},
 		{
@@ -882,8 +882,8 @@ func TestChatStreamToolsAndGeminiCompat(t *testing.T) {
 	if next.Messages[1].ToolCalls[0].ExtraContent == nil || next.Messages[1].ToolCalls[0].ExtraContent.Google.ThoughtSignature != "sig-abc" {
 		t.Fatalf("replayed thought_signature = %+v", next.Messages[1].ToolCalls[0].ExtraContent)
 	}
-	if *next.Messages[2].Content != "Error: err" {
-		t.Fatalf("tool error content = %q", *next.Messages[2].Content)
+	if content, ok := next.Messages[2].Content.(*string); !ok || *content != "Error: err" {
+		t.Fatalf("tool error content = %#v", next.Messages[2].Content)
 	}
 }
 

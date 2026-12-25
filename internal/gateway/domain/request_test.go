@@ -355,6 +355,7 @@ func TestBuildChecksImageParts(t *testing.T) {
 		{"empty MIME", image("", "YWJj")},
 		{"empty data", image("image/png", "")},
 		{"bad base64", image("image/png", "not base64")},
+		{"line break in base64", image("image/png", "YWJj\nYWJj")},
 		{"URL", Input{Messages: []Message{{Role: RoleUser, Parts: []Part{{Kind: InputImage, MIMEType: "image/png", Data: "YWJj", URL: "https://bad.example/image", Name: "secret.png"}}}}}},
 		{"too large", image("image/png", base64.StdEncoding.EncodeToString([]byte(strings.Repeat("x", 5<<20+1))))},
 		{"assistant", Input{Messages: []Message{{Role: RoleAssistant, Parts: []Part{{Kind: InputImage, MIMEType: "image/png", Data: "YWJj"}}}}}},
