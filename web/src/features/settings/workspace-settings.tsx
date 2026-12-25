@@ -47,6 +47,7 @@ export function WorkspaceSettingsPage() {
   const [typed, setTyped] = useState<{ name: string; agentId: string } | null>(null);
   // Set only once the person moves the switch, so a save keeps a fresh value they never touched.
   const [memberRoutes, setMemberRoutes] = useState<boolean | undefined>(undefined);
+  const [auditClientDetails, setAuditClientDetails] = useState<boolean | undefined>(undefined);
   const [error, setError] = useState("");
   const [saved, setSaved] = useState(false);
   const [saving, setSaving] = useState(false);
@@ -76,13 +77,14 @@ export function WorkspaceSettingsPage() {
     }
   }
 
-  function save(name: string, agentId: string, allowMemberRoutes: boolean | undefined) {
+  function save(name: string, agentId: string, allowMemberRoutes: boolean | undefined, recordClientDetails: boolean | undefined) {
     return async () => {
       // A fresh read, so a change someone else made to a field this page does not edit is kept.
-      const body = workspaceUpdate(await api.workspace(), name, agentId, allowMemberRoutes);
+      const body = workspaceUpdate(await api.workspace(), name, agentId, allowMemberRoutes, recordClientDetails);
       if (api.live) await memberWrite("/api/workspace", "PUT", body);
       else await api.updateWorkspace(body);
       setMemberRoutes(undefined);
+      setAuditClientDetails(undefined);
       await queryClient.invalidateQueries({ queryKey: WORKSPACE_KEY });
       await queryClient.invalidateQueries({ queryKey: WORKSPACE_SETTINGS_KEY });
       await queryClient.invalidateQueries({ queryKey: gatewayRoutesQueryKey() });
@@ -98,7 +100,7 @@ export function WorkspaceSettingsPage() {
         <form
           onSubmit={(event) => {
             event.preventDefault();
-            void run(save(form.name, form.agentId, memberRoutes));
+            void run(save(form.name, form.agentId, memberRoutes, auditClientDetails));
           }}
         >
           <Stack gap="sm">
@@ -118,6 +120,12 @@ export function WorkspaceSettingsPage() {
               label="Members can have their own routes"
               checked={memberRoutes ?? settings.data?.allow_member_routes ?? true}
               onChange={(event) => setMemberRoutes(event.currentTarget.checked)}
+            />
+            <Switch
+              label="Record IP address and user agent in audit events"
+              description="When this is off, new audit events leave both empty. Events already recorded do not change."
+              checked={auditClientDetails ?? settings.data?.audit_client_details ?? true}
+              onChange={(event) => setAuditClientDetails(event.currentTarget.checked)}
             />
             {error ? (
               <Text role="alert" c="red">

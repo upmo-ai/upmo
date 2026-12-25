@@ -579,6 +579,7 @@ export type WorkspaceSettingsUpdate = {
   allow_member_routes: boolean;
   allow_member_connectors: boolean;
   allow_member_agents: boolean;
+  audit_client_details: boolean;
   sso_required: boolean;
 };
 
@@ -1784,6 +1785,7 @@ export function createStubApi(options: StubOptions = {}): ApiClient {
     allow_member_routes: true,
     allow_member_connectors: true,
     allow_member_agents: true,
+    audit_client_details: true,
     sso_required: false,
     updated_at: "2026-11-01T00:00:00Z",
   };

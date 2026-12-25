@@ -25,6 +25,7 @@ const stored = {
   allow_member_routes: false,
   allow_member_connectors: true,
   allow_member_agents: false,
+  audit_client_details: true,
   sso_required: false,
   updated_at: "2026-12-01T00:00:00Z",
 };
@@ -184,6 +185,7 @@ describe("workspace settings on a live brain", () => {
         allow_member_routes: false,
         allow_member_connectors: true,
         allow_member_agents: false,
+        audit_client_details: true,
         sso_required: false,
       },
     ]);
@@ -229,6 +231,7 @@ describe("workspace settings on a live brain", () => {
         allow_member_routes: true,
         allow_member_connectors: true,
         allow_member_agents: false,
+        audit_client_details: true,
         sso_required: false,
       },
     ]);
@@ -253,6 +256,49 @@ describe("workspace settings on a live brain", () => {
     const sent = state.bodies["PUT /api/workspace"]![0] as { name: string; allow_member_routes: boolean };
     expect(sent.name).toBe("Acme Labs");
     expect(sent.allow_member_routes).toBe(true);
+  });
+
+  it("records client details only when the saved workspace setting is on", async () => {
+    const state = brain();
+    renderAt("/admin/workspace");
+    await loaded();
+    const toggle = screen.getByRole("switch", { name: /^Record IP address and user agent in audit events/ }) as HTMLInputElement;
+    expect(toggle.checked).toBe(true);
+
+    fireEvent.click(toggle);
+    fireEvent.click(screen.getByRole("button", { name: "Save workspace" }));
+
+    expect(await screen.findByText("Workspace saved.")).toBeTruthy();
+    expect(state.bodies["PUT /api/workspace"]).toEqual([
+      {
+        name: "Northwind",
+        logo_url: "https://northwind.example/logo.png",
+        time_zone: "UTC",
+        locale: "en-US",
+        default_route: "auto",
+        default_agent_id: null,
+        allow_member_providers: true,
+        allow_member_routes: false,
+        allow_member_connectors: true,
+        allow_member_agents: false,
+        audit_client_details: false,
+        sso_required: false,
+      },
+    ]);
+  });
+
+  it("sends the freshly read client details setting when the switch is untouched", async () => {
+    const state = brain();
+    renderAt("/admin/workspace");
+    await loaded();
+    expect((screen.getByRole("switch", { name: /^Record IP address and user agent in audit events/ }) as HTMLInputElement).checked).toBe(true);
+
+    state.workspace = { ...state.workspace, audit_client_details: false, updated_at: "2026-12-22T00:00:00Z" };
+    type("Name", "Acme Labs");
+    fireEvent.click(screen.getByRole("button", { name: "Save workspace" }));
+
+    expect(await screen.findByText("Workspace saved.")).toBeTruthy();
+    expect((state.bodies["PUT /api/workspace"]![0] as { audit_client_details: boolean }).audit_client_details).toBe(false);
   });
 
   it("shows the agents error with Retry and disables Save workspace until the agents load", async () => {
