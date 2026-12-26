@@ -723,7 +723,7 @@ func TestCosineVec(t *testing.T) {
 
 func seedUser(t *testing.T, owner *pgxpool.Pool, id, name string) {
 	t.Helper()
-	if _, err := owner.Exec(context.Background(), `INSERT INTO identity.users (id, email, email_hash, email_hash_key_id, name, role_id, joined_at) SELECT $1, replace($1::text, '-', '') || '@example.com', decode(md5($1::text) || md5($1::text), 'hex'), 'test', $2, id, now() FROM identity.roles WHERE key = 'owner'`, id, name); err != nil {
+	if _, err := owner.Exec(context.Background(), `INSERT INTO identity.users (id, email, email_hash, email_hash_key_id, name, role_id, joined_at) SELECT $1::uuid, replace($1::uuid::text, '-', '') || '@example.com', decode(md5($1::uuid::text) || md5($1::uuid::text), 'hex'), 'test', $2, id, now() FROM identity.roles WHERE key = 'owner'`, id, name); err != nil {
 		t.Fatal(err)
 	}
 }
