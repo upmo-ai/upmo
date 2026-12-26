@@ -103,7 +103,7 @@ func (p personTx) Record(ctx context.Context, key app.Key, at time.Time) error {
 
 func (p personTx) Hashes(ctx context.Context) (active, forgotten [][32]byte, err error) {
 	rows, err := p.tx.Query(ctx, `
-		SELECT claim_hash, invalid_at IS NOT NULL AND superseded_by IS NULL
+		SELECT claim_hash, invalid_at IS NULL, invalid_at IS NOT NULL AND superseded_by IS NULL
 		FROM memory.facts
 		WHERE user_id = $1::uuid`, p.userID)
 	if err != nil {
@@ -112,8 +112,8 @@ func (p personTx) Hashes(ctx context.Context) (active, forgotten [][32]byte, err
 	defer rows.Close()
 	for rows.Next() {
 		var raw []byte
-		var gone bool
-		if err := rows.Scan(&raw, &gone); err != nil {
+		var current, gone bool
+		if err := rows.Scan(&raw, &current, &gone); err != nil {
 			return nil, nil, fmt.Errorf("memory: hashes: %w", err)
 		}
 		if len(raw) != 32 {
@@ -121,10 +121,10 @@ func (p personTx) Hashes(ctx context.Context) (active, forgotten [][32]byte, err
 		}
 		var hash [32]byte
 		copy(hash[:], raw)
-		if gone {
-			forgotten = append(forgotten, hash)
-		} else {
+		if current {
 			active = append(active, hash)
+		} else if gone {
+			forgotten = append(forgotten, hash)
 		}
 	}
 	if err := rows.Err(); err != nil {
@@ -171,23 +171,6 @@ func (p personTx) Subjects(ctx context.Context, source string) (domain.Subject, 
 	}
 	matching, other := splitSubjects(subjects, source)
 	subjects = append(matching, other...)
-	if len(subjects) > 30 {
-		subjects = subjects[:30]
-	}
-	if len(me.Attributes) > 100 {
-		me.Attributes = me.Attributes[:100]
-	}
-	left := 100 - len(me.Attributes)
-	for i := range subjects {
-		if left <= 0 {
-			subjects[i].Attributes = nil
-			continue
-		}
-		if len(subjects[i].Attributes) > left {
-			subjects[i].Attributes = subjects[i].Attributes[:left]
-		}
-		left -= len(subjects[i].Attributes)
-	}
 	listed, err := p.listedSubjects(ctx, source)
 	if err != nil {
 		return domain.Subject{}, nil, nil, err
@@ -281,22 +264,6 @@ func (p personTx) Confirm(ctx context.Context, hash [32]byte, at time.Time) erro
 	return nil
 }
 
-func (p personTx) ConfirmID(ctx context.Context, id string, at time.Time) error {
-	_, err := p.tx.Exec(ctx, `
-		UPDATE memory.facts
-		SET last_confirmed_at = $3
-		WHERE user_id = $1::uuid AND id = $2::uuid AND invalid_at IS NULL`,
-		p.userID, id, at)
-	if err != nil {
-		return fmt.Errorf("memory: confirm: %w", err)
-	}
-	return nil
-}
-
-func (p personTx) Near(ctx context.Context, model string, vector []float32) (string, string, error) {
-	return ScanNear(ctx, p.tx, p.userID, model, vector)
-}
-
 func (p personTx) Classify(ctx context.Context, fact app.Fact) (string, error) {
 	active, err := p.activeHash(ctx, fact.Hash)
 	if err != nil {
@@ -315,6 +282,11 @@ func (p personTx) Classify(ctx context.Context, fact app.Fact) (string, error) {
 	subjectID, err := p.subjectID(ctx, fact.Subject)
 	if err != nil {
 		return "", err
+	}
+	if subjectID != "" {
+		if err := p.learnAlias(ctx, subjectID, fact.Subject.Name, fact.Mention, fact.Text); err != nil {
+			return "", err
+		}
 	}
 	if subjectID != "" && active.subjectID == subjectID && active.attribute == fact.Attribute {
 		return "reinforce", nil
@@ -348,10 +320,11 @@ func (p personTx) Add(ctx context.Context, fact app.Fact) (string, error) {
 	if err != nil {
 		return "", err
 	}
-	if existed {
-		if err := p.learnAlias(ctx, subjectID, fact.Subject.Name, fact.Mention, fact.Text); err != nil {
-			return "", err
+	learnAlias := func() error {
+		if !existed {
+			return nil
 		}
+		return p.learnAlias(ctx, subjectID, fact.Subject.Name, fact.Mention, fact.Text)
 	}
 	active, err := p.activeHash(ctx, fact.Hash)
 	if err != nil {
@@ -363,7 +336,13 @@ func (p personTx) Add(ctx context.Context, fact app.Fact) (string, error) {
 	}
 	if active.id != "" {
 		if active.subjectID == "" && current.id != "" && !current.many && !active.validFrom.After(fact.At) && !current.validFrom.After(fact.At) {
+			if err := learnAlias(); err != nil {
+				return "", err
+			}
 			return p.replaceBoth(ctx, fact, subjectID, active, current)
+		}
+		if err := learnAlias(); err != nil {
+			return "", err
 		}
 		if err := p.Confirm(ctx, fact.Hash, fact.At); err != nil {
 			return "", err
@@ -380,9 +359,15 @@ func (p personTx) Add(ctx context.Context, fact app.Fact) (string, error) {
 	if current.id != "" {
 		fact.Many = current.many
 		if current.many {
+			if err := learnAlias(); err != nil {
+				return "", err
+			}
 			return p.insertTool(ctx, fact, subjectID, nil, "tool")
 		}
 		if fact.At.Before(current.validFrom) {
+			if err := learnAlias(); err != nil {
+				return "", err
+			}
 			return p.insertTool(ctx, fact, subjectID, &current, "tool")
 		}
 		if err := p.retire(ctx, []string{current.id}, fact.At); err != nil {
@@ -395,9 +380,12 @@ func (p personTx) Add(ctx context.Context, fact app.Fact) (string, error) {
 		if err := p.link(ctx, []string{current.id}, id); err != nil {
 			return "", err
 		}
+		if err := learnAlias(); err != nil {
+			return "", err
+		}
 		return "insert", nil
 	}
-	near, id, err := p.Near(ctx, fact.Model, fact.Vector)
+	near, id, err := ScanNear(ctx, p.tx, p.userID, fact.Model, fact.Vector)
 	if err != nil {
 		return "", err
 	}
@@ -405,10 +393,16 @@ func (p personTx) Add(ctx context.Context, fact app.Fact) (string, error) {
 		return "drop", nil
 	}
 	if near == "reinforce" {
-		if err := p.ConfirmID(ctx, id, fact.At); err != nil {
+		if err := learnAlias(); err != nil {
+			return "", err
+		}
+		if _, err := p.tx.Exec(ctx, `UPDATE memory.facts SET last_confirmed_at = $3 WHERE user_id = $1::uuid AND id = $2::uuid AND invalid_at IS NULL`, p.userID, id, fact.At); err != nil {
 			return "", err
 		}
 		return "reinforce", nil
+	}
+	if err := learnAlias(); err != nil {
+		return "", err
 	}
 	return p.insertTool(ctx, fact, subjectID, nil, "tool")
 }
@@ -488,7 +482,11 @@ func (p personTx) subjectID(ctx context.Context, subject domain.Subject) (string
 		return id, nil
 	}
 	var id string
-	err := p.tx.QueryRow(ctx, `SELECT id::text FROM memory.subjects WHERE user_id = $1::uuid AND identity_id IS NULL AND lower(name) = lower($2)`, p.userID, subject.Name).Scan(&id)
+	err := p.tx.QueryRow(ctx, `
+		SELECT id::text FROM memory.subjects
+		WHERE user_id = $1::uuid
+		  AND (identity_id IS NULL AND lower(name) = lower($2)
+		       OR EXISTS (SELECT 1 FROM unnest(aliases) AS alias WHERE lower(alias) = lower($2)))`, p.userID, subject.Name).Scan(&id)
 	if errors.Is(err, pgx.ErrNoRows) {
 		return "", nil
 	}

@@ -139,18 +139,6 @@ func (m *memStore) Confirm(context.Context, [32]byte, time.Time) error {
 	return nil
 }
 
-func (m *memStore) ConfirmID(_ context.Context, id string, _ time.Time) error {
-	m.confirmIDs = append(m.confirmIDs, id)
-	return nil
-}
-
-func (m *memStore) Near(context.Context, string, []float32) (string, string, error) {
-	if m.nearAction == "" {
-		return "insert", "", nil
-	}
-	return m.nearAction, m.nearID, nil
-}
-
 func (m *memStore) Classify(_ context.Context, fact Fact) (string, error) {
 	for _, hash := range m.forgotten {
 		if hash == fact.Hash {

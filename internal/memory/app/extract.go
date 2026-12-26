@@ -102,14 +102,8 @@ type Tx interface {
 	Hashes(ctx context.Context) (active, forgotten [][32]byte, err error)
 	Subjects(ctx context.Context, source string) (domain.Subject, []domain.Subject, []domain.Subject, error)
 	Confirm(ctx context.Context, hash [32]byte, at time.Time) error
-	ConfirmID(ctx context.Context, id string, at time.Time) error
-	Near(ctx context.Context, model string, vector []float32) (action, id string, err error)
 	Classify(ctx context.Context, fact Fact) (string, error)
 	Add(ctx context.Context, fact Fact) (string, error)
-}
-
-type kept struct {
-	fact Fact
 }
 
 // Extract redacts and fences the person's words, proposes at most five
@@ -165,11 +159,12 @@ func Extract(ctx context.Context, store Store, proposer Proposer, embedder Embed
 		if giveUp {
 			return tx.Record(ctx, src.key(), src.At)
 		}
-		_, forgotten, err := tx.Hashes(ctx)
+		active, forgotten, err := tx.Hashes(ctx)
 		if err != nil {
 			return err
 		}
-		var keep []kept
+		var facts []Fact
+		needsVectors := false
 		for _, item := range batch {
 			if domain.Redact(item.Subject) != item.Subject || domain.Redact(item.Attribute) != item.Attribute {
 				rep.Dropped++
@@ -193,15 +188,12 @@ func Extract(ctx context.Context, store Store, proposer Proposer, embedder Embed
 				PreparedSource:  prepared,
 				Candidate:       domain.Candidate(item),
 				DenyClaims:      src.Deny,
+				ActiveHashes:    active,
 				ForgottenHashes: forgotten,
 			})
-			switch got.Action {
-			case domain.ActionDrop:
+			if got.Action == domain.ActionDrop {
 				rep.Dropped++
 				continue
-			case domain.ActionReinforce:
-				// Exact hashes are classified with their resolved key below.
-			default:
 			}
 			action, err := tx.Classify(ctx, fact)
 			if err != nil {
@@ -210,19 +202,19 @@ func Extract(ctx context.Context, store Store, proposer Proposer, embedder Embed
 			switch action {
 			case "drop":
 				rep.Dropped++
-			case "reinforce":
-				if err := tx.Confirm(ctx, fact.Hash, src.At); err != nil {
-					return err
-				}
-				rep.Reinforced++
 			default:
-				keep = append(keep, kept{fact: fact})
+				if action == "embed" {
+					needsVectors = true
+				}
+				facts = append(facts, fact)
 			}
 		}
-		if len(keep) > 0 {
-			if err := embedKeep(ctx, tx, embedder, src, keep, &rep); err != nil {
+		if needsVectors {
+			if err := embedFacts(ctx, tx, embedder, facts, &rep); err != nil {
 				return err
 			}
+		} else if err := writeFacts(ctx, tx, facts, &rep); err != nil {
+			return err
 		}
 		return tx.Record(ctx, src.key(), src.At)
 	})
@@ -232,10 +224,10 @@ func Extract(ctx context.Context, store Store, proposer Proposer, embedder Embed
 	return rep, nil
 }
 
-func embedKeep(ctx context.Context, tx Tx, embedder Embedder, src Source, keep []kept, rep *Report) error {
-	texts := make([]string, len(keep))
-	for i, item := range keep {
-		texts[i] = item.fact.Claim
+func embedFacts(ctx context.Context, tx Tx, embedder Embedder, facts []Fact, rep *Report) error {
+	texts := make([]string, len(facts))
+	for i, fact := range facts {
+		texts[i] = fact.Claim
 	}
 	model, vectors, err := embedder.Embed(ctx, texts)
 	if err != nil {
@@ -244,16 +236,21 @@ func embedKeep(ctx context.Context, tx Tx, embedder Embedder, src Source, keep [
 	if model == "" {
 		return fmt.Errorf("memory: embed model is empty")
 	}
-	if len(vectors) != len(keep) {
-		return fmt.Errorf("memory: embed count %d, want %d", len(vectors), len(keep))
+	if len(vectors) != len(facts) {
+		return fmt.Errorf("memory: embed count %d, want %d", len(vectors), len(facts))
 	}
-	for i, item := range keep {
+	for i := range facts {
 		if err := domain.Valid(vectors[i]); err != nil {
 			return err
 		}
-		fact := item.fact
-		fact.Vector, fact.Model = vectors[i], model
-		action, err := tx.Add(ctx, fact)
+		facts[i].Vector, facts[i].Model = vectors[i], model
+	}
+	return writeFacts(ctx, tx, facts, rep)
+}
+
+func writeFacts(ctx context.Context, tx Tx, facts []Fact, rep *Report) error {
+	for _, fact := range facts {
+		action, err := tx.Classify(ctx, fact)
 		if err != nil {
 			return err
 		}
@@ -261,9 +258,23 @@ func embedKeep(ctx context.Context, tx Tx, embedder Embedder, src Source, keep [
 		case "drop":
 			rep.Dropped++
 		case "reinforce":
+			if err := tx.Confirm(ctx, fact.Hash, fact.At); err != nil {
+				return err
+			}
 			rep.Reinforced++
-		case "insert":
-			rep.Inserted++
+		default:
+			action, err = tx.Add(ctx, fact)
+			if err != nil {
+				return err
+			}
+			switch action {
+			case "drop":
+				rep.Dropped++
+			case "reinforce":
+				rep.Reinforced++
+			case "insert":
+				rep.Inserted++
+			}
 		}
 	}
 	return nil

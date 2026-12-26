@@ -360,7 +360,7 @@ func TestOwnFirstName(t *testing.T) {
 		t.Fatal(err)
 	}
 	seedUser(t, owner, bobID, "Ada Byron")
-	if _, err := app.Extract(context.Background(), store, proposal("Ada works in Berlin", "Ada", "Ada", "work city", false), &scriptEmbed{model: "model-a"}, canned(82, "Ada works in Berlin")); err != nil {
+	if _, err := app.Extract(context.Background(), store, proposal("Ada works in Berlin", "Ada", "Ada", "work city", false), &scriptEmbed{model: "model-a", vecs: [][]float32{axisVec(1)}}, canned(82, "Ada works in Berlin")); err != nil {
 		t.Fatal(err)
 	}
 	var own, unlinked int
@@ -674,6 +674,26 @@ func TestAliasIsLearned(t *testing.T) {
 	if !contains(aliases, "acme ltd") || subjects != 1 {
 		t.Fatalf("aliases=%q subjects=%d", aliases, subjects)
 	}
+
+	t.Run("later batch item uses the learned alias", func(t *testing.T) {
+		owner := up(t)
+		seedUser(t, owner, adaID, "Ada")
+		store := postgres.Facts{Pool: pgtest.App(t, owner)}
+		if _, err := app.Extract(context.Background(), store, proposal("Acme pays late", "Acme", "Acme", "payment behavior", false), &scriptEmbed{model: "model-a"}, canned(122, "Acme pays late")); err != nil {
+			t.Fatal(err)
+		}
+		prop := &scriptPropose{bodies: []string{`[{"claim":"Acme pays late","changes_behavior":true,"subject":"Acme","mention":"Acme Ltd","attribute":"payment behavior","many":false},{"claim":"Acme is based in Oslo","changes_behavior":true,"subject":"Acme Ltd","mention":"Acme Ltd","attribute":"office city","many":false}]`}}
+		if _, err := app.Extract(context.Background(), store, prop, &scriptEmbed{model: "model-a", vecs: [][]float32{axisVec(0), axisVec(1)}}, canned(123, "Acme Ltd pays late and is based in Oslo")); err != nil {
+			t.Fatal(err)
+		}
+		var subjects int
+		if err := owner.QueryRow(context.Background(), `SELECT count(*) FROM memory.subjects WHERE user_id = $1`, adaID).Scan(&subjects); err != nil {
+			t.Fatal(err)
+		}
+		if subjects != 1 {
+			t.Fatalf("subjects=%d, want 1", subjects)
+		}
+	})
 
 	t.Run("pronoun is not an alias", func(t *testing.T) {
 		owner := up(t)

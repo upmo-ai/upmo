@@ -83,13 +83,13 @@ func parseProposal(raw json.RawMessage) (Proposal, error) {
 	if item.Claim == "" {
 		return Proposal{}, fmt.Errorf("propose: empty claim")
 	}
-	if n := utf8.RuneCountInString(item.Subject); n < 1 || n > 80 {
+	if n := utf8.RuneCountInString(item.Subject); n < 1 || n > 80 || SubjectKey(item.Subject) == "" {
 		return Proposal{}, fmt.Errorf("propose: subject length")
 	}
 	if n := utf8.RuneCountInString(item.Mention); n > 80 {
 		return Proposal{}, fmt.Errorf("propose: mention length")
 	}
-	if n := utf8.RuneCountInString(item.Attribute); n < 1 || n > 40 {
+	if n := utf8.RuneCountInString(item.Attribute); n < 1 || n > 40 || strings.TrimSpace(item.Attribute) == "" {
 		return Proposal{}, fmt.Errorf("propose: attribute length")
 	}
 	return item, nil

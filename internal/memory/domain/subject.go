@@ -27,16 +27,26 @@ func ResolveSubject(personID, personName string, subjects, listed []Subject, inp
 		}
 		return Subject{Name: personName, IdentityID: personID, IdentityKind: "person"}
 	}
-	if got, ok := oneMatch(subjects, key, false); ok {
+	if got, matches := oneMatch(subjects, key, false); matches == 1 {
 		return got
+	} else if matches > 1 {
+		return Subject{Name: name}
 	}
-	if got, ok := oneMatch(listed, key, true); ok {
+	candidates := []Subject{{Name: personName, IdentityID: personID, IdentityKind: "person"}}
+	for _, subject := range listed {
+		if subject.IdentityID == personID {
+			candidates[0] = subject
+			continue
+		}
+		candidates = append(candidates, subject)
+	}
+	if got, matches := oneMatch(candidates, key, true); matches == 1 {
 		return got
 	}
 	return Subject{Name: name}
 }
 
-func oneMatch(subjects []Subject, key string, prefix bool) (Subject, bool) {
+func oneMatch(subjects []Subject, key string, prefix bool) (Subject, int) {
 	var matched []Subject
 	for _, subject := range subjects {
 		if subjectKey(subject.Name) == key || (!prefix && anyAlias(subject.Aliases, key)) || (prefix && prefixName(key, subject.Name)) {
@@ -44,9 +54,9 @@ func oneMatch(subjects []Subject, key string, prefix bool) (Subject, bool) {
 		}
 	}
 	if len(matched) != 1 {
-		return Subject{}, false
+		return Subject{}, len(matched)
 	}
-	return matched[0], true
+	return matched[0], 1
 }
 
 func anyAlias(aliases []string, key string) bool {
