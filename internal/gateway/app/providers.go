@@ -86,6 +86,11 @@ func (c Caller) mayShare() bool {
 	return c.hasAllow(domain.SharePermission)
 }
 
+// MayManage reports whether the caller holds settings:manage.
+func (c Caller) MayManage() bool {
+	return c.mayShare()
+}
+
 // mayViewUsage reports whether Allow holds usage:view.
 func (c Caller) mayViewUsage() bool {
 	return c.hasAllow(domain.UsageViewPermission)

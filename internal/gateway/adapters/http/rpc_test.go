@@ -95,6 +95,27 @@ func TestReindexEmbedBodyChecksActor(t *testing.T) {
 	}
 }
 
+func TestTestEmbedBodyRefusesCallerControlledFields(t *testing.T) {
+	valid := embedBody{Test: &struct {
+		AccountID string `json:"account_id"`
+		Model     string `json:"model"`
+	}{AccountID: "018f3b2c-7a10-7c4a-8e11-0000000000a1", Model: "embed"}, actorBody: actorBody{UserID: "018f3b2c-7a10-7c4a-8e11-0000000000a2", Source: domain.SourceSystem}}
+	if err := valid.check(); err != nil {
+		t.Fatal(err)
+	}
+	for _, changed := range []embedBody{
+		{Test: valid.Test, Route: "route", actorBody: valid.actorBody},
+		{Test: valid.Test, CredentialRef: "key", actorBody: valid.actorBody},
+		{Test: valid.Test, Inputs: []string{"text"}, actorBody: valid.actorBody},
+		{Test: valid.Test, Reindex: true, actorBody: valid.actorBody},
+		{Test: valid.Test, actorBody: actorBody{Source: domain.SourceKnowledge}},
+	} {
+		if err := changed.check(); !errors.Is(err, domain.ErrTestEmbedBody) {
+			t.Fatalf("test body error = %v, want fixed refusal", err)
+		}
+	}
+}
+
 func TestChatStreamRefusesABadImagePart(t *testing.T) {
 	provider := &countingStream{}
 	ledger := &countingLedger{}

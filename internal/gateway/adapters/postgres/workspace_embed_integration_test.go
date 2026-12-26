@@ -205,6 +205,76 @@ func TestEmbedWithoutRouteRefusesACredential(t *testing.T) {
 	}
 }
 
+// UPM-366 5.a and 5.b: a test embeds exactly the fixed text through a
+// candidate account, bills it as system work for the requesting person, and
+// records provider failures too.
+func TestEmbedTestCall(t *testing.T) {
+	w := newWSWorld(t)
+	good := `{"user_id":"` + wsPerson + `","source":"system","test":{"account_id":"` + wsShared + `","model":"m1"}}`
+	status, body, _ := w.embed(t, good)
+	if status != http.StatusOK || body == "" || len(w.adapter.calls) != 1 || len(w.adapter.calls[0].Inputs) != 1 || w.adapter.calls[0].Inputs[0] != domain.TestEmbeddingText {
+		t.Fatalf("test = %d %q calls=%+v, want 200 and fixed input", status, body, w.adapter.calls)
+	}
+	w.adapter.fail = map[string]domain.FailureClass{"m1": domain.ClassInternal}
+	status, _, _ = w.embed(t, good)
+	if status != http.StatusBadRequest || len(w.adapter.calls) != 2 {
+		t.Fatalf("failed test = %d calls=%d, want 400 and 2", status, len(w.adapter.calls))
+	}
+	want := []wsLedgerRow{
+		{domain.TestEmbeddingRoute + "#0", wsShared, wsPerson, "system", "m1"},
+		{domain.TestEmbeddingRoute + "#0", wsShared, wsPerson, "system", "m1"},
+	}
+	if got := w.ledger(t); len(got) != len(want) || got[0] != want[0] || got[1] != want[1] {
+		t.Fatalf("ledger = %+v, want %+v", got, want)
+	}
+	wrong := newWSWorld(t)
+	wrong.adapter.badDimensions = map[string]int{"m1": 768}
+	status, body, _ = wrong.embed(t, good)
+	if status != http.StatusUnprocessableEntity || body != domain.ErrTestEmbedding.Error() || len(wrong.ledger(t)) != 1 {
+		t.Fatalf("wrong vector = %d %q ledger=%+v, want 422 %q and one row", status, body, wrong.ledger(t), domain.ErrTestEmbedding)
+	}
+	for _, body := range []string{
+		`{"route":"x","user_id":"` + wsPerson + `","source":"system","test":{"account_id":"` + wsShared + `","model":"m1"}}`,
+		`{"credential_ref":"x","user_id":"` + wsPerson + `","source":"system","test":{"account_id":"` + wsShared + `","model":"m1"}}`,
+		`{"inputs":["caller text"],"user_id":"` + wsPerson + `","source":"system","test":{"account_id":"` + wsShared + `","model":"m1"}}`,
+		`{"reindex":true,"user_id":"` + wsPerson + `","source":"system","test":{"account_id":"` + wsShared + `","model":"m1"}}`,
+		`{"source":"system","test":{"account_id":"` + wsShared + `","model":"m1"}}`,
+		`{"user_id":"` + wsPerson + `","source":"knowledge","test":{"account_id":"` + wsShared + `","model":"m1"}}`,
+	} {
+		status, body, _ := w.embed(t, body)
+		if status != http.StatusBadRequest || body != domain.ErrTestEmbedBody.Error() {
+			t.Fatalf("bad test body = %d %q, want 400 %q", status, body, domain.ErrTestEmbedBody)
+		}
+	}
+	for _, change := range []string{
+		`UPDATE gateway.provider_accounts SET visibility = 'private' WHERE id = $1::uuid`,
+		`UPDATE gateway.provider_accounts SET visibility = 'team', team_ids = ARRAY[gen_random_uuid()] WHERE id = $1::uuid`,
+	} {
+		if _, err := w.owner.Exec(context.Background(), change, wsShared); err != nil {
+			t.Fatal(err)
+		}
+		status, _, _ = w.embed(t, good)
+		if status != http.StatusBadRequest || len(w.adapter.calls) != 2 {
+			t.Fatalf("%s: test = %d calls=%d, want 400 and 2", change, status, len(w.adapter.calls))
+		}
+	}
+
+	// The workspace limit holds for a test call too.
+	limited := newWSWorld(t)
+	for _, change := range []string{
+		`UPDATE gateway.provider_accounts SET plan_kind = 'metered'`,
+		`INSERT INTO gateway.usage_limits (kind, amount_micro_usd) VALUES ('workspace', 0)`,
+	} {
+		if _, err := limited.owner.Exec(context.Background(), change); err != nil {
+			t.Fatal(err)
+		}
+	}
+	status, _, _ = limited.embed(t, good)
+	if status != http.StatusTooManyRequests || len(limited.adapter.calls) != 0 {
+		t.Fatalf("test over the limit = %d calls=%d, want 429 and 0", status, len(limited.adapter.calls))
+	}
+}
+
 // UPM-565 2.b, 2.c, 9.a and 9.b: a reindex call is system-only, bills the
 // workspace route, and its account is checked both before and during key use.
 func TestReindexKeyMode(t *testing.T) {

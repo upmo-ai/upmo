@@ -108,15 +108,21 @@ func (p Providers) SetPricingMap(ctx context.Context, who app.Caller, accountID 
 // exact vendor catalog pricing, cross-provider (”) fallback pricing, and
 // vendor highest rate for one call on accountID. Uses the store's serving pool.
 func (s Store) LookupCallPricing(ctx context.Context, accountID, vendor, model string) (app.CallPricing, error) {
+	return s.lookupCallPricing(ctx, s.Pool, accountID, vendor, model)
+}
+
+// lookupCallPricing is LookupCallPricing against q so a settings estimate
+// reads account pricing under the same row-security transaction as its size.
+func (s Store) lookupCallPricing(ctx context.Context, q querier, accountID, vendor, model string) (app.CallPricing, error) {
 	var out app.CallPricing
 	catalogModel := model
-	if s.Pool == nil {
+	if q == nil {
 		return out, nil
 	}
 	if _, err := uuid.Parse(accountID); err == nil {
 		var pricingVendor string
 		var raw []byte
-		if err := s.Pool.QueryRow(ctx, `SELECT pricing_provider, pricing_models FROM gateway.provider_accounts WHERE id=$1::uuid`, accountID).Scan(&pricingVendor, &raw); err != nil && !errors.Is(err, pgx.ErrNoRows) {
+		if err := q.QueryRow(ctx, `SELECT pricing_provider, pricing_models FROM gateway.provider_accounts WHERE id=$1::uuid`, accountID).Scan(&pricingVendor, &raw); err != nil && !errors.Is(err, pgx.ErrNoRows) {
 			return app.CallPricing{}, err
 		}
 		var mapped map[string]string
@@ -131,13 +137,13 @@ func (s Store) LookupCallPricing(ctx context.Context, accountID, vendor, model s
 		if mapped[model] != "" {
 			catalogModel = mapped[model]
 		}
-		ov, err := readOverride(ctx, s.Pool, accountID, model)
+		ov, err := readOverride(ctx, q, accountID, model)
 		if err != nil {
 			return app.CallPricing{}, err
 		}
 		out.Override = ov
 
-		seen, err := readSeenModel(ctx, s.Pool, accountID, model)
+		seen, err := readSeenModel(ctx, q, accountID, model)
 		if err != nil {
 			return app.CallPricing{}, err
 		}
@@ -147,14 +153,14 @@ func (s Store) LookupCallPricing(ctx context.Context, accountID, vendor, model s
 			}
 		}
 	}
-	cat, found, cross, err := s.lookupCatalogPrices(ctx, vendor, catalogModel)
+	cat, found, cross, err := s.lookupCatalogPrices(ctx, q, vendor, catalogModel)
 	if err != nil {
 		return app.CallPricing{}, err
 	}
 	out.Catalog = cat
 	out.CatalogFound = found
 	out.CrossProvider = cross
-	if rate, hasRate, err := s.EstimateRate(ctx, vendor); err != nil {
+	if rate, hasRate, err := s.estimateRate(ctx, q, vendor); err != nil {
 		return app.CallPricing{}, err
 	} else if hasRate && rate > 0 {
 		out.EstimateRate = rate
