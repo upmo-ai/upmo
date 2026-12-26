@@ -280,14 +280,14 @@ func (w TaskRunWorker) runTaskTurn(ctx context.Context, args app.RunJobArgs) err
 			}
 			history = answerAwait(history, outcomes)
 		}
-		denials, denialSeen, err := w.Store.PlanDenials(ctx, access, args.TaskID)
+		notes, notesSeen, err := w.Store.DecisionNotes(ctx, access, args.TaskID)
 		if err != nil {
 			return w.snoozeOrFail(ctx, access, args, claim.Token, true)
 		}
-		for _, text := range denials {
+		for _, text := range notes {
 			history = append(history, agentloop.Message{Role: agentloop.RoleUser, Text: text})
 		}
-		decisionSeen = denialSeen
+		decisionSeen = notesSeen
 		lines, last, err := w.Store.ParentLines(ctx, access, args.TaskID)
 		if err != nil {
 			return w.snoozeOrFail(ctx, access, args, claim.Token, true)

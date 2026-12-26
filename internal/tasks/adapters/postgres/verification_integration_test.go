@@ -151,7 +151,7 @@ func TestVerifierBrakeLimits(t *testing.T) {
 				if round == 2 && test.gaps[0] == test.gaps[1] {
 					wantStatus = domain.Planning
 				} else if round == len(test.gaps) {
-					wantStatus = domain.Failed
+					wantStatus = domain.NeedsApproval
 				}
 				if got := taskStatus(t, owner, task.ID); got != string(wantStatus) {
 					t.Fatalf("round %d status=%s, want %s", round, got, wantStatus)
@@ -180,8 +180,8 @@ func TestVerifierBrakeLimits(t *testing.T) {
 					t.Fatalf("round %d had unexpected batches and sizes: %s", round, got)
 				}
 			}
-			if got := taskText(t, owner, `SELECT cause FROM tasks.tasks WHERE id=$1::uuid`, task.ID); got != test.cause {
-				t.Fatalf("cause=%q, want %q", got, test.cause)
+			if got := taskText(t, owner, `SELECT cause FROM tasks.tasks WHERE id=$1::uuid`, task.ID); got != "" {
+				t.Fatalf("cause=%q, want none", got)
 			}
 			if test.changed {
 				if got := taskInt(t, owner, `SELECT count(*) FROM tasks.approvals WHERE task_id=$1::uuid AND state='pending' AND reason='plan' AND tool='submit_plan' AND action='Revised plan'`, task.ID); got != 1 {
@@ -194,6 +194,9 @@ func TestVerifierBrakeLimits(t *testing.T) {
 				}
 				if got := taskInt(t, owner, `SELECT failures FROM tasks.tasks WHERE id=$1::uuid`, task.ID); got != want {
 					t.Fatalf("terminal failures=%d, want %d", got, want)
+				}
+				if got := taskText(t, owner, `SELECT string_agg(reason || '|' || from_status || '|' || state, ',') FROM tasks.approvals WHERE task_id=$1::uuid`, task.ID); got != test.cause+"|Verifying|pending" {
+					t.Fatalf("approvals=%q, want one pending %s", got, test.cause)
 				}
 			}
 		})
@@ -718,7 +721,7 @@ func TestResumeWhilePendingApprovalIsRefused(t *testing.T) {
 	if _, err := store.Decide(ctx, ownerAccess, approvalID, domain.Approve); err != nil {
 		t.Fatal(err)
 	}
-	if got := taskStatus(t, owner, task.ID); got != string(domain.Verifying) {
+	if got := taskStatus(t, owner, task.ID); got != string(domain.Working) {
 		t.Fatalf("approved status = %s", got)
 	}
 	var stalls, failures int
@@ -827,7 +830,7 @@ func TestApprovalReasonRoutingSharedViewerSelectAndEditorDecide(t *testing.T) {
 	if _, err := store.Decide(ctx, ownerAccess, held.ID, domain.Approve); err != nil {
 		t.Fatal(err)
 	}
-	if got := taskStatus(t, owner, stalled.ID); got != string(domain.Verifying) {
+	if got := taskStatus(t, owner, stalled.ID); got != string(domain.Working) {
 		t.Fatalf("stalled approve = %s", got)
 	}
 	var stalls, failures int
