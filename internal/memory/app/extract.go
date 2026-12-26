@@ -10,10 +10,10 @@ import (
 	"time"
 
 	"github.com/google/uuid"
+	"golang.org/x/text/unicode/norm"
 
 	"github.com/upmo-ai/upmo/internal/memory/domain"
 	"github.com/upmo-ai/upmo/internal/platform/trustfence"
-	"golang.org/x/text/unicode/norm"
 )
 
 // ErrRetry is a transient proposer or embed failure. The caller retries.
