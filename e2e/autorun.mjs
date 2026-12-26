@@ -111,6 +111,24 @@ try {
     if (text !== want) throw new Error(`bell badge shows ${JSON.stringify(text)}, expected ${JSON.stringify(want)}`);
   }
 
+  // The bell holds exactly one unread row, wantRow; it closes again after.
+  async function expectOneRow(wantRow) {
+    await expectBell(page, 1);
+    await button(page, "Notifications, 1 unread").click();
+    const bellDialog = page.getByRole("dialog", { name: /^Notifications/ });
+    await bellDialog.waitFor();
+    const rowTexts = (
+      await bellDialog.getByRole("list", { name: "Notifications" }).getByRole("listitem").allInnerTexts()
+    ).map((text) => text.replace(/\s+/g, " ").trim());
+    if (JSON.stringify(rowTexts) !== JSON.stringify([wantRow])) {
+      throw new Error(`bell rows ${JSON.stringify(rowTexts)}, expected ${JSON.stringify([wantRow])}`);
+    }
+    // Escape closes only once focus is inside the popover.
+    await page.waitForFunction(() => document.activeElement?.closest("[role='dialog']") != null);
+    await page.keyboard.press("Escape");
+    await bellDialog.waitFor({ state: "hidden" });
+  }
+
   async function headerStatus(want, timeout) {
     await page.waitForFunction(
       (expected) => (document.querySelector(".task-header .upmo-status-badge")?.innerText ?? "").trim() === expected,
@@ -227,19 +245,7 @@ try {
     const group = page.getByRole("group", { name: planGroup });
     await group.waitFor({ timeout: 90_000 });
     await headerStatus("Needs approval", 30_000);
-    await expectBell(page, 1);
-    await page.getByRole("button", { name: "Notifications, 1 unread", exact: true }).click();
-    const bellDialog = page.getByRole("dialog", { name: /^Notifications/ });
-    await bellDialog.waitFor();
-    const rowTexts = (
-      await bellDialog.getByRole("list", { name: "Notifications" }).getByRole("listitem").allInnerTexts()
-    ).map((text) => text.replace(/\s+/g, " ").trim());
-    const wantRow = `Unread: ${goal} Needs your approval Review`;
-    if (JSON.stringify(rowTexts) !== JSON.stringify([wantRow])) {
-      throw new Error(`bell rows ${JSON.stringify(rowTexts)}, expected ${JSON.stringify([wantRow])}`);
-    }
-    await page.keyboard.press("Escape");
-    await bellDialog.waitFor({ state: "hidden" });
+    await expectOneRow(`Unread: ${goal} Needs your approval Review`);
 
     // 5.g and 5.h: approve, and the task runs to Done without a reload.
     await button(group, "Approve").click();
@@ -252,7 +258,8 @@ try {
       await result.elementHandle(),
       { timeout: 30_000 },
     );
-    await expectBell(page, 0);
+    // The finished task leaves one notice for its owner.
+    await expectOneRow(`Unread: ${goal} Finished Dismiss`);
     if ((await page.getByText("Continue by calling submit_plan or task_done.").count()) !== 0) {
       throw new Error("the runner nudged the fake-task model, so a turn was spent on plain text");
     }

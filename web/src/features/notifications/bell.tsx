@@ -19,9 +19,10 @@ const kindOrder = {
   question: 1,
   limit_reached: 2,
   limit_near: 3,
-  proposal: 4,
-  finished: 5,
-  failed: 6,
+  paused: 4,
+  proposal: 5,
+  finished: 6,
+  failed: 7,
 } as const satisfies Record<NotificationKind, number>;
 
 const kindCopy = {
@@ -32,6 +33,7 @@ const kindCopy = {
   failed: { label: "Failed", icon: "status.failed" },
   limit_near: { label: "Near a spend limit", icon: "nav.usage" },
   limit_reached: { label: "Spend limit reached", icon: "nav.usage" },
+  paused: { label: "Paused", icon: "status.paused" },
 } as const satisfies Record<NotificationKind, { label: string; icon: IconConcept }>;
 
 // How long the empty-state announcement stays in the status region.
