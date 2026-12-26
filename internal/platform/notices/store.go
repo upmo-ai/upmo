@@ -239,6 +239,32 @@ func (s Store) Dismiss(ctx context.Context, userID, id uuid.UUID) (bool, error) 
 	return stored, nil
 }
 
+// DismissProposalTx dismisses one of userID's live proposals inside tx. It
+// reports false when no live proposal of theirs has that id.
+func DismissProposalTx(ctx context.Context, tx pgx.Tx, userID, id uuid.UUID) (bool, error) {
+	if err := setUser(ctx, tx, userID); err != nil {
+		return false, err
+	}
+	tag, err := tx.Exec(ctx, `
+		UPDATE notices.notifications
+		SET dismissed_at = now()
+		WHERE id = $1 AND kind = 'proposal' AND dismissed_at IS NULL`, id)
+	if err != nil {
+		return false, fmt.Errorf("notices: dismiss proposal: %w", err)
+	}
+	if tag.RowsAffected() != 1 {
+		return false, nil
+	}
+	if err := audit.Record(ctx, tx, audit.Event{
+		Action:   audit.NotificationDismiss,
+		Outcome:  audit.Success,
+		TargetID: id.String(),
+	}); err != nil {
+		return false, err
+	}
+	return true, nil
+}
+
 func setUser(ctx context.Context, tx pgx.Tx, userID uuid.UUID) error {
 	_, err := tx.Exec(ctx, `SELECT set_config('upmo.user_id', $1, true)`, userID.String())
 	return err

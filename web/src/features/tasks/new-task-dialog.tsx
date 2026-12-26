@@ -4,15 +4,32 @@ import { Link, useNavigate } from "@tanstack/react-router";
 import { useRef, useState, type FormEvent } from "react";
 import { Button, Dialog, Input, Select, Textarea } from "@upmo-ai/components";
 
-import { BrainError, TASKS_KEY, agentsQueryKey, useApi, useWrite, type ApiClient } from "../../app/api";
+import {
+  BrainError,
+  NOTIFICATIONS_KEY,
+  TASKS_KEY,
+  agentsQueryKey,
+  notificationsQueryKey,
+  useApi,
+  useWrite,
+  type ApiClient,
+} from "../../app/api";
 import { pickableAgents } from "../chat/picks";
 import { usdToMicro } from "../providers/models";
 import { budgetProblem, goalMax, goalProblem } from "./rules";
 
 const sandboxFailed = "the task sandbox could not start";
+const proposalGone = "the proposal is gone";
+
+/** A proposal the dialog starts from: its title is the first goal. */
+export interface StartProposal {
+  id: string;
+  title: string;
+}
 
 function createProblem(error: Error) {
   if (error instanceof BrainError) {
+    if (error.status === 409 && error.error === proposalGone) return "This proposal was already started or dismissed.";
     if (error.status === 400 && error.error === "agent not usable") {
       return "That agent cannot run tasks right now. Pick another.";
     }
@@ -29,20 +46,20 @@ function createProblem(error: Error) {
   return error.message;
 }
 
-export function NewTaskDialog({ opened, onClose }: { opened: boolean; onClose: () => void }) {
+export function NewTaskDialog({ opened, onClose, proposal }: { opened: boolean; onClose: () => void; proposal?: StartProposal }) {
   if (!opened) return null;
   return (
     <Dialog opened onClose={onClose} title="New task" withCloseButton={false}>
-      <NewTaskForm onClose={onClose} />
+      <NewTaskForm onClose={onClose} proposal={proposal} />
     </Dialog>
   );
 }
 
-function NewTaskForm({ onClose }: { onClose: () => void }) {
+function NewTaskForm({ onClose, proposal }: { onClose: () => void; proposal?: StartProposal }) {
   const api = useApi();
   const navigate = useNavigate();
   const queryClient = useQueryClient();
-  const [goal, setGoal] = useState("");
+  const [goal, setGoal] = useState(proposal?.title ?? "");
   const [pickedAgentId, setPickedAgentId] = useState<string | null>(null);
   const [budget, setBudget] = useState("2.00");
   const [touched, setTouched] = useState(false);
@@ -66,7 +83,7 @@ function NewTaskForm({ onClose }: { onClose: () => void }) {
 
   const create = useWrite(
     (input: Parameters<ApiClient["createTask"]>) => api.createTask(...input),
-    [TASKS_KEY],
+    proposal ? [TASKS_KEY, NOTIFICATIONS_KEY] : [TASKS_KEY],
     {
       shown: true,
       onSuccess: async (created) => {
@@ -78,6 +95,9 @@ function NewTaskForm({ onClose }: { onClose: () => void }) {
         setFailedTaskId(cause instanceof BrainError && cause.status === 503 && cause.error === sandboxFailed ? cause.taskId : undefined);
         // The brain may have made the task before it refused (a 503 leaves it Failed), so the list is stale.
         await queryClient.invalidateQueries({ queryKey: TASKS_KEY });
+        if (cause instanceof BrainError && cause.status === 409 && cause.error === proposalGone) {
+          await queryClient.invalidateQueries({ queryKey: notificationsQueryKey() });
+        }
       },
     },
   );
@@ -93,9 +113,14 @@ function NewTaskForm({ onClose }: { onClose: () => void }) {
     const amount = usdToMicro(budget);
     if (amount === null) return;
     setFailure("");
-    const input = JSON.stringify([goal.trim(), agent.id, amount]);
+    const input = JSON.stringify([goal.trim(), agent.id, amount, proposal?.id ?? ""]);
     if (openKey.current?.input !== input) openKey.current = { input, key: crypto.randomUUID() };
-    create.mutate([goal.trim(), undefined, { agentId: agent.id, budgetMicroUsd: amount, idempotencyKey: openKey.current.key }]);
+    create.mutate([goal.trim(), undefined, {
+      agentId: agent.id,
+      budgetMicroUsd: amount,
+      idempotencyKey: openKey.current.key,
+      ...(proposal ? { proposalId: proposal.id } : {}),
+    }]);
   };
 
   return (

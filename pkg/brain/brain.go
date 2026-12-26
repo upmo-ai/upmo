@@ -923,6 +923,17 @@ func buildHandler(
 	taskBook := tasks.NewStore(pool, ideps.runner, work)
 	taskBook.RunnerReady = func() bool { return ideps.taskWorkerRegistered }
 	taskBook.ReplaceTaskGrants = taskGrants{members: members}.ReplaceTaskGrantsTx
+	taskBook.DismissProposal = func(ctx context.Context, tx pgx.Tx, userID, proposalID string) (bool, error) {
+		user, err := uuid.Parse(userID)
+		if err != nil {
+			return false, err
+		}
+		proposal, err := uuid.Parse(proposalID)
+		if err != nil {
+			return false, err
+		}
+		return notices.DismissProposalTx(ctx, tx, user, proposal)
+	}
 	var editorSigner tasks.EditorSigner
 	if cfg.EditorKey != "" {
 		editorTokens, err := tasks.NewEditorTokens(cfg.EditorKey, cfg.EditorKeyPrevious)

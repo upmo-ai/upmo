@@ -700,7 +700,8 @@ export interface ApiClient {
    * POST /api/tasks {goal, repo?, tool_classes?} answers 201 {id, status, goal}.
    * Auto-run opens use an agent, a budget in micro-USD, and an idempotency key.
    */
-  createTask(goal: string, repo?: string, auto?: { agentId: string; budgetMicroUsd: number; idempotencyKey: string }): Promise<NewTask>;
+  /** auto.proposalId names the proposal the open dismisses in the same write. */
+  createTask(goal: string, repo?: string, auto?: { agentId: string; budgetMicroUsd: number; idempotencyKey: string; proposalId?: string }): Promise<NewTask>;
   defaultAgentId(): Promise<string | null>;
   /** GET /api/workspace `name`. A missing or blank name is refused. */
   workspaceName(): Promise<string>;
@@ -2065,7 +2066,7 @@ export function createStubApi(options: StubOptions = {}): ApiClient {
       const source = auto ? undefined : repo?.trim();
       const problem = goalProblem(title) ?? (source ? repoProblem(source) : null);
       if (problem) throw new Error(problem);
-      const input = auto ? JSON.stringify([currentMemberId, title, auto.agentId, auto.budgetMicroUsd]) : "";
+      const input = auto ? JSON.stringify([currentMemberId, title, auto.agentId, auto.budgetMicroUsd, auto.proposalId ?? ""]) : "";
       if (auto) {
         const opened = autoOpens.get(auto.idempotencyKey);
         if (opened) {
@@ -2074,6 +2075,13 @@ export function createStubApi(options: StubOptions = {}): ApiClient {
         }
         if (!pickableAgents(agentProfiles).some((agent) => agent.id === auto.agentId)) {
           throw new BrainError(400, "agent not usable");
+        }
+        if (auto.proposalId !== undefined) {
+          const proposalId = auto.proposalId;
+          if (!notifications.some((item) => item.id === proposalId && item.kind === "proposal")) {
+            throw new BrainError(409, "the proposal is gone");
+          }
+          notifications = notifications.filter((item) => item.id !== proposalId);
         }
       }
       const id = nextId("task");
