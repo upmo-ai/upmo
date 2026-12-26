@@ -1352,7 +1352,7 @@ describe("UPM-318 chat attachments", () => {
       ...base,
       chats: {
         ...base.chats,
-        async list() { return [{ id: chat.id, title: chat.title, preview: "look", last_activity: "2026-12-25T00:00:00Z" }]; },
+        async list() { return [{ id: chat.id, title: "Images", preview: "look", last_activity: "2026-12-25T00:00:00Z" }]; },
         async get() { return chat; },
       },
     };

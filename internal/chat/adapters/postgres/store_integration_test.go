@@ -145,6 +145,18 @@ func TestSayStoresImages(t *testing.T) {
 		t.Fatal(err)
 	}
 	raw := pngBytes(t)
+	// An image the table refuses takes the line and the image before it along.
+	if err := app.Say(ctx, store, ownerAccess, opened.ID, "refused", app.Picks{Attachments: []domain.Attachment{
+		{Name: "photo.png", Mime: "image/png", SizeBytes: len(raw), Bytes: raw},
+		{Name: "empty.png", Mime: "image/png", Bytes: []byte{}},
+	}}); err == nil {
+		t.Fatal("an empty image was stored")
+	}
+	var leftovers int
+	if err := owner.QueryRow(ctx, `
+		SELECT (SELECT count(*) FROM chat.lines WHERE chat_id = $1::uuid) + (SELECT count(*) FROM chat.images WHERE chat_id = $1::uuid)`, opened.ID).Scan(&leftovers); err != nil || leftovers != 0 {
+		t.Fatalf("rows after a refused message = %d err=%v, want 0", leftovers, err)
+	}
 	if err := app.Say(ctx, store, ownerAccess, opened.ID, "image and notes", app.Picks{Attachments: []domain.Attachment{
 		{Name: "photo.png", Mime: "image/png", SizeBytes: len(raw), Bytes: raw},
 		{Name: "notes.md", Mime: "text/markdown", SizeBytes: 2, Extracted: "hi"},
