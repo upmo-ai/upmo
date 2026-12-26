@@ -13,7 +13,7 @@ if (!url) {
 
 // What e2e/seed-tasks.sql puts in the e2e person's bell: the three pending
 // approvals on top (named by their tasks' goals; the question sends the owner
-// to its task to answer) and five notifications, none
+// to its task to answer) and six notifications, none
 // dismissed. The focus handling with the sample data is covered by the web
 // tests; this one reads the live brain, which e2e/flows.mjs then decides on,
 // so nothing here approves.
@@ -24,6 +24,7 @@ const seeded = [
   ["Email the supplier statements", "Needs your approval", "Approve"],
   ["Renew the domain before Friday?", "Question", "Dismiss"],
   [limitTitle, "Spend limit reached", "Dismiss"],
+  ["Plan the launch email", "Paused", "Dismiss"],
   ["Archive the October statements", "Proposal", "Dismiss"],
   ["The accounts are reconciled", "Finished", "Dismiss"],
   ["The weekly close failed", "Failed", "Dismiss"],

@@ -76,6 +76,13 @@ func newAccountRig(t *testing.T, cfg stream.Config) *accountRig {
 	if err := notices.Up(ctx, owner); err != nil {
 		t.Fatal(err)
 	}
+	return accountRigOn(t, cfg, owner)
+}
+
+// accountRigOn builds the rig on a migrated database; opts go to its jobs client.
+func accountRigOn(t *testing.T, cfg stream.Config, owner *pgxpool.Pool, opts ...jobs.Option) *accountRig {
+	t.Helper()
+	ctx := context.Background()
 	pool := pgtest.App(t, owner)
 	runner := pgtest.Runner(t, owner)
 	r := &accountRig{
@@ -120,7 +127,7 @@ func newAccountRig(t *testing.T, cfg stream.Config) *accountRig {
 	if err != nil {
 		t.Fatal(err)
 	}
-	work, err := jobs.Open(pool)
+	work, err := jobs.Open(pool, opts...)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -509,39 +516,40 @@ func TestAccountStreamWakes(t *testing.T) {
 	var task, approval string
 	var notice uuid.UUID
 	steps := []struct {
-		name string
-		list string
-		do   func()
+		name  string
+		lists []string
+		do    func()
 	}{
-		{"new task as app", "tasks", func() { task = r.openTask("ann", "Wake me") }},
-		{"status change as app", "tasks", func() {
+		{"new task as app", []string{"tasks"}, func() { task = r.openTask("ann", "Wake me") }},
+		{"status change as app", []string{"tasks"}, func() {
 			if _, err := tasks.ApplyTransition(r.ctx, r.store, r.access("ann"), task, tasks.Input{Kind: domain.Plan}); err != nil {
 				t.Fatal(err)
 			}
 		}},
-		{"budget change", "tasks", func() {
+		{"budget change", []string{"tasks"}, func() {
 			if _, err := r.owner.Exec(r.ctx, `UPDATE tasks.tasks SET budget = budget + 1000000 WHERE id = $1::uuid`, task); err != nil {
 				t.Fatal(err)
 			}
 		}},
-		{"pause as runner", "tasks", func() {
+		// The pause writes Ann's paused notice too.
+		{"pause as runner", []string{"tasks", "notifications"}, func() {
 			r.exec(r.runner, "ann", `UPDATE tasks.tasks SET paused = true WHERE id = $1::uuid`, task)
 		}},
-		{"approval opened as runner", "approvals", func() {
+		{"approval opened as runner", []string{"approvals"}, func() {
 			approval = uuid.Must(uuid.NewV7()).String()
 			r.exec(r.runner, "ann", `INSERT INTO tasks.approvals (id, task_id, user_id, tool, reason, action) VALUES ($1::uuid, $2::uuid, $3::uuid, 'shell', 'ask', 'run ls')`,
 				approval, task, r.ids["ann"])
 		}},
-		{"approval decided as app", "approvals", func() {
+		{"approval decided as app", []string{"approvals"}, func() {
 			r.exec(r.app, "ann", `UPDATE tasks.approvals SET state = 'approved', decided_at = now() WHERE id = $1::uuid`, approval)
 		}},
-		{"notice written as app", "notifications", func() { notice = r.notice("ann", "Look here") }},
-		{"notice written as gateway", "notifications", func() {
+		{"notice written as app", []string{"notifications"}, func() { notice = r.notice("ann", "Look here") }},
+		{"notice written as gateway", []string{"notifications"}, func() {
 			if _, err := pgtest.As(t, r.owner, "upmo_gateway").Exec(r.ctx, `SELECT notices.insert_for_manager($1::uuid, 'limit_near', 'Spend is near the limit')`, r.ids["ann"]); err != nil {
 				t.Fatal(err)
 			}
 		}},
-		{"notice dismissed as app", "notifications", func() {
+		{"notice dismissed as app", []string{"notifications"}, func() {
 			if ok, err := r.notices.Dismiss(r.ctx, uuid.MustParse(r.ids["ann"]), notice); err != nil || !ok {
 				t.Fatalf("dismiss = %v, %v", ok, err)
 			}
@@ -551,7 +559,7 @@ func TestAccountStreamWakes(t *testing.T) {
 		t.Run(step.name, func(t *testing.T) {
 			s.t = t
 			step.do()
-			s.want(step.list)
+			s.want(step.lists...)
 			s.none(accountQuiet)
 		})
 	}

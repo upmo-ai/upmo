@@ -37,6 +37,7 @@ DELETE FROM tasks.chat_events WHERE task_id = $1::uuid;
 DELETE FROM tasks.task_events WHERE task_id = $1::uuid;
 DELETE FROM tasks.live_turns WHERE task_id = $1::uuid;
 DELETE FROM tasks.approvals WHERE task_id = $1::uuid;
+DELETE FROM notices.notifications WHERE task_id = $1::uuid;
 DELETE FROM tasks.tasks WHERE id = $1::uuid;`;
 
 async function newContext(browser, storageState = storagePath) {

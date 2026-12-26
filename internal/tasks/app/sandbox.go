@@ -87,13 +87,13 @@ func OpenTask(ctx context.Context, book Book, boxes Sandboxes, access Access, op
 		if err == nil {
 			return nil
 		}
-		_, ferr := book.Transition(ctx, access, id, domain.Input{Kind: domain.Fail})
+		_, ferr := book.Transition(ctx, access, id, domain.Input{Kind: domain.Fail, Reason: domain.ReasonSandbox})
 		return ferr
 	}
 	if _, err := boxes.Provision(ctx, task.ID, open.Repo, classes, done); err != nil {
 		// The caller may have gone; cleanup still runs.
 		cleanup := context.WithoutCancel(ctx)
-		failed, ferr := book.Transition(cleanup, access, task.ID, domain.Input{Kind: domain.Fail})
+		failed, ferr := book.Transition(cleanup, access, task.ID, domain.Input{Kind: domain.Fail, Reason: domain.ReasonSandbox})
 		if ferr == nil {
 			task = failed
 		}
