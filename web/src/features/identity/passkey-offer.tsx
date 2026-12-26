@@ -1,6 +1,6 @@
-import { Text } from "@mantine/core";
+import { Group } from "@mantine/core";
 import { useQuery, useQueryClient } from "@tanstack/react-query";
-import { Button } from "@upmo-ai/components";
+import { Icon, IconButton, StatusAlert } from "@upmo-ai/components";
 
 import { meQueryKey, passkeysQueryKey, useApi } from "../../app/api";
 import { addPasskey } from "../../app/passkeys";
@@ -63,13 +63,14 @@ export function PasskeyOffer() {
 
   return (
     <div className="passkey-offer" role="region" aria-label="Add a passkey for next time">
-      <Text>Add a passkey for next time</Text>
-      <Button type="button" onClick={accept}>
-        Add passkey
-      </Button>
-      <Button type="button" variant="default" onClick={dismiss}>
-        Not now
-      </Button>
+      <StatusAlert tone="info" onDismiss={dismiss} dismissLabel="Not now">
+        <Group justify="space-between" align="center" gap="sm" wrap="nowrap">
+          <span>Add a passkey for next time</span>
+          <IconButton aria-label="Add passkey" variant="subtle" size={28} onClick={accept}>
+            <Icon concept="object.key" size={16} />
+          </IconButton>
+        </Group>
+      </StatusAlert>
     </div>
   );
 }

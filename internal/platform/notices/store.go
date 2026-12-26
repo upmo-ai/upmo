@@ -41,6 +41,9 @@ const KindLimitNear = "limit_near"
 // KindLimitReached says a monthly spend limit is reached.
 const KindLimitReached = "limit_reached"
 
+// KindPaused says a task paused for its budget or a spend limit.
+const KindPaused = "paused"
+
 var allowedKinds = map[string]struct{}{
 	KindProposal:     {},
 	KindQuestion:     {},
@@ -48,6 +51,7 @@ var allowedKinds = map[string]struct{}{
 	KindFailed:       {},
 	KindLimitNear:    {},
 	KindLimitReached: {},
+	KindPaused:       {},
 }
 
 // Notice is one persisted bell item.
