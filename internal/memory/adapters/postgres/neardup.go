@@ -75,7 +75,10 @@ func nearest(ctx context.Context, tx pgx.Tx, userID, model, embedding string, fo
 		WHERE user_id = $1::uuid
 		  AND embedding IS NOT NULL
 		  AND embedding_model = $2
-		  AND (invalid_at IS NOT NULL) = $4
+		  AND (
+			($4 AND invalid_at IS NOT NULL AND superseded_by IS NULL)
+			OR (NOT $4 AND invalid_at IS NULL)
+		  )
 		ORDER BY embedding <=> $3::halfvec(1024)
 		LIMIT 1
 	`, userID, model, embedding, forgotten).Scan(&hit.ID, &hit.Trust, &hit.Cosine)

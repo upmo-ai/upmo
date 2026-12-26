@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"strings"
+	"unicode/utf8"
 )
 
 // MaxFacts is the most claims one propose call may return.
@@ -64,8 +65,13 @@ func parseProposal(raw json.RawMessage) (Proposal, error) {
 	if _, ok := keys["changes_behavior"]; !ok {
 		return Proposal{}, fmt.Errorf("propose: missing changes_behavior")
 	}
-	if len(keys) != 2 {
+	if len(keys) != 6 {
 		return Proposal{}, fmt.Errorf("propose: unknown field")
+	}
+	for _, key := range []string{"subject", "mention", "attribute", "many"} {
+		if _, ok := keys[key]; !ok {
+			return Proposal{}, fmt.Errorf("propose: missing %s", key)
+		}
 	}
 	dec := json.NewDecoder(bytes.NewReader(raw))
 	dec.DisallowUnknownFields()
@@ -76,6 +82,15 @@ func parseProposal(raw json.RawMessage) (Proposal, error) {
 	item.Claim = strings.TrimSpace(item.Claim)
 	if item.Claim == "" {
 		return Proposal{}, fmt.Errorf("propose: empty claim")
+	}
+	if n := utf8.RuneCountInString(item.Subject); n < 1 || n > 80 {
+		return Proposal{}, fmt.Errorf("propose: subject length")
+	}
+	if n := utf8.RuneCountInString(item.Mention); n > 80 {
+		return Proposal{}, fmt.Errorf("propose: mention length")
+	}
+	if n := utf8.RuneCountInString(item.Attribute); n < 1 || n > 40 {
+		return Proposal{}, fmt.Errorf("propose: attribute length")
 	}
 	return item, nil
 }

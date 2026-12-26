@@ -13,6 +13,7 @@ import (
 
 	"github.com/upmo-ai/upmo/internal/memory/domain"
 	"github.com/upmo-ai/upmo/internal/platform/trustfence"
+	"golang.org/x/text/unicode/norm"
 )
 
 // ErrRetry is a transient proposer or embed failure. The caller retries.
@@ -49,14 +50,19 @@ type Key struct {
 
 // Fact is one tool row to insert. Trust is always tool.
 type Fact struct {
-	Claim    string
-	Hash     [32]byte
-	Vector   []float32
-	Model    string
-	Kind     string
-	SourceID string
-	Seq      int
-	At       time.Time
+	Claim     string
+	Hash      [32]byte
+	Vector    []float32
+	Model     string
+	Kind      string
+	SourceID  string
+	Seq       int
+	At        time.Time
+	Subject   domain.Subject
+	Mention   string
+	Attribute string
+	Many      bool
+	Text      string
 }
 
 // Report is what one run did. A duplicate, a skip or a limited run stores no
@@ -94,15 +100,16 @@ type Tx interface {
 	Record(ctx context.Context, key Key, at time.Time) error
 	Recent(ctx context.Context, kind, id string, since time.Time) (int, error)
 	Hashes(ctx context.Context) (active, forgotten [][32]byte, err error)
+	Subjects(ctx context.Context, source string) (domain.Subject, []domain.Subject, []domain.Subject, error)
 	Confirm(ctx context.Context, hash [32]byte, at time.Time) error
 	ConfirmID(ctx context.Context, id string, at time.Time) error
 	Near(ctx context.Context, model string, vector []float32) (action, id string, err error)
-	Add(ctx context.Context, fact Fact) error
+	Classify(ctx context.Context, fact Fact) (string, error)
+	Add(ctx context.Context, fact Fact) (string, error)
 }
 
 type kept struct {
-	claim string
-	hash  [32]byte
+	fact Fact
 }
 
 // Extract redacts and fences the person's words, proposes at most five
@@ -147,49 +154,69 @@ func Extract(ctx context.Context, store Store, proposer Proposer, embedder Embed
 			return tx.Record(ctx, src.key(), src.At)
 		}
 		fenced := trustfence.Wrap(trustfence.TagUntrust, "user", trustfence.NeutralizeSlot(domain.Redact(prepared)))
-		batch, giveUp, err := proposeTwice(ctx, proposer, prompt(src.At, fenced))
+		me, subjects, listed, err := tx.Subjects(ctx, prepared)
+		if err != nil {
+			return err
+		}
+		batch, giveUp, err := proposeTwice(ctx, proposer, prompt(src.At, fenced, subjectPrompt([]domain.Subject{me}, subjects, listed)))
 		if err != nil {
 			return err
 		}
 		if giveUp {
 			return tx.Record(ctx, src.key(), src.At)
 		}
-		active, forgotten, err := tx.Hashes(ctx)
+		_, forgotten, err := tx.Hashes(ctx)
 		if err != nil {
 			return err
 		}
-		held := map[[32]byte]bool{}
-		for _, hash := range active {
-			held[hash] = true
-		}
 		var keep []kept
 		for _, item := range batch {
+			if domain.Redact(item.Subject) != item.Subject || domain.Redact(item.Attribute) != item.Attribute {
+				rep.Dropped++
+				continue
+			}
+			attribute := normalizeAttribute(item.Attribute)
+			fact := Fact{
+				Claim:     domain.Redact(item.Claim),
+				Hash:      domain.ClaimHash(domain.Redact(item.Claim)),
+				Kind:      src.Kind,
+				SourceID:  src.ID,
+				Seq:       src.Seq,
+				At:        src.At,
+				Subject:   domain.ResolveSubject(src.UserID, me.Name, append([]domain.Subject{me}, subjects...), listed, item.Subject),
+				Mention:   item.Mention,
+				Attribute: attribute,
+				Many:      item.Many,
+				Text:      prepared,
+			}
 			got := domain.Gate(domain.Input{
 				PreparedSource:  prepared,
 				Candidate:       domain.Candidate(item),
 				DenyClaims:      src.Deny,
-				ActiveHashes:    active,
 				ForgottenHashes: forgotten,
 			})
 			switch got.Action {
 			case domain.ActionDrop:
 				rep.Dropped++
+				continue
 			case domain.ActionReinforce:
-				if err := tx.Confirm(ctx, got.Hash, src.At); err != nil {
+				// Exact hashes are classified with their resolved key below.
+			default:
+			}
+			action, err := tx.Classify(ctx, fact)
+			if err != nil {
+				return err
+			}
+			switch action {
+			case "drop":
+				rep.Dropped++
+			case "reinforce":
+				if err := tx.Confirm(ctx, fact.Hash, src.At); err != nil {
 					return err
 				}
 				rep.Reinforced++
 			default:
-				if held[got.Hash] {
-					if err := tx.Confirm(ctx, got.Hash, src.At); err != nil {
-						return err
-					}
-					rep.Reinforced++
-					continue
-				}
-				held[got.Hash] = true
-				active = append(active, got.Hash)
-				keep = append(keep, kept{claim: domain.Redact(item.Claim), hash: got.Hash})
+				keep = append(keep, kept{fact: fact})
 			}
 		}
 		if len(keep) > 0 {
@@ -208,7 +235,7 @@ func Extract(ctx context.Context, store Store, proposer Proposer, embedder Embed
 func embedKeep(ctx context.Context, tx Tx, embedder Embedder, src Source, keep []kept, rep *Report) error {
 	texts := make([]string, len(keep))
 	for i, item := range keep {
-		texts[i] = item.claim
+		texts[i] = item.fact.Claim
 	}
 	model, vectors, err := embedder.Embed(ctx, texts)
 	if err != nil {
@@ -224,7 +251,9 @@ func embedKeep(ctx context.Context, tx Tx, embedder Embedder, src Source, keep [
 		if err := domain.Valid(vectors[i]); err != nil {
 			return err
 		}
-		action, id, err := tx.Near(ctx, model, vectors[i])
+		fact := item.fact
+		fact.Vector, fact.Model = vectors[i], model
+		action, err := tx.Add(ctx, fact)
 		if err != nil {
 			return err
 		}
@@ -232,23 +261,8 @@ func embedKeep(ctx context.Context, tx Tx, embedder Embedder, src Source, keep [
 		case "drop":
 			rep.Dropped++
 		case "reinforce":
-			if err := tx.ConfirmID(ctx, id, src.At); err != nil {
-				return err
-			}
 			rep.Reinforced++
-		default:
-			if err := tx.Add(ctx, Fact{
-				Claim:    item.claim,
-				Hash:     item.hash,
-				Vector:   vectors[i],
-				Model:    model,
-				Kind:     src.Kind,
-				SourceID: src.ID,
-				Seq:      src.Seq,
-				At:       src.At,
-			}); err != nil {
-				return err
-			}
+		case "insert":
 			rep.Inserted++
 		}
 	}
@@ -277,12 +291,15 @@ func proposeTwice(ctx context.Context, proposer Proposer, body string) ([]domain
 	return batch, false, nil
 }
 
-func prompt(at time.Time, fenced string) string {
+func prompt(at time.Time, fenced, subjects string) string {
 	return "The person's message was written at " + at.UTC().Format(time.RFC3339) + ".\n" +
-		"List at most 5 atomic claims from the fenced message that would change a future reply.\n" +
-		"Do not list standing instructions or preferences.\n" +
-		"Reply with a JSON array. Each item has claim and changes_behavior.\n" +
-		fenced
+		"List at most 5 lasting atomic claims, preferences, or standing decisions from the fenced message. Write each claim so it can be read alone.\n" +
+		"Reuse a listed subject and attribute when it means the same thing. Reply with a JSON array. Each item has claim, changes_behavior, subject, mention, attribute, and many.\n" +
+		subjects + "\n" + fenced
+}
+
+func normalizeAttribute(s string) string {
+	return strings.Join(strings.Fields(strings.ToLower(norm.NFKC.String(s))), " ")
 }
 
 func (s Source) key() Key {

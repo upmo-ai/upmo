@@ -93,6 +93,12 @@ func up(t *testing.T) *pgxpool.Pool {
 	if err := migrate.Up(ctx, pool, identity.Schema, identity.Migrations()); err != nil {
 		t.Fatal(err)
 	}
+	if _, err := pool.Exec(ctx, `
+		INSERT INTO identity.users (id, email, email_hash, email_hash_key_id, name, role_id, joined_at)
+		SELECT $1::uuid, 'memory-test@example.com', decode(md5($1::uuid::text) || md5($1::uuid::text), 'hex'), 'test', 'Ada', id, now()
+		FROM identity.roles WHERE key = 'owner'`, person); err != nil {
+		t.Fatal(err)
+	}
 	if err := migrate.Up(ctx, pool, memory.Schema, memory.Migrations()); err != nil {
 		t.Fatal(err)
 	}

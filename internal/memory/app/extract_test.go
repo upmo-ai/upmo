@@ -130,6 +130,10 @@ func (m *memStore) Hashes(context.Context) ([][32]byte, [][32]byte, error) {
 	return m.active, m.forgotten, nil
 }
 
+func (m *memStore) Subjects(context.Context, string) (domain.Subject, []domain.Subject, []domain.Subject, error) {
+	return domain.Subject{Name: "Ada", IdentityID: testUser, IdentityKind: "person"}, nil, nil, nil
+}
+
 func (m *memStore) Confirm(context.Context, [32]byte, time.Time) error {
 	m.confirms++
 	return nil
@@ -147,9 +151,30 @@ func (m *memStore) Near(context.Context, string, []float32) (string, string, err
 	return m.nearAction, m.nearID, nil
 }
 
-func (m *memStore) Add(_ context.Context, fact Fact) error {
+func (m *memStore) Classify(_ context.Context, fact Fact) (string, error) {
+	for _, hash := range m.forgotten {
+		if hash == fact.Hash {
+			return "drop", nil
+		}
+	}
+	for _, hash := range m.active {
+		if hash == fact.Hash {
+			return "reinforce", nil
+		}
+	}
+	return "embed", nil
+}
+
+func (m *memStore) Add(_ context.Context, fact Fact) (string, error) {
+	if m.nearAction == "drop" {
+		return "drop", nil
+	}
+	if m.nearAction == "reinforce" {
+		m.confirmIDs = append(m.confirmIDs, m.nearID)
+		return "reinforce", nil
+	}
 	m.added = append(m.added, fact)
-	return nil
+	return "insert", nil
 }
 
 func TestExtractFencesAndRedactsBeforePropose(t *testing.T) {
