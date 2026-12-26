@@ -1563,4 +1563,81 @@ describe("UPM-238 approval cards", () => {
     const card = await screen.findByRole("group", { name: waiting });
     expect(card.textContent).toContain("The task needs approval to go on.");
   });
+
+  describe("UPM-456 check hold card", () => {
+    const description = "Try again to let the agent fix it, or fail the task.";
+    const noteLabel = "Note for the agent (optional)";
+    const holds = [
+      ["failing", "Verification failed 3 times", "The checks failed 3 times."],
+      ["stalled", "Verification stalled on the same problem after a new plan", "The task stalled on the same problem after a new plan."],
+      ["review_limit", "Review still finds blocking issues after 3 rounds", "The review still finds blocking issues after 3 rounds."],
+      ["unknown", "Verification could not decide every criterion", "The checks could not decide every criterion."],
+    ] as const;
+
+    function recording(reason: string, action: string) {
+      const base = client({ approval: { reason, action } });
+      const calls: Array<[string, string, string | undefined]> = [];
+      const recorded: ApiClient = {
+        ...base,
+        approvals: {
+          ...base.approvals,
+          approve(id, answer) {
+            calls.push(["approve", id, answer]);
+            return base.approvals.approve(id, answer);
+          },
+          deny(id, note) {
+            calls.push(["deny", id, note]);
+            return base.approvals.deny(id, note);
+          },
+        },
+      };
+      return { recorded, calls };
+    }
+
+    it.each(holds)("10.a %s shows the action, the sentence, the note and both buttons", async (reason, action, sentence) => {
+      renderAt("/tasks/aster-mail", client({ approval: { reason, action } }));
+      const card = await screen.findByRole("group", { name: action });
+      expect(within(card).getByText(description)).toBeTruthy();
+      expect(card.textContent).not.toContain(sentence);
+      const note = within(card).getByLabelText(noteLabel) as HTMLTextAreaElement;
+      expect(note.maxLength).toBe(4000);
+      expect(within(card).getAllByRole("button").map((button) => button.textContent)).toEqual(["Try again", "Fail task"]);
+    });
+
+    it.each([
+      ["  Use the 2025 figures  ", "Use the 2025 figures"],
+      ["", undefined],
+      ["   ", undefined],
+    ])("10.a Try again with %j sends %j", async (typed, sent) => {
+      const { recorded, calls } = recording("failing", holds[0][1]);
+      renderAt("/tasks/aster-mail", recorded);
+      const card = await screen.findByRole("group", { name: holds[0][1] });
+      fireEvent.change(within(card).getByLabelText(noteLabel), { target: { value: typed } });
+      fireEvent.click(within(card).getByRole("button", { name: "Try again" }));
+      await waitFor(() => expect(calls).toEqual([["approve", "ask-238", sent]]));
+    });
+
+    it("10.a Fail task denies with no note", async () => {
+      const { recorded, calls } = recording("stalled", holds[1][1]);
+      renderAt("/tasks/aster-mail", recorded);
+      const card = await screen.findByRole("group", { name: holds[1][1] });
+      fireEvent.change(within(card).getByLabelText(noteLabel), { target: { value: "ignored" } });
+      fireEvent.click(within(card).getByRole("button", { name: "Fail task" }));
+      await waitFor(() => expect(calls).toEqual([["deny", "ask-238", undefined]]));
+    });
+
+    it("10.b a plan card still says Approve and Deny", async () => {
+      renderAt("/tasks/aster-digest");
+      const plan = await approvalCard();
+      expect(within(plan).getByRole("button", { name: "Approve" })).toBeTruthy();
+      expect(within(plan).getByRole("button", { name: "Deny" })).toBeTruthy();
+      expect(within(plan).queryByText(description)).toBeNull();
+    });
+
+    it.each(holds)("10.c %s tells another viewer why", async (reason, _action, sentence) => {
+      renderAt("/tasks/aster-digest", client({ task: { can_control: false, waiting_reason: reason } }));
+      const card = await screen.findByRole("group", { name: waiting });
+      expect(card.textContent).toContain(sentence);
+    });
+  });
 });
