@@ -96,6 +96,9 @@ type Line struct {
 	AuthorAvatar *string
 	Model        *string
 	Tokens       int
+	InputTokens  *int
+	OutputTokens *int
+	DurationMS   *int64
 	CostMicroUSD *int64
 	At           time.Time
 	Status       string

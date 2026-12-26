@@ -337,14 +337,14 @@ func TestMigrateCommandAppliesAllSchemasAndAgents(t *testing.T) {
 		},
 		"chat.lines": {
 			Table:  []string{"INSERT", "SELECT"},
-			Select: []string{"agent_id", "at", "attachments", "attempts", "author_id", "body", "body_tsv", "chat_id", "cost_micro_usd", "feed_id", "id", "model", "pin_account_id", "pin_model", "reply_to", "role", "route", "seq", "status", "tokens"},
-			Insert: []string{"agent_id", "at", "attachments", "attempts", "author_id", "body", "body_tsv", "chat_id", "cost_micro_usd", "feed_id", "id", "model", "pin_account_id", "pin_model", "reply_to", "role", "route", "seq", "status", "tokens"},
+			Select: []string{"agent_id", "at", "attachments", "attempts", "author_id", "body", "body_tsv", "chat_id", "cost_micro_usd", "duration_ms", "feed_id", "id", "input_tokens", "model", "output_tokens", "pin_account_id", "pin_model", "reply_to", "role", "route", "seq", "status", "tokens"},
+			Insert: []string{"agent_id", "at", "attachments", "attempts", "author_id", "body", "body_tsv", "chat_id", "cost_micro_usd", "duration_ms", "feed_id", "id", "input_tokens", "model", "output_tokens", "pin_account_id", "pin_model", "reply_to", "role", "route", "seq", "status", "tokens"},
 		},
 		"chat.runs": {
 			Table:  []string{"INSERT", "SELECT"},
-			Select: []string{"agent_id", "author_id", "chat_id", "claim", "claim_round", "cost_known", "cost_micro_usd", "created_at", "finished_at", "history", "id", "line_id", "model", "round", "round_seq", "state", "tokens"},
-			Insert: []string{"agent_id", "author_id", "chat_id", "claim", "claim_round", "cost_known", "cost_micro_usd", "created_at", "finished_at", "history", "id", "line_id", "model", "round", "round_seq", "state", "tokens"},
-			Update: []string{"claim", "claim_round", "cost_known", "cost_micro_usd", "created_at", "finished_at", "history", "model", "round", "round_seq", "state", "tokens"},
+			Select: []string{"agent_id", "author_id", "chat_id", "claim", "claim_round", "cost_known", "cost_micro_usd", "created_at", "finished_at", "history", "id", "input_tokens", "line_id", "model", "output_tokens", "round", "round_seq", "state", "tokens"},
+			Insert: []string{"agent_id", "author_id", "chat_id", "claim", "claim_round", "cost_known", "cost_micro_usd", "created_at", "finished_at", "history", "id", "input_tokens", "line_id", "model", "output_tokens", "round", "round_seq", "state", "tokens"},
+			Update: []string{"claim", "claim_round", "cost_known", "cost_micro_usd", "created_at", "finished_at", "history", "input_tokens", "model", "output_tokens", "round", "round_seq", "state", "tokens"},
 		},
 		"chat.tool_allowances": {
 			Table:  []string{"DELETE", "INSERT", "SELECT"},

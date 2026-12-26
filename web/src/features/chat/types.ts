@@ -32,6 +32,9 @@ export interface ChatLine {
   /** The model that wrote an assistant line. Null for a user line. */
   model: string | null;
   tokens: number;
+  input_tokens?: number | null;
+  output_tokens?: number | null;
+  duration_ms?: number | null;
   /** Null means the cost is unknown. It is never stored as 0. */
   cost_usd: number | null;
   /** ISO 8601 instant. */
