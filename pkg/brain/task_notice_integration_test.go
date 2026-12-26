@@ -15,10 +15,13 @@ import (
 	"github.com/google/uuid"
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgxpool"
+	"github.com/riverqueue/river"
 
 	"github.com/upmo-ai/upmo/internal/identity"
+	"github.com/upmo-ai/upmo/internal/memory"
 	"github.com/upmo-ai/upmo/internal/platform/audit"
 	"github.com/upmo-ai/upmo/internal/platform/brainops"
+	"github.com/upmo-ai/upmo/internal/platform/jobs"
 	"github.com/upmo-ai/upmo/internal/platform/migrate"
 	"github.com/upmo-ai/upmo/internal/platform/notices"
 	"github.com/upmo-ai/upmo/internal/runtime"
@@ -36,8 +39,24 @@ func newNoticeRig(t *testing.T) *accountRig {
 	if err := brainops.MigrateAll(context.Background(), owner); err != nil {
 		t.Fatal(err)
 	}
-	return accountRigOn(t, quietAccount(), owner)
+	// A person's Fail queues the scout and extract jobs; they are queued, never run.
+	workers := river.NewWorkers()
+	river.AddWorker(workers, parkedScout{})
+	river.AddWorker(workers, parkedExtract{})
+	return accountRigOn(t, quietAccount(), owner, jobs.WithWorkers(workers))
 }
+
+type parkedScout struct {
+	river.WorkerDefaults[taskapp.ScoutJobArgs]
+}
+
+func (parkedScout) Work(context.Context, *river.Job[taskapp.ScoutJobArgs]) error { return nil }
+
+type parkedExtract struct {
+	river.WorkerDefaults[memory.ExtractJobArgs]
+}
+
+func (parkedExtract) Work(context.Context, *river.Job[memory.ExtractJobArgs]) error { return nil }
 
 // noticeRow is one notification as user, kind, title and task.
 type noticeRow [4]string
