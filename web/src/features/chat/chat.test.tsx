@@ -1956,3 +1956,74 @@ describe("UPM-356 a reply stopped by a spend limit", () => {
     expect(log.querySelector(".chat-limit")).toBeNull();
   });
 });
+
+describe("chat reply markdown and icon actions", () => {
+  afterEach(() => {
+    cleanup();
+  });
+
+  it("renders assistant replies as Markdown and keeps Copy reply working", async () => {
+    const base = quick();
+    const md = "Intro:\n\n- **First** item\n- Second item";
+    const client: ApiClient = {
+      ...base,
+      chats: {
+        ...base.chats,
+        async get(id) {
+          const chat = await base.chats.get(id);
+          if (id !== "roadmap-priorities") return chat;
+          return { ...chat, lines: [chat.lines[0], retriedReply("md-1", md, "done")] };
+        },
+      },
+    };
+    renderChat("/chat", client);
+    await screen.findByRole("button", { name: "Copy reply" });
+    const log = messageLog();
+    const strong = log.querySelector(".artifact-markdown strong");
+    expect(strong?.textContent).toBe("First");
+    expect(log.querySelectorAll(".artifact-markdown ul li")).toHaveLength(2);
+    expect(within(log).queryByText(/\*\*First\*\*/)).toBeNull();
+  });
+
+  it("renders Retry as an icon-focused button without visible text", async () => {
+    renderChat();
+    await screen.findByRole("button", { name: "Copy reply" });
+    const log = messageLog();
+    const retry = within(log).getByRole("button", { name: "Retry" });
+    expect(retry.textContent?.trim()).toBe("");
+    expect(retry.querySelector("svg")).toBeTruthy();
+  });
+
+  it("renders input/output tokens and response duration on the meta row and Copy message on user lines", async () => {
+    const base = quick();
+    const client: ApiClient = {
+      ...base,
+      chats: {
+        ...base.chats,
+        async get(id) {
+          const chat = await base.chats.get(id);
+          if (id !== "roadmap-priorities") return chat;
+          return {
+            ...chat,
+            lines: [
+              chat.lines[0],
+              {
+                ...retriedReply("meta-1", "Done.", "done"),
+                model: "deepseek-v4.1-flash:free",
+                input_tokens: 24200,
+                output_tokens: 1100,
+                duration_ms: 28100,
+                cost_usd: 0,
+              },
+            ],
+          };
+        },
+      },
+    };
+    renderChat("/chat", client);
+    await screen.findByRole("button", { name: "Copy reply" });
+    const log = messageLog();
+    expect(within(log).getByText("deepseek-v4.1-flash:free · 24.2k→1.1k tok · 28.1s · US$0.00")).toBeTruthy();
+    expect(within(log).getByRole("button", { name: "Copy message" })).toBeTruthy();
+  });
+});

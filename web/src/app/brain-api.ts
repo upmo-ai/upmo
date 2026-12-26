@@ -459,6 +459,15 @@ export function toChatLine(value: unknown): ChatLine {
     cost_usd: cost,
     at: text(source, "at"),
   };
+  if (typeof source.input_tokens === "number" && Number.isFinite(source.input_tokens)) {
+    parsed.input_tokens = Math.max(0, Math.trunc(source.input_tokens));
+  }
+  if (typeof source.output_tokens === "number" && Number.isFinite(source.output_tokens)) {
+    parsed.output_tokens = Math.max(0, Math.trunc(source.output_tokens));
+  }
+  if (typeof source.duration_ms === "number" && Number.isFinite(source.duration_ms)) {
+    parsed.duration_ms = Math.max(0, Math.trunc(source.duration_ms));
+  }
   if (source.author_id === null || typeof source.author_id === "string") parsed.author_id = source.author_id;
   if (source.author_name === null || typeof source.author_name === "string") parsed.author_name = source.author_name;
   if (source.author_avatar === null || typeof source.author_avatar === "string") {
