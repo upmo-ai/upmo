@@ -662,7 +662,7 @@ describe("tasks", () => {
 
   it.each([
     ["budget", "Paused: the budget is spent. Add funds to continue."],
-    ["limit", "Paused at the run limit. Resume to continue."],
+    ["limit", "Paused: the monthly spend limit is reached. It resumes when the limit is raised or the month turns."],
     ["ended", "Ended by the owner. Resume to continue."],
   ] as const)("shows the %s sentence and Paused status while working", async (pause_reason, sentence) => {
     const stub = createStubApi();

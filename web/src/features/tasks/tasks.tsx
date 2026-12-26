@@ -77,7 +77,7 @@ const ceilingSentence = "The budget cannot go above 1000.00 USD.";
 
 const pauseSentences = {
   budget: "Paused: the budget is spent. Add funds to continue.",
-  limit: "Paused at the run limit. Resume to continue.",
+  limit: "Paused: the monthly spend limit is reached. It resumes when the limit is raised or the month turns.",
   ended: "Ended by the owner. Resume to continue.",
 };
 

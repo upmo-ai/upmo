@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"strings"
 
 	"github.com/google/uuid"
 	"github.com/jackc/pgx/v5"
@@ -18,6 +19,11 @@ import (
 // audit, admitting or enqueueing a runnable turn, and returning the view built
 // in the transaction.
 func (s Store) Wake(ctx context.Context, access app.Access, taskID string) (app.TaskView, error) {
+	return s.wake(ctx, access, taskID, false)
+}
+
+// wake is Wake; limitOnly lifts only a pause whose reason is still limit.
+func (s Store) wake(ctx context.Context, access app.Access, taskID string, limitOnly bool) (app.TaskView, error) {
 	callerUUID, err := uuid.Parse(access.UserID)
 	if err != nil || access.Allow == "" {
 		return app.TaskView{}, app.ErrAccess
@@ -81,6 +87,9 @@ func (s Store) Wake(ctx context.Context, access app.Access, taskID string) (app.
 	}
 	if lockedOwner != callerID {
 		return app.TaskView{}, app.ErrAccess
+	}
+	if limitOnly && pauseReason != string(domain.PauseLimit) {
+		return app.TaskView{}, app.ErrNotRunnable
 	}
 
 	var pending bool
@@ -185,6 +194,74 @@ func (s Store) Wake(ctx context.Context, access app.Access, taskID string) (app.
 		return app.TaskView{}, err
 	}
 	return view, nil
+}
+
+// ResumeLimitPaused resumes ownerID's tasks paused on a spend limit, oldest
+// first, once the owner's spend is open again. Each resume is Wake as the
+// owner on the app pool, audited as the runner service. A task with a
+// pending approval, a spent budget or no longer paused on the limit is
+// skipped; other errors are returned joined.
+func (s Store) ResumeLimitPaused(ctx context.Context, ownerID string) error {
+	if s.Enqueuer == nil || s.RunnerReady == nil || !s.RunnerReady() {
+		return nil
+	}
+	allow, teams, err := s.liveRunnerAccess(ctx, ownerID)
+	if errors.Is(err, app.ErrAccess) {
+		return nil
+	}
+	if err != nil {
+		return err
+	}
+	joined := stringsJoin(allow)
+	if !hasPermission(joined, "task:edit") {
+		return nil
+	}
+	taskIDs, open, err := s.limitPausedTasks(ctx, ownerID)
+	if err != nil || !open {
+		return err
+	}
+	access := app.Access{UserID: ownerID, Allow: joined, Teams: "{" + strings.Join(teams, ",") + "}"}
+	ctx = audit.WithRunner(ctx, audit.CredentialService)
+	var errs []error
+	for _, taskID := range taskIDs {
+		_, err := s.wake(ctx, access, taskID, true)
+		if err != nil && !errors.Is(err, domain.ErrPending) && !errors.Is(err, domain.ErrExhausted) && !errors.Is(err, app.ErrNotRunnable) {
+			errs = append(errs, fmt.Errorf("task %s: %w", taskID, err))
+		}
+	}
+	return errors.Join(errs...)
+}
+
+// limitPausedTasks lists ownerID's runner tasks paused on a spend limit,
+// oldest first, and asks the gateway whether the owner's spend is open.
+func (s Store) limitPausedTasks(ctx context.Context, ownerID string) ([]string, bool, error) {
+	tx, err := s.beginRunner(ctx, app.Access{UserID: ownerID, Allow: "task:edit"})
+	if err != nil {
+		return nil, false, err
+	}
+	defer func() { _ = tx.Rollback(ctx) }()
+	rows, err := tx.Query(ctx, `
+		SELECT id::text
+		FROM tasks.tasks
+		WHERE owner_user_id = $1::uuid
+		  AND runner_owned
+		  AND paused
+		  AND pause_reason = 'limit'
+		  AND status IN ('Planning', 'Working', 'Verifying')
+		ORDER BY id -- uuidv7, so oldest first
+		`, ownerID)
+	if err != nil {
+		return nil, false, fmt.Errorf("tasks: list limit paused tasks: %w", err)
+	}
+	taskIDs, err := pgx.CollectRows(rows, pgx.RowTo[string])
+	if err != nil || len(taskIDs) == 0 {
+		return nil, false, err
+	}
+	var open bool
+	if err := tx.QueryRow(ctx, `SELECT gateway.spend_open($1::uuid)`, ownerID).Scan(&open); err != nil {
+		return nil, false, fmt.Errorf("tasks: spend open: %w", err)
+	}
+	return taskIDs, open, nil
 }
 
 type taskRunEnqueueMode int

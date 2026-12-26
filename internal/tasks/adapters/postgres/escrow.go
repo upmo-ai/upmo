@@ -25,6 +25,20 @@ func (s Store) Fund(ctx context.Context, access app.Access, taskID string, add i
 
 	var ownerID string
 	var isChild, paused, runnerOwned bool
+	if err := tx.QueryRow(ctx, `SELECT owner_user_id::text, runner_owned FROM tasks.tasks WHERE id = $1::uuid`, taskID).Scan(&ownerID, &runnerOwned); errors.Is(err, pgx.ErrNoRows) {
+		return app.ErrGone
+	} else if err != nil {
+		return fmt.Errorf("tasks: authorize fund: %w", err)
+	}
+	if runnerOwned && ownerID != access.UserID {
+		return app.ErrAccess
+	}
+	// Lock order: owner admission lock, then the task row, as Wake does.
+	if runnerOwned {
+		if err := lockOwnerAdmission(ctx, tx, ownerID); err != nil {
+			return err
+		}
+	}
 	var current, held, spent int64
 	var status, pauseReason string
 	err = tx.QueryRow(ctx, `
@@ -80,7 +94,16 @@ func (s Store) Fund(ctx context.Context, access app.Access, taskID string, add i
 		return err
 	}
 	if runnerOwned && paused && !nextPaused {
-		if err := enqueueTaskRunConfirmedBusyTx(ctx, tx, s.Enqueuer, taskID); err != nil {
+		var live bool
+		if err := tx.QueryRow(ctx, `SELECT EXISTS (SELECT 1 FROM tasks.runs WHERE task_id = $1::uuid AND state IN ('queued', 'admitted'))`, taskID).Scan(&live); err != nil {
+			return fmt.Errorf("tasks: check fund run: %w", err)
+		}
+		// A sweep ended the paused run: admit or queue a new one.
+		if !live {
+			if err := readmitConfirmedTx(ctx, tx, s, ownerID, taskID); err != nil {
+				return err
+			}
+		} else if err := enqueueTaskRunConfirmedBusyTx(ctx, tx, s.Enqueuer, taskID); err != nil {
 			return err
 		}
 	}

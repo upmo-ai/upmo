@@ -1329,6 +1329,48 @@ REVOKE ALL ON FUNCTION gateway.task_ledger_totals(uuid, uuid) FROM PUBLIC;
 GRANT USAGE ON SCHEMA gateway TO upmo_runner;
 GRANT EXECUTE ON FUNCTION gateway.task_ledger_totals(uuid, uuid) TO upmo_runner;
 
+-- Whether the caller's model spend is open this period: for the workspace and
+-- for the person, no effective limit, or spent under it and the last refusal
+-- not at it. A month with no spend row yet counts as spent 0. Only a
+-- upmo_runner login may ask, and only about its own user. No figure leaves.
+-- +goose StatementBegin
+CREATE FUNCTION gateway.spend_open(p_user uuid)
+RETURNS boolean
+LANGUAGE plpgsql
+STABLE
+SECURITY DEFINER
+SET search_path = pg_catalog, pg_temp
+AS $$
+DECLARE
+  v_period date := date_trunc('month', now() AT TIME ZONE identity.workspace_time_zone())::date;
+BEGIN
+  IF session_user <> 'upmo_runner' OR p_user IS NULL
+     OR p_user IS DISTINCT FROM NULLIF(current_setting('upmo.user_id', true), '')::uuid THEN
+    RAISE EXCEPTION 'gateway: spend open refused' USING ERRCODE = '42501';
+  END IF;
+  -- LEAST and COALESCE match EffectiveWorkspaceLimit and EffectivePersonLimit.
+  RETURN NOT EXISTS (
+    SELECT 1
+    FROM (VALUES
+      ('workspace', NULL::uuid, LEAST(
+        (SELECT amount_micro_usd FROM gateway.usage_limits WHERE kind = 'workspace'),
+        (SELECT amount_micro_usd FROM gateway.usage_limits WHERE kind = 'ceiling'))),
+      ('person', p_user, COALESCE(
+        (SELECT amount_micro_usd FROM gateway.usage_limits WHERE kind = 'person' AND subject_id = p_user),
+        (SELECT amount_micro_usd FROM gateway.usage_limits WHERE kind = 'person_default')))
+    ) AS l (kind, subject_id, amount)
+    LEFT JOIN gateway.usage_spend AS s
+      ON s.kind = l.kind AND s.subject_id IS NOT DISTINCT FROM l.subject_id AND s.period_start = v_period
+    WHERE l.amount IS NOT NULL
+      AND (COALESCE(s.spent_micro_usd, 0) >= l.amount OR s.refused_limit_micro_usd = l.amount)
+  );
+END;
+$$;
+-- +goose StatementEnd
+
+REVOKE ALL ON FUNCTION gateway.spend_open(uuid) FROM PUBLIC;
+GRANT EXECUTE ON FUNCTION gateway.spend_open(uuid) TO upmo_runner;
+
 CREATE TABLE gateway.embedding_reindex (
   id bool PRIMARY KEY DEFAULT true CHECK (id),
   run_id uuid NOT NULL,
@@ -1540,6 +1582,7 @@ DROP FUNCTION IF EXISTS gateway.credential_for_dispatch(uuid, text, text, text, 
 DROP FUNCTION IF EXISTS gateway.embedding_reindex_size();
 DROP FUNCTION IF EXISTS gateway.start_embedding_reindex(uuid, text);
 DROP TABLE IF EXISTS gateway.embedding_reindex;
+DROP FUNCTION IF EXISTS gateway.spend_open(uuid);
 DROP FUNCTION IF EXISTS gateway.task_ledger_totals(uuid, uuid);
 REVOKE USAGE ON SCHEMA gateway FROM upmo_runner;
 

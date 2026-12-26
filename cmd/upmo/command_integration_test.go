@@ -1159,6 +1159,16 @@ func TestRunnerGrantMap(t *testing.T) {
 				t.Errorf("%s EXECUTE %s = %t err=%v", role, fn, canRun, err)
 			}
 		}
+		if err := owner.QueryRow(ctx, `SELECT has_function_privilege($1, 'gateway.spend_open(uuid)', 'EXECUTE')`, role).Scan(&canRun); err != nil || canRun != (role == "upmo_runner") {
+			t.Errorf("%s EXECUTE gateway.spend_open = %t err=%v", role, canRun, err)
+		}
+	}
+	var openPublic, openDefiner bool
+	if err := owner.QueryRow(ctx, `
+		SELECT has_function_privilege('public', p.oid, 'EXECUTE'), p.prosecdef
+		FROM pg_catalog.pg_proc AS p
+		WHERE p.oid = 'gateway.spend_open(uuid)'::regprocedure`).Scan(&openPublic, &openDefiner); err != nil || openPublic || !openDefiner {
+		t.Errorf("gateway.spend_open public=%t definer=%t err=%v, want false, true", openPublic, openDefiner, err)
 	}
 	var super, bypass bool
 	if err := owner.QueryRow(ctx, `SELECT rolsuper, rolbypassrls FROM pg_roles WHERE rolname = 'upmo_runner'`).Scan(&super, &bypass); err != nil || super || bypass {

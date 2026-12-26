@@ -508,11 +508,11 @@ func TestSweepWithoutGateway(t *testing.T) {
 		if got := r.textQuery(t, `SELECT state::text FROM platform.river_job WHERE kind = 'task_sweep' AND args->>'user_id' = $1`, memberID); got != "completed" {
 			t.Fatalf("task_sweep state = %q, want completed", got)
 		}
-		if got := r.textQuery(t, `SELECT status || '/' || paused::text FROM tasks.tasks WHERE id = $1::uuid`, pausedTask); got != "Planning/true" {
-			t.Fatalf("paused task status/paused = %q, want Planning/true", got)
+		if got := r.textQuery(t, `SELECT status || '/' || cause FROM tasks.tasks WHERE id = $1::uuid`, pausedTask); got != "Failed/access" {
+			t.Fatalf("paused task status/cause = %q, want Failed/access", got)
 		}
-		if got := r.textQuery(t, `SELECT state FROM tasks.runs WHERE id = $1::uuid`, pausedRun); got != "queued" {
-			t.Fatalf("paused run state = %q, want queued", got)
+		if got := r.textQuery(t, `SELECT state FROM tasks.runs WHERE id = $1::uuid`, pausedRun); got != "ended" {
+			t.Fatalf("paused run state = %q, want ended", got)
 		}
 	})
 

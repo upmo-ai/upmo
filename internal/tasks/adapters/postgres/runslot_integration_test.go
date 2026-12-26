@@ -2121,7 +2121,7 @@ func TestDownDropsSlotReleaseObjects(t *testing.T) {
 		FROM pg_proc p
 		JOIN pg_namespace n ON n.oid = p.pronamespace
 		WHERE n.nspname = 'tasks'
-		  AND p.proname IN ('release_runs', 'run_slot_check', 'end_task', 'pause_reason_fill')`).Scan(&procs); err != nil {
+		  AND p.proname IN ('release_runs', 'run_slot_check', 'end_task', 'pause_reason_fill', 'paused_sweep')`).Scan(&procs); err != nil {
 		t.Fatal(err)
 	}
 	if procs != 0 {
@@ -2133,7 +2133,7 @@ func TestDownDropsSlotReleaseObjects(t *testing.T) {
 		JOIN pg_class c ON c.oid = t.tgrelid
 		JOIN pg_namespace n ON n.oid = c.relnamespace
 		WHERE n.nspname = 'tasks'
-		  AND t.tgname IN ('tasks_run_slot', 'runs_slot', 'tasks_pause_reason_fill')`).Scan(&triggers); err != nil {
+		  AND t.tgname IN ('tasks_run_slot', 'runs_slot', 'tasks_pause_reason_fill', 'tasks_paused_sweep')`).Scan(&triggers); err != nil {
 		t.Fatal(err)
 	}
 	if triggers != 0 {
