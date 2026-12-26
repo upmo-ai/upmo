@@ -327,6 +327,11 @@ func TestMigrateCommandAppliesAllSchemasAndAgents(t *testing.T) {
 			Select: []string{"author_id", "body", "chat_id", "created_at", "id", "kind", "line_id", "private_read", "source_ref", "title", "untrusted"},
 			Insert: []string{"author_id", "body", "chat_id", "created_at", "id", "kind", "line_id", "private_read", "source_ref", "title", "untrusted"},
 		},
+		"chat.images": {
+			Table:  []string{"INSERT", "SELECT"},
+			Select: []string{"author_id", "bytes", "chat_id", "created_at", "id", "line_id", "mime"},
+			Insert: []string{"author_id", "bytes", "chat_id", "created_at", "id", "line_id", "mime"},
+		},
 		"chat.goose_checksums":  {},
 		"chat.goose_db_version": {},
 		"chat.holds": {

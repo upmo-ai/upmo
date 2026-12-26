@@ -76,6 +76,8 @@ func Reason(class string) string {
 		return "the model gave no answer"
 	case "context_exceeded":
 		return "this chat is too long for this model"
+	case "unsupported_input":
+		return "cannot read images"
 	case "access":
 		return "you no longer have access to this chat"
 	case "unwritten":

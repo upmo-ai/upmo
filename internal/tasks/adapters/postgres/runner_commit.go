@@ -356,13 +356,14 @@ func prepareVerifierTurn(ctx context.Context, tx pgx.Tx, taskID string, planRaw,
 	return out, nil
 }
 
-// reviewHold reports a brake hold the owner decides: the review limit, or a
-// model verdict that stayed unknown while every core check was read.
+// reviewHold reports a brake hold the owner decides: failing, stalled, the
+// review limit, or a model verdict that stayed unknown while every core check
+// was read.
 func (turn verifierTurn) reviewHold() bool {
 	if turn.brake.Action != domain.BrakeHold {
 		return false
 	}
-	return turn.brake.Reason == domain.ReasonReviewLimit || (turn.brake.Reason == domain.ReasonUnknown && !turn.coreUnknown && turn.modelUnknown)
+	return turn.brake.Reason != domain.ReasonUnknown || (!turn.coreUnknown && turn.modelUnknown)
 }
 
 func acceptedVerdict(commit agentloop.TurnCommit, plan domain.TaskPlan, review app.Review) (app.Verdict, bool) {
@@ -574,23 +575,18 @@ func applyVerifierTurn(ctx context.Context, tx pgx.Tx, taskID, userID string, tu
 			if err := applyRunnerStep(ctx, tx, taskID, "core", domain.Verifying, domain.Input{Kind: domain.Hold, Reason: turn.brake.Reason}); err != nil {
 				return err
 			}
-			action := "Verification could not decide every criterion"
-			if turn.brake.Reason == domain.ReasonReviewLimit {
-				action = "Review still finds blocking issues after 3 rounds"
-			}
+			action := map[string]string{
+				domain.ReasonFailing:     "Verification failed 3 times",
+				domain.ReasonStalled:     "Verification stalled on the same problem after a new plan",
+				domain.ReasonReviewLimit: "Review still finds blocking issues after 3 rounds",
+				domain.ReasonUnknown:     "Verification could not decide every criterion",
+			}[turn.brake.Reason]
 			if _, err := tx.Exec(ctx, `INSERT INTO tasks.approvals (task_id, user_id, tool, reason, action, from_status) VALUES ($1::uuid, $2::uuid, 'submit_verdict', $3, $4, 'Verifying')`, taskID, userID, turn.brake.Reason, action); err != nil {
 				return fmt.Errorf("tasks: request review approval: %w", err)
 			}
 			return nil
 		}
-		switch turn.brake.Reason {
-		case domain.ReasonFailing:
-			return applyRunnerFailure(ctx, tx, taskID, domain.Verifying, domain.CauseFailing)
-		case domain.ReasonStalled:
-			return applyRunnerFailure(ctx, tx, taskID, domain.Verifying, domain.CauseStalled)
-		default:
-			return applyRunnerFailure(ctx, tx, taskID, domain.Verifying, domain.CauseUnknown)
-		}
+		return applyRunnerFailure(ctx, tx, taskID, domain.Verifying, domain.CauseUnknown)
 	default:
 		return applyRunnerFailure(ctx, tx, taskID, domain.Verifying, domain.CauseUnknown)
 	}

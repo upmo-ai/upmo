@@ -55,11 +55,19 @@ import "./chat.css";
 const REPLY_POLL_MS = 300;
 const MAX_ATTACHMENTS = 10;
 const MAX_ATTACHMENT_BYTES = 20 * 1024 * 1024;
-const ATTACHMENT_ACCEPT = ".txt,.md,.pdf,.docx,.html,.htm";
+const MAX_IMAGE_BYTES = 5 * 1024 * 1024;
+const ATTACHMENT_ACCEPT = ".txt,.md,.pdf,.docx,.html,.htm,.png,.jpg,.jpeg,.webp,.gif";
+
+function isImageFile(file: File): boolean {
+  return /\.(png|jpe?g|webp|gif)$/i.test(file.name);
+}
 
 function attachmentLimitError(files: readonly File[]): string | undefined {
   if (files.length > MAX_ATTACHMENTS) {
     return `You can attach at most ${MAX_ATTACHMENTS} files per message.`;
+  }
+  if (files.some((file) => isImageFile(file) && file.size > MAX_IMAGE_BYTES)) {
+    return "Each image must be 5 MB or smaller.";
   }
   const totalBytes = files.reduce((sum, file) => sum + file.size, 0);
   if (totalBytes > MAX_ATTACHMENT_BYTES) {
@@ -940,9 +948,15 @@ export function ChatPage() {
                         {line.attachments && line.attachments.length > 0 ? (
                           <div className="chat-line-attachments" aria-label="Attachments">
                             {line.attachments.map((att, index) => (
-                              <span className="chat-attachment-badge" key={`${att.name}-${index}`}>
-                                {att.name}
-                              </span>
+                              att.image_id && activeId ? (
+                                <a className="chat-image-link" href={`/api/chats/${encodeURIComponent(activeId)}/images/${encodeURIComponent(att.image_id)}`} key={`${att.name}-${index}`} target="_blank" rel="noreferrer">
+                                  <img className="chat-image-preview" src={`/api/chats/${encodeURIComponent(activeId)}/images/${encodeURIComponent(att.image_id)}`} loading="lazy" alt={att.name} />
+                                </a>
+                              ) : (
+                                <span className="chat-attachment-badge" key={`${att.name}-${index}`}>
+                                  {att.name}
+                                </span>
+                              )
                             ))}
                           </div>
                         ) : null}
@@ -1075,21 +1089,24 @@ export function ChatPage() {
               onChange={handleFileChange}
             />
             {attachments.length > 0 ? (
-              <div className="chat-attachments-pending" role="list" aria-label="Selected attachments">
-                {attachments.map((file, index) => (
-                  <span className="chat-attachment-chip" role="listitem" key={`${file.name}-${file.size}-${index}`}>
-                    <span className="chat-attachment-chip-name">{file.name}</span>
-                    <button
-                      type="button"
-                      className="chat-attachment-chip-remove"
-                      aria-label={`Remove ${file.name}`}
-                      onClick={() => handleRemoveAttachment(index)}
-                    >
-                      ×
-                    </button>
-                  </span>
-                ))}
-              </div>
+              <>
+                <div className="chat-attachments-pending" role="list" aria-label="Selected attachments">
+                  {attachments.map((file, index) => (
+                    <span className="chat-attachment-chip" role="listitem" key={`${file.name}-${file.size}-${index}`}>
+                      <span className="chat-attachment-chip-name">{file.name}</span>
+                      <button
+                        type="button"
+                        className="chat-attachment-chip-remove"
+                        aria-label={`Remove ${file.name}`}
+                        onClick={() => handleRemoveAttachment(index)}
+                      >
+                        ×
+                      </button>
+                    </span>
+                  ))}
+                </div>
+                {attachments.some((file) => file.name.toLowerCase().endsWith(".gif")) ? <Text className="chat-gif-note">The model may only see the first frame of an animated GIF.</Text> : null}
+              </>
             ) : null}
             {thinking || hold !== undefined ? (
               <Button size="xs" variant="default" onClick={handleStop} disabled={stop.isPending}>

@@ -285,6 +285,9 @@ func (f *fakeBook) Read(context.Context, Access, string) (Chat, error) {
 	f.reads++
 	return Chat{Lines: f.lines}, nil
 }
+func (f *fakeBook) Image(context.Context, Access, string, string) (Image, error) {
+	return Image{}, ErrGone
+}
 func (f *fakeBook) ApproveHold(context.Context, Access, string, string, bool) error { return nil }
 func (f *fakeBook) DenyHold(context.Context, Access, string, string) error          { return nil }
 func (f *fakeBook) ListAllowances(context.Context, Access, string) ([]Allowance, error) {

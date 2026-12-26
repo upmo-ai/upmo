@@ -93,7 +93,7 @@ func (h Handler) decide(w http.ResponseWriter, r *http.Request, kind domain.Kind
 		writeError(w, http.StatusInternalServerError, "task")
 		return
 	}
-	// Approve takes a question's answer, deny a plan's note. Deny refuses an
+	// Approve takes a question's answer or a check hold's note, deny a plan's note. Deny refuses an
 	// unknown field so a misspelled note is not dropped without a word.
 	var approveInput struct {
 		Answer string `json:"answer"`

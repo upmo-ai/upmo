@@ -18,6 +18,8 @@ const reasonSentences = new Map([
   ["plan", "The plan needs approval before work starts."],
   ["question", "The agent asked a question."],
   ["ask", "The agent wants to make a change that needs approval."],
+  ["failing", "The checks failed 3 times."],
+  ["stalled", "The task stalled on the same problem after a new plan."],
   ["review_limit", "The review still finds blocking issues after 3 rounds."],
   ["unknown", "The checks could not decide every criterion."],
 ]);
@@ -31,12 +33,10 @@ const approveWarning = "This came from content the task read. Check it before yo
 
 /** Why the approval waits, then what will run, all as plain text. */
 function ApprovalDetail({ approval }: { approval: Approval }) {
-  // The action of these already says why.
-  const sentence = approval.reason === "review_limit" || approval.reason === "unknown" ? null : reasonSentence(approval.reason);
   const warning = <Text size="sm" className="chat-hold-warning">{approveWarning}</Text>;
   return (
     <>
-      {sentence ? <Text size="sm">{sentence}</Text> : null}
+      <Text size="sm">{reasonSentence(approval.reason)}</Text>
       {approval.calls.length > 0 ? (
         approval.calls.map((call, index) => (
           <div key={`${index}:${call.callId}`} className="chat-hold-call">
@@ -71,7 +71,44 @@ const ANSWER_LIMIT = 4000;
 export function ApprovalCard({ approval }: { approval: Approval }) {
   if (approval.reason === "question") return <QuestionCard approval={approval} />;
   if (approval.reason === "plan") return <PlanApprovalCard approval={approval} />;
+  if (CHECK_HOLDS.has(approval.reason)) return <CheckHoldCard approval={approval} />;
   return <DecisionCard approval={approval} />;
+}
+
+/** Holds the owner decides after the checks; the action already says why. */
+const CHECK_HOLDS = new Set(["failing", "stalled", "review_limit", "unknown"]);
+
+/** A check hold: try again with an optional note for the agent, or fail the task. */
+function CheckHoldCard({ approval }: { approval: Approval }) {
+  const api = useApi();
+  const [note, setNote] = useState("");
+  const approve = useWrite(
+    (text: string | undefined) => api.approvals.approve(approval.id, text),
+    [APPROVALS_KEY, TASKS_KEY],
+  );
+  const deny = useWrite(
+    () => api.approvals.deny(approval.id),
+    [APPROVALS_KEY, TASKS_KEY],
+  );
+
+  return (
+    <UpmoApprovalCard
+      action={approval.action}
+      description="Try again to let the agent fix it, or fail the task."
+      approveLabel="Try again"
+      denyLabel="Fail task"
+      busy={approve.isPending || deny.isPending}
+      onApprove={() => approve.mutate(note.trim() || undefined)}
+      onDeny={() => deny.mutate()}
+    >
+      <Textarea
+        label="Note for the agent (optional)"
+        maxLength={ANSWER_LIMIT}
+        value={note}
+        onChange={(event) => setNote(event.currentTarget.value)}
+      />
+    </UpmoApprovalCard>
+  );
 }
 
 /** A plan to approve, or to deny with an optional word on what should change. */

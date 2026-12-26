@@ -54,7 +54,7 @@ func TestTurnsCompleteMapsPromptAndResponse(t *testing.T) {
 			Op:          agentloop.OpRead,
 		}},
 		Messages: []agentloop.Message{
-			{Role: agentloop.RoleUser, Text: "hi"},
+			{Role: agentloop.RoleUser, Text: "hi", Images: []agentloop.Image{{ID: "image-1", MIME: "image/png", SizeBytes: 3, Data: []byte("png")}}},
 			{Role: agentloop.RoleTool, ToolName: "pay", ToolID: "c9", Text: "awaiting approval", HeldPlaceholder: true},
 		},
 	}
@@ -93,6 +93,15 @@ func TestTurnsCompleteMapsPromptAndResponse(t *testing.T) {
 	messages, _ := body["messages"].([]any)
 	if len(messages) != 2 {
 		t.Fatalf("messages = %#v", messages)
+	}
+	first, _ := messages[0].(map[string]any)
+	parts, _ := first["parts"].([]any)
+	if len(parts) != 1 {
+		t.Fatalf("image parts = %#v, want one base64 image part", first["parts"])
+	}
+	part, _ := parts[0].(map[string]any)
+	if part["kind"] != "image" || part["mime_type"] != "image/png" || part["data"] != "cG5n" {
+		t.Fatalf("image part = %#v, want image/png cG5n", part)
 	}
 	placeholder, _ := messages[1].(map[string]any)
 	if _, has := placeholder["held_placeholder"]; has || placeholder["text"] != "awaiting approval" {

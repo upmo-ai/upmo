@@ -10,6 +10,8 @@ export interface ChatSummary {
 }
 
 export interface ChatAttachment {
+  /** Set for a stored image only. */
+  image_id?: string;
   name: string;
   mime: string;
   size_bytes: number;

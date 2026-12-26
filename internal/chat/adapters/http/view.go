@@ -78,6 +78,7 @@ type lineJSON struct {
 
 // attachmentJSON is compact metadata of one uploaded file on a user line.
 type attachmentJSON struct {
+	ImageID   string `json:"image_id,omitempty"`
 	Name      string `json:"name"`
 	Mime      string `json:"mime"`
 	SizeBytes int    `json:"size_bytes"`
@@ -153,12 +154,16 @@ func lineBody(line app.Line) lineJSON {
 	if len(line.Attachments) > 0 {
 		attachments = make([]attachmentJSON, 0, len(line.Attachments))
 		for _, att := range line.Attachments {
-			attachments = append(attachments, attachmentJSON{
+			body := attachmentJSON{
 				Name:      att.Name,
 				Mime:      att.Mime,
 				SizeBytes: att.SizeBytes,
 				SHA256:    att.SHA256,
-			})
+			}
+			if att.IsImage() {
+				body.ImageID = att.ID
+			}
+			attachments = append(attachments, body)
 		}
 	}
 	return lineJSON{

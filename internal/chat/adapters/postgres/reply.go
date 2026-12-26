@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"time"
 
+	"github.com/google/uuid"
 	"github.com/jackc/pgx/v5"
 
 	"github.com/upmo-ai/upmo/internal/chat/app"
@@ -15,6 +16,54 @@ import (
 	"github.com/upmo-ai/upmo/internal/platform/agentloop"
 	"github.com/upmo-ai/upmo/internal/platform/audit"
 )
+
+// LoadImages reads prompt image bytes under the chat's current view access.
+func (s Store) LoadImages(ctx context.Context, access app.Access, chatID string, ids []string) (map[string][]byte, error) {
+	if len(ids) == 0 {
+		return map[string][]byte{}, nil
+	}
+	if _, err := uuid.Parse(chatID); err != nil {
+		return nil, app.ErrGone
+	}
+	unique := make(map[string]bool, len(ids))
+	for _, id := range ids {
+		if _, err := uuid.Parse(id); err != nil {
+			return nil, app.ErrGone
+		}
+		unique[id] = true
+	}
+	tx, err := s.begin(ctx, access)
+	if err != nil {
+		return nil, err
+	}
+	defer func() { _ = tx.Rollback(ctx) }()
+	rows, err := tx.Query(ctx, `
+		SELECT id::text, bytes FROM chat.images
+		WHERE chat_id = $1::uuid AND id = ANY($2::uuid[])`, chatID, ids)
+	if err != nil {
+		return nil, fmt.Errorf("chat: load images: %w", err)
+	}
+	defer rows.Close()
+	images := make(map[string][]byte, len(unique))
+	for rows.Next() {
+		var id string
+		var data []byte
+		if err := rows.Scan(&id, &data); err != nil {
+			return nil, fmt.Errorf("chat: load image: %w", err)
+		}
+		images[id] = data
+	}
+	if err := rows.Err(); err != nil {
+		return nil, fmt.Errorf("chat: load images: %w", err)
+	}
+	if len(images) != len(unique) {
+		return nil, app.ErrGone
+	}
+	if err := tx.Commit(ctx); err != nil {
+		return nil, err
+	}
+	return images, nil
+}
 
 // lockChat locks the chat row for a write and tells a chat that is gone from
 // one this person can only view. The lock is FOR NO KEY UPDATE, so it never
