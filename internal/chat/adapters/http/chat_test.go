@@ -435,16 +435,16 @@ func TestReadReturnsTheLines(t *testing.T) {
 	var got struct {
 		ID    string
 		Lines []struct {
-			ID      string
-			Role    string
-			Body    string
+			ID           string
+			Role         string
+			Body         string
 			Model        *string
 			Tokens       int
 			InputTokens  *int     `json:"input_tokens"`
 			OutputTokens *int     `json:"output_tokens"`
 			DurationMS   *int64   `json:"duration_ms"`
 			CostUSD      *float64 `json:"cost_usd"`
-			At      string
+			At           string
 		}
 	}
 	if err := json.Unmarshal(rec.Body.Bytes(), &got); err != nil {

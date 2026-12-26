@@ -550,7 +550,7 @@ CREATE POLICY runs_owner_update ON chat.runs
   );
 
 GRANT SELECT, INSERT ON chat.runs TO upmo_app;
-GRANT UPDATE (state, round, claim, claim_round, round_seq, history, tokens, cost_micro_usd, cost_known, model, created_at, finished_at)
+GRANT UPDATE (state, round, claim, claim_round, round_seq, history, tokens, input_tokens, output_tokens, cost_micro_usd, cost_known, model, created_at, finished_at)
   ON chat.runs TO upmo_app;
 
 -- A delta or a line announces itself to the stream hub of every brain
