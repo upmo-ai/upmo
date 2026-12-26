@@ -772,6 +772,13 @@ func TestManagerFireDoesNotTripBreaker(t *testing.T) {
 	if failures != 0 || mode != domain.ModeOn {
 		t.Fatalf("manager fire state = failures:%d mode:%s", failures, mode)
 	}
+	// An automation that is off is as gone to a manager as one that is on.
+	if err := app.SetMode(context.Background(), store, ownerAccess, id, domain.ModeOff); err != nil {
+		t.Fatal(err)
+	}
+	if _, _, err := app.Fire(context.Background(), store, gate, manager, id, "manager-off", nil, ""); !errors.Is(err, app.ErrGone) {
+		t.Fatalf("manager fire while off = %v, want %v", err, app.ErrGone)
+	}
 }
 
 func raceOnLimit(t *testing.T, first int) {

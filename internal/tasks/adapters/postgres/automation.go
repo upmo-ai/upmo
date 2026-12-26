@@ -85,8 +85,8 @@ func (s Store) Fire(ctx context.Context, access app.Access, in app.FireInput) (s
 	err = tx.QueryRow(ctx, `
 		SELECT mode, kind
 		FROM tasks.automations
-		WHERE id = $1::uuid
-		FOR UPDATE`, in.AutomationID).Scan(&mode, &kind)
+		WHERE id = $1::uuid AND owner_user_id = $2::uuid
+		FOR UPDATE`, in.AutomationID, access.UserID).Scan(&mode, &kind)
 	if errors.Is(err, pgx.ErrNoRows) {
 		return "", false, app.ErrGone
 	}
@@ -171,14 +171,14 @@ func (s Store) Fire(ctx context.Context, access app.Access, in app.FireInput) (s
 	if agentID != in.AgentID {
 		return "", false, app.ErrBusy
 	}
+	if s.Enqueuer == nil {
+		return "", false, app.ErrRunnerUnavailable
+	}
 	if in.GateErr != nil {
 		if errors.Is(in.GateErr, app.ErrAgentUnusable) {
 			return s.trip(ctx, tx, in.AutomationID, in.GateErr)
 		}
 		return "", false, in.GateErr
-	}
-	if s.Enqueuer == nil {
-		return "", false, app.ErrRunnerUnavailable
 	}
 	filled, err := domain.Fill(goal, in.Values)
 	if err != nil {

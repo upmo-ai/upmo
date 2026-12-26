@@ -358,6 +358,15 @@ func TestFireWithoutARunnerWritesNothing(t *testing.T) {
 			name:   "no enqueuer",
 			change: func(store *postgres.Store, _ *app.AutoGate) { store.Enqueuer = nil },
 		},
+		{
+			name: "no enqueuer and an unusable agent",
+			change: func(store *postgres.Store, gate *app.AutoGate) {
+				store.Enqueuer = nil
+				gate.AgentUsable = func(context.Context, string, string) (domain.PlanApproval, bool, error) {
+					return "", false, nil
+				}
+			},
+		},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			ctx := context.Background()
@@ -542,29 +551,39 @@ func TestFireRechecksLiveAccess(t *testing.T) {
 		}}},
 		{name: "unusable gate", gate: app.AutoGate{Registered: func() bool { return true }, AgentUsable: func(context.Context, string, string) (domain.PlanApproval, bool, error) { return "", false, nil }}},
 	} {
-		t.Run(gate.name, func(t *testing.T) {
-			ctx := context.Background()
-			owner := up(t)
-			store, _ := automationFireStore(t, owner)
-			templateID := saveAutomationTemplate(t, store, "Live access", 40)
-			automationID, err := app.SaveAutomation(ctx, store, ownerAccess, domain.NewAutomation{Name: "Live access", TemplateID: templateID, Kind: domain.KindCron, Spec: "daily", TimeZone: "UTC"})
-			if err != nil {
-				t.Fatal(err)
-			}
-			if err := app.SetMode(ctx, store, ownerAccess, automationID, domain.ModeOn); err != nil {
-				t.Fatal(err)
-			}
-			setOwnerRole(t, owner, "viewer")
-			if _, _, err := app.Fire(ctx, store, gate.gate, ownerAccess, automationID, "no-live-access", nil, ""); !errors.Is(err, app.ErrAccess) {
-				t.Fatalf("Fire = %v, want %v", err, app.ErrAccess)
-			}
-			if got := taskInt(t, owner, `SELECT count(*) FROM tasks.tasks WHERE automation_id = $1::uuid`, automationID); got != 0 {
-				t.Fatalf("tasks = %d, want 0", got)
-			}
-			if failures, _, _ := automationState(t, owner, automationID); failures != 0 {
-				t.Fatalf("failures = %d, want 0", failures)
-			}
-		})
+		for _, missing := range []string{"task:create", "task:edit"} {
+			t.Run(gate.name+" without "+missing, func(t *testing.T) {
+				ctx := context.Background()
+				owner := up(t)
+				store, _ := automationFireStore(t, owner)
+				templateID := saveAutomationTemplate(t, store, "Live access", 40)
+				automationID, err := app.SaveAutomation(ctx, store, ownerAccess, domain.NewAutomation{Name: "Live access", TemplateID: templateID, Kind: domain.KindCron, Spec: "daily", TimeZone: "UTC"})
+				if err != nil {
+					t.Fatal(err)
+				}
+				if err := app.SetMode(ctx, store, ownerAccess, automationID, domain.ModeOn); err != nil {
+					t.Fatal(err)
+				}
+				if _, err := owner.Exec(ctx, `
+				WITH narrowed AS (
+					INSERT INTO identity.roles (name, permissions)
+					VALUES ('Narrowed', array_remove(ARRAY['task:create','task:view','task:edit','automation:create','automation:view','automation:edit','agent:view'], $2::text))
+					RETURNING id
+				)
+				UPDATE identity.users SET role_id = (SELECT id FROM narrowed) WHERE id = $1::uuid`, ownerUser, missing); err != nil {
+					t.Fatal(err)
+				}
+				if _, _, err := app.Fire(ctx, store, gate.gate, ownerAccess, automationID, "no-live-access", nil, ""); !errors.Is(err, app.ErrAccess) {
+					t.Fatalf("Fire = %v, want %v", err, app.ErrAccess)
+				}
+				if got := taskInt(t, owner, `SELECT count(*) FROM tasks.tasks WHERE automation_id = $1::uuid`, automationID); got != 0 {
+					t.Fatalf("tasks = %d, want 0", got)
+				}
+				if failures, _, _ := automationState(t, owner, automationID); failures != 0 {
+					t.Fatalf("failures = %d, want 0", failures)
+				}
+			})
+		}
 	}
 }
 
