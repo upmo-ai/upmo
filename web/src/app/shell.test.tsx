@@ -108,6 +108,12 @@ function sidebar() {
   return screen.getByRole("navigation", { name: "Main" });
 }
 
+// The sample data holds a pending approval and a proposal, which Home lists
+// before any setup prompt; these empty both.
+function emptyFeed(stub: ApiClient): Pick<ApiClient, "approvals" | "listNotifications"> {
+  return { approvals: { ...stub.approvals, list: async () => [] }, listNotifications: async () => [] };
+}
+
 function rail() {
   const element = document.querySelector<HTMLElement>(".upmo-app-frame__rail");
   if (!element) throw new Error("the rail is not rendered");
@@ -337,8 +343,10 @@ describe("app shell", () => {
   });
 
   it("shows a forward path on the home empty state", async () => {
+    const stub = createStubApi();
     renderAt("/", {
-      ...createStubApi(),
+      ...stub,
+      ...emptyFeed(stub),
       async listTasks() {
         return [];
       },
@@ -360,6 +368,7 @@ describe("app shell", () => {
     const stub = createStubApi();
     renderAt("/", {
       ...stub,
+      ...emptyFeed(stub),
       providers: {
         ...stub.providers,
         async list() {
@@ -383,6 +392,7 @@ describe("app shell", () => {
     const [first] = await stub.agents.list();
     renderAt("/", {
       ...stub,
+      ...emptyFeed(stub),
       agents: { ...stub.agents, list: async () => changes.map((change) => ({ ...first!, ...change })) },
       async listTasks() {
         return [];
@@ -397,8 +407,10 @@ describe("app shell", () => {
 
   it("sends a person with tasks to them instead of the first-task prompt", async () => {
     renderAt("/");
-    expect(await screen.findByRole("heading", { level: 3, name: "Open your tasks" })).toBeTruthy();
-    expect(screen.getByRole("link", { name: "Go to tasks" }).getAttribute("href")).toBe("/tasks");
+    const underway = await screen.findByRole("region", { name: "Underway" });
+    expect(within(underway).getByText("Mail triage")).toBeTruthy();
+    expect(within(screen.getByRole("region", { name: "Recent" })).getByText("Weekly close")).toBeTruthy();
+    expect(screen.getByRole("link", { name: "All tasks" }).getAttribute("href")).toBe("/tasks");
     expect(screen.queryByText("Your first task")).toBeNull();
   });
 
@@ -406,6 +418,7 @@ describe("app shell", () => {
     const stub = createStubApi();
     renderAt("/", {
       ...stub,
+      ...emptyFeed(stub),
       agents: {
         ...stub.agents,
         async list() {

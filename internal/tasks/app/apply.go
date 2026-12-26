@@ -32,6 +32,8 @@ var (
 	ErrAgentUnusable = errors.New("tasks: agent not usable")
 	// ErrApprovalOwner means only the owner may decide an approval on a runner-owned task.
 	ErrApprovalOwner = errors.New("tasks: only the owner decides this task")
+	// ErrProposalGone means the proposal an open names is not the person's live proposal.
+	ErrProposalGone = errors.New("tasks: the proposal is gone")
 )
 
 // AutoOpenInput holds the normalized inputs for opening a runner-owned task.
@@ -43,6 +45,8 @@ type AutoOpenInput struct {
 	OpenKey      string
 	OpenDigest   string
 	PlanApproval domain.PlanApproval
+	// ProposalID is the proposal notice the open dismisses; "" is none.
+	ProposalID string
 }
 
 // AutoOpenResult is the full task view returned by OpenAuto and whether it was an idempotent replay.
@@ -84,16 +88,24 @@ func (g AutoGate) Check(ctx context.Context, userID, agentID string) (domain.Pla
 // AutoOpenDigest is the digest of an auto open's payload that an open key
 // is bound to. Its bytes must not change: stored open_digest rows replay by it.
 func AutoOpenDigest(goal, agentID string, budget int64) (string, error) {
+	return ProposalOpenDigest(goal, agentID, budget, "")
+}
+
+// ProposalOpenDigest is AutoOpenDigest with the proposal the open dismisses.
+// An empty proposalID is left out, so its bytes equal AutoOpenDigest's.
+func ProposalOpenDigest(goal, agentID string, budget int64, proposalID string) (string, error) {
 	payload := struct {
-		AutoRun bool   `json:"auto_run"`
-		Goal    string `json:"goal"`
-		AgentID string `json:"agent_id"`
-		Budget  int64  `json:"budget"`
+		AutoRun    bool   `json:"auto_run"`
+		Goal       string `json:"goal"`
+		AgentID    string `json:"agent_id"`
+		Budget     int64  `json:"budget"`
+		ProposalID string `json:"proposal_id,omitempty"`
 	}{
-		AutoRun: true,
-		Goal:    goal,
-		AgentID: agentID,
-		Budget:  budget,
+		AutoRun:    true,
+		Goal:       goal,
+		AgentID:    agentID,
+		Budget:     budget,
+		ProposalID: proposalID,
 	}
 	encoded, err := json.Marshal(payload)
 	if err != nil {

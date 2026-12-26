@@ -224,6 +224,8 @@ type openRequest struct {
 	AutoRun json.RawMessage `json:"auto_run"`
 	AgentID json.RawMessage `json:"agent_id"`
 	Budget  json.RawMessage `json:"budget"`
+	// ProposalID is the proposal notice the open dismisses.
+	ProposalID json.RawMessage `json:"proposal_id"`
 }
 
 func (h Handler) open(w http.ResponseWriter, r *http.Request) {
@@ -256,6 +258,10 @@ func (h Handler) open(w http.ResponseWriter, r *http.Request) {
 		}
 		if hasBudget {
 			writeError(w, http.StatusBadRequest, "budget needs auto_run")
+			return
+		}
+		if hasJSONValue(input.ProposalID) {
+			writeError(w, http.StatusBadRequest, "proposal_id needs auto_run")
 			return
 		}
 		task, err := app.OpenTask(r.Context(), h.Book, h.Sandboxes, access, app.Opening{
@@ -295,12 +301,17 @@ func (h Handler) openAuto(w http.ResponseWriter, r *http.Request, access app.Acc
 		writeError(w, http.StatusBadRequest, errMsg)
 		return
 	}
+	proposalID, errMsg := parseProposalID(input.ProposalID)
+	if errMsg != "" {
+		writeError(w, http.StatusBadRequest, errMsg)
+		return
+	}
 	openKey, errMsg := parseIdempotencyKey(r.Header.Get("Idempotency-Key"))
 	if errMsg != "" {
 		writeError(w, http.StatusBadRequest, errMsg)
 		return
 	}
-	digest, err := app.AutoOpenDigest(goal, agentID, budget)
+	digest, err := app.ProposalOpenDigest(goal, agentID, budget, proposalID)
 	if err != nil {
 		writeError(w, http.StatusInternalServerError, "task")
 		return
@@ -344,6 +355,7 @@ func (h Handler) openAuto(w http.ResponseWriter, r *http.Request, access app.Acc
 		Budget:     budget,
 		OpenKey:    openKey,
 		OpenDigest: digest,
+		ProposalID: proposalID,
 	})
 	if refuse(w, err) {
 		return
@@ -411,6 +423,22 @@ func parseAutoBudget(raw json.RawMessage) (int64, string) {
 		return 0, "budget out of range"
 	}
 	return val, ""
+}
+
+// parseProposalID returns the canonical proposal id, "" when absent or null.
+func parseProposalID(raw json.RawMessage) (string, string) {
+	if !hasJSONValue(raw) {
+		return "", ""
+	}
+	var s string
+	if json.Unmarshal(bytes.TrimSpace(raw), &s) != nil {
+		return "", "proposal_id must be a uuid"
+	}
+	parsed, err := uuid.Parse(s)
+	if err != nil {
+		return "", "proposal_id must be a uuid"
+	}
+	return parsed.String(), ""
 }
 
 func parseIdempotencyKey(raw string) (string, string) {
@@ -624,6 +652,8 @@ func refuse(w http.ResponseWriter, err error) bool {
 		writeError(w, http.StatusConflict, "the task is busy, try again")
 	case errors.Is(err, app.ErrIdempotencyConflict):
 		writeError(w, http.StatusConflict, "idempotency key reused")
+	case errors.Is(err, app.ErrProposalGone):
+		writeError(w, http.StatusConflict, "the proposal is gone")
 	case errors.Is(err, app.ErrAgentUnusable):
 		writeError(w, http.StatusBadRequest, "agent not usable")
 	case errors.Is(err, app.ErrPreparing):
