@@ -40,8 +40,11 @@ func (w SweepWorker) Work(ctx context.Context, job *river.Job[app.SweepJobArgs])
 	if !hasPermission(joined, "task:edit") {
 		return w.failQueuedLostAccess(ctx, userID)
 	}
+	// Paused tasks give their slots back before the queue is admitted; a failed
+	// release is returned at the end so River retries, and the queue still moves.
+	releaseErr := w.Store.ReleasePaused(ctx, userID)
 	if w.Store.Enqueuer == nil || w.Store.RunnerReady == nil || !w.Store.RunnerReady() {
-		return app.ErrRunnerUnavailable
+		return errors.Join(app.ErrRunnerUnavailable, releaseErr)
 	}
 	access := app.Access{
 		UserID: userID,
@@ -50,10 +53,10 @@ func (w SweepWorker) Work(ctx context.Context, job *river.Job[app.SweepJobArgs])
 	}
 	// Wake awaiting parents whose last subtask finished, then admit their runs.
 	if _, err := w.Store.WakeParents(ctx, access); err != nil {
-		return err
+		return errors.Join(err, releaseErr)
 	}
 	_, err = app.Sweep(ctx, w.Store, access)
-	return err
+	return errors.Join(err, releaseErr)
 }
 
 type queuedRunnerTask struct {
@@ -91,6 +94,14 @@ func (s Store) listQueuedRunnerTasks(ctx context.Context, userID string) ([]queu
 			  AND NOT task.paused
 			  AND task.status = 'Working'
 			  AND task.awaiting
+			UNION ALL
+			-- A paused task fails on lost access whatever its reason, with or without a run.
+			SELECT task.id::text, '', task.updated_at
+			FROM tasks.tasks AS task
+			WHERE task.owner_user_id = $1::uuid
+			  AND task.runner_owned
+			  AND task.paused
+			  AND task.status IN ('Planning', 'Working', 'Verifying')
 		) AS item
 		ORDER BY item.run_id = '', item.at, item.run_id, item.task_id`, userID)
 	if err != nil {
@@ -122,6 +133,7 @@ func (w SweepWorker) failQueuedLostAccess(ctx context.Context, userID string) er
 	if err != nil {
 		return river.JobSnooze(app.SnoozeBase)
 	}
+	busy := false
 	for _, item := range items {
 		outcome, err := w.Store.FailLostAccess(cleanup, userID, item.TaskID, item.RunID, "")
 		if err != nil {
@@ -133,6 +145,11 @@ func (w SweepWorker) failQueuedLostAccess(ctx context.Context, userID string) er
 		if outcome == LostIntact {
 			return river.JobSnooze(app.SnoozeBase)
 		}
+		busy = busy || outcome == LostBusy
+	}
+	// A task under a live lease fails on a later run of the job, once the claim is gone.
+	if busy {
+		return river.JobSnooze(app.SnoozeBase)
 	}
 	return nil
 }

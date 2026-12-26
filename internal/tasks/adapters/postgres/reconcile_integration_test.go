@@ -669,7 +669,7 @@ func TestReconcileFencesExpiredAndSkipsLive(t *testing.T) {
 	ctx := context.Background()
 
 	// (a) A paused task whose current claim expired: only the periodic job can charge it.
-	expiredID, _, expiredToken := claimedTask(t, owner, store, "Expired claim")
+	expiredID, expiredRun, expiredToken := claimedTask(t, owner, store, "Expired claim")
 	if _, err := owner.Exec(ctx, `UPDATE tasks.tasks SET paused = true, lease_until = now() - interval '1 second' WHERE id = $1::uuid`, expiredID); err != nil {
 		t.Fatal(err)
 	}
@@ -707,6 +707,8 @@ func TestReconcileFencesExpiredAndSkipsLive(t *testing.T) {
 	if audits := settleAudits(t, owner, expiredID); !slices.Equal(audits, wantExpired) {
 		t.Fatalf("expired claim audits = %+v, want %+v", audits, wantExpired)
 	}
+	// The paused task gives its slot back once its claim is fenced.
+	assertRunEndedWithAudit(t, owner, expiredRun, string(domain.RunAdmitted), 2)
 
 	if got := taskInt(t, owner, `SELECT count(*) FROM tasks.settlements WHERE task_id = $1::uuid`, liveID); got != 0 {
 		t.Fatalf("live claim settlements = %d, want 0", got)

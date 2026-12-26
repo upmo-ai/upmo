@@ -20,7 +20,7 @@
     "@mantine/hooks": "^9.7.4",
     "@tabler/icons-react": "3.59.0",
     "@tanstack/react-query": "5.108.4",
-    "@tanstack/react-router": "1.170.18",
+    "@tanstack/react-router": "1.171.0",
     "@upmo-ai/brand": "^2.0.0",
     "@upmo-ai/brands": "^2.0.0",
     "@upmo-ai/components": "^2.0.0",

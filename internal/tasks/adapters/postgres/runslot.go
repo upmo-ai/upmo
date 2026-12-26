@@ -3,10 +3,12 @@ package postgres
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 
 	"github.com/jackc/pgx/v5"
 
+	"github.com/upmo-ai/upmo/internal/platform/audit"
 	"github.com/upmo-ai/upmo/internal/tasks/app"
 	"github.com/upmo-ai/upmo/internal/tasks/domain"
 )
@@ -84,6 +86,91 @@ func finishReleasedRunsTx(ctx context.Context, tx pgx.Tx, taskID string, release
 		return fmt.Errorf("tasks: read owner for sweep: %w", err)
 	}
 	return EnqueueSweepTx(ctx, tx, ownerID)
+}
+
+// ReleasePaused ends the live runs of ownerID's runner tasks paused on their
+// budget or limit, one runner transaction per task, so the slots go to queued
+// runs. An expired claim is charged and fenced first; a live lease is skipped.
+func (s Store) ReleasePaused(ctx context.Context, ownerID string) error {
+	if !uuidOK(ownerID) {
+		return app.ErrAccess
+	}
+	access := app.Access{UserID: ownerID, Allow: "task:edit"}
+	tx, err := s.beginRunner(ctx, access)
+	if err != nil {
+		return err
+	}
+	rows, err := tx.Query(ctx, `
+		SELECT task.id::text
+		FROM tasks.tasks AS task
+		WHERE task.owner_user_id = $1::uuid
+		  AND task.runner_owned
+		  AND task.paused
+		  AND task.pause_reason IN ('budget', 'limit')
+		  AND (task.claim_token IS NULL OR task.lease_until < now())
+		  AND EXISTS (
+			SELECT 1 FROM tasks.runs AS run
+			WHERE run.task_id = task.id AND run.state IN ('queued', 'admitted')
+		  )
+		ORDER BY task.id`, ownerID)
+	var taskIDs []string
+	if err == nil {
+		taskIDs, err = pgx.CollectRows(rows, pgx.RowTo[string])
+	}
+	_ = tx.Rollback(ctx)
+	if err != nil {
+		return fmt.Errorf("tasks: list paused tasks: %w", err)
+	}
+
+	// The runner may audit a run release only under the run credential.
+	ctx = audit.WithRunner(ctx, audit.CredentialRun)
+	var errs []error
+	for _, taskID := range taskIDs {
+		if err := s.releasePausedTask(ctx, access, taskID); err != nil {
+			errs = append(errs, fmt.Errorf("task %s: %w", taskID, err))
+		}
+	}
+	return errors.Join(errs...)
+}
+
+func (s Store) releasePausedTask(ctx context.Context, access app.Access, taskID string) error {
+	tx, err := s.beginRunner(ctx, access)
+	if err != nil {
+		return err
+	}
+	defer func() { _ = tx.Rollback(ctx) }()
+	if err := lockOwnerAdmission(ctx, tx, access.UserID); err != nil {
+		return err
+	}
+	var task lockedTask
+	var runnerOwned bool
+	var reason string
+	err = tx.QueryRow(ctx, `
+		SELECT runner_owned, COALESCE(pause_reason, ''), budget, held, spent, paused,
+		       COALESCE(claim_token::text, ''), COALESCE(lease_until >= now(), false)
+		FROM tasks.tasks
+		WHERE id = $1::uuid AND owner_user_id = $2::uuid
+		FOR UPDATE`, taskID, access.UserID).Scan(
+		&runnerOwned, &reason, &task.budget, &task.held, &task.spent, &task.paused, &task.claimToken, &task.leaseLive)
+	if errors.Is(err, pgx.ErrNoRows) {
+		return nil
+	}
+	if err != nil {
+		return fmt.Errorf("tasks: lock paused task: %w", err)
+	}
+	pausedOnSpend := reason == string(domain.PauseBudget) || reason == string(domain.PauseLimit)
+	if !runnerOwned || !task.paused || !pausedOnSpend || task.claimToken != "" && task.leaseLive {
+		return nil
+	}
+	if task.claimToken != "" {
+		if _, err := reconcileLocked(ctx, tx, taskID, task); err != nil {
+			return err
+		}
+	}
+	if err := releaseRunsTx(ctx, tx, taskID, false); err != nil {
+		return err
+	}
+	return tx.Commit(ctx)
 }
 
 // EnqueueSweepTx enqueues one task_sweep job for userID inside tx and wakes the

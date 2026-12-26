@@ -13,10 +13,22 @@ import (
 // Automations stores a trigger and fires it into a template.
 type Automations interface {
 	SaveAutomation(ctx context.Context, access Access, in domain.NewAutomation) (string, error)
-	Fire(ctx context.Context, access Access, automationID, dedup string, values map[string]string, sourceTask string) (string, bool, error)
+	FireAgent(ctx context.Context, access Access, automationID string) (string, error)
+	Fire(ctx context.Context, access Access, in FireInput) (string, bool, error)
 	SetMode(ctx context.Context, access Access, automationID, mode string) error
 	OwnerLeft(ctx context.Context, access Access, userID string) error
 	Reassign(ctx context.Context, access Access, automationID, userID string) error
+}
+
+// FireInput is the checked data used to open a task from an automation.
+type FireInput struct {
+	AutomationID string
+	Dedup        string
+	Values       map[string]string
+	SourceTask   string
+	AgentID      string
+	PlanApproval domain.PlanApproval
+	GateErr      error
 }
 
 // SaveAutomation records a named trigger that points at a template. It starts off.
@@ -41,7 +53,7 @@ func SaveAutomation(ctx context.Context, book Automations, access Access, in dom
 }
 
 // Fire opens one task from the template. The same dedup key returns the existing task.
-func Fire(ctx context.Context, book Automations, access Access, automationID, dedup string, values map[string]string, sourceTask string) (string, bool, error) {
+func Fire(ctx context.Context, book Automations, gate AutoGate, access Access, automationID, dedup string, values map[string]string, sourceTask string) (string, bool, error) {
 	if err := automationAccess(access); err != nil {
 		return "", false, err
 	}
@@ -61,7 +73,15 @@ func Fire(ctx context.Context, book Automations, access Access, automationID, de
 	for name, value := range values {
 		clean[name] = strings.TrimSpace(trustfence.NeutralizeSlot(value))
 	}
-	return book.Fire(ctx, access, automationID, dedup, clean, sourceTask)
+	agentID, err := book.FireAgent(ctx, access, automationID)
+	if err != nil {
+		return "", false, err
+	}
+	in := FireInput{AutomationID: automationID, Dedup: dedup, Values: clean, SourceTask: sourceTask, AgentID: agentID}
+	if agentID != "" {
+		in.PlanApproval, in.GateErr = gate.Check(ctx, access.UserID, agentID)
+	}
+	return book.Fire(ctx, access, in)
 }
 
 // SetMode turns an automation on or off. Only its owner turns it on, an owner who has left cannot.
