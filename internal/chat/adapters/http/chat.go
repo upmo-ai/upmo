@@ -9,8 +9,11 @@ import (
 	"io"
 	"mime/multipart"
 	"net/http"
+	"strconv"
 	"strings"
 	"time"
+
+	"github.com/google/uuid"
 
 	"github.com/upmo-ai/upmo/internal/chat/app"
 	"github.com/upmo-ai/upmo/internal/chat/domain"
@@ -53,6 +56,7 @@ func (h Handler) Mount(mux *http.ServeMux, guard func(http.Handler) http.Handler
 	mux.Handle("PATCH /api/chats/{id}", wrap(http.HandlerFunc(h.update)))
 	mux.Handle("DELETE /api/chats/{id}", wrap(http.HandlerFunc(h.delete)))
 	mux.Handle("GET /api/chats/{id}", wrap(http.HandlerFunc(h.read)))
+	mux.Handle("GET /api/chats/{id}/images/{image}", wrap(http.HandlerFunc(h.image)))
 	mux.Handle("GET /api/chats/{id}/share", wrap(http.HandlerFunc(h.share)))
 	mux.Handle("PUT /api/chats/{id}/share", wrap(http.HandlerFunc(h.putShare)))
 	mux.Handle("POST /api/chats/{id}/lines/{line}/retry", wrap(http.HandlerFunc(h.retry)))
@@ -389,6 +393,56 @@ func (h Handler) read(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusOK, chatBody(got))
 }
 
+func (h Handler) image(w http.ResponseWriter, r *http.Request) {
+	access, ok := h.person(w, r)
+	if !ok {
+		return
+	}
+	if !isUUID(r.PathValue("id")) || !isUUID(r.PathValue("image")) {
+		writeError(w, http.StatusNotFound, "no such image")
+		return
+	}
+	image, err := h.Book.Image(r.Context(), access, r.PathValue("id"), r.PathValue("image"))
+	if errors.Is(err, app.ErrGone) {
+		writeError(w, http.StatusNotFound, "no such image")
+		return
+	}
+	if err != nil {
+		writeError(w, http.StatusInternalServerError, "chat")
+		return
+	}
+	etag := `"` + image.ID + `"`
+	w.Header().Set("Content-Type", image.MIME)
+	w.Header().Set("X-Content-Type-Options", "nosniff")
+	w.Header().Set("Content-Security-Policy", "default-src 'none'; sandbox")
+	w.Header().Set("Content-Disposition", `inline; filename="image"`)
+	w.Header().Set("ETag", etag)
+	w.Header().Set("Cache-Control", "private, no-cache")
+	if ifNoneMatchMatches(r.Header.Get("If-None-Match"), etag) {
+		w.WriteHeader(http.StatusNotModified)
+		return
+	}
+	w.Header().Set("Content-Length", strconv.Itoa(len(image.Bytes)))
+	w.WriteHeader(http.StatusOK)
+	_, _ = w.Write(image.Bytes) //nolint:gosec // stored image MIME, nosniff, and sandbox CSP constrain this response
+}
+
+func isUUID(v string) bool {
+	// uuid.Parse also takes urn: and braced forms that Postgres rejects.
+	_, err := uuid.Parse(v)
+	return err == nil && len(v) == 36
+}
+
+func ifNoneMatchMatches(header, etag string) bool {
+	for _, item := range strings.Split(header, ",") {
+		candidate := strings.TrimSpace(item)
+		if candidate == "*" || candidate == etag || candidate == "W/"+etag {
+			return true
+		}
+	}
+	return false
+}
+
 func (h Handler) person(w http.ResponseWriter, r *http.Request) (app.Access, bool) {
 	if strings.HasPrefix(r.Header.Get("Authorization"), "Bearer ") {
 		writeError(w, http.StatusForbidden, "needs a signed-in person")
@@ -457,6 +511,10 @@ func refuse(w http.ResponseWriter, err error) bool {
 		errors.Is(err, domain.ErrPin), errors.Is(err, domain.ErrAgent),
 		errors.Is(err, domain.ErrAttachment), errors.Is(err, domain.ErrAttachmentSize):
 		writeError(w, http.StatusBadRequest, "the chat input was refused")
+	case errors.Is(err, domain.ErrImageSize):
+		writeError(w, http.StatusBadRequest, "Each image must be 5 MB or smaller.")
+	case errors.Is(err, domain.ErrImageDimensions):
+		writeError(w, http.StatusBadRequest, "Each image must be at most 8,000 pixels wide and high.")
 	case errors.Is(err, domain.ErrWriter):
 		writeError(w, http.StatusConflict, "the chat cannot take that change")
 	default:

@@ -161,6 +161,8 @@ type ReplyRows interface {
 	// left. ErrGone and ErrSay mean the person can no longer write to the
 	// chat; ErrNoLine that the run or its line is not there.
 	Claim(ctx context.Context, access Access, job ReplyJobArgs, token string) (Claim, error)
+	// LoadImages reads prompt image bytes under the author's current access.
+	LoadImages(ctx context.Context, access Access, chatID string, ids []string) (map[string][]byte, error)
 	// PutDelta stores one row of the reply as it streams, fenced by the claim.
 	PutDelta(ctx context.Context, access Access, claim Claim, seq int, kind, body string) error
 	// CommitRound stores one round: its turns, the run's history and its
@@ -748,8 +750,18 @@ func (w *replyWorker) round(ctx context.Context, access Access, claim Claim, rec
 		return err
 	}
 	store := &roundStore{w: w, ctx: ctx, claim: claim, live: live, sink: sink, attempts: &attempts}
+	bound := w.deps.Turns.Bind(turnRoute, sink.add, onAttempt)
 	engine := agentloop.Engine{
-		Model: w.deps.Turns.Bind(turnRoute, sink.add, onAttempt),
+		Model: imageModel{inner: bound, access: func(ctx context.Context) (Access, error) {
+			w.refresh(ctx, live, args)
+			current, ok := live.get()
+			if !ok {
+				return Access{}, errRevoked
+			}
+			return current, nil
+		}, load: func(ctx context.Context, current Access, ids []string) (map[string][]byte, error) {
+			return w.deps.Rows.LoadImages(ctx, current, args.ChatID, ids)
+		}},
 		Executor: timedExecutor{limit: ToolTimeout, inner: agentloop.DefaultExecutor{
 			Lessons:         lessonOpener{lookup: w.deps.Lessons, live: live},
 			Memory:          memorySearcher{lookup: w.deps.Memory, rows: w.deps.Rows, live: live, chatID: args.ChatID},

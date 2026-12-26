@@ -9,6 +9,9 @@ import (
 
 const trimPreviewBytes = 120
 
+// ImageTokenEstimate reserves prompt room for one image.
+const ImageTokenEstimate = 2500
+
 // PostTurnThreshold returns the message budget after reserving 20% headroom,
 // the system and tool tokens, and the caller's safety margin.
 func PostTurnThreshold(contextWindow, systemTokens, toolTokens, margin int) int {
@@ -96,6 +99,7 @@ func estimateMessages(messages []Message) int {
 	total := 0
 	for _, message := range messages {
 		total += TokenEstimate(message.Text) + TokenEstimate(message.ToolName) + TokenEstimate(message.ToolID)
+		total += len(message.Images) * ImageTokenEstimate
 		for _, call := range message.ToolCalls {
 			total += TokenEstimate(call.Name) + TokenEstimate(call.ID) + TokenEstimate(string(call.Arguments))
 		}
@@ -107,7 +111,9 @@ func cloneMessages(messages []Message) []Message {
 	cloned := make([]Message, len(messages))
 	copy(cloned, messages)
 	for i := range cloned {
-		cloned[i].ToolCalls = append([]ToolCall(nil), messages[i].ToolCalls...)
+		message := &cloned[i]
+		message.ToolCalls = append([]ToolCall(nil), message.ToolCalls...)
+		message.Images = append([]Image(nil), message.Images...)
 	}
 	return cloned
 }

@@ -495,6 +495,11 @@ type stubCall struct {
 			ID   string `json:"id"`
 			Name string `json:"name"`
 		} `json:"tool_calls"`
+		Parts []struct {
+			Kind     string `json:"kind"`
+			MIMEType string `json:"mime_type"`
+			Data     string `json:"data"`
+		} `json:"parts"`
 	} `json:"messages"`
 }
 

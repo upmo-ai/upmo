@@ -1,6 +1,7 @@
 package app
 
 import (
+	"slices"
 	"strings"
 	"testing"
 
@@ -90,5 +91,83 @@ func TestCutForSummaryCountsAttachmentTokensAndIncludesAttachmentsInTranscript(t
 	transcript := BuildSummarizerTranscript("", cut)
 	if !strings.Contains(transcript, "Attachment ({ {notes}}.md):") || !strings.Contains(transcript, "budget budget") {
 		t.Fatalf("BuildSummarizerTranscript omitted attachment text: %q", transcript)
+	}
+}
+
+func TestSummaryMessagesPicksNewestImages(t *testing.T) {
+	lines := make([]Line, 0, 24)
+	for i := 1; i <= 12; i++ {
+		lines = append(lines,
+			Line{ID: string(rune('a' + i)), Role: "user", Body: "line", Attachments: []domain.Attachment{{ID: string(rune('a' + i)), Name: "photo.png", Mime: "image/png", SizeBytes: 1}}},
+			Line{Role: "assistant", Body: "reply"},
+		)
+	}
+	got := summaryMessages("", false, lines)
+	ids := imageIDs(got)
+	if want := []string{"d", "e", "f", "g", "h", "i", "j", "k", "l", "m"}; !slices.Equal(ids, want) {
+		t.Fatalf("kept image ids = %v, want newest ten %v", ids, want)
+	}
+
+	joined := summaryMessages("", false, []Line{
+		{Role: "user", Body: "first", Attachments: []domain.Attachment{{ID: "one", Name: "one.png", Mime: "image/png", SizeBytes: 1}}},
+		{Role: "user", Body: "second", Attachments: []domain.Attachment{{ID: "two", Name: "two.png", Mime: "image/png", SizeBytes: 1}}},
+	})
+	if len(joined) != 1 || len(joined[0].Images) != 2 || joined[0].Images[0].ID != "one" || joined[0].Images[1].ID != "two" {
+		t.Fatalf("joined user images = %+v, want one message with one then two", joined)
+	}
+
+	var large []Line
+	for i := range 5 {
+		large = append(large,
+			Line{Role: "user", Body: "line", Attachments: []domain.Attachment{{ID: string(rune('a' + i)), Name: "large.png", Mime: "image/png", SizeBytes: 5 << 20}}},
+			Line{Role: "assistant", Body: "reply"})
+	}
+	if ids, want := imageIDs(summaryMessages("", false, large)), []string{"b", "c", "d", "e"}; !slices.Equal(ids, want) {
+		t.Fatalf("five 5 MiB images kept %v, want the four newest %v", ids, want)
+	}
+
+	var ten []domain.Attachment
+	for i := range 10 {
+		ten = append(ten, domain.Attachment{ID: string(rune('a' + i)), Name: "photo.png", Mime: "image/png", SizeBytes: 1})
+	}
+	split := summaryMessages("", false, []Line{
+		{Role: "user", Body: "ten", Attachments: ten},
+		{Role: "assistant", Body: "reply"},
+		{Role: "user", Body: "one", Attachments: []domain.Attachment{
+			{ID: "notes", Name: "notes.md", Mime: "text/markdown", SizeBytes: 1, Extracted: "hi"},
+			{ID: "new", Name: "new.png", Mime: "image/png", SizeBytes: 1},
+		}},
+	})
+	if ids, want := imageIDs(split), []string{"b", "c", "d", "e", "f", "g", "h", "i", "j", "new"}; !slices.Equal(ids, want) {
+		t.Fatalf("one new and ten old images kept %v, want the older line's last nine %v", ids, want)
+	}
+}
+
+func imageIDs(messages []agentloop.Message) []string {
+	var ids []string
+	for _, message := range messages {
+		for _, image := range message.Images {
+			ids = append(ids, image.ID)
+		}
+	}
+	return ids
+}
+
+func TestImagePromptTextAndTokens(t *testing.T) {
+	line := Line{Role: "user", Attachments: []domain.Attachment{
+		{ID: "one", Name: "{{photo}}.png", Mime: "image/png", SizeBytes: 1},
+		{ID: "two", Name: "two.png", Mime: "image/png", SizeBytes: 1},
+	}}
+	if got := LinePromptText(line); !strings.Contains(got, "Attachment ({ {photo}}.png): image") {
+		t.Fatalf("image prompt = %q, want neutralized image attachment text", got)
+	}
+	if got := LineTokens(line); got < 2*agentloop.ImageTokenEstimate {
+		t.Fatalf("image tokens = %d, want at least %d", got, 2*agentloop.ImageTokenEstimate)
+	}
+	if got := estimateAgentMessages(summaryMessages("", false, []Line{line})); got < 2*agentloop.ImageTokenEstimate {
+		t.Fatalf("prompt tokens = %d, want at least %d", got, 2*agentloop.ImageTokenEstimate)
+	}
+	if transcript := BuildSummarizerTranscript("", []Line{line}); !strings.Contains(transcript, "Attachment ({ {photo}}.png): image") {
+		t.Fatalf("image transcript = %q, want image attachment text", transcript)
 	}
 }

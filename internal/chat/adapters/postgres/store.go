@@ -40,6 +40,32 @@ type Store struct {
 	betweenReads func()
 }
 
+// Image reads one image under the chat's view access.
+func (s Store) Image(ctx context.Context, access app.Access, chatID, imageID string) (app.Image, error) {
+	if _, err := uuid.Parse(chatID); err != nil {
+		return app.Image{}, app.ErrGone
+	}
+	if _, err := uuid.Parse(imageID); err != nil {
+		return app.Image{}, app.ErrGone
+	}
+	tx, err := s.begin(ctx, access)
+	if err != nil {
+		return app.Image{}, err
+	}
+	defer func() { _ = tx.Rollback(ctx) }()
+	var image app.Image
+	err = tx.QueryRow(ctx, `
+		SELECT id::text, mime, bytes FROM chat.images
+		WHERE chat_id = $1::uuid AND id = $2::uuid`, chatID, imageID).Scan(&image.ID, &image.MIME, &image.Bytes)
+	if errors.Is(err, pgx.ErrNoRows) {
+		return app.Image{}, app.ErrGone
+	}
+	if err != nil {
+		return app.Image{}, fmt.Errorf("chat: image: %w", err)
+	}
+	return image, tx.Commit(ctx)
+}
+
 // Open inserts one private chat. It does not touch a login session or the profile.
 func (s Store) Open(ctx context.Context, access app.Access) (app.ChatSummary, error) {
 	tx, err := s.begin(ctx, access)
@@ -98,6 +124,17 @@ func (s Store) Say(ctx context.Context, access app.Access, chatID, body string, 
 	var rawAttachments []byte
 	if len(atts) > 0 {
 		for i := range atts {
+			if atts[i].IsImage() {
+				var imageID string
+				if err := tx.QueryRow(ctx, `
+					INSERT INTO chat.images (chat_id, line_id, author_id, mime, bytes)
+					VALUES ($1::uuid, $2::uuid, $3::uuid, $4, $5)
+					RETURNING id::text`, chatID, lineID, access.UserID, atts[i].Mime, atts[i].Bytes).Scan(&imageID); err != nil {
+					return fmt.Errorf("chat: image: %w", err)
+				}
+				atts[i].ID = imageID
+				continue
+			}
 			var findingID string
 			if err := tx.QueryRow(ctx, `
 				INSERT INTO chat.findings (chat_id, line_id, kind, title, body, source_ref, untrusted, author_id)

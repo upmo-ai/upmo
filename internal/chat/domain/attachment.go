@@ -6,10 +6,16 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 	"errors"
+	"image"
+	_ "image/gif"
+	_ "image/jpeg"
+	_ "image/png"
 	"io"
 	"path"
 	"strings"
 	"unicode/utf8"
+
+	_ "golang.org/x/image/webp"
 )
 
 const (
@@ -17,6 +23,10 @@ const (
 	MaxAttachments = 10
 	// MaxAttachmentBytes is the 20 MiB total cap across all files on one line.
 	MaxAttachmentBytes = 20 << 20
+	// MaxImageBytes is the largest accepted image upload.
+	MaxImageBytes = 5 << 20
+	// MaxImageSide is the largest width or height accepted for an image upload.
+	MaxImageSide = 8000
 	// MaxExtractedRunes caps the extracted text of a single attachment.
 	MaxExtractedRunes = 64000
 	// MaxDocxArchiveEntries caps the number of ZIP entries in a .docx upload.
@@ -32,6 +42,10 @@ var (
 	ErrAttachment = errors.New("chat: attachment")
 	// ErrAttachmentSize is attachments whose combined raw size exceeds MaxAttachmentBytes.
 	ErrAttachmentSize = errors.New("chat: attachment size")
+	// ErrImageSize is an image whose raw bytes exceed MaxImageBytes.
+	ErrImageSize = errors.New("chat: image size")
+	// ErrImageDimensions is an image whose width or height exceeds MaxImageSide.
+	ErrImageDimensions = errors.New("chat: image dimensions")
 )
 
 // RawAttachment is one uploaded file before validation and text extraction.
@@ -48,10 +62,15 @@ type Attachment struct {
 	Mime      string `json:"mime"`
 	SizeBytes int    `json:"size_bytes"`
 	SHA256    string `json:"sha256"`
+	// Bytes stays in memory until Say stores an image outside line metadata.
+	Bytes []byte `json:"-"`
 	// Extracted holds the trustfence-wrapped markdown in memory and in chat.findings
 	// (kind='attachment'); json:"-" guarantees it is never stored in chat.lines.attachments JSONB.
 	Extracted string `json:"-"`
 }
+
+// IsImage reports whether the attachment is stored in chat.images.
+func (a Attachment) IsImage() bool { return strings.HasPrefix(a.Mime, "image/") }
 
 var attachmentExtMime = map[string]string{
 	".txt":  "text/plain",
@@ -60,6 +79,21 @@ var attachmentExtMime = map[string]string{
 	".docx": "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
 	".html": "text/html",
 	".htm":  "text/html",
+}
+
+var imageExt = map[string]bool{
+	".png":  true,
+	".jpg":  true,
+	".jpeg": true,
+	".webp": true,
+	".gif":  true,
+}
+
+var imageMIME = map[string]string{
+	"png":  "image/png",
+	"jpeg": "image/jpeg",
+	"gif":  "image/gif",
+	"webp": "image/webp",
 }
 
 // CheckAttachments validates count, total size, file names, extensions, declared MIME types,
@@ -85,11 +119,33 @@ func CheckAttachments(files []RawAttachment) ([]Attachment, error) {
 		if len(f.Bytes) == 0 {
 			return nil, ErrAttachment
 		}
+		ext := strings.ToLower(path.Ext(name))
+		if imageExt[ext] && len(f.Bytes) > MaxImageBytes {
+			return nil, ErrImageSize
+		}
 		totalBytes += len(f.Bytes)
 		if totalBytes > MaxAttachmentBytes {
 			return nil, ErrAttachmentSize
 		}
-		ext := strings.ToLower(path.Ext(name))
+		if imageExt[ext] {
+			if declared := baseMediaType(f.DeclaredMime); declared != "" && declared != "application/octet-stream" && !isImageMIME(declared) {
+				return nil, ErrAttachment
+			}
+			config, format, err := image.DecodeConfig(bytes.NewReader(f.Bytes))
+			mime, ok := imageMIME[format]
+			if err != nil || !ok {
+				return nil, ErrAttachment
+			}
+			if config.Width < 1 || config.Height < 1 {
+				return nil, ErrAttachment
+			}
+			if config.Width > MaxImageSide || config.Height > MaxImageSide {
+				return nil, ErrImageDimensions
+			}
+			sum := sha256.Sum256(f.Bytes)
+			out = append(out, Attachment{Name: name, Mime: mime, SizeBytes: len(f.Bytes), SHA256: hex.EncodeToString(sum[:]), Bytes: f.Bytes})
+			continue
+		}
 		wantMime, ok := attachmentExtMime[ext]
 		if !ok {
 			return nil, ErrAttachment
@@ -112,6 +168,15 @@ func CheckAttachments(files []RawAttachment) ([]Attachment, error) {
 		})
 	}
 	return out, nil
+}
+
+func isImageMIME(mime string) bool {
+	for _, imageType := range imageMIME {
+		if mime == imageType {
+			return true
+		}
+	}
+	return false
 }
 
 func baseMediaType(raw string) string {

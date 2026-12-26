@@ -450,10 +450,15 @@ func (h Handler) chatStream(w http.ResponseWriter, r *http.Request) {
 	who := body.principal()
 	out := &chatStreamOut{w: w, rc: http.NewResponseController(w), log: h.Log, who: who}
 	if err := h.streamReply(r.Context(), w, body, in, out); err != nil {
-		chat := who.Source == domain.SourceChat && body.CredentialRef == ""
+		chatSource := who.Source == domain.SourceChat
+		chat := chatSource && body.CredentialRef == ""
 		var limitErr domain.LimitReached
+		var unsupported domain.UnsupportedInputError
 		limited := errors.As(err, &limitErr)
+		unsupportedInput := errors.As(err, &unsupported)
 		switch {
+		case chatSource && unsupportedInput && !out.started:
+			out.Fail(app.StreamFail{Class: domain.FailureClass("unsupported_input"), Model: unsupported.Model, Err: err})
 		case chat && errors.Is(err, domain.ErrNoLink):
 			out.Fail(app.StreamFail{Class: domain.ClassNoModel, Err: domain.ErrNoLink})
 		case chat && errors.Is(err, domain.ErrNoRoute):
@@ -730,6 +735,8 @@ func (s *chatStreamOut) logStream(msg string, class domain.FailureClass, model s
 // logged server-side instead.
 func wireMessage(class domain.FailureClass) string {
 	switch class {
+	case "unsupported_input":
+		return "the model cannot read the input"
 	case domain.ClassRateLimit:
 		return "the provider rate limited the request"
 	case domain.ClassOverloaded:
