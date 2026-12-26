@@ -2,6 +2,7 @@ package postgres
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"strings"
@@ -9,6 +10,7 @@ import (
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgconn"
 
+	"github.com/upmo-ai/upmo/internal/platform/agentloop"
 	"github.com/upmo-ai/upmo/internal/platform/audit"
 	"github.com/upmo-ai/upmo/internal/tasks/app"
 	"github.com/upmo-ai/upmo/internal/tasks/domain"
@@ -137,17 +139,21 @@ func (s Store) DecideWithInput(ctx context.Context, access app.Access, approvalI
 
 	approval := app.Approval{ID: approvalID, TaskID: taskID}
 	var state, fromStatus string
+	var calls [][]byte
 	err = tx.QueryRow(ctx, `
-		SELECT approval.state, approval.action, approval.reason, approval.from_status, approval.preview, approval.untrusted_origin, task.goal
+		SELECT approval.state, approval.action, approval.reason, approval.from_status, approval.preview, approval.untrusted_origin, task.goal, approval.calls
 		FROM tasks.approvals AS approval
 		JOIN tasks.tasks AS task ON task.id = approval.task_id
 		WHERE approval.id = $1::uuid
-		FOR UPDATE OF approval`, approvalID).Scan(&state, &approval.Action, &approval.Reason, &fromStatus, &approval.Preview, &approval.UntrustedOrigin, &approval.Title)
+		FOR UPDATE OF approval`, approvalID).Scan(&state, &approval.Action, &approval.Reason, &fromStatus, &approval.Preview, &approval.UntrustedOrigin, &approval.Title, &calls)
 	if errors.Is(err, pgx.ErrNoRows) {
 		return app.Approval{}, app.ErrNoApproval
 	}
 	if err != nil {
 		return app.Approval{}, fmt.Errorf("tasks: lock approval: %w", err)
+	}
+	if approval.Calls, err = approvalCalls(approval.Reason, calls); err != nil {
+		return app.Approval{}, err
 	}
 	var lockedOwner, taskStatus string
 	var lockedRunnerOwned bool
@@ -201,7 +207,7 @@ func (s Store) DecideWithInput(ctx context.Context, access app.Access, approvalI
 		SET state = $2, decided_at = now()
 		WHERE id = $1::uuid`
 	answerArgs := []any{approvalID, string(next)}
-	if kind == domain.Approve && approval.Reason == domain.ReasonQuestion {
+	if (kind == domain.Approve && approval.Reason == domain.ReasonQuestion) || (kind == domain.Deny && approval.Reason == domain.ReasonPlan) {
 		answerSQL = `
 		UPDATE tasks.approvals
 		SET state = $2, decided_at = now(), answer = $3
@@ -240,13 +246,6 @@ func (s Store) DecideWithInput(ctx context.Context, access app.Access, approvalI
 			if _, err := insertChatEvent(ctx, tx, taskID, domain.DeniedLine); err != nil {
 				return app.Approval{}, err
 			}
-		case domain.ReasonPlan:
-			note := strings.TrimSpace(body)
-			if note != "" {
-				if _, err := insertChatEvent(ctx, tx, taskID, note); err != nil {
-					return app.Approval{}, err
-				}
-			}
 		}
 	}
 	// One event per decision: the resume edge it applies and the denial line
@@ -270,7 +269,31 @@ func (s Store) DecideWithInput(ctx context.Context, access app.Access, approvalI
 		return app.Approval{}, err
 	}
 	approval.State = next
+	// The content of an approval stays with the task owner.
+	if ownerID != access.UserID {
+		approval.Action, approval.Preview, approval.Calls = "", "", []app.ApprovalCall{}
+	}
 	return approval, nil
+}
+
+// approvalCalls decodes the stored held calls as the chat holds do, keeping
+// only what the decider sees. A question's call is the question itself.
+func approvalCalls(reason string, stored [][]byte) ([]app.ApprovalCall, error) {
+	out := []app.ApprovalCall{}
+	if reason == domain.ReasonQuestion {
+		return out, nil
+	}
+	for _, raw := range stored {
+		var call agentloop.HeldCall
+		if err := json.Unmarshal(raw, &call); err != nil {
+			return nil, fmt.Errorf("tasks: approval calls: %w", err)
+		}
+		out = append(out, app.ApprovalCall{
+			CallID: call.CallID, ToolName: call.ToolName, Op: string(call.Op),
+			Action: call.Action, Preview: call.Preview, UntrustedOrigin: call.UntrustedOrigin,
+		})
+	}
+	return out, nil
 }
 
 func approvalEdge(status domain.Status, reason string) domain.Kind {
@@ -297,7 +320,7 @@ func (s Store) Approvals(ctx context.Context, access app.Access) ([]app.Approval
 
 	rows, err := tx.Query(ctx, `
 		SELECT approval.id::text, approval.task_id::text, task.goal, approval.action, approval.reason, approval.state,
-		       approval.preview, approval.untrusted_origin
+		       approval.preview, approval.untrusted_origin, approval.calls
 		FROM tasks.approvals AS approval
 		JOIN tasks.tasks AS task ON task.id = approval.task_id
 		WHERE approval.user_id = $2::uuid
@@ -315,10 +338,14 @@ func (s Store) Approvals(ctx context.Context, access app.Access) ([]app.Approval
 	for rows.Next() {
 		var approval app.Approval
 		var state string
-		if err := rows.Scan(&approval.ID, &approval.TaskID, &approval.Title, &approval.Action, &approval.Reason, &state, &approval.Preview, &approval.UntrustedOrigin); err != nil {
+		var calls [][]byte
+		if err := rows.Scan(&approval.ID, &approval.TaskID, &approval.Title, &approval.Action, &approval.Reason, &state, &approval.Preview, &approval.UntrustedOrigin, &calls); err != nil {
 			return nil, fmt.Errorf("tasks: approvals: %w", err)
 		}
 		approval.State = domain.ApprovalState(state)
+		if approval.Calls, err = approvalCalls(approval.Reason, calls); err != nil {
+			return nil, err
+		}
 		out = append(out, approval)
 	}
 	if err := rows.Err(); err != nil {

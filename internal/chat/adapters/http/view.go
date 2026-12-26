@@ -56,6 +56,9 @@ type lineJSON struct {
 	AuthorAvatar *string  `json:"author_avatar"`
 	Model        *string  `json:"model"`
 	Tokens       int      `json:"tokens"`
+	InputTokens  *int     `json:"input_tokens,omitempty"`
+	OutputTokens *int     `json:"output_tokens,omitempty"`
+	DurationMS   *int64   `json:"duration_ms,omitempty"`
 	CostUSD      *float64 `json:"cost_usd"`
 	At           string   `json:"at"`
 	// Status is done, failed, or stopped. ReplyTo is the user line a reply answers.
@@ -89,9 +92,12 @@ type pinJSON struct {
 }
 
 // attemptJSON is one model a reply tried and the phrase for why it failed.
+// Limit and ResetsOn are the spend limit facts, already masked for the reader.
 type attemptJSON struct {
-	Model  string `json:"model"`
-	Reason string `json:"reason"`
+	Model    string `json:"model"`
+	Reason   string `json:"reason"`
+	Limit    string `json:"limit,omitempty"`
+	ResetsOn string `json:"resets_on,omitempty"`
 }
 
 // allowanceJSON is one tool a person allowed for a chat, and when.
@@ -134,7 +140,7 @@ func lineBody(line app.Line) lineJSON {
 	}
 	attempts := make([]attemptJSON, 0, len(line.Attempts))
 	for _, attempt := range line.Attempts {
-		attempts = append(attempts, attemptJSON{Model: attempt.Model, Reason: domain.Reason(attempt.Class)})
+		attempts = append(attempts, attemptJSON{Model: attempt.Model, Reason: domain.Reason(attempt.Class), Limit: attempt.Limit, ResetsOn: attempt.ResetsOn})
 	}
 	var pin *pinJSON
 	if line.PinModel != nil {
@@ -164,6 +170,9 @@ func lineBody(line app.Line) lineJSON {
 		AuthorAvatar: line.AuthorAvatar,
 		Model:        line.Model,
 		Tokens:       line.Tokens,
+		InputTokens:  line.InputTokens,
+		OutputTokens: line.OutputTokens,
+		DurationMS:   line.DurationMS,
 		CostUSD:      cost,
 		At:           line.At.UTC().Format(time.RFC3339Nano),
 		Status:       line.Status,

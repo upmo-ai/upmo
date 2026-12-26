@@ -251,6 +251,26 @@ func TestTightenAndPlanNeedsPersonFloors(t *testing.T) {
 	if !PlanNeedsPerson(PlanApprovalRisky, Facts{DeciderAsk: true}) || PlanNeedsPerson(PlanApprovalRisky, Facts{}) {
 		t.Fatal("risky ask")
 	}
+	prefs := []PlanApproval{PlanApprovalAlways, PlanApprovalRisky, "", PlanApprovalNever, "sometimes"}
+	for _, row := range []struct {
+		name  string
+		facts Facts
+		want  [5]bool // always, risky, empty, never, unknown
+	}{
+		{"none", Facts{}, [5]bool{true, false, false, false, true}},
+		{"impact", Facts{HasImpact: true}, [5]bool{true, true, true, true, true}},
+		{"tainted", Facts{Tainted: true}, [5]bool{true, true, true, true, true}},
+		{"over budget", Facts{OverBudget: true}, [5]bool{true, true, true, true, true}},
+		{"changed digest", Facts{DigestChanged: true}, [5]bool{true, true, true, true, true}},
+		{"first plan", Facts{FirstPlan: true}, [5]bool{true, false, false, false, true}},
+		{"decider ask", Facts{DeciderAsk: true}, [5]bool{true, true, true, false, true}},
+	} {
+		for i, pref := range prefs {
+			if got := PlanNeedsPerson(pref, row.facts); got != row.want[i] {
+				t.Errorf("PlanNeedsPerson(%q, %s) = %v, want %v", pref, row.name, got, row.want[i])
+			}
+		}
+	}
 }
 
 func TestPlanPassesRejectsAStaleDigest(t *testing.T) {

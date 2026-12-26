@@ -70,6 +70,10 @@ type Input struct {
 	To     Status
 }
 
+// ReasonSandbox marks a Fail input from a sandbox that could not start, so the
+// owner still gets a failed notice. fail ignores it.
+const ReasonSandbox = "sandbox"
+
 // Effect is the event the writer appends. It is a value, not a write.
 type Effect struct {
 	Kind        Kind

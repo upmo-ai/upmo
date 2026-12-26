@@ -36,12 +36,13 @@ import {
   useWrite,
   type Approval,
 } from "../../app/api";
-import { LIVE_POLL_MS } from "../../app/live";
+import { useLivePollMs } from "../../app/account-stream";
 import { ArtifactsTab } from "../artifacts/artifacts";
+import { MarkdownView } from "../artifacts/markdown-view";
 import { ShareDialog } from "../identity/share-dialog";
 import { usdToMicro } from "../providers/models";
 import { CaretIcon, ShellIcon } from "../../ui/icons";
-import { ApprovalAnnouncer, ApprovalCard } from "./approval-card";
+import { ApprovalAnnouncer, ApprovalCard, WaitingAnnouncer, WaitingCard } from "./approval-card";
 import { taskControls } from "./controls";
 import { NewTaskDialog } from "./new-task-dialog";
 import { preparingPollMs, streamingPollMs, workingPollMs } from "./preparing";
@@ -54,6 +55,7 @@ import {
   isTaskFilter,
   messageEventType,
   noResult,
+  turnEventType,
   pendingResult,
   type Subtask,
   type Task,
@@ -112,16 +114,17 @@ export function TasksPage() {
   const api = useApi();
   const [filter, setFilter] = useState<TaskFilter>("All");
   const [creating, setCreating] = useState(false);
+  const livePollMs = useLivePollMs();
   const tasks = useQuery({
     queryKey: tasksQueryKey(),
     queryFn: () => api.listTasks(),
-    refetchInterval: LIVE_POLL_MS,
+    refetchInterval: livePollMs,
     refetchOnWindowFocus: "always",
   });
   const approvals = useQuery({
     queryKey: approvalsQueryKey(),
     queryFn: () => api.approvals.list(),
-    refetchInterval: LIVE_POLL_MS,
+    refetchInterval: livePollMs,
     refetchOnWindowFocus: "always",
   });
   const all = tasks.data ?? [];
@@ -231,6 +234,15 @@ function isMessage(event: TaskEvent) {
   return event.type === messageEventType;
 }
 
+function isTurn(event: TaskEvent) {
+  return event.type === turnEventType;
+}
+
+function eventMessage(ev: TaskEvent) {
+  if (isMessage(ev)) return `${ev.fromParent ? "From the parent task" : "You"}: ${ev.message}`;
+  return isTurn(ev) ? `Agent: ${ev.message}` : ev.message;
+}
+
 function streamEvents(events: TaskEvent[], live: boolean): EventItem[] {
   // Messages from people are not progress, so the live marker skips them.
   let liveIndex = -1;
@@ -241,7 +253,7 @@ function streamEvents(events: TaskEvent[], live: boolean): EventItem[] {
     id: ev.id,
     time: ev.time,
     status: ev.phase,
-    message: isMessage(ev) ? `${ev.fromParent ? "From the parent task" : "You"}: ${ev.message}` : ev.message,
+    message: eventMessage(ev),
     detail:
       ev.detail || ev.tools
         ? [
@@ -331,7 +343,8 @@ export function TaskPage() {
   // is read only now and then for the rest; otherwise it is polled as before.
   // The hook sits before the query because the refetchInterval callback
   // already runs during the first render.
-  const stream = useTaskStream(taskId);
+  const { state: stream, live: liveText } = useTaskStream(taskId);
+  const livePollMs = useLivePollMs();
   const queryClient = useQueryClient();
   // A 403 or 404 on this task: its cached data is dropped and not read again.
   const [refused, setRefused] = useState<{ taskId: string; status: number }>();
@@ -358,7 +371,7 @@ export function TaskPage() {
   const approvals = useQuery({
     queryKey: approvalsQueryKey(),
     queryFn: () => api.approvals.list(),
-    refetchInterval: LIVE_POLL_MS,
+    refetchInterval: livePollMs,
     refetchOnWindowFocus: "always",
   });
   const fail = useWrite((id: string) => api.failTask(id), [TASKS_KEY, APPROVALS_KEY], {
@@ -405,11 +418,14 @@ export function TaskPage() {
   // Fail closed: approvals that could not be read may hold one, so steer as if one is pending.
   const hasPendingApproval = approvals.data === undefined || pending.length > 0;
   const controls = taskControls(task, hasPendingApproval);
+  // A viewer who is not the owner learns only why the task waits, and never decides.
+  const waitingReason = task.can_control === true ? null : (task.waiting_reason ?? null);
   const live = task.status === "Working" && !isPaused;
   const steering = steer.isPending || end.isPending;
   const failing = openSubtasks(task.subtasks);
   const events = task.events ?? [];
   const messages = events.filter(isMessage);
+  const agentText = liveText ?? events.filter(isTurn).at(-1)?.message;
   const messageTooLong = taskMessage.length > messageMax;
   const send = () => {
     if (post.isPending || messageProblem(taskMessage) !== null) return;
@@ -433,15 +449,18 @@ export function TaskPage() {
   return (
     <Stack gap="md" className="task-screen task-detail-page">
       <ApprovalAnnouncer pending={approvals.data ? pending : undefined} />
+      <WaitingAnnouncer reason={waitingReason} />
       {approvals.isError ? (
         <Group gap="xs">
           <Text role="alert" c="red">Approvals could not be loaded.</Text>
           <Button variant="default" size="xs" onClick={() => void approvals.refetch()}>Retry</Button>
         </Group>
       ) : null}
-      {pending.map((approval) => (
-        <ApprovalCard key={approval.id} approval={approval} />
-      ))}
+      {waitingReason !== null ? (
+        <WaitingCard reason={waitingReason} />
+      ) : (
+        pending.map((approval) => <ApprovalCard key={approval.id} approval={approval} />)
+      )}
 
       <TaskHeader
         className="task-header"
@@ -520,6 +539,20 @@ export function TaskPage() {
                     failed={phase === "Failed"}
                   />
 
+                  {agentText !== undefined ? (
+                    <Stack gap="xs" mt="md">
+                      <Title order={2}>Agent</Title>
+                      {/* Plain text only. Busy while live, never aria-live, so a screen reader is not read every half second. */}
+                      <Text
+                        className="task-agent-text"
+                        data-testid="task-agent"
+                        aria-busy={liveText !== undefined || undefined}
+                      >
+                        {agentText}
+                      </Text>
+                    </Stack>
+                  ) : null}
+
                   {task.subtasks && task.subtasks.length > 0 ? (
                     <Stack gap="xs" mt="md">
                       <Title order={2}>Subtasks</Title>
@@ -555,7 +588,6 @@ export function TaskPage() {
                           if (post.isError) post.reset();
                         }}
                         onKeyDown={(e) => {
-                          // Enter confirms an IME candidate; it must not send the message.
                           // Enter confirms an IME candidate; it must not send the message.
                           if (e.key === "Enter" && !e.shiftKey && !e.nativeEvent.isComposing) {
                             e.preventDefault();
@@ -615,10 +647,15 @@ export function TaskPage() {
                     Summary
                   </Title>
                   <div className="u-card task-result-card">
-                    <Text data-testid="task-result">
-                      {task.status === "Done" ? task.result || noResult
-                        : task.status === "Failed" ? failedResult : pendingResult}
-                    </Text>
+                    <div data-testid="task-result">
+                      {task.status === "Done" && task.result ? (
+                        <MarkdownView source={task.result} />
+                      ) : (
+                        <Text>
+                          {task.status === "Done" ? noResult : task.status === "Failed" ? failedResult : pendingResult}
+                        </Text>
+                      )}
+                    </div>
                   </div>
                 </section>
               </Stack>

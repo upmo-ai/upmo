@@ -36,11 +36,18 @@ export function sharedNote(account: ShareListed): { badge: string; text: string 
  */
 export async function fetchCanShare(): Promise<boolean> {
   try {
-    const response = await fetch("/api/providers/sharing", { credentials: "include" });
-    if (!response.ok) return false;
-    const body: unknown = await response.json();
-    return typeof body === "object" && body !== null && (body as { can_share?: unknown }).can_share === true;
+    return await readCanShare();
   } catch {
     return false;
   }
+}
+
+/** The same answer, but a failed read or a missing can_share throws, for a caller that must tell no from unknown. */
+export async function readCanShare(): Promise<boolean> {
+  const response = await fetch("/api/providers/sharing", { credentials: "include" });
+  if (!response.ok) throw new Error(`sharing answered ${response.status}`);
+  const body: unknown = await response.json();
+  const canShare = typeof body === "object" && body !== null ? (body as { can_share?: unknown }).can_share : undefined;
+  if (typeof canShare !== "boolean") throw new Error("sharing answered without can_share");
+  return canShare;
 }

@@ -1,10 +1,10 @@
-import { Anchor, Card, Stack, Text, ThemeIcon, Title, useMantineTheme } from "@mantine/core";
+import { Anchor, Card, Stack, Text, ThemeIcon, Title, Tooltip, useMantineTheme } from "@mantine/core";
 import { useMediaQuery } from "@mantine/hooks";
-import { IconCheck, IconLayoutSidebar, IconPencil, IconPlus, IconSearch, IconServer, IconTrash } from "@tabler/icons-react";
+import { IconCheck, IconGitBranch, IconLayoutSidebar, IconPencil, IconPlus, IconRefresh, IconSearch, IconServer, IconTrash } from "@tabler/icons-react";
 import { useQuery, useQueryClient } from "@tanstack/react-query";
 import { Link } from "@tanstack/react-router";
 import { Fragment, useCallback, useEffect, useLayoutEffect, useRef, useState, type ChangeEvent } from "react";
-import { Button, ChatMessage, ChatThread, Composer, IconButton, Input, StatusAlert, Wordmark } from "@upmo-ai/components";
+import { Button, ChatMessage, ChatThread, Composer, CopyButton, IconButton, Input, StatusAlert, Wordmark } from "@upmo-ai/components";
 import type { ComposerOption } from "@upmo-ai/components";
 
 import {
@@ -16,6 +16,7 @@ import {
   chatsQueryKey,
   gatewayRoutesQueryKey,
   providersQueryKey,
+  sessionQueryKey,
   useApi,
   useWrite,
   type Chat,
@@ -23,9 +24,13 @@ import {
   type ChatPicks,
   type ChatSummary,
 } from "../../app/api";
+import { adminRolesQuery, membersQuery, signedInRow } from "../../app/shell";
+import { choicesFor } from "../identity/members";
+import { canAccessAdminPath, sampleAdminPermissions } from "../identity/rules";
 import { ShareDialog } from "../identity/share-dialog";
+import { MarkdownView } from "../artifacts/markdown-view";
 import { ShellIcon } from "../../ui/icons";
-import { awaitingReply, formatCost, groupByDay, holdRefusal, sendRefusal } from "./format";
+import { awaitingReply, formatCost, formatDurationMs, formatTokenPair, groupByDay, holdRefusal, sendRefusal } from "./format";
 import { HoldAnnouncer, HoldCard } from "./hold-card";
 import {
   AUTO,
@@ -41,7 +46,8 @@ import {
   validPicks,
   type Picks,
 } from "./picks";
-import { attemptsText, keepPending, noticeText, useChatStream } from "./stream";
+import { attemptsText, keepPending, limitText, noticeText, resetText, stoppedAtLimit, useChatStream } from "./stream";
+import type { ChatAttempt } from "./types";
 
 import "./chat.css";
 
@@ -69,6 +75,44 @@ const noChats: ChatSummary[] = [];
 function byProvider<T extends { provider: string }>(items: readonly T[]): T[] {
   const order = [...new Set(items.map((item) => item.provider))];
   return [...items].sort((a, b) => order.indexOf(a.provider) - order.indexOf(b.provider));
+}
+
+/**
+ * Why a reply stopped at a spend limit, who can raise it and when it resets.
+ * Permissions are read as the shell reads them, from the same cached queries,
+ * and give no link until they are known.
+ */
+function LimitStop({ limit }: { limit: Required<ChatAttempt> }) {
+  const api = useApi();
+  const session = useQuery({ queryKey: sessionQueryKey(), queryFn: () => api.session.get() });
+  const members = useQuery(membersQuery(api));
+  const roles = useQuery({ ...adminRolesQuery(), enabled: api.live });
+  const row = members.isError ? null : signedInRow(members.data, session.data?.memberId);
+  const held = !api.live
+    ? session.data
+      ? sampleAdminPermissions(session.data.view)
+      : []
+    : roles.isError || row === null
+      ? []
+      : choicesFor(row.roleId, roles.data ?? []);
+  const canRaise = canAccessAdminPath(held, "/admin/workspace");
+  return (
+    <Text className="chat-limit">
+      {limitText(limit.limit)}{" "}
+      {limit.limit === "ceiling" ? null : canRaise ? (
+        <>
+          You can raise it in{" "}
+          <Anchor component={Link} to="/admin/workspace">
+            workspace settings
+          </Anchor>
+          .{" "}
+        </>
+      ) : (
+        "Someone who manages workspace settings can raise it. "
+      )}
+      {resetText(limit.resets_on)}
+    </Text>
+  );
 }
 
 // The guide a chat shows when nothing in the workspace can answer: a
@@ -602,21 +646,40 @@ export function ChatPage() {
   };
 
   const latestReplyId = [...lines].reverse().find((line) => line.role === "assistant" && line.status !== "pending")?.id;
-  const lineActions = (line: ChatLine) => {
+  const lineActionButtons = (line: ChatLine) => {
     const latest = line.id === latestReplyId;
     return (
-      <div className="chat-line-actions">
-        <Button size="xs" variant="default" onClick={() => (latest ? handleRetry(line.id) : handleBranch(line.id, true))} disabled={thinking}>
-          Retry
-        </Button>
+      <>
+        <Tooltip label="Retry" position="bottom" openDelay={400} withinPortal>
+          <IconButton
+            aria-label="Retry"
+            variant="subtle"
+            size={24}
+            className="chat-line-action-btn"
+            onClick={() => (latest ? handleRetry(line.id) : handleBranch(line.id, true))}
+            disabled={thinking}
+          >
+            <IconRefresh size={15} stroke={1.75} aria-hidden="true" />
+          </IconButton>
+        </Tooltip>
         {latest ? null : (
-          <Button size="xs" variant="subtle" onClick={() => handleBranch(line.id, false)} disabled={thinking}>
-            Branch from here
-          </Button>
+          <Tooltip label="Branch from here" position="bottom" openDelay={400} withinPortal>
+            <IconButton
+              aria-label="Branch from here"
+              variant="subtle"
+              size={24}
+              className="chat-line-action-btn"
+              onClick={() => handleBranch(line.id, false)}
+              disabled={thinking}
+            >
+              <IconGitBranch size={15} stroke={1.75} aria-hidden="true" />
+            </IconButton>
+          </Tooltip>
         )}
-      </div>
+      </>
     );
   };
+  const lineActions = (line: ChatLine) => <div className="chat-line-actions">{lineActionButtons(line)}</div>;
 
   const handleDraftChange = (value: string) => {
     setDraft(value);
@@ -830,23 +893,33 @@ export function ChatPage() {
             {(thread.isError ? noLines : lines).map((line) => {
               if (retrying.has(line.id)) return null;
               if (line.status === "pending") {
-                return <ChatMessage key={line.id} role="assistant" content={line.body} streaming copyable={false} />;
+                return (
+                  <ChatMessage key={line.id} role="assistant" content={line.body} streaming copyable={false}>
+                    {line.body ? <MarkdownView source={line.body} /> : null}
+                  </ChatMessage>
+                );
               }
               if (line.status === "stopped") {
                 const text = line.body === "" ? "Reply stopped." : line.body;
                 return (
                   <Fragment key={line.id}>
-                    <ChatMessage role="assistant" content={text} copyable={false} />
+                    <ChatMessage role="assistant" content={text} copyable={false}>
+                      {line.body ? <MarkdownView source={line.body} /> : undefined}
+                    </ChatMessage>
                     {lineActions(line)}
                   </Fragment>
                 );
               }
               if (line.status === "failed") {
+                const limit = stoppedAtLimit(line.attempts);
+                // The limit says itself; the models tried before it keep the tried line.
+                const tried = limit ? line.attempts?.slice(0, -1) : line.attempts;
                 return (
                   <ChatMessage key={line.id} role="assistant" copyable={false}>
                     <div className="chat-failed">
                       <StatusAlert tone="critical">{line.body}</StatusAlert>
-                      {line.attempts?.length ? <Text className="chat-attempts">{attemptsText(line.attempts)}</Text> : null}
+                      {tried?.length ? <Text className="chat-attempts">{attemptsText(tried)}</Text> : null}
+                      {limit ? <LimitStop limit={limit} /> : null}
                       {lineActions(line)}
                     </div>
                   </ChatMessage>
@@ -854,41 +927,74 @@ export function ChatPage() {
               }
               if (line.role === "user" && (line.author_name || (line.attachments && line.attachments.length > 0))) {
                 return (
-                  <ChatMessage key={line.id} role="user">
-                    <div className="chat-user-with-attachments">
-                      {line.author_name ? (
-                        <div className="chat-user-author">
-                          <ChatAuthorAvatar avatarUrl={line.author_avatar} name={line.author_name} />
-                          <span className="chat-user-author-name">{line.author_name}</span>
-                        </div>
-                      ) : null}
-                      <div className="chat-user-body">{line.body}</div>
-                      {line.attachments && line.attachments.length > 0 ? (
-                        <div className="chat-line-attachments" aria-label="Attachments">
-                          {line.attachments.map((att, index) => (
-                            <span className="chat-attachment-badge" key={`${att.name}-${index}`}>
-                              {att.name}
-                            </span>
-                          ))}
-                        </div>
-                      ) : null}
-                    </div>
-                  </ChatMessage>
+                  <div key={line.id} className="chat-user-turn">
+                    <ChatMessage role="user">
+                      <div className="chat-user-with-attachments">
+                        {line.author_name ? (
+                          <div className="chat-user-author">
+                            <ChatAuthorAvatar avatarUrl={line.author_avatar} name={line.author_name} />
+                            <span className="chat-user-author-name">{line.author_name}</span>
+                          </div>
+                        ) : null}
+                        <div className="chat-user-body">{line.body}</div>
+                        {line.attachments && line.attachments.length > 0 ? (
+                          <div className="chat-line-attachments" aria-label="Attachments">
+                            {line.attachments.map((att, index) => (
+                              <span className="chat-attachment-badge" key={`${att.name}-${index}`}>
+                                {att.name}
+                              </span>
+                            ))}
+                          </div>
+                        ) : null}
+                      </div>
+                    </ChatMessage>
+                    {line.body ? (
+                      <div className="chat-user-actions">
+                        <CopyButton value={line.body} label="Copy message" copiedLabel="Copied" size={15} />
+                      </div>
+                    ) : null}
+                  </div>
                 );
               }
               // A user line has no model run behind it: no tokens, cost or Retry.
               const reply = line.role !== "user";
+              if (!reply) {
+                return (
+                  <div key={line.id} className="chat-user-turn">
+                    <ChatMessage role={line.role} content={line.body} />
+                    {line.body ? (
+                      <div className="chat-user-actions">
+                        <CopyButton value={line.body} label="Copy message" copiedLabel="Copied" size={15} />
+                      </div>
+                    ) : null}
+                  </div>
+                );
+              }
+              const tokenLabel =
+                line.input_tokens != null && line.output_tokens != null
+                  ? formatTokenPair(line.input_tokens, line.output_tokens)
+                  : line.tokens != null
+                    ? `${line.tokens} tokens`
+                    : null;
+              const durationLabel = line.duration_ms != null ? formatDurationMs(line.duration_ms) : null;
+              const metaText = [line.model ?? "Upmo", tokenLabel, durationLabel, formatCost(line.cost_usd)]
+                .filter(Boolean)
+                .join(" · ");
               return (
-                <Fragment key={line.id}>
-                  <ChatMessage
-                    role={line.role}
-                    content={line.body}
-                    model={line.model ?? undefined}
-                    tokens={reply ? line.tokens : undefined}
-                    cost={reply ? formatCost(line.cost_usd) : undefined}
-                  />
-                  {reply ? lineActions(line) : null}
-                </Fragment>
+                <ChatMessage
+                  key={line.id}
+                  role="assistant"
+                  content={line.body}
+                  copyable={false}
+                  className="chat-reply-message"
+                >
+                  <MarkdownView source={line.body} />
+                  <div className="upmo-chat-msg__meta chat-reply-meta">
+                    <span>{metaText}</span>
+                    {line.body ? <CopyButton value={line.body} label="Copy reply" copiedLabel="Copied" size={15} /> : null}
+                    {lineActionButtons(line)}
+                  </div>
+                </ChatMessage>
               );
             })}
             {hold ? (

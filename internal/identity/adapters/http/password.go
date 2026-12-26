@@ -37,7 +37,7 @@ func (h Passkeys) passwordSignIn(w http.ResponseWriter, r *http.Request) {
 }
 
 func (h Passkeys) passwordSet(w http.ResponseWriter, r *http.Request) {
-	session, ok := h.passwordFresh(w, r)
+	session, ok := h.stepUp(w, r)
 	if !ok {
 		return
 	}
@@ -61,7 +61,7 @@ func (h Passkeys) passwordSet(w http.ResponseWriter, r *http.Request) {
 }
 
 func (h Passkeys) passwordClear(w http.ResponseWriter, r *http.Request) {
-	session, ok := h.passwordFresh(w, r)
+	session, ok := h.stepUp(w, r)
 	if !ok {
 		return
 	}
@@ -114,18 +114,6 @@ func (h Passkeys) passwordVerify(w http.ResponseWriter, r *http.Request) {
 func (h Passkeys) refusePassword(w http.ResponseWriter, r *http.Request, user domain.UserID) {
 	audit.Annotate(r.Context(), audit.Event{Reason: "passkey_required", TargetType: "user", TargetID: user.String()})
 	writePasswordErr(w, 0, app.ErrUsePasskey)
-}
-
-func (h Passkeys) passwordFresh(w http.ResponseWriter, r *http.Request) (app.Session, bool) {
-	session, ok := h.session(w, r)
-	if !ok {
-		return app.Session{}, false
-	}
-	if !h.Password.Fresh(session) {
-		writeRaw(w, http.StatusForbidden, signInAgain)
-		return app.Session{}, false
-	}
-	return session, true
 }
 
 func writePasswordErr(w http.ResponseWriter, retry time.Duration, err error) bool {

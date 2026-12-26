@@ -1,15 +1,19 @@
 import { createRequire } from "node:module";
-import { signInWithPassword, storagePath } from "./session.mjs";
+import { signInWithPassword, stepUpWithPasskey, storagePath } from "./session.mjs";
 
 // The official image ships browsers, not the npm package. e2e/run.sh installs
 // playwright@1.61.1 here. NODE_PATH does not apply to ESM imports.
 const require = createRequire("/opt/playwright/package.json");
 const { chromium } = require("playwright");
+const { Client } = require("pg");
 
 const url = process.env.WEB_URL;
 if (!url) {
   throw new Error("WEB_URL is not set");
 }
+
+// The dev database of the compose stack, reached on the compose network.
+const databaseUrl = "postgres://upmo:upmo@postgres:5432/upmo";
 
 // The page reads the gateway's ledger through GET /api/usage, so this check
 // sends one real chat reply and finds its tokens on the page. The model
@@ -117,6 +121,7 @@ async function sendChatReply(page) {
 // The member is invited once, then signs in with a passkey made from a fresh
 // link. Both are idempotent: a rerun finds the person and issues a new link.
 async function memberLink(page) {
+  await stepUpWithPasskey(page);
   const members = await readJSON(page, "/api/members");
   let member = members.find((person) => person.email === memberEmail);
   if (!member) {
@@ -294,6 +299,83 @@ try {
     await setLimit(null);
   }
   await page.reload({ waitUntil: "domcontentloaded" });
+  await page.getByText("No monthly spend limit is set.").waitFor();
+
+  // At the limit: a chat line refused by the person's limit says which limit and who can raise it,
+  // live and after a reload. The call needs a metered house account of its own: the seeded
+  // e2e-sample account has no adapter and fails before the limit check, and e2e-house is local.
+  const db = new Client({ connectionString: databaseUrl });
+  await db.connect();
+  const limitAccount = "e2e00000-0000-7000-8000-00000000f356";
+  const limitRoute = "e2e-limit";
+  const limitLine = "Limit check: one line past the limit";
+  const dropLimitRoute = async () => {
+    // The links go with the route and the models with the account.
+    await db.query("DELETE FROM gateway.routes WHERE name = $1", [limitRoute]);
+    await db.query("DELETE FROM gateway.provider_accounts WHERE id = $1", [limitAccount]);
+  };
+  try {
+    await dropLimitRoute();
+    await db.query(
+      "INSERT INTO gateway.provider_accounts (id, name, adapter, credential_ref, plan_kind, house, visibility, provider, status) VALUES ($1, $2, 'fake', 'house', 'metered', true, 'everyone', $2, 'Connected')",
+      [limitAccount, limitRoute],
+    );
+    await db.query("INSERT INTO gateway.provider_models (account_id, model, position) VALUES ($1, 'fake-ok', 1)", [limitAccount]);
+    const { rows } = await db.query("INSERT INTO gateway.routes (name, capability, installed) VALUES ($1, 'chat', true) RETURNING id::text", [limitRoute]);
+    await db.query("INSERT INTO gateway.route_links (route_id, position, provider_account_id, model, retry_budget) VALUES ($1, 1, $2, 'fake-ok', 0)", [
+      rows[0].id,
+      limitAccount,
+    ]);
+    await setLimit(0);
+
+    const log = page.getByRole("log", { name: "Messages" });
+    const pill = page.getByRole("button", { name: /Agent, route and model:/ });
+    await page.goto(pageUrl("/chat"), { waitUntil: "domcontentloaded", timeout: 30_000 });
+    await page.getByRole("heading", { level: 1, name: "Chat" }).waitFor();
+    await page.getByRole("heading", { level: 2 }).first().waitFor();
+    await page.getByRole("navigation", { name: "Chat list" }).getByRole("button", { name: "New chat", exact: true }).click();
+    await page.getByRole("heading", { level: 2, name: "New chat" }).waitFor();
+    for (const [group, option] of [
+      ["Agent", page.getByRole("menuitemradio", { name: "Auto", exact: true })],
+      ["Model or route", page.getByRole("group", { name: "Routes", exact: true }).getByRole("menuitemradio", { name: limitRoute, exact: true })],
+    ]) {
+      if ((await pill.getAttribute("aria-expanded")) !== "true") {
+        await pill.click();
+      }
+      await page.getByRole("menuitem", { name: group, exact: true }).hover();
+      await option.click();
+    }
+    if ((await pill.getAttribute("aria-expanded")) === "true") {
+      await page.keyboard.press("Escape");
+    }
+    const draft = page.getByRole("textbox", { name: "Message" });
+    await draft.fill(limitLine);
+    await draft.press("Enter");
+
+    const limitShown = async (when) => {
+      await log.getByText(limitLine, { exact: true }).waitFor({ timeout: 15_000 });
+      const said = log.locator(".chat-limit");
+      await said.waitFor({ timeout: 15_000 });
+      const text = await said.innerText();
+      if (!/^You reached your monthly spend limit\. You can raise it in workspace settings\. It resets on [A-Z][a-z]+ \d{1,2}\.$/.test(text)) {
+        throw new Error(`${when}, the refused reply read ${JSON.stringify(text)}`);
+      }
+      const href = await said.getByRole("link", { name: "workspace settings", exact: true }).getAttribute("href");
+      if (href !== "/admin/workspace") {
+        throw new Error(`${when}, the workspace settings link went to ${JSON.stringify(href)}`);
+      }
+    };
+    await limitShown("live");
+    await page.reload({ waitUntil: "domcontentloaded" });
+    await page.getByRole("heading", { level: 1, name: "Chat" }).waitFor();
+    await limitShown("after a reload");
+  } finally {
+    await setLimit(null);
+    await dropLimitRoute();
+    await db.end();
+  }
+  await page.goto(pageUrl("/usage"), { waitUntil: "domcontentloaded", timeout: 30_000 });
+  await page.getByRole("heading", { level: 1, name: "Usage" }).waitFor();
   await page.getByText("No monthly spend limit is set.").waitFor();
 
   // Layout on a wide screen: every tile in one row (six, or seven with Not billed), panels two to a row

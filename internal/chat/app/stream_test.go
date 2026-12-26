@@ -3,6 +3,8 @@ package app
 import (
 	"reflect"
 	"testing"
+
+	"github.com/upmo-ai/upmo/internal/chat/domain"
 )
 
 func TestMaskStreamEvent(t *testing.T) {
@@ -72,5 +74,45 @@ func TestMaskStreamEvent(t *testing.T) {
 	}
 	if mine.Line.PinAccount == nil || *mine.Line.PinAccount != account || mine.Line.AgentID == nil || *mine.Line.AgentID != agent {
 		t.Fatalf("author after another viewer: %v %v", mine.Line.PinAccount, mine.Line.AgentID)
+	}
+}
+
+func TestLimitFactsAreMaskedForAnyoneButTheAsker(t *testing.T) {
+	const (
+		asker = "018f3b2c-7a10-7c4a-8e11-111111111111"
+		other = "018f3b2c-7a10-7c4a-8e11-222222222222"
+	)
+	facts := []domain.Attempt{{Model: "m1", Class: "timeout"}, {Model: "m2", Class: "limit_reached", Limit: "person", ResetsOn: "2027-01-01"}}
+	bare := []domain.Attempt{{Model: "m1", Class: "timeout"}, {Model: "m2", Class: "limit_reached"}}
+	reply := func(askerID string) StreamEvent {
+		return StreamEvent{ID: "e1", Kind: EventLine, Line: Line{ID: "l2", Role: "assistant", Status: "failed", AskerID: askerID, Attempts: facts}}
+	}
+	for _, c := range []struct {
+		name, asker, viewer string
+		want                []domain.Attempt
+	}{
+		{"asker", asker, asker, facts},
+		{"other viewer", asker, other, bare},
+		{"empty viewer", asker, "", bare},
+		{"empty asker", "", other, bare},
+		{"empty asker and viewer", "", "", bare},
+	} {
+		got := MaskStreamEvent(reply(c.asker), c.viewer)
+		if !reflect.DeepEqual(got.Line.Attempts, c.want) {
+			t.Fatalf("%s: SSE attempts = %+v, want %+v", c.name, got.Line.Attempts, c.want)
+		}
+		if line := MaskLimitFacts(reply(c.asker).Line, c.viewer); !reflect.DeepEqual(line.Attempts, c.want) {
+			t.Fatalf("%s: GET attempts = %+v, want %+v", c.name, line.Attempts, c.want)
+		}
+	}
+	// Viewers share one event: masking it for one leaves the next one's intact.
+	shared := reply(asker)
+	_ = MaskStreamEvent(shared, other)
+	if mine := MaskStreamEvent(shared, asker); !reflect.DeepEqual(mine.Line.Attempts, facts) || facts[1].Limit != "person" {
+		t.Fatalf("asker after another viewer = %+v", mine.Line.Attempts)
+	}
+	// A line with no attempts keeps its nil slice.
+	if got := MaskLimitFacts(Line{ID: "l1"}, other); got.Attempts != nil {
+		t.Fatalf("attempts = %#v", got.Attempts)
 	}
 }

@@ -15,8 +15,8 @@ import (
 	"github.com/upmo-ai/upmo/internal/tasks/domain"
 )
 
-// SaveAutomation stores a trigger that starts on. The template must belong to the caller.
-func (s Store) SaveAutomation(ctx context.Context, access app.Access, templateID, kind, spec string) (string, error) {
+// SaveAutomation stores a trigger that starts off. The template must belong to the caller.
+func (s Store) SaveAutomation(ctx context.Context, access app.Access, in domain.NewAutomation) (string, error) {
 	tx, err := s.begin(ctx, access)
 	if err != nil {
 		return "", err
@@ -24,7 +24,7 @@ func (s Store) SaveAutomation(ctx context.Context, access app.Access, templateID
 	defer func() { _ = tx.Rollback(ctx) }()
 
 	var one int
-	err = tx.QueryRow(ctx, `SELECT 1 FROM tasks.templates WHERE id = $1::uuid`, templateID).Scan(&one)
+	err = tx.QueryRow(ctx, `SELECT 1 FROM tasks.templates WHERE id = $1::uuid`, in.TemplateID).Scan(&one)
 	if errors.Is(err, pgx.ErrNoRows) {
 		return "", app.ErrGone
 	}
@@ -33,9 +33,9 @@ func (s Store) SaveAutomation(ctx context.Context, access app.Access, templateID
 	}
 	var id string
 	err = tx.QueryRow(ctx, `
-		INSERT INTO tasks.automations (owner_user_id, template_id, kind, spec)
-		VALUES ($1::uuid, $2::uuid, $3, $4)
-		RETURNING id::text`, access.UserID, templateID, kind, spec).Scan(&id)
+		INSERT INTO tasks.automations (owner_user_id, template_id, name, kind, spec, time_zone)
+		VALUES ($1::uuid, $2::uuid, $3, $4, $5, $6)
+		RETURNING id::text`, access.UserID, in.TemplateID, in.Name, in.Kind, in.Spec, in.TimeZone).Scan(&id)
 	if isAccessRefusal(err) {
 		return "", app.ErrAccess
 	}
@@ -57,12 +57,11 @@ func (s Store) Fire(ctx context.Context, access app.Access, automationID, dedup 
 	defer func() { _ = tx.Rollback(ctx) }()
 
 	var mode string
-	var failures int
 	err = tx.QueryRow(ctx, `
-		SELECT mode, failures
+		SELECT mode
 		FROM tasks.automations
 		WHERE id = $1::uuid
-		FOR UPDATE`, automationID).Scan(&mode, &failures)
+		FOR UPDATE`, automationID).Scan(&mode)
 	if errors.Is(err, pgx.ErrNoRows) {
 		return "", false, app.ErrGone
 	}
@@ -88,33 +87,61 @@ func (s Store) Fire(ctx context.Context, access app.Access, automationID, dedup 
 			return "", false, domain.ErrSelf
 		}
 	}
-	var existing string
+	var existing *string
+	var outcome, reason string
 	err = tx.QueryRow(ctx, `
-		SELECT task_id::text
+		SELECT task_id::text, outcome, reason
 		FROM tasks.automation_fires
-		WHERE automation_id = $1::uuid AND dedup_key = $2`, automationID, dedup).Scan(&existing)
+		WHERE automation_id = $1::uuid AND dedup_key = $2`, automationID, dedup).Scan(&existing, &outcome, &reason)
 	if err == nil {
 		if err := tx.Commit(ctx); err != nil {
 			return "", false, err
 		}
-		return existing, true, nil
+		if existing == nil {
+			return "", true, domain.NotOpened{Outcome: outcome, Reason: reason}
+		}
+		return *existing, true, nil
 	}
 	if !errors.Is(err, pgx.ErrNoRows) {
 		return "", false, fmt.Errorf("tasks: dedup: %w", err)
+	}
+	var opened int
+	if err := tx.QueryRow(ctx, `
+		SELECT count(*)
+		FROM tasks.automation_fires
+		WHERE automation_id = $1::uuid
+		  AND outcome = 'opened'
+		  AND fired_at > now() - interval '24 hours'`, automationID).Scan(&opened); err != nil {
+		return "", false, fmt.Errorf("tasks: fire count: %w", err)
+	}
+	if opened >= domain.MaxFiresPerDay {
+		_, err := tx.Exec(ctx, `
+			INSERT INTO tasks.automation_fires (automation_id, dedup_key, outcome, reason)
+			VALUES ($1::uuid, $2, 'refused', $3)`, automationID, dedup, domain.ReasonDailyLimit)
+		if isAccessRefusal(err) {
+			return "", false, app.ErrAccess
+		}
+		if err != nil {
+			return "", false, fmt.Errorf("tasks: refuse fire: %w", err)
+		}
+		if err := tx.Commit(ctx); err != nil {
+			return "", false, err
+		}
+		return "", false, domain.NotOpened{Outcome: domain.OutcomeRefused, Reason: domain.ReasonDailyLimit}
 	}
 
 	var goal string
 	var budget int64
 	err = tx.QueryRow(ctx, `SELECT goal, budget FROM tasks.automation_template($1::uuid)`, automationID).Scan(&goal, &budget)
 	if errors.Is(err, pgx.ErrNoRows) {
-		return s.trip(ctx, tx, automationID, failures, app.ErrGone)
+		return s.trip(ctx, tx, automationID, app.ErrGone)
 	}
 	if err != nil {
 		return "", false, fmt.Errorf("tasks: template body: %w", err)
 	}
 	filled, err := domain.Fill(goal, values)
 	if err != nil {
-		return s.trip(ctx, tx, automationID, failures, err)
+		return s.trip(ctx, tx, automationID, err)
 	}
 	next, effect, err := domain.Step("", domain.Input{Kind: domain.Open, Goal: filled})
 	if err != nil {
@@ -125,7 +152,7 @@ func (s Store) Fire(ctx context.Context, access app.Access, automationID, dedup 
 		INSERT INTO tasks.tasks (owner_user_id, visibility, goal, status, allow, automation_id, budget)
 		VALUES ($1::uuid, 'private', $2, $3, $4, $5::uuid, $6)
 		RETURNING id::text`,
-		access.UserID, filled, string(next), access.Allow, automationID, budgetOrDefault(budget)).Scan(&taskID)
+		access.UserID, filled, string(next), taskAllow(access.Allow), automationID, budgetOrDefault(budget)).Scan(&taskID)
 	if isAccessRefusal(err) {
 		return "", false, app.ErrAccess
 	}
@@ -145,18 +172,16 @@ func (s Store) Fire(ctx context.Context, access app.Access, automationID, dedup 
 		return "", false, err
 	}
 	_, err = tx.Exec(ctx, `
-		INSERT INTO tasks.automation_fires (automation_id, dedup_key, task_id)
-		VALUES ($1::uuid, $2, $3::uuid)`, automationID, dedup, taskID)
+		INSERT INTO tasks.automation_fires (automation_id, dedup_key, task_id, outcome)
+		VALUES ($1::uuid, $2, $3::uuid, 'opened')`, automationID, dedup, taskID)
 	if isAccessRefusal(err) {
 		return "", false, app.ErrAccess
 	}
 	if err != nil {
 		return "", false, fmt.Errorf("tasks: fire: %w", err)
 	}
-	if failures > 0 {
-		if _, err := tx.Exec(ctx, `UPDATE tasks.automations SET failures = 0 WHERE id = $1::uuid`, automationID); err != nil {
-			return "", false, fmt.Errorf("tasks: reset breaker: %w", err)
-		}
+	if _, err := tx.Exec(ctx, `SELECT tasks.count_automation_fire($1::uuid, false)`, automationID); err != nil {
+		return "", false, automationWriteErr(err)
 	}
 	if err := tx.Commit(ctx); err != nil {
 		return "", false, err
@@ -190,19 +215,15 @@ func (s Store) SetMode(ctx context.Context, access app.Access, automationID, mod
 	if mode == domain.ModeOn && reason == domain.ReasonOwnerLeft {
 		return domain.ErrMode
 	}
-	if mode == domain.ModeOn {
-		_, err = tx.Exec(ctx, `
-			UPDATE tasks.automations
-			SET mode = $2, reason = '', failures = 0
-			WHERE id = $1::uuid`, automationID, mode)
-	} else {
-		_, err = tx.Exec(ctx, `
-			UPDATE tasks.automations
-			SET mode = $2
-			WHERE id = $1::uuid`, automationID, mode)
-	}
+	tag, err := tx.Exec(ctx, `
+		UPDATE tasks.automations
+		SET mode = $2
+		WHERE id = $1::uuid`, automationID, mode)
 	if err != nil {
 		return automationWriteErr(err)
+	}
+	if tag.RowsAffected() != 1 {
+		return app.ErrAccess
 	}
 	return tx.Commit(ctx)
 }
@@ -260,23 +281,9 @@ func (s Store) Reassign(ctx context.Context, access app.Access, automationID, us
 	return tx.Commit(ctx)
 }
 
-func (s Store) trip(ctx context.Context, tx pgx.Tx, automationID string, failures int, cause error) (string, bool, error) {
-	next, tripped := domain.Breaker(failures)
-	mode := domain.ModeOn
-	reason := ""
-	if tripped {
-		mode = domain.ModeOff
-		reason = domain.ReasonBreaker
-	}
-	tag, err := tx.Exec(ctx, `
-		UPDATE tasks.automations
-		SET failures = $2, mode = $3, reason = $4
-		WHERE id = $1::uuid`, automationID, next, mode, reason)
-	if err != nil {
-		return "", false, fmt.Errorf("tasks: breaker: %w", err)
-	}
-	if tag.RowsAffected() != 1 {
-		return "", false, app.ErrGone
+func (s Store) trip(ctx context.Context, tx pgx.Tx, automationID string, cause error) (string, bool, error) {
+	if _, err := tx.Exec(ctx, `SELECT tasks.count_automation_fire($1::uuid, true)`, automationID); err != nil {
+		return "", false, automationWriteErr(err)
 	}
 	if err := tx.Commit(ctx); err != nil {
 		return "", false, err
@@ -289,11 +296,29 @@ func automationWriteErr(err error) error {
 	switch {
 	case strings.Contains(msg, "tasks: template"):
 		return app.ErrGone
+	case strings.Contains(msg, "tasks: automation gone"):
+		return app.ErrGone
+	case strings.Contains(msg, "tasks: automation limit"):
+		return domain.ErrOnLimit
+	case isAccessRefusal(err):
+		return app.ErrAccess
 	case strings.Contains(msg, "automations_live_check"):
 		return domain.ErrMode
 	default:
 		return fmt.Errorf("tasks: automation: %w", err)
 	}
+}
+
+func taskAllow(allow string) string {
+	parts := strings.Split(allow, ",")
+	out := make([]string, 0, len(parts))
+	for _, part := range parts {
+		part = strings.TrimSpace(part)
+		if strings.HasPrefix(part, "task:") {
+			out = append(out, part)
+		}
+	}
+	return strings.Join(out, ",")
 }
 
 // AutomationExists reports whether id is an existing automation, via

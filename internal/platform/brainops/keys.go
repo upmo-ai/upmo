@@ -139,20 +139,31 @@ func refusal(err error) error {
 // user: the workspace lets members use their own provider accounts, or user
 // manages settings. Brain and the worker both apply it.
 func MemberProvidersAllowed(ctx context.Context, pool *pgxpool.Pool, user string) (bool, error) {
+	return memberSwitch(ctx, pool, user, `SELECT identity.member_providers_allowed()`, "member providers")
+}
+
+// MemberRoutesAllowed reports identity.member_routes_allowed() for user: the
+// workspace lets members have their own routes, or user manages settings.
+func MemberRoutesAllowed(ctx context.Context, pool *pgxpool.Pool, user string) (bool, error) {
+	return memberSwitch(ctx, pool, user, `SELECT identity.member_routes_allowed()`, "member routes")
+}
+
+// memberSwitch runs one member switch function with user as upmo.user_id.
+func memberSwitch(ctx context.Context, pool *pgxpool.Pool, user, query, what string) (bool, error) {
 	tx, err := pool.Begin(ctx)
 	if err != nil {
-		return false, fmt.Errorf("brainops: member providers setting: %w", err)
+		return false, fmt.Errorf("brainops: %s setting: %w", what, err)
 	}
 	defer func() { _ = tx.Rollback(ctx) }()
 	if _, err := tx.Exec(ctx, `SELECT set_config('upmo.user_id', $1, true)`, user); err != nil {
-		return false, fmt.Errorf("brainops: member providers setting: %w", err)
+		return false, fmt.Errorf("brainops: %s setting: %w", what, err)
 	}
 	var allowed bool
-	if err := tx.QueryRow(ctx, `SELECT identity.member_providers_allowed()`).Scan(&allowed); err != nil {
-		return false, fmt.Errorf("brainops: member providers setting: %w", err)
+	if err := tx.QueryRow(ctx, query).Scan(&allowed); err != nil {
+		return false, fmt.Errorf("brainops: %s setting: %w", what, err)
 	}
 	if err := tx.Commit(ctx); err != nil {
-		return false, fmt.Errorf("brainops: member providers setting: %w", err)
+		return false, fmt.Errorf("brainops: %s setting: %w", what, err)
 	}
 	return allowed, nil
 }

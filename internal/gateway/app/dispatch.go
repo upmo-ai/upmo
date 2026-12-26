@@ -207,14 +207,29 @@ type Secrets interface {
 }
 
 // KeyMode says which access rule a dispatch key read checks: the person's
-// own reach, a caller-named BYO ref, or a house account.
+// own reach, a caller-named BYO ref, a house account, or the workspace's
+// embedding account.
 type KeyMode string
 
 const (
-	KeyPerson KeyMode = "person"
-	KeyBYO    KeyMode = "byo"
-	KeyHouse  KeyMode = "house"
+	KeyPerson    KeyMode = "person"
+	KeyBYO       KeyMode = "byo"
+	KeyHouse     KeyMode = "house"
+	KeyWorkspace KeyMode = "workspace"
+	KeyReindex   KeyMode = "reindex"
 )
+
+// WorkspaceEmbedding reads the workspace's embedding account and model as
+// one link. It is domain.ErrNoEmbeddingModel when none is set, and
+// domain.ErrEmbeddingAccount when the account may no longer be used.
+type WorkspaceEmbedding interface {
+	EmbeddingLink(ctx context.Context) (domain.Link, error)
+}
+
+// ReindexEmbedding reads the running reindex target as one link.
+type ReindexEmbedding interface {
+	ReindexLink(ctx context.Context) (domain.Link, error)
+}
 
 // KeyRequest is one key read before one completion request. Link carries
 // the account id, ref, adapter, base URL and plan kind the attempt will use.
@@ -271,6 +286,9 @@ type VendorCaps func(vendor, model string) (have []string, ok bool)
 type Dispatch struct {
 	Routes Routes
 	Pins   PinAccounts
+	// Workspace serves an embed call that names no route. Nil is a workspace
+	// with no embedding model.
+	Workspace WorkspaceEmbedding
 	// Accounts builds a person's chat route when the default one does not
 	// exist. Nil keeps the missing route an ErrNoRoute.
 	Accounts ChatAccounts
@@ -763,6 +781,12 @@ func requestInputBytes(req domain.Request) int {
 	}
 	for _, message := range req.Messages {
 		n += len(message.Text)
+		for _, part := range message.Parts {
+			n += len(part.Text)
+			if part.Kind == domain.InputImage {
+				n += domain.ImageHoldTokens * 4
+			}
+		}
 		for _, tc := range message.ToolCalls {
 			n += len(tc.Name) + len(tc.Arguments)
 		}
@@ -942,7 +966,7 @@ func (d Dispatch) ChatCall(ctx context.Context, routeName, credentialRef string,
 			return domain.ChatResult{}, err
 		}
 	}
-	if links, err = d.filterSupportedInputs(ctx, links, built.RequiredInputs(), false); err != nil {
+	if links, err = d.filterSupportedInputs(ctx, links, built.RequiredInputs()); err != nil {
 		return domain.ChatResult{}, err
 	}
 	var last error
@@ -1370,7 +1394,7 @@ func (d Dispatch) chatStreamWith(ctx context.Context, routeName, credentialRef s
 				return err
 			}
 			var ferr error
-			if links, ferr = d.filterSupportedInputs(ctx, links, built.RequiredInputs(), false); ferr != nil {
+			if links, ferr = d.filterSupportedInputs(ctx, links, built.RequiredInputs()); ferr != nil {
 				return ferr
 			}
 			next := nextAt(0)
@@ -1388,8 +1412,32 @@ func (d Dispatch) chatStreamWith(ctx context.Context, routeName, credentialRef s
 	if err != nil {
 		return err
 	}
+	if pinFirst {
+		// A pin that cannot read the input is dropped before the walk, so it takes no part in the implicit route's caps.
+		pinned := links[0]
+		missing, ferr := d.missingInput(ctx, pinned, built.RequiredInputs())
+		if ferr != nil {
+			return ferr
+		}
+		if missing != "" {
+			refusal := d.unsupportedInputError(ctx, pinned, missing)
+			fallback, ferr := d.filterSupportedInputs(ctx, links[1:], built.RequiredInputs())
+			var unsupported domain.UnsupportedInputError
+			if ferr != nil && !errors.As(ferr, &unsupported) {
+				return ferr
+			}
+			if len(fallback) == 0 {
+				return refusal
+			}
+			links, pinFirst = fallback, false
+			last, lastModel, lastClass = refusal, pinned.Model, domain.ClassModelAccess
+			if nerr := sink.Notice(StreamNotice{FailedModel: pinned.Model, Class: domain.ClassModelAccess, NextModel: nextAt(0)}); nerr != nil {
+				return nerr
+			}
+		}
+	}
 	if (pin.IsZero() && !mode.stale) || pinFirst {
-		if links, err = d.filterSupportedInputs(ctx, links, built.RequiredInputs(), pinFirst); err != nil {
+		if links, err = d.filterSupportedInputs(ctx, links, built.RequiredInputs()); err != nil {
 			return err
 		}
 	}
@@ -1610,20 +1658,59 @@ func chatStreamTools(ctx context.Context, streamer StreamChatter, attempt Attemp
 // per input. A vector of the wrong shape skips that link. Nothing is returned
 // until every vector is EmbedDim, finite, and non-zero.
 func (d Dispatch) EmbedCall(ctx context.Context, routeName, credentialRef string, who domain.Principal, inputs []string) (string, [][]float32, error) {
+	return d.embedCall(ctx, routeName, credentialRef, who, inputs, false)
+}
+
+// ReindexEmbedCall embeds only with the account and model of the running reindex.
+func (d Dispatch) ReindexEmbedCall(ctx context.Context, who domain.Principal, inputs []string) (string, [][]float32, error) {
+	return d.embedCall(ctx, "", "", who, inputs, true)
+}
+
+func (d Dispatch) embedCall(ctx context.Context, routeName, credentialRef string, who domain.Principal, inputs []string, reindex bool) (string, [][]float32, error) {
 	if err := domain.CheckEmbedInputs(inputs); err != nil {
 		return "", nil, err
 	}
 	inputBytes := embedInputBytes(inputs)
-	route, err := d.routeByName(ctx, routeName, who)
-	if err != nil {
-		return "", nil, err
-	}
-	if route.Capability != domain.CapEmbed {
-		return "", nil, fmt.Errorf("gateway: route %q is %s", routeName, route.Capability)
-	}
-	links, err := route.LinksFor(credentialRef)
-	if err != nil {
-		return "", nil, err
+	workspace := routeName == ""
+	var links []domain.Link
+	if workspace {
+		if credentialRef != "" {
+			return "", nil, domain.ErrEmbedCredential
+		}
+		if d.Workspace == nil {
+			if reindex {
+				return "", nil, domain.ErrNoReindex
+			}
+			return "", nil, domain.ErrNoEmbeddingModel
+		}
+		var link domain.Link
+		var err error
+		if reindex {
+			state, ok := d.Workspace.(ReindexEmbedding)
+			if !ok {
+				return "", nil, domain.ErrNoReindex
+			}
+			link, err = state.ReindexLink(ctx)
+		} else {
+			link, err = d.Workspace.EmbeddingLink(ctx)
+		}
+		if err != nil {
+			return "", nil, err
+		}
+		links = []domain.Link{link}
+		routeName = domain.WorkspaceEmbedRoute
+	} else {
+		route, err := d.routeByName(ctx, routeName, who)
+		if err != nil {
+			return "", nil, err
+		}
+		if route.Capability != domain.CapEmbed {
+			return "", nil, fmt.Errorf("gateway: route %q is %s", routeName, route.Capability)
+		}
+		links, err = route.LinksFor(credentialRef)
+		if err != nil {
+			return "", nil, err
+		}
 	}
 	var last error
 	for _, link := range links {
@@ -1645,7 +1732,13 @@ func (d Dispatch) EmbedCall(ctx context.Context, routeName, credentialRef string
 		for {
 			// The key is read, and access re-checked, before every request.
 			started := time.Now()
-			key, kerr := d.Secrets.Read(ctx, keyRequest(link, credentialRef, who, false))
+			req := keyRequest(link, credentialRef, who, false)
+			if reindex {
+				req.Mode = KeyReindex
+			} else if workspace {
+				req.Mode = KeyWorkspace
+			}
+			key, kerr := d.Secrets.Read(ctx, req)
 			if errors.Is(kerr, ErrKeyRefused) {
 				if werr := d.refused(ctx, routeName, link, who, inputBytes); werr != nil {
 					return "", nil, werr
@@ -1700,6 +1793,9 @@ func (d Dispatch) EmbedCall(ctx context.Context, routeName, credentialRef string
 			}
 			break
 		}
+	}
+	if reindex && errors.Is(last, ErrKeyRefused) {
+		return "", nil, domain.ErrReindexEmbeddingAccount
 	}
 	if last == nil {
 		last = fmt.Errorf("gateway: route %q exhausted", routeName)
@@ -1831,14 +1927,14 @@ func (d Dispatch) seen(ref string, class domain.FailureClass, started time.Time)
 	}
 }
 
-func (d Dispatch) filterSupportedInputs(ctx context.Context, links []domain.Link, required []string, pinFirst bool) ([]domain.Link, error) {
+func (d Dispatch) filterSupportedInputs(ctx context.Context, links []domain.Link, required []string) ([]domain.Link, error) {
 	if len(required) == 0 || len(links) == 0 {
 		return links, nil
 	}
 	supported := make([]domain.Link, 0, len(links))
 	var firstUnsupported domain.Link
 	var firstMissing string
-	for i, link := range links {
+	for _, link := range links {
 		missing, err := d.missingInput(ctx, link, required)
 		if err != nil {
 			return nil, err
@@ -1846,9 +1942,6 @@ func (d Dispatch) filterSupportedInputs(ctx context.Context, links []domain.Link
 		if missing == "" {
 			supported = append(supported, link)
 			continue
-		}
-		if pinFirst && i == 0 {
-			return nil, d.unsupportedInputError(ctx, link, missing)
 		}
 		if firstMissing == "" {
 			firstUnsupported = link
@@ -1862,6 +1955,9 @@ func (d Dispatch) filterSupportedInputs(ctx context.Context, links []domain.Link
 }
 
 func (d Dispatch) missingInput(ctx context.Context, link domain.Link, required []string) (string, error) {
+	if len(required) == 0 {
+		return "", nil
+	}
 	// A model with no catalog row counts as chat with text input only.
 	var inputs []string
 	if checker, ok := d.Prices.(InputSupport); ok {

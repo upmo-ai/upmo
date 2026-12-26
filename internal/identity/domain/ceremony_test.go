@@ -40,14 +40,7 @@ func TestStepUp(t *testing.T) {
 	}
 }
 
-func TestRefillAndRetry(t *testing.T) {
-	start := time.Date(2026, 8, 6, 12, 0, 0, 0, time.UTC)
-	if got := Refill(0, start, start.Add(6*time.Second), ThrottleBurst, ThrottlePerSecond); got != 1 {
-		t.Fatalf("refill = %v, want 1", got)
-	}
-	if got := Refill(ThrottleBurst, start, start.Add(time.Hour), ThrottleBurst, ThrottlePerSecond); got != ThrottleBurst {
-		t.Fatalf("refill over the burst = %v", got)
-	}
+func TestRetryAfter(t *testing.T) {
 	if RetryAfter(0, ThrottlePerSecond) != 6*time.Second {
 		t.Fatalf("retry = %s", RetryAfter(0, ThrottlePerSecond))
 	}

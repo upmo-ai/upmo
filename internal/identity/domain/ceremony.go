@@ -14,7 +14,7 @@ const (
 	RecoverLifetime = 15 * time.Minute
 	// InviteLifetime is how long an invite link lasts.
 	InviteLifetime = 7 * 24 * time.Hour
-	// StepUpWindow is how recently a person must have signed in to change a passkey.
+	// StepUpWindow is how recently a person must have signed in to make a sensitive change.
 	StepUpWindow = 10 * time.Minute
 	// ThrottleBurst is the number of unauthenticated identity requests an address may send at once.
 	ThrottleBurst = 10
@@ -57,22 +57,6 @@ func LinkLifetime(purpose string) (time.Duration, bool) {
 	default:
 		return 0, false
 	}
-}
-
-// Refill adds tokens for the time since updated, capped at the burst.
-func Refill(tokens float64, updated, now time.Time, burst, perSecond float64) float64 {
-	if perSecond <= 0 {
-		return tokens
-	}
-	elapsed := now.Sub(updated).Seconds()
-	if elapsed < 0 {
-		elapsed = 0
-	}
-	tokens += elapsed * perSecond
-	if tokens > burst {
-		return burst
-	}
-	return tokens
 }
 
 // RetryAfter is how long a caller must wait before one token is available.

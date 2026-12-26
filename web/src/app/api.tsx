@@ -579,6 +579,7 @@ export type WorkspaceSettingsUpdate = {
   allow_member_routes: boolean;
   allow_member_connectors: boolean;
   allow_member_agents: boolean;
+  audit_client_details: boolean;
   sso_required: boolean;
 };
 
@@ -725,6 +726,12 @@ export interface ApiClient {
    * stream, so its task pages keep polling.
    */
   readonly taskEventsStream: boolean;
+  /**
+   * True when the brain tells the page which lists changed (GET /api/stream),
+   * so the tasks, approvals and bell polls stop while it is open. The stub
+   * brain has none: its pages keep polling.
+   */
+  readonly accountStream: boolean;
   /**
    * True when the open chat's replies arrive on its event stream
    * (GET /api/chats/{id}/stream). The stub brain has none: its chat page polls.
@@ -1398,6 +1405,7 @@ const approvalFixtures: Approval[] = [
     state: "pending",
     preview: "",
     untrustedOrigin: false,
+    calls: [],
   },
 ];
 
@@ -1783,6 +1791,7 @@ export function createStubApi(options: StubOptions = {}): ApiClient {
     allow_member_routes: true,
     allow_member_connectors: true,
     allow_member_agents: true,
+    audit_client_details: true,
     sso_required: false,
     updated_at: "2026-11-01T00:00:00Z",
   };
@@ -2143,6 +2152,7 @@ export function createStubApi(options: StubOptions = {}): ApiClient {
     },
     live: false,
     taskEventsStream: false,
+    accountStream: false,
     chatStream: false,
     approvals: {
       async list() {
@@ -2645,7 +2655,7 @@ export function createStubApi(options: StubOptions = {}): ApiClient {
           chatRole,
           { role: "summarize", source: "reply", state: "same_as_reply", route: null, model: null },
           { role: "memory_extract", source: "configured", state: "memory_off", route: { id: null, name: "memory-extract" }, model: null },
-          { role: "memory_embed", source: "configured", state: "memory_off", route: { id: null, name: "memory-embed" }, model: null },
+          { role: "memory_embed", source: "configured", state: "memory_off", route: null, model: null },
         ];
       },
       async setChatDefault(choice) {

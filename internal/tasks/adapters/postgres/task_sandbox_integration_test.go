@@ -75,6 +75,10 @@ func newSandboxRig(t *testing.T, status domain.Status, classes []string) *sandbo
 	r.worker = postgres.TaskRunWorker{Store: store, Gateway: client, Agents: behaviorAgents{enabled: true, classes: classes}, Sandboxes: r.boxes, ResolveModel: func(context.Context, string, agentapp.Agent, []string) (gateway.TaskModelMeta, error) {
 		return gateway.TaskModelMeta{Route: "test", PlanKind: "subscription", ContextWindow: 1_000_000}, nil
 	}}
+	if status != domain.Planning {
+		// A task past Planning in this rig had its plan approved by its owner.
+		approvePlan(t, r)
+	}
 	return r
 }
 

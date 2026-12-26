@@ -26,6 +26,7 @@ import {
 } from "../../app/api";
 import { StepUpCanceled, StepUpRefused } from "../../app/passkeys";
 import { ShellIcon } from "../../ui/icons";
+import { useMemberRoutesOff } from "./member-routes";
 import { AUTOMATIC, chatValue, defaultRoutes, modelRows, modelValue, roleLine, routeValue, type ModelRow } from "./rules";
 
 import "./models.css";
@@ -104,7 +105,7 @@ function HopsCell({
   );
 }
 
-function RoutesTable({ routes }: { routes: GatewayRoute[] }) {
+function RoutesTable({ routes, routesOff }: { routes: GatewayRoute[]; routesOff: boolean }) {
   const api = useApi();
   const queryClient = useQueryClient();
   const [opened, setOpened] = useState<ReadonlySet<string>>(new Set());
@@ -145,7 +146,11 @@ function RoutesTable({ routes }: { routes: GatewayRoute[] }) {
       render: (route) => (
         <Group gap="xs" wrap="nowrap">
           {route.name}
-          {route.usable ? null : (
+          {routesOff && route.is_owner && route.visibility === "private" ? (
+            <Badge variant="light" size="sm">
+              Turned off by your workspace
+            </Badge>
+          ) : route.usable ? null : (
             <Badge variant="light" size="sm">
               Inactive
             </Badge>
@@ -327,6 +332,7 @@ export function ModelsPage() {
     queryKey: modelRolesQueryKey(),
     queryFn: () => api.models.roles(),
   });
+  const routesOff = useMemberRoutesOff();
 
   const save = useMutation({
     mutationFn: (choice: ChatDefaultChoice | null) =>
@@ -451,9 +457,11 @@ export function ModelsPage() {
           <Text size="sm" c="dimmed">
             Routes. Installed ones are read only.
           </Text>
-          <Button component={Link} to="/settings/models/routes/new" variant="default">
-            New route
-          </Button>
+          {routesOff ? null : (
+            <Button component={Link} to="/settings/models/routes/new" variant="default">
+              New route
+            </Button>
+          )}
         </Group>
         {routes.isError ? (
           <StatusAlert tone="critical">Routes could not be loaded.</StatusAlert>
@@ -468,7 +476,7 @@ export function ModelsPage() {
             icon={<ShellIcon concept="nav.settings" size={24} />}
           />
         ) : (
-          <RoutesTable routes={routes.data} />
+          <RoutesTable routes={routes.data} routesOff={routesOff} />
         )}
       </Stack>
     </Stack>

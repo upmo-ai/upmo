@@ -781,16 +781,17 @@ describe("app shell", () => {
       },
       live: false,
       taskEventsStream: false,
+      accountStream: false,
       chatStream: false,
       approvals: {
         async list() {
           return [];
         },
         async approve(id) {
-          return { id, taskId: id, title: "", action: "", reason: "ask", state: "approved", preview: "", untrustedOrigin: false };
+          return { id, taskId: id, title: "", action: "", reason: "ask", state: "approved", preview: "", untrustedOrigin: false, calls: [] };
         },
         async deny(id) {
-          return { id, taskId: id, title: "", action: "", reason: "ask", state: "denied", preview: "", untrustedOrigin: false };
+          return { id, taskId: id, title: "", action: "", reason: "ask", state: "denied", preview: "", untrustedOrigin: false, calls: [] };
         },
       },
       ...identityStub(),
@@ -975,8 +976,8 @@ describe("app shell", () => {
         ...stub.approvals,
         async list() {
           return [
-            { id: "a-1", taskId: "t-1", title: "Approve one", action: "Send", reason: "ask", state: "pending", preview: "", untrustedOrigin: false },
-            { id: "a-2", taskId: "t-2", title: "Approve two", action: "Send", reason: "ask", state: "pending", preview: "", untrustedOrigin: false },
+            { id: "a-1", taskId: "t-1", title: "Approve one", action: "Send", reason: "ask", state: "pending", preview: "", untrustedOrigin: false, calls: [] },
+            { id: "a-2", taskId: "t-2", title: "Approve two", action: "Send", reason: "ask", state: "pending", preview: "", untrustedOrigin: false, calls: [] },
           ];
         },
       },
@@ -1064,6 +1065,7 @@ describe("app shell", () => {
       },
       live: false,
       taskEventsStream: false,
+      accountStream: false,
       chatStream: false,
       approvals: {
         async list() {
@@ -1211,12 +1213,13 @@ describe("app shell", () => {
               state: pending ? "pending" : "approved",
               preview: "",
               untrustedOrigin: false,
+              calls: [],
             },
           ];
         },
         async approve(id) {
           pending = false;
-          return { id, taskId: "task-digest", title: "Approve the plan", action: "Send", reason: "ask", state: "approved", preview: "", untrustedOrigin: false };
+          return { id, taskId: "task-digest", title: "Approve the plan", action: "Send", reason: "ask", state: "approved", preview: "", untrustedOrigin: false, calls: [] };
         },
       },
     };
@@ -1278,6 +1281,7 @@ describe("app shell", () => {
               state: "pending",
               preview: "Which currency?",
               untrustedOrigin: false,
+              calls: [],
             },
           ];
         },
@@ -1327,7 +1331,7 @@ describe("app shell", () => {
         approvals: {
           async list() {
             return [
-              { id: "approval-review", taskId, title: "Check the digest", action: "Send the digest", reason, state: "pending", preview: "", untrustedOrigin: false },
+              { id: "approval-review", taskId, title: "Check the digest", action: "Send the digest", reason, state: "pending", preview: "", untrustedOrigin: false, calls: [] },
             ];
           },
           async approve(id) {
@@ -2127,6 +2131,14 @@ describe("the live shell", () => {
     expect(screen.getByRole("button", { name: "Retry" })).toBeTruthy();
     expect(management()).toBeNull();
     expect(document.body.textContent).not.toContain("Kodeeo Limited");
+  });
+
+  it("lets the user dismiss a read error alert", async () => {
+    brain({ members: failed, workspace: northwind });
+    await home();
+    expect(await screen.findByText("Failed to load members.")).toBeTruthy();
+    fireEvent.click(screen.getByRole("button", { name: "Dismiss" }));
+    expect(screen.queryByText("Failed to load members.")).toBeNull();
   });
 
   it.each([

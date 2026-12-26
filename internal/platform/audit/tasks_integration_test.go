@@ -49,7 +49,7 @@ func tasksRig(t *testing.T) (*pgxpool.Pool, *pgxpool.Pool) {
 
 var taskAccess = app.Access{
 	UserID: "018f3b2c-7a10-7c4a-8e11-111111111111",
-	Allow:  "task:create,task:view,task:edit",
+	Allow:  "task:create,task:view,task:edit,automation:create,automation:view,automation:edit",
 }
 
 // openWorkingTask opens a task and walks it to Working, one audited step at a
@@ -257,8 +257,11 @@ func TestAutomationFireSealsTheSystemCreate(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	automationID, err := app.SaveAutomation(ctx, store, taskAccess, templateID, domain.KindCron, "0 9 * * 1")
+	automationID, err := app.SaveAutomation(ctx, store, taskAccess, domain.NewAutomation{TemplateID: templateID, Name: "Morning digest", Kind: domain.KindCron, Spec: "0 9 * * 1", TimeZone: "UTC"})
 	if err != nil {
+		t.Fatal(err)
+	}
+	if err := app.SetMode(ctx, store, taskAccess, automationID, domain.ModeOn); err != nil {
 		t.Fatal(err)
 	}
 	sealed()

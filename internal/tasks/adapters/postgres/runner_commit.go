@@ -100,7 +100,7 @@ func (s TaskTurnStore) CommitSettledRunnerTurn(ctx context.Context, commit agent
 			}
 		}
 		if !verifying {
-			if err := applyRunnerStageTools(ctx, tx, commit, userID, domain.Status(status), planRaw, domain.Flow(flow), planApproval, planDigest, spent, held, budget, tainted || commit.Exposure.Tainted, s.CanRun); err != nil {
+			if err := applyRunnerStageTools(ctx, tx, commit, userID, domain.Status(status), planRaw, domain.Flow(flow), planApproval, planDigest, spent, held, budget, tainted || commit.Exposure.Tainted, s.CanRun, s.Impact); err != nil {
 				return err
 			}
 		}
@@ -138,6 +138,11 @@ func (s TaskTurnStore) CommitSettledRunnerTurn(ctx context.Context, commit agent
 				// The parent lines this history got are read; the next turn starts after them.
 				if _, err := tx.Exec(ctx, `UPDATE tasks.tasks SET parent_seen = GREATEST(parent_seen, $2), updated_at = now() WHERE id = $1::uuid`, commit.ObjectID, s.ParentSeen); err != nil {
 					return fmt.Errorf("tasks: move parent cursor: %w", err)
+				}
+			}
+			if s.DecisionSeen != "" {
+				if _, err := tx.Exec(ctx, `UPDATE tasks.tasks SET decision_seen = GREATEST(decision_seen, $2::uuid), updated_at = now() WHERE id = $1::uuid`, commit.ObjectID, s.DecisionSeen); err != nil {
+					return fmt.Errorf("tasks: move decision cursor: %w", err)
 				}
 			}
 		}
@@ -647,7 +652,7 @@ func taskRunUnique(args app.RunJobArgs) ([]byte, byte, error) {
 func uuidOK(value string) bool           { _, err := uuid.Parse(value); return err == nil && len(value) == 36 }
 func stringsJoin(values []string) string { return strings.Join(values, ",") }
 
-func applyRunnerStageTools(ctx context.Context, tx pgx.Tx, commit agentloop.TurnCommit, userID string, status domain.Status, planRaw []byte, flow domain.Flow, planApproval, planDigest string, spent, held, budget int64, tainted, canRun bool) error {
+func applyRunnerStageTools(ctx context.Context, tx pgx.Tx, commit agentloop.TurnCommit, userID string, status domain.Status, planRaw []byte, flow domain.Flow, planApproval, planDigest string, spent, held, budget int64, tainted, canRun, impact bool) error {
 	results := make(map[string]bool)
 	for _, msg := range commit.Messages {
 		if msg.Role == agentloop.RoleTool {
@@ -708,7 +713,7 @@ func applyRunnerStageTools(ctx context.Context, tx pgx.Tx, commit agentloop.Turn
 						return fmt.Errorf("tasks: dismiss findings: %w", err)
 					}
 				}
-				needsPerson := domain.PlanNeedsPerson(domain.PlanApproval(planApproval), domain.Facts{HasImpact: input.HasImpact, Tainted: tainted, OverBudget: budget > 0 && spent >= budget-held, DigestChanged: planDigest != "" && planDigest != digest, FirstPlan: first})
+				needsPerson := domain.PlanNeedsPerson(domain.PlanApproval(planApproval), domain.Facts{HasImpact: input.HasImpact || impact, Tainted: tainted, OverBudget: (budget > 0 && spent >= budget-held) || budget > domain.DefaultBudget, DigestChanged: planDigest != "" && planDigest != digest, FirstPlan: first})
 				kind := domain.Advance
 				if needsPerson {
 					kind = domain.AskPlan

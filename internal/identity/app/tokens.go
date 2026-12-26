@@ -38,6 +38,7 @@ type Bearer struct {
 
 // TokenStore is the personal token table.
 type TokenStore interface {
+	passkeyLister
 	HeldFor(ctx context.Context, user domain.UserID) (Held, error)
 	SaveToken(ctx context.Context, actorTokenHash []byte, user domain.UserID, name string, hash []byte, scope []string, created, expires time.Time) (string, error)
 	ListTokens(ctx context.Context, user domain.UserID) ([]TokenRecord, error)
@@ -62,8 +63,8 @@ func (t APITokens) now() time.Time {
 
 // Create stores a token and returns the secret once.
 func (t APITokens) Create(ctx context.Context, session Session, name string, scope []string, days int, expires string) (string, string, error) {
-	if !domain.Fresh(session.SignedIn, t.now()) {
-		return "", "", ErrStale
+	if err := requireStepUp(ctx, t.Store, session, t.now()); err != nil {
+		return "", "", err
 	}
 	name, err := domain.ParseTokenName(name)
 	if err != nil {

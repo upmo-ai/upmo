@@ -265,11 +265,18 @@ type toolChoiceBody struct {
 }
 
 type contentBlock struct {
-	Type  string          `json:"type"`
-	Text  string          `json:"text,omitempty"`
-	ID    string          `json:"id,omitempty"`
-	Name  string          `json:"name,omitempty"`
-	Input json.RawMessage `json:"input,omitempty"`
+	Type   string          `json:"type"`
+	Text   string          `json:"text,omitempty"`
+	ID     string          `json:"id,omitempty"`
+	Name   string          `json:"name,omitempty"`
+	Input  json.RawMessage `json:"input,omitempty"`
+	Source *imageSource    `json:"source,omitempty"`
+}
+
+type imageSource struct {
+	Type      string `json:"type"`
+	MediaType string `json:"media_type"`
+	Data      string `json:"data"`
 }
 
 type toolResultBlock struct {
@@ -386,7 +393,25 @@ func buildPayload(model string, req domain.Request, stream bool) payload {
 			lastWasToolResult = true
 		default:
 			lastWasToolResult = false
-			out.Messages = append(out.Messages, message{Role: "user", Content: msg.Text})
+			if len(msg.Parts) == 0 {
+				out.Messages = append(out.Messages, message{Role: "user", Content: msg.Text})
+				continue
+			}
+			blocks := make([]contentBlock, 0, len(msg.Parts)+1)
+			for _, part := range msg.Parts {
+				switch part.Kind {
+				case domain.InputImage:
+					blocks = append(blocks, contentBlock{Type: "image", Source: &imageSource{Type: "base64", MediaType: part.MIMEType, Data: part.Data}})
+				case domain.InputText:
+					if strings.TrimSpace(part.Text) != "" {
+						blocks = append(blocks, contentBlock{Type: "text", Text: part.Text})
+					}
+				}
+			}
+			if strings.TrimSpace(msg.Text) != "" {
+				blocks = append(blocks, contentBlock{Type: "text", Text: msg.Text})
+			}
+			out.Messages = append(out.Messages, message{Role: "user", Content: blocks})
 		}
 	}
 	return out

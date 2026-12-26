@@ -13,15 +13,18 @@ if (!url) {
 
 // What e2e/seed-tasks.sql puts in the e2e person's bell: the three pending
 // approvals on top (named by their tasks' goals; the question sends the owner
-// to its task to answer) and four notifications, none
+// to its task to answer) and six notifications, none
 // dismissed. The focus handling with the sample data is covered by the web
 // tests; this one reads the live brain, which e2e/flows.mjs then decides on,
 // so nothing here approves.
+const limitTitle = "Your $50.00 monthly spend limit is reached. It resets on January 1.";
 const seeded = [
   ["Confirm the invoice currency", "Needs your approval", "Answer"],
   ["Draft the renewal notice", "Needs your approval", "Approve"],
   ["Email the supplier statements", "Needs your approval", "Approve"],
   ["Renew the domain before Friday?", "Question", "Dismiss"],
+  [limitTitle, "Spend limit reached", "Dismiss"],
+  ["Plan the launch email", "Paused", "Dismiss"],
   ["Archive the October statements", "Proposal", "Dismiss"],
   ["The accounts are reconciled", "Finished", "Dismiss"],
   ["The weekly close failed", "Failed", "Dismiss"],
@@ -154,7 +157,7 @@ try {
     await openBell(page, `Notifications, ${seeded.length} unread`);
     await press(page, "Renew the domain before Friday?", "Dismiss");
     await expectUnread(page, seeded.length - 1);
-    await expectRowButtonFocused(page, "Archive the October statements");
+    await expectRowButtonFocused(page, limitTitle);
 
     await page.reload();
     await page.getByRole("heading", { level: 1, name: "Reconcile the accounts" }).waitFor();

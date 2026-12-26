@@ -96,6 +96,9 @@ type Line struct {
 	AuthorAvatar *string
 	Model        *string
 	Tokens       int
+	InputTokens  *int
+	OutputTokens *int
+	DurationMS   *int64
 	CostMicroUSD *int64
 	At           time.Time
 	Status       string
@@ -110,6 +113,9 @@ type Line struct {
 	// Pending is set on a user line that has no stored reply yet, done or failed.
 	Pending bool
 	Turns   []Turn
+	// AskerID is the author of the user line a reply answers. It never goes
+	// on the wire.
+	AskerID string
 }
 
 type Turn struct {
@@ -512,6 +518,9 @@ func Read(ctx context.Context, book Book, access Access, chatID string) (Chat, e
 	}
 	if got.Lines == nil {
 		got.Lines = []Line{}
+	}
+	for i := range got.Lines {
+		got.Lines[i] = MaskLimitFacts(got.Lines[i], access.UserID)
 	}
 	return got, nil
 }

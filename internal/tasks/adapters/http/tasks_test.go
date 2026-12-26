@@ -131,10 +131,11 @@ func TestGetReturnsATask(t *testing.T) {
 			ID: taskID, Title: "File the receipts", State: domain.NeedsApproval, Status: domain.ShownNeedsApproval, Phase: domain.Working,
 			SpentMicroUSD: 120_000, BudgetMicroUSD: 500_000, UpdatedAt: at,
 		},
-		Result:   "All filed",
-		Detail:   "parent_canceled",
-		Subtasks: []app.SubtaskView{{ID: "sub-1", Title: "Sort the mail", Status: domain.ShownDone}},
-		Events:   []app.Event{{ID: "ev-1", Time: at, Phase: domain.Working, Type: "pause", Message: "Waiting for approval"}},
+		Result:        "All filed",
+		Detail:        "parent_canceled",
+		Subtasks:      []app.SubtaskView{{ID: "sub-1", Title: "Sort the mail", Status: domain.ShownDone}},
+		Events:        []app.Event{{ID: "ev-1", Time: at, Phase: domain.Working, Type: "pause", Message: "Waiting for approval"}},
+		WaitingReason: "ask",
 	}}
 	rec := call(t, book, http.MethodGet, "/api/tasks/"+taskID, "", true)
 	if rec.Code != http.StatusOK || book.views != 1 {
@@ -153,7 +154,7 @@ func TestGetReturnsATask(t *testing.T) {
 		"events": []any{map[string]any{
 			"id": "ev-1", "time": "2026-11-07T09:30:00Z", "phase": "Working", "type": "pause", "message": "Waiting for approval",
 		}},
-		"plan": nil, "plan_digest": "", "checks": []any{}, "findings": []any{},
+		"plan": nil, "plan_digest": "", "checks": []any{}, "findings": []any{}, "waiting_reason": "ask",
 	}
 	if !reflect.DeepEqual(got, want) {
 		t.Fatalf("task = %#v", got)
@@ -556,6 +557,9 @@ func TestAutoRunOpenInputValidation(t *testing.T) {
 		book := &fakeBook{}
 		auto := &fakeAutoOpener{lookup: lookup}
 		allowedAgents := map[string]bool{validAgent: true}
+		usable := func(_ context.Context, _, agentID string) (domain.PlanApproval, bool, error) {
+			return domain.PlanApprovalRisky, allowedAgents[agentID], nil
+		}
 		mux := http.NewServeMux()
 		Handler{
 			Book:                 book,
@@ -564,7 +568,7 @@ func TestAutoRunOpenInputValidation(t *testing.T) {
 			View:                 book,
 			StepUp:               func(*http.Request) bool { return stepUp },
 			TaskWorkerRegistered: func() bool { return true },
-			AgentUsable:          func(_ context.Context, _, agentID string) (bool, error) { return allowedAgents[agentID], nil },
+			AgentUsable:          usable,
 			Access: func(*http.Request) (app.Access, bool) {
 				return app.Access{UserID: "6f1c2a3b-4d5e-4f60-8a7b-9c0d1e2f3a4b", Allow: "task:create,task:view,task:edit"}, true
 			},

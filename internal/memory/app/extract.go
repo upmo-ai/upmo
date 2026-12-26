@@ -90,12 +90,13 @@ type Store interface {
 // Tx is the person's facts inside that transaction.
 type Tx interface {
 	Already(ctx context.Context, key Key) (bool, error)
+	EmbeddingModel(ctx context.Context) (string, error)
 	Record(ctx context.Context, key Key, at time.Time) error
 	Recent(ctx context.Context, kind, id string, since time.Time) (int, error)
 	Hashes(ctx context.Context) (active, forgotten [][32]byte, err error)
 	Confirm(ctx context.Context, hash [32]byte, at time.Time) error
 	ConfirmID(ctx context.Context, id string, at time.Time) error
-	Near(ctx context.Context, vector []float32) (action, id string, err error)
+	Near(ctx context.Context, model string, vector []float32) (action, id string, err error)
 	Add(ctx context.Context, fact Fact) error
 }
 
@@ -123,6 +124,13 @@ func Extract(ctx context.Context, store Store, proposer Proposer, embedder Embed
 		}
 		if done {
 			rep.Duplicate = true
+			return nil
+		}
+		model, err := tx.EmbeddingModel(ctx)
+		if err != nil {
+			return err
+		}
+		if model == "" {
 			return nil
 		}
 		recent, err := tx.Recent(ctx, src.Kind, src.ID, src.At.Add(-ExtractWindow))
@@ -216,7 +224,7 @@ func embedKeep(ctx context.Context, tx Tx, embedder Embedder, src Source, keep [
 		if err := domain.Valid(vectors[i]); err != nil {
 			return err
 		}
-		action, id, err := tx.Near(ctx, vectors[i])
+		action, id, err := tx.Near(ctx, model, vectors[i])
 		if err != nil {
 			return err
 		}

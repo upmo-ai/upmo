@@ -42,6 +42,7 @@ type Workspace struct {
 	AllowMemberRoutes     bool
 	AllowMemberConnectors bool
 	AllowMemberAgents     bool
+	AuditClientDetails    bool
 	SSORequired           bool
 	UpdatedAt             time.Time
 }
@@ -58,6 +59,7 @@ type WorkspaceUpdate struct {
 	AllowMemberRoutes     bool
 	AllowMemberConnectors bool
 	AllowMemberAgents     bool
+	AuditClientDetails    bool
 	SSORequired           bool
 }
 
@@ -118,6 +120,7 @@ func ParseWorkspaceUpdate(in WorkspaceUpdate) (WorkspaceUpdate, error) {
 		AllowMemberRoutes:     in.AllowMemberRoutes,
 		AllowMemberConnectors: in.AllowMemberConnectors,
 		AllowMemberAgents:     in.AllowMemberAgents,
+		AuditClientDetails:    in.AuditClientDetails,
 		SSORequired:           in.SSORequired,
 	}, nil
 }

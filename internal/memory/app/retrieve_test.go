@@ -46,7 +46,7 @@ func (s *retrieveStore) InRetrieve(_ context.Context, userID string, fn func(Ret
 	return fn(s)
 }
 
-func (s *retrieveStore) NearText(_ context.Context, asOf time.Time, _ []float32, limit int) ([]Candidate, error) {
+func (s *retrieveStore) NearText(_ context.Context, asOf time.Time, _ string, _ []float32, limit int) ([]Candidate, error) {
 	s.limits = append(s.limits, limit)
 	s.asOf = append(s.asOf, asOf)
 	return s.near, nil

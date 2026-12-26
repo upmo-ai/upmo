@@ -34,6 +34,9 @@ CREATE TABLE chat.lines (
   at timestamptz NOT NULL DEFAULT now(),
   model text,
   tokens int NOT NULL DEFAULT 0,
+  input_tokens int,
+  output_tokens int,
+  duration_ms bigint,
   cost_micro_usd bigint,
   status text NOT NULL DEFAULT 'done',
   reply_to uuid,
@@ -440,6 +443,8 @@ CREATE TABLE chat.runs (
   round_seq int NOT NULL DEFAULT 0,
   history jsonb,
   tokens int NOT NULL DEFAULT 0,
+  input_tokens int NOT NULL DEFAULT 0,
+  output_tokens int NOT NULL DEFAULT 0,
   cost_micro_usd bigint NOT NULL DEFAULT 0,
   cost_known boolean NOT NULL DEFAULT true,
   model text NOT NULL DEFAULT '',
@@ -447,7 +452,7 @@ CREATE TABLE chat.runs (
   finished_at timestamptz,
   CONSTRAINT runs_state_check CHECK (state IN ('running', 'waiting', 'done', 'failed', 'stopped')),
   CONSTRAINT runs_round_check CHECK (round BETWEEN 0 AND 15 AND claim_round BETWEEN round AND round + 1),
-  CONSTRAINT runs_tokens_check CHECK (tokens >= 0),
+  CONSTRAINT runs_tokens_check CHECK (tokens >= 0 AND input_tokens >= 0 AND output_tokens >= 0),
   CONSTRAINT runs_cost_check CHECK (cost_micro_usd >= 0),
   CONSTRAINT runs_finished_check CHECK ((state IN ('running', 'waiting')) = (finished_at IS NULL)),
   CONSTRAINT runs_history_check CHECK (state IN ('running', 'waiting') OR (history IS NULL AND claim IS NULL)),
@@ -545,7 +550,7 @@ CREATE POLICY runs_owner_update ON chat.runs
   );
 
 GRANT SELECT, INSERT ON chat.runs TO upmo_app;
-GRANT UPDATE (state, round, claim, claim_round, round_seq, history, tokens, cost_micro_usd, cost_known, model, created_at, finished_at)
+GRANT UPDATE (state, round, claim, claim_round, round_seq, history, tokens, input_tokens, output_tokens, cost_micro_usd, cost_known, model, created_at, finished_at)
   ON chat.runs TO upmo_app;
 
 -- A delta or a line announces itself to the stream hub of every brain
@@ -1228,7 +1233,11 @@ BEGIN
     s.cost_micro_usd,
     s.status,
     parent.new_id,
-    s.attempts,
+    -- The copy makes the caller the asker of every line, so limit facts go.
+    CASE WHEN s.attempts IS NOT NULL THEN COALESCE(
+      (SELECT pg_catalog.jsonb_agg(attempt.value - 'limit' - 'resets_on' ORDER BY attempt.ordinality)
+       FROM pg_catalog.jsonb_array_elements(s.attempts) WITH ORDINALITY AS attempt(value, ordinality)),
+      '[]'::jsonb) END,
     CASE WHEN s.role = 'user' AND s.author_id = caller THEN s.agent_id END,
     CASE WHEN s.role = 'user' THEN s.route END,
     CASE WHEN s.role = 'user' AND s.author_id = caller THEN s.pin_account_id END,

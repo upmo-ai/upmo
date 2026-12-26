@@ -10,6 +10,7 @@ import (
 
 // TeamStore is the team rows and their memberships.
 type TeamStore interface {
+	passkeyLister
 	ListTeams(ctx context.Context) ([]domain.Team, error)
 	CreateTeam(ctx context.Context, actorTokenHash []byte, name string) (domain.TeamID, error)
 	AddTeamMember(ctx context.Context, actorTokenHash []byte, team domain.TeamID, user domain.UserID) error
@@ -38,7 +39,7 @@ func (t Teams) List(ctx context.Context) ([]domain.Team, error) {
 
 // Create stores a team when the actor may manage teams.
 func (t Teams) Create(ctx context.Context, session Session, name string) (domain.TeamID, error) {
-	if err := t.fresh(session); err != nil {
+	if err := requireStepUp(ctx, t.Store, session, t.now()); err != nil {
 		return domain.TeamID{}, t.refuse("team create refused", session, err)
 	}
 	actor, err := t.actor(ctx, session.UserID)
@@ -82,7 +83,7 @@ func (t Teams) Remove(ctx context.Context, session Session, team domain.TeamID, 
 }
 
 func (t Teams) gate(ctx context.Context, session Session, message string) error {
-	if err := t.fresh(session); err != nil {
+	if err := requireStepUp(ctx, t.Store, session, t.now()); err != nil {
 		return t.refuse(message, session, err)
 	}
 	actor, err := t.actor(ctx, session.UserID)
@@ -110,13 +111,6 @@ func (t Teams) actor(ctx context.Context, id domain.UserID) (domain.Subject, err
 	return domain.Subject{
 		Kind: domain.KindUser, UserID: id, RoleID: roleID, Joined: true, Permissions: permissions,
 	}, nil
-}
-
-func (t Teams) fresh(session Session) error {
-	if !domain.Fresh(session.SignedIn, t.now()) {
-		return ErrStale
-	}
-	return nil
 }
 
 // refuse keeps the call sites uniform. The audit middleware seals a refused

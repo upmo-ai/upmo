@@ -24,6 +24,7 @@ type AvatarBlobs interface {
 
 // MemberStore is the members tables and the task share rows.
 type MemberStore interface {
+	passkeyLister
 	ListRoles(ctx context.Context, actorTokenHash []byte) ([]domain.MemberRole, error)
 	// ListMembers lists the enabled people, with their addresses from the
 	// worker for the session tokenHash.
@@ -89,7 +90,7 @@ func (m Members) List(ctx context.Context, session Session) ([]domain.Member, er
 
 // Invite creates or restores a person and returns the invite token text.
 func (m Members) Invite(ctx context.Context, session Session, email, name string, role domain.RoleID) (domain.Member, string, error) {
-	if err := m.fresh(session); err != nil {
+	if err := requireStepUp(ctx, m.Store, session, m.now()); err != nil {
 		return domain.Member{}, "", err
 	}
 	email = strings.TrimSpace(email)
@@ -133,7 +134,7 @@ func (m Members) ResetLink(ctx context.Context, session Session, target domain.U
 
 // Remove disables a person other than the actor.
 func (m Members) Remove(ctx context.Context, session Session, target domain.UserID) error {
-	if err := m.fresh(session); err != nil {
+	if err := requireStepUp(ctx, m.Store, session, m.now()); err != nil {
 		return err
 	}
 	if session.UserID == target {
@@ -174,7 +175,7 @@ func (m Members) Recover(ctx context.Context, email string) (string, error) {
 }
 
 func (m Members) replace(ctx context.Context, session Session, target domain.UserID, purpose string) (string, error) {
-	if err := m.fresh(session); err != nil {
+	if err := requireStepUp(ctx, m.Store, session, m.now()); err != nil {
 		return "", err
 	}
 	if session.UserID == target {
@@ -427,13 +428,6 @@ func (m Members) actor(ctx context.Context, id domain.UserID) (domain.Subject, e
 		Joined:      true,
 		Permissions: permissions,
 	}, nil
-}
-
-func (m Members) fresh(session Session) error {
-	if !domain.Fresh(session.SignedIn, m.now()) {
-		return ErrStale
-	}
-	return nil
 }
 
 func permissionsFor(system string, raw []string) ([]domain.Permission, error) {

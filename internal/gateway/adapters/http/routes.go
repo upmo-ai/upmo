@@ -343,6 +343,8 @@ func (h RoutesHandler) refuse(w http.ResponseWriter, err error) {
 		writeRouteError(w, http.StatusNotFound, "Not found.")
 	case errors.Is(err, app.ErrRouteForbidden), errors.Is(err, app.ErrGlobal):
 		writeRouteError(w, http.StatusForbidden, "This route cannot be changed.")
+	case errors.Is(err, app.ErrMemberRoutesDisabled):
+		writeRouteError(w, http.StatusForbidden, "Your workspace has turned off member routes.")
 	case errors.Is(err, app.ErrRouteShareOnly), errors.Is(err, app.ErrShareOnly):
 		writeRouteError(w, http.StatusForbidden, "Only workspace admins can share a route.")
 	case errors.Is(err, app.ErrRouteAccountForbidden):

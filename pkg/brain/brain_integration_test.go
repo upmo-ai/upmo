@@ -89,7 +89,7 @@ func TestBrainNewNormalizesEnvForEveryClient(t *testing.T) {
 	}
 	cfg := Config{
 		Env: "Development ", PublicURL: "http://localhost:5173", WebAuthnRPID: "localhost",
-		GatewayURL: "http://gateway:8082", GatewayKey: key("gateway"), ChatRoute: "test", EmbedRoute: "embed", TaskWorkers: 1,
+		GatewayURL: "http://gateway:8082", GatewayKey: key("gateway"), ChatRoute: "test", TaskWorkers: 1,
 		SandboxdURL: "http://sandboxd:8083", SandboxdKey: key("sandboxd"),
 		MarkitdownURL: "http://markitdown:8000", MarkitdownKey: key("markitdown"),
 	}
@@ -690,8 +690,8 @@ func TestFeature_UPM357_BrainUsageLimitsRoute(t *testing.T) {
 		t.Fatal(err)
 	}
 	if err := owner.QueryRow(ctx, `
-		INSERT INTO tasks.automations (owner_user_id, template_id, kind, spec)
-		VALUES ($1::uuid, $2::uuid, 'cron', '0 8 * * *')
+		INSERT INTO tasks.automations (owner_user_id, template_id, name, kind, spec, time_zone)
+		VALUES ($1::uuid, $2::uuid, 'Daily report', 'cron', '0 8 * * *', 'UTC')
 		RETURNING id::text`, memberID, tplID).Scan(&autoID); err != nil {
 		t.Fatal(err)
 	}

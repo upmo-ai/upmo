@@ -253,7 +253,7 @@ func (h Passkeys) list(w http.ResponseWriter, r *http.Request) {
 }
 
 func (h Passkeys) addOptions(w http.ResponseWriter, r *http.Request) {
-	session, ok := h.fresh(w, r)
+	session, ok := h.stepUp(w, r)
 	if !ok {
 		return
 	}
@@ -270,12 +270,12 @@ func (h Passkeys) addOptions(w http.ResponseWriter, r *http.Request) {
 }
 
 func (h Passkeys) addFinish(w http.ResponseWriter, r *http.Request) {
-	session, ok := h.fresh(w, r)
+	session, ok := h.stepUp(w, r)
 	if !ok {
 		return
 	}
 	body, _ := io.ReadAll(io.LimitReader(r.Body, 1<<16))
-	if err := h.Pass.FinishAdd(r.Context(), session.UserID, session.ID, challenge(r), body); err != nil {
+	if err := h.Pass.FinishAdd(r.Context(), session.UserID, session.ID, session.TokenHash, challenge(r), body); err != nil {
 		clearChallenge(w)
 		if refuseSignedOut(w, err) {
 			return
@@ -299,7 +299,7 @@ func (h Passkeys) rename(w http.ResponseWriter, r *http.Request) {
 		writeRaw(w, http.StatusBadRequest, unauthorized)
 		return
 	}
-	if err := h.Pass.Store.RenamePasskey(r.Context(), session.UserID, r.PathValue("id"), input.Name); err != nil {
+	if err := h.Pass.Store.RenamePasskey(r.Context(), session.TokenHash, r.PathValue("id"), input.Name); err != nil {
 		writeRaw(w, http.StatusNotFound, unauthorized)
 		return
 	}
@@ -307,11 +307,11 @@ func (h Passkeys) rename(w http.ResponseWriter, r *http.Request) {
 }
 
 func (h Passkeys) remove(w http.ResponseWriter, r *http.Request) {
-	session, ok := h.fresh(w, r)
+	session, ok := h.stepUp(w, r)
 	if !ok {
 		return
 	}
-	credentialID, err := h.Pass.RemovePasskey(r.Context(), session.UserID, session.ID, r.PathValue("id"))
+	credentialID, err := h.Pass.RemovePasskey(r.Context(), session.UserID, session.ID, session.TokenHash, r.PathValue("id"))
 	if errors.Is(err, app.ErrLastPasskey) {
 		writeRaw(w, http.StatusConflict, lastPasskey)
 		return
@@ -342,18 +342,6 @@ func (h Passkeys) session(w http.ResponseWriter, r *http.Request) (app.Session, 
 		return app.Session{}, false
 	}
 	markActor(r, session)
-	return session, true
-}
-
-func (h Passkeys) fresh(w http.ResponseWriter, r *http.Request) (app.Session, bool) {
-	session, ok := h.session(w, r)
-	if !ok {
-		return app.Session{}, false
-	}
-	if !h.Pass.Fresh(session) {
-		writeRaw(w, http.StatusForbidden, signInAgain)
-		return app.Session{}, false
-	}
 	return session, true
 }
 

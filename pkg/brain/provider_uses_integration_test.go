@@ -28,7 +28,7 @@ type usesRig struct {
 	provider string
 	// owner and bob are the sessions of the workspace owner, who may manage
 	// members, and of Bob, a plain member.
-	owner, bob *http.Cookie
+	owner, bob, manager *http.Cookie
 }
 
 func newUsesRig(t *testing.T) usesRig {
@@ -78,6 +78,16 @@ func newUsesRig(t *testing.T) usesRig {
 			RETURNING id::text`, who.email, who.name).Scan(who.id); err != nil {
 			t.Fatal(err)
 		}
+	}
+	var managerRole, managerID string
+	if err := owner.QueryRow(ctx, `INSERT INTO identity.roles (name, permissions) VALUES ('Automation manager', ARRAY['members:manage', 'settings:manage']) RETURNING id::text`).Scan(&managerRole); err != nil {
+		t.Fatal(err)
+	}
+	if err := owner.QueryRow(ctx, `
+		INSERT INTO identity.users (email, email_hash, email_hash_key_id, name, role_id, joined_at)
+		VALUES ('manager@example.com', sha256('manager@example.com'::bytea), 'k1', 'Manager', $1::uuid, now())
+		RETURNING id::text`, managerRole).Scan(&managerID); err != nil {
+		t.Fatal(err)
 	}
 	session := func(id string) *http.Cookie {
 		uid, err := identity.ParseUserID(id)
@@ -151,12 +161,12 @@ func newUsesRig(t *testing.T) usesRig {
 			t.Fatal(err)
 		}
 		if _, err := owner.Exec(ctx, `
-			INSERT INTO tasks.automations (owner_user_id, template_id, kind, spec)
-			VALUES ($1::uuid, $2::uuid, 'cron', '0 8 * * *')`, a.owner, templateID); err != nil {
+			INSERT INTO tasks.automations (owner_user_id, template_id, name, kind, spec, time_zone)
+			VALUES ($1::uuid, $2::uuid, 'Daily report', 'cron', '0 8 * * *', 'UTC')`, a.owner, templateID); err != nil {
 			t.Fatal(err)
 		}
 	}
-	return usesRig{app: app, cookie: cookie, provider: created.ID, owner: session(ownerID), bob: session(bobID)}
+	return usesRig{app: app, cookie: cookie, provider: created.ID, owner: session(ownerID), bob: session(bobID), manager: session(managerID)}
 }
 
 // account creates an openai account for model m1 as the cookie's user, with
@@ -244,6 +254,11 @@ func TestFeature_UPM391_UsesListsAutomationsAManagerMaySee(t *testing.T) {
 	}
 	if want := []string{"Bob private chore", "Weekly report"}; !reflect.DeepEqual(automations, want) {
 		t.Fatalf("manager automations = %v, want exactly %v", automations, want)
+	}
+
+	_, _, automations = r.usesOf(t, r.manager, shared)
+	if want := []string{"Bob private chore", "Weekly report"}; !reflect.DeepEqual(automations, want) {
+		t.Fatalf("members manager automations = %v, want exactly %v", automations, want)
 	}
 
 	// Bob is a plain member with no right to Ada's automations. His own

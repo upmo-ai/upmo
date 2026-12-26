@@ -32,6 +32,9 @@ export interface ChatLine {
   /** The model that wrote an assistant line. Null for a user line. */
   model: string | null;
   tokens: number;
+  input_tokens?: number | null;
+  output_tokens?: number | null;
+  duration_ms?: number | null;
   /** Null means the cost is unknown. It is never stored as 0. */
   cost_usd: number | null;
   /** ISO 8601 instant. */
@@ -55,7 +58,13 @@ export type LineStatus = "done" | "failed" | "stopped" | "pending";
 export interface ChatAttempt {
   model: string;
   reason: string;
+  /** The spend limit that stopped the reply. Only the person who asked gets it. */
+  limit?: ChatLimitKind;
+  /** The day the limit resets, YYYY-MM-DD. Set with limit. */
+  resets_on?: string;
 }
+
+export type ChatLimitKind = "person" | "workspace" | "ceiling";
 
 /** A model that failed before the reply began, and the one tried next. */
 export interface ChatNotice {

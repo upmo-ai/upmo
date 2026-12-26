@@ -66,6 +66,23 @@ export function formatCost(value: number | null): string {
   return cost.format(value);
 }
 
+function compactTokens(count: number): string {
+  if (count < 1000) return String(count);
+  const k = count / 1000;
+  return `${k >= 100 ? Math.round(k) : Number(k.toFixed(1))}k`;
+}
+
+/** Formats input/output token counts as `24.2k→1.1k tok`. */
+export function formatTokenPair(inputTokens: number, outputTokens: number): string {
+  return `${compactTokens(inputTokens)}→${compactTokens(outputTokens)} tok`;
+}
+
+/** Formats response duration in milliseconds as `450ms` or `28.1s`. */
+export function formatDurationMs(ms: number): string {
+  if (ms < 1000) return `${Math.round(ms)}ms`;
+  return `${Number((ms / 1000).toFixed(1))}s`;
+}
+
 /**
  * The newest line is the user's and a reply comes on its own: the stub writes
  * an assistant line a moment later, and the brain marks a line it has no reply

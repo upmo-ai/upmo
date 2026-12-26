@@ -44,7 +44,7 @@ func TestCallEmbed(t *testing.T) {
 		})
 	})))
 	t.Cleanup(srv.Close)
-	client, err := Open(srv.URL, secret, "knowledge-embed", true, "")
+	client, err := Open(srv.URL, secret, true, "")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -54,7 +54,7 @@ func TestCallEmbed(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if gotPath != pathEmbed || gotRoute != "knowledge-embed" || gotUser == "" {
+	if gotPath != pathEmbed || gotRoute != "" || gotUser == "" {
 		t.Fatalf("path=%s route=%s user=%s", gotPath, gotRoute, gotUser)
 	}
 	if model != "model-a" || len(vectors) != 2 || len(vectors[0]) != 2 || vectors[1][1] != 1 || len(gotInputs) != 2 {
@@ -68,7 +68,7 @@ func TestCallEmbedGatewayError(t *testing.T) {
 		http.Error(w, "unavailable", http.StatusServiceUnavailable)
 	})))
 	t.Cleanup(srv.Close)
-	client, err := Open(srv.URL, secret, "knowledge-embed", true, "")
+	client, err := Open(srv.URL, secret, true, "")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -78,14 +78,8 @@ func TestCallEmbedGatewayError(t *testing.T) {
 }
 
 func TestOpenRejectsRelativeURL(t *testing.T) {
-	if _, err := Open("gateway:8080", serviceKey(t, 'k'), "knowledge-embed", true, ""); err == nil {
+	if _, err := Open("gateway:8080", serviceKey(t, 'k'), true, ""); err == nil {
 		t.Fatal("relative url")
-	}
-}
-
-func TestOpenRejectsEmptyRoute(t *testing.T) {
-	if _, err := Open("http://gateway:8080", serviceKey(t, 'k'), "", true, ""); err == nil {
-		t.Fatal("empty route")
 	}
 }
 
@@ -129,7 +123,7 @@ func TestKnowledgeGatewayServiceTLS(t *testing.T) {
 			url, handled := servicetls.Serve(t, tc.cert, mustGateway(t, secret, http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
 				_ = json.NewEncoder(w).Encode(map[string]any{"model": "known-model", "vectors": [][]float64{{1, 0}}})
 			})))
-			client, err := Open(url, secret, "knowledge-embed", false, ca1.File)
+			client, err := Open(url, secret, false, ca1.File)
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -156,7 +150,7 @@ func TestKnowledgeGatewayServiceTLS(t *testing.T) {
 				target = plain + "/elsewhere"
 			}
 			url, handled := servicetls.Serve(t, ca1.Leaf(t, "localhost"), http.RedirectHandler(target, http.StatusTemporaryRedirect))
-			client, err := Open(url, secret, "knowledge-embed", false, ca1.File)
+			client, err := Open(url, secret, false, ca1.File)
 			if err != nil {
 				t.Fatal(err)
 			}

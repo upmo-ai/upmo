@@ -534,6 +534,11 @@ describe("UPM-543 plan approval, tools, connectors, folders and checks", () => {
     click(await screen.findByRole("button", { name: "New agent" }));
     const dialog = await screen.findByRole("dialog");
     fireEvent.change(within(dialog).getByLabelText(/^Name/), { target: { value: "Auditor" } });
+    expect(
+      within(dialog).getByText(
+        "When a task on this agent waits for you to approve its plan. Whatever you choose, a plan always waits if the agent can use a shell or files, the task read untrusted content, its budget is above $2, or the plan changed.",
+      ),
+    ).toBeTruthy();
     const plan = screen.getByRole("listbox", { name: "Plan approval", hidden: true });
     click(within(plan).getByRole("option", { name: "Always", hidden: true }));
     click(within(dialog).getByRole("checkbox", { name: "shell" }));

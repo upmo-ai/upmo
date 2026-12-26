@@ -14,6 +14,49 @@ function approvalAction({ action, reason }: Approval) {
   return reason === "plan" ? `Approve the plan: ${action}` : action;
 }
 
+const reasonSentences = new Map([
+  ["plan", "The plan needs approval before work starts."],
+  ["question", "The agent asked a question."],
+  ["ask", "The agent wants to make a change that needs approval."],
+  ["review_limit", "The review still finds blocking issues after 3 rounds."],
+  ["unknown", "The checks could not decide every criterion."],
+]);
+
+/** Why a task waits, in one sentence, for any reason the brain sends. */
+function reasonSentence(reason: string) {
+  return reasonSentences.get(reason) ?? "The task needs approval to go on.";
+}
+
+const approveWarning = "This came from content the task read. Check it before you approve.";
+
+/** Why the approval waits, then what will run, all as plain text. */
+function ApprovalDetail({ approval }: { approval: Approval }) {
+  // The action of these already says why.
+  const sentence = approval.reason === "review_limit" || approval.reason === "unknown" ? null : reasonSentence(approval.reason);
+  const warning = <Text size="sm" className="chat-hold-warning">{approveWarning}</Text>;
+  return (
+    <>
+      {sentence ? <Text size="sm">{sentence}</Text> : null}
+      {approval.calls.length > 0 ? (
+        approval.calls.map((call, index) => (
+          <div key={`${index}:${call.callId}`} className="chat-hold-call">
+            <Text size="sm" className="chat-hold-action">
+              {call.action}
+            </Text>
+            {call.preview ? <div className="chat-hold-preview">{call.preview}</div> : null}
+            {call.untrustedOrigin ? warning : null}
+          </div>
+        ))
+      ) : (
+        <>
+          {approval.preview ? <div className="chat-hold-preview">{approval.preview}</div> : null}
+          {approval.untrustedOrigin ? warning : null}
+        </>
+      )}
+    </>
+  );
+}
+
 /** The preview without the question the card's title already shows. */
 function questionDetail(approval: Approval): string {
   const title = approvalAction(approval).trim();
@@ -51,6 +94,7 @@ function PlanApprovalCard({ approval }: { approval: Approval }) {
       onApprove={() => approve.mutate()}
       onDeny={() => deny.mutate(note.trim() || undefined)}
     >
+      <ApprovalDetail approval={approval} />
       <Textarea
         label="What should change?"
         maxLength={ANSWER_LIMIT}
@@ -78,7 +122,48 @@ function DecisionCard({ approval }: { approval: Approval }) {
       busy={approve.isPending || deny.isPending}
       onApprove={() => approve.mutate()}
       onDeny={() => deny.mutate()}
-    />
+    >
+      <ApprovalDetail approval={approval} />
+    </UpmoApprovalCard>
+  );
+}
+
+/** What a viewer who is not the owner sees while the task waits: why, and no decision. */
+export function WaitingCard({ reason }: { reason: string }) {
+  const titleId = useId();
+  return (
+    <div className="upmo-approval upmo-tone-attention" role="group" aria-labelledby={titleId}>
+      <span className="upmo-approval__icon" aria-hidden="true">
+        <Icon concept="action.approve" size={16} />
+      </span>
+      <div className="upmo-approval__body">
+        <div className="upmo-approval__title" id={titleId}>
+          Waiting for the task owner
+        </div>
+        <div className="upmo-approval__extra">
+          <Text size="sm">{reasonSentence(reason)}</Text>
+        </div>
+      </div>
+    </div>
+  );
+}
+
+/** Announces the WaitingCard when it appears after the first render, as ApprovalAnnouncer does. */
+export function WaitingAnnouncer({ reason }: { reason: string | null }) {
+  const seen = useRef<string | null | undefined>(undefined);
+  const [message, setMessage] = useState("");
+
+  useEffect(() => {
+    const previous = seen.current;
+    seen.current = reason;
+    if (previous === undefined || reason === null) return;
+    setMessage(`Waiting for the task owner: ${reasonSentence(reason)}`);
+  }, [reason]);
+
+  return (
+    <VisuallyHidden role="status" aria-live="polite" aria-atomic="true">
+      {message}
+    </VisuallyHidden>
   );
 }
 

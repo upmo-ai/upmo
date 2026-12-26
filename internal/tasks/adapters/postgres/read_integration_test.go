@@ -299,8 +299,8 @@ func TestViewRendersResultAndDetail(t *testing.T) {
 		t.Fatalf("before = %q %q %v", view.Result, view.Detail, err)
 	}
 
-	// The database only holds the fixed result object, which renders as compact
-	// JSON in jsonb key order. A JSON string result is covered by the rule test.
+	// The database only holds the fixed result object, which renders as the
+	// summary, a blank line and the detail. Other JSON is covered by the rule test.
 	if _, err := app.ApplyTransition(ctx, store, ownerAccess, child.ID, domain.Input{Kind: domain.Advance}); err != nil {
 		t.Fatal(err)
 	}
@@ -308,7 +308,7 @@ func TestViewRendersResultAndDetail(t *testing.T) {
 		t.Fatal(err)
 	}
 	view, err = app.ViewTask(ctx, store, ownerAccess, child.ID)
-	if err != nil || view.Result != `{"detail":"two pages","summary":"All filed"}` {
+	if err != nil || view.Result != "All filed\n\ntwo pages" {
 		t.Fatalf("object result = %q %v", view.Result, err)
 	}
 
@@ -465,7 +465,7 @@ func TestHTTPServesTheReadModel(t *testing.T) {
 	if code != http.StatusOK {
 		t.Fatalf("advance = %d %s", code, body)
 	}
-	hasKeys(body, "id", "title", "status", "phase", "spent_micro_usd", "budget_micro_usd", "updated_at", "runner_owned", "agent_id", "run_state", "can_control", "can_edit", "pause_reason", "result", "detail", "subtasks", "events", "plan", "plan_digest", "checks", "findings")
+	hasKeys(body, "id", "title", "status", "phase", "spent_micro_usd", "budget_micro_usd", "updated_at", "runner_owned", "agent_id", "run_state", "can_control", "can_edit", "pause_reason", "result", "detail", "subtasks", "events", "plan", "plan_digest", "checks", "findings", "waiting_reason")
 	var detail struct {
 		ID, Title, Status, Phase, Result, Detail string
 		Subtasks                                 []json.RawMessage

@@ -12,26 +12,32 @@ import (
 
 // Automations stores a trigger and fires it into a template.
 type Automations interface {
-	SaveAutomation(ctx context.Context, access Access, templateID, kind, spec string) (string, error)
+	SaveAutomation(ctx context.Context, access Access, in domain.NewAutomation) (string, error)
 	Fire(ctx context.Context, access Access, automationID, dedup string, values map[string]string, sourceTask string) (string, bool, error)
 	SetMode(ctx context.Context, access Access, automationID, mode string) error
 	OwnerLeft(ctx context.Context, access Access, userID string) error
 	Reassign(ctx context.Context, access Access, automationID, userID string) error
 }
 
-// SaveAutomation records a trigger that points at a template. It starts on.
-func SaveAutomation(ctx context.Context, book Automations, access Access, templateID, kind, spec string) (string, error) {
+// SaveAutomation records a named trigger that points at a template. It starts off.
+func SaveAutomation(ctx context.Context, book Automations, access Access, in domain.NewAutomation) (string, error) {
 	if err := automationAccess(access); err != nil {
 		return "", err
 	}
-	if _, err := uuid.Parse(templateID); err != nil {
+	if _, err := uuid.Parse(in.TemplateID); err != nil {
 		return "", ErrTask
 	}
-	spec, err := domain.Trigger(kind, spec)
-	if err != nil {
+	var err error
+	if in.Name, err = domain.AutomationName(in.Name); err != nil {
 		return "", err
 	}
-	return book.SaveAutomation(ctx, access, templateID, kind, spec)
+	if in.Spec, err = domain.Trigger(in.Kind, in.Spec); err != nil {
+		return "", err
+	}
+	if in.TimeZone, err = domain.TimeZone(in.TimeZone); err != nil {
+		return "", err
+	}
+	return book.SaveAutomation(ctx, access, in)
 }
 
 // Fire opens one task from the template. The same dedup key returns the existing task.
@@ -58,7 +64,7 @@ func Fire(ctx context.Context, book Automations, access Access, automationID, de
 	return book.Fire(ctx, access, automationID, dedup, clean, sourceTask)
 }
 
-// SetMode turns an automation on or off. An owner who has left cannot turn it on.
+// SetMode turns an automation on or off. Only its owner turns it on, an owner who has left cannot.
 func SetMode(ctx context.Context, book Automations, access Access, automationID, mode string) error {
 	if err := automationAccess(access); err != nil {
 		return err

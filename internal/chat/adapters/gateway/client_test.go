@@ -14,6 +14,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/upmo-ai/upmo/internal/chat/app"
 	"github.com/upmo-ai/upmo/internal/platform/svcsig"
 	"github.com/upmo-ai/upmo/internal/testutil/servicetls"
 )
@@ -538,6 +539,40 @@ func TestChatStreamLimitReachedFrameKeepsEarlierDeltas(t *testing.T) {
 	}
 	if !reflect.DeepEqual(deltas, []string{"x"}) {
 		t.Fatalf("deltas = %v", deltas)
+	}
+}
+
+func TestChatStreamLimitFrameKeepsOnlyKnownFacts(t *testing.T) {
+	secret := serviceKey(t, 'k')
+	for _, tc := range []struct {
+		frame       string
+		limit, date string
+	}{
+		{`{"error":{"failure_class":"limit_reached","model":"","message":"m","limit_kind":"person","resets_on":"2027-01-01"}}`, "person", "2027-01-01"},
+		{`{"error":{"failure_class":"limit_reached","model":"","message":"m","limit_kind":"ceiling","resets_on":"2027-02-01"}}`, "ceiling", "2027-02-01"},
+		{`{"error":{"failure_class":"limit_reached","model":"","message":"m","limit_kind":"other","resets_on":"2027-01-01"}}`, "", ""},
+		{`{"error":{"failure_class":"limit_reached","model":"","message":"m","limit_kind":"person","resets_on":"soon"}}`, "", ""},
+		{`{"error":{"failure_class":"limit_reached","model":"","message":"m","limit_kind":"person","resets_on":"2027-1-01"}}`, "", ""},
+		{`{"error":{"failure_class":"timeout","model":"m1","message":"m","limit_kind":"person","resets_on":"2027-01-01"}}`, "", ""},
+	} {
+		srv := httptest.NewServer(mustGateway(t, secret, http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+			w.Header().Set("Content-Type", "application/x-ndjson")
+			_, _ = fmt.Fprintf(w, "%s\n", tc.frame)
+		})))
+		client, err := Open(srv.URL, secret, true, "")
+		if err != nil {
+			t.Fatal(err)
+		}
+		_, err = client.ChatStream(t.Context(), Request{Route: "draft", ChatID: "chat-1", UserID: "u", Prompt: "hi"}, nil, nil)
+		srv.Close()
+		var failure *Failure
+		if !errors.As(err, &failure) || failure.Limit != tc.limit || failure.ResetsOn != tc.date {
+			t.Fatalf("%s: failure = %+v (%v)", tc.frame, failure, err)
+		}
+		var model *app.ModelError
+		if !errors.As(modelError(err), &model) || model.Limit != tc.limit || model.ResetsOn != tc.date || model.Class != failure.Class {
+			t.Fatalf("%s: model error = %+v", tc.frame, model)
+		}
 	}
 }
 

@@ -13,7 +13,7 @@ import (
 )
 
 // grantTx begins a transaction under row security for user: every grant
-// statement sees and writes only that person's rows.
+// read sees only that person's rows.
 func (p Passkeys) grantTx(ctx context.Context, user domain.UserID) (pgx.Tx, error) {
 	tx, err := p.Pool.Begin(ctx)
 	if err != nil {
@@ -66,58 +66,42 @@ func (p Passkeys) ListConnectorGrants(ctx context.Context, user domain.UserID) (
 	return out, tx.Commit(ctx)
 }
 
-// CreateConnectorGrant adds one grant and records the connector_grant.set
-// event, with the resource scope and the change policy as its safe values, in
-// the same transaction. A saved grant is never overwritten: it returns
-// domain.ErrGrantExists and writes nothing.
-func (p Passkeys) CreateConnectorGrant(ctx context.Context, user domain.UserID, grant domain.ConnectorGrant) error {
-	tx, err := p.grantTx(ctx, user)
-	if err != nil {
-		return err
-	}
-	defer func() { _ = tx.Rollback(ctx) }()
-	tag, err := tx.Exec(ctx, `
-		INSERT INTO identity.connector_grants (user_id, connector, resource_scope, resource_ids, changes)
-		VALUES ($1, $2, $3, $4, $5)
-		ON CONFLICT (user_id, connector) DO NOTHING`,
-		user, grant.Connector, string(grant.Scope), grantIDs(grant), string(grant.Changes))
-	if err != nil {
-		return mapGrant(err)
-	}
-	if tag.RowsAffected() == 0 {
-		return domain.ErrGrantExists
-	}
-	if err := recordGrantSet(ctx, tx, grant); err != nil {
-		return err
-	}
-	return tx.Commit(ctx)
+// CreateConnectorGrant adds the session person's grant and records the
+// connector_grant.set event, with the resource scope and the change policy as
+// its safe values, in the same transaction. A saved grant is never
+// overwritten: it returns domain.ErrGrantExists and writes nothing.
+func (p Passkeys) CreateConnectorGrant(ctx context.Context, actorTokenHash []byte, grant domain.ConnectorGrant) error {
+	return p.saveConnectorGrant(ctx, actorTokenHash, grant, false)
 }
 
-// EditConnectorGrant changes a saved grant and records the
+// EditConnectorGrant changes the session person's saved grant and records the
 // connector_grant.set event in the same transaction. A missing grant returns
 // domain.ErrGrantMissing and writes nothing; equal values record no event.
-func (p Passkeys) EditConnectorGrant(ctx context.Context, user domain.UserID, grant domain.ConnectorGrant) error {
-	tx, err := p.grantTx(ctx, user)
+func (p Passkeys) EditConnectorGrant(ctx context.Context, actorTokenHash []byte, grant domain.ConnectorGrant) error {
+	return p.saveConnectorGrant(ctx, actorTokenHash, grant, true)
+}
+
+func (p Passkeys) saveConnectorGrant(ctx context.Context, actorTokenHash []byte, grant domain.ConnectorGrant, edit bool) error {
+	tx, err := p.Pool.Begin(ctx)
 	if err != nil {
 		return err
 	}
 	defer func() { _ = tx.Rollback(ctx) }()
 	ids := grantIDs(grant)
-	var scope, changes string
+	var written bool
+	var scope, changes *string
 	var oldIDs []string
-	err = tx.QueryRow(ctx, `
-		UPDATE identity.connector_grants
-		SET resource_scope = $3, resource_ids = $4, changes = $5
-		WHERE user_id = $1 AND connector = $2
-		RETURNING old.resource_scope, old.resource_ids, old.changes`,
-		user, grant.Connector, string(grant.Scope), ids, string(grant.Changes)).Scan(&scope, &oldIDs, &changes)
-	if errors.Is(err, pgx.ErrNoRows) {
-		return domain.ErrGrantMissing
-	}
+	err = tx.QueryRow(ctx, `SELECT * FROM identity.connector_grant_save($1, $2, $3, $4, $5, $6)`,
+		actorTokenHash, grant.Connector, string(grant.Scope), ids, string(grant.Changes), edit).Scan(&written, &scope, &oldIDs, &changes)
 	if err != nil {
 		return mapGrant(err)
 	}
-	if scope == string(grant.Scope) && changes == string(grant.Changes) && slices.Equal(oldIDs, ids) {
+	switch {
+	case !written && edit:
+		return domain.ErrGrantMissing
+	case !written:
+		return domain.ErrGrantExists
+	case edit && *scope == string(grant.Scope) && *changes == string(grant.Changes) && slices.Equal(oldIDs, ids):
 		if err := tx.Commit(ctx); err != nil {
 			return err
 		}
@@ -151,21 +135,21 @@ func recordGrantSet(ctx context.Context, tx pgx.Tx, grant domain.ConnectorGrant)
 	})
 }
 
-// DeleteConnectorGrant removes a saved grant and records the
-// connector_grant.remove event in the same transaction. Missing is not an
+// DeleteConnectorGrant removes the session person's saved grant and records
+// the connector_grant.remove event in the same transaction. Missing is not an
 // error, and the answer stays 204; with no grant saved nothing changed, so
 // nothing is recorded.
-func (p Passkeys) DeleteConnectorGrant(ctx context.Context, user domain.UserID, connector string) error {
-	tx, err := p.grantTx(ctx, user)
+func (p Passkeys) DeleteConnectorGrant(ctx context.Context, actorTokenHash []byte, connector string) error {
+	tx, err := p.Pool.Begin(ctx)
 	if err != nil {
 		return err
 	}
 	defer func() { _ = tx.Rollback(ctx) }()
-	tag, err := tx.Exec(ctx, `DELETE FROM identity.connector_grants WHERE user_id = $1 AND connector = $2`, user, connector)
-	if err != nil {
+	var removed bool
+	if err := tx.QueryRow(ctx, `SELECT identity.connector_grant_delete($1, $2)`, actorTokenHash, connector).Scan(&removed); err != nil {
 		return mapGrant(err)
 	}
-	if tag.RowsAffected() == 0 {
+	if !removed {
 		// No grant was saved, so nothing changed and there is no event.
 		audit.NoChange(ctx)
 		return tx.Commit(ctx)

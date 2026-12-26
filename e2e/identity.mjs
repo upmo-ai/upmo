@@ -1,6 +1,6 @@
 import { createRequire } from "node:module";
 import { deflateSync } from "node:zlib";
-import { addSavedPasskey, openAccountItem, storagePath } from "./session.mjs";
+import { addSavedPasskey, openAccountItem, stepUpWithPasskey, storagePath } from "./session.mjs";
 
 // The official image ships browsers, not the npm package. e2e/run.sh installs
 // playwright@1.61.1 here. NODE_PATH does not apply to ESM imports.
@@ -169,7 +169,8 @@ async function expectFits(page, path, ready) {
 // Both are made through the live API with the signed-in session, and both are
 // idempotent: a rerun finds them where the last run left them.
 async function shareSetup(page) {
-  const read = async (path) => (await page.request.get(pageUrl(path))).json();
+  await stepUpWithPasskey(page);
+  const read =async (path) => (await page.request.get(pageUrl(path))).json();
 
   const members = await read("/api/members");
   const ada = members.find((person) => person.email === "ada@example.com");
@@ -227,6 +228,22 @@ async function identityFlow(page) {
   await page.getByRole("link", { name: "Members", exact: true }).click();
   await page.getByRole("heading", { level: 1, name: "Members" }).waitFor();
   await page.getByText("ada@example.com").waitFor();
+
+  await page.getByRole("link", { name: "Workspace", exact: true }).click();
+  await page.getByRole("heading", { level: 1, name: "Workspace" }).waitFor();
+  const clientDetails = page.getByRole("switch", { name: "Record IP address and user agent in audit events" });
+  await clientDetails.click();
+  await page.getByRole("button", { name: "Save workspace", exact: true }).click();
+  await page.getByText("Workspace saved.", { exact: true }).waitFor();
+  await page.reload({ waitUntil: "domcontentloaded" });
+  if (await clientDetails.isChecked()) throw new Error("audit client details switch stayed on after saving off");
+  await clientDetails.click();
+  await page.getByRole("button", { name: "Save workspace", exact: true }).click();
+  await page.getByText("Workspace saved.", { exact: true }).waitFor();
+  await page.reload({ waitUntil: "domcontentloaded" });
+  if (!(await clientDetails.isChecked())) throw new Error("audit client details switch stayed off after saving on");
+  await page.getByRole("link", { name: "Members", exact: true }).click();
+  await page.getByRole("heading", { level: 1, name: "Members" }).waitFor();
 
   const { ada } = await shareSetup(page);
   // The members list was read before the setup added people and a team, and the

@@ -145,8 +145,8 @@ func TestSSOStepUpRefreshesSessionAndFreshSucceeds(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if sess1.Method != "sso" || !idFacade.Fresh(sess1) {
-		t.Fatalf("initial sso session = %+v, Fresh = %v", sess1, idFacade.Fresh(sess1))
+	if sess1.Method != "sso" || !idFacade.StepUp(ctx, sess1) {
+		t.Fatalf("initial sso session = %+v, StepUp = %v", sess1, idFacade.StepUp(ctx, sess1))
 	}
 
 	// Reusing the one-time link fails.
@@ -160,7 +160,7 @@ func TestSSOStepUpRefreshesSessionAndFreshSucceeds(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if idFacade.Fresh(sessStale) {
+	if idFacade.StepUp(ctx, sessStale) {
 		t.Fatal("expected session to be stale after StepUpWindow")
 	}
 
@@ -178,8 +178,8 @@ func TestSSOStepUpRefreshesSessionAndFreshSucceeds(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if sessFresh.ID != sess1.ID || sessFresh.Method != "sso" || !idFacade.Fresh(sessFresh) {
-		t.Fatalf("refreshed session = %+v, Fresh = %v", sessFresh, idFacade.Fresh(sessFresh))
+	if sessFresh.ID != sess1.ID || sessFresh.Method != "sso" || !idFacade.StepUp(ctx, sessFresh) {
+		t.Fatalf("refreshed session = %+v, StepUp = %v", sessFresh, idFacade.StepUp(ctx, sessFresh))
 	}
 
 	// Redeeming 'sso_stepup' without an active session starts a fresh 'sso' session.
@@ -195,8 +195,8 @@ func TestSSOStepUpRefreshesSessionAndFreshSucceeds(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if sess3.Method != "sso" || !idFacade.Fresh(sess3) {
-		t.Fatalf("new sso_stepup session = %+v, Fresh = %v", sess3, idFacade.Fresh(sess3))
+	if sess3.Method != "sso" || !idFacade.StepUp(ctx, sess3) {
+		t.Fatalf("new sso_stepup session = %+v, StepUp = %v", sess3, idFacade.StepUp(ctx, sess3))
 	}
 
 	// upmo_app cannot directly update spend_ceiling_micro_usd.

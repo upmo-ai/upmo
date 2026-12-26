@@ -41,7 +41,7 @@ func TestMembersIntegration(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	ownerCookie := finishLink(t, mux, soft, link)
+	ownerCookie := steppedLink(t, mux, soft, link)
 	owner := userByEmail(t, pool, ctx, "ada@example.com")
 	var memberRole string
 	if err := pool.QueryRow(ctx, `SELECT id::text FROM identity.roles WHERE key = 'member'`).Scan(&memberRole); err != nil {

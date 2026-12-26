@@ -26,7 +26,7 @@ type Candidate struct {
 
 // RetrievalTx searches one person's facts valid at asOf.
 type RetrievalTx interface {
-	NearText(ctx context.Context, asOf time.Time, vector []float32, limit int) ([]Candidate, error)
+	NearText(ctx context.Context, asOf time.Time, model string, vector []float32, limit int) ([]Candidate, error)
 	MatchText(ctx context.Context, asOf time.Time, query string, limit int) ([]Candidate, error)
 }
 
@@ -70,7 +70,7 @@ func Retrieve(ctx context.Context, store RetrievalStore, embedder Embedder, rera
 	var near, match []Candidate
 	err = store.InRetrieve(ctx, userID, func(tx RetrievalTx) error {
 		var err error
-		if near, err = tx.NearText(ctx, asOf, vectors[0], RetrieveCandidates); err != nil {
+		if near, err = tx.NearText(ctx, asOf, model, vectors[0], RetrieveCandidates); err != nil {
 			return err
 		}
 		match, err = tx.MatchText(ctx, asOf, query, RetrieveCandidates)

@@ -1,7 +1,15 @@
-export type NotificationKind = "approval" | "proposal" | "question" | "finished" | "failed";
+export type NotificationKind =
+  | "approval"
+  | "proposal"
+  | "question"
+  | "finished"
+  | "failed"
+  | "limit_near"
+  | "limit_reached"
+  | "paused";
 
 /** The kinds the brain sends as notifications. An approval is never one: it waits on its own list. */
-export const noticeKinds = ["proposal", "question", "finished", "failed"] as const;
+export const noticeKinds = ["proposal", "question", "finished", "failed", "limit_near", "limit_reached", "paused"] as const;
 
 export interface AppNotification {
   id: string;
@@ -26,5 +34,17 @@ export interface Approval {
   /** The full question for reason question; empty for other reasons. */
   preview: string;
   /** True when the approval came from content the task read. */
+  untrustedOrigin: boolean;
+  /** The held tool calls that run once it is approved; [] for a question. */
+  calls: ApprovalCall[];
+}
+
+/** One held tool call as its owner sees it: the brain never sends the raw arguments. */
+export interface ApprovalCall {
+  callId: string;
+  toolName: string;
+  op: string;
+  action: string;
+  preview: string;
   untrustedOrigin: boolean;
 }

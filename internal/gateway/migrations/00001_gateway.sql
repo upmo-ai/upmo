@@ -420,6 +420,8 @@ CREATE TABLE gateway.usage_spend (
   period_start date NOT NULL,
   spent_micro_usd bigint NOT NULL DEFAULT 0,
   held_micro_usd bigint NOT NULL DEFAULT 0,
+  -- The limit amount in force at the last refused call of the period.
+  refused_limit_micro_usd bigint,
   CONSTRAINT usage_spend_kind_check CHECK (kind IN ('workspace', 'person', 'automation')),
   CONSTRAINT usage_spend_subject_check CHECK (
     (kind = 'workspace' AND subject_id IS NULL)
@@ -427,7 +429,27 @@ CREATE TABLE gateway.usage_spend (
   ),
   CONSTRAINT usage_spend_spent_check CHECK (spent_micro_usd >= 0),
   CONSTRAINT usage_spend_held_check CHECK (held_micro_usd >= 0),
+  CONSTRAINT usage_spend_refused_check CHECK (refused_limit_micro_usd >= 0),
   CONSTRAINT usage_spend_key UNIQUE NULLS NOT DISTINCT (kind, subject_id, period_start)
+);
+
+-- One row per spend limit notice sent: a threshold of one limit amount for one
+-- subject and period is noticed once.
+CREATE TABLE gateway.usage_notices (
+  kind text NOT NULL,
+  subject_id uuid,
+  period_start date NOT NULL,
+  threshold smallint NOT NULL,
+  limit_micro_usd bigint NOT NULL,
+  created_at timestamptz NOT NULL DEFAULT now(),
+  CONSTRAINT usage_notices_kind_check CHECK (kind IN ('workspace', 'person')),
+  CONSTRAINT usage_notices_subject_check CHECK (
+    (kind = 'workspace' AND subject_id IS NULL)
+    OR (kind = 'person' AND subject_id IS NOT NULL)
+  ),
+  CONSTRAINT usage_notices_threshold_check CHECK (threshold IN (80, 100)),
+  CONSTRAINT usage_notices_limit_check CHECK (limit_micro_usd >= 0),
+  CONSTRAINT usage_notices_key UNIQUE NULLS NOT DISTINCT (kind, subject_id, period_start, threshold, limit_micro_usd)
 );
 
 CREATE TABLE gateway.usage_holds (
@@ -661,6 +683,8 @@ ALTER TABLE gateway.usage_spend ENABLE ROW LEVEL SECURITY;
 ALTER TABLE gateway.usage_spend FORCE ROW LEVEL SECURITY;
 ALTER TABLE gateway.usage_holds ENABLE ROW LEVEL SECURITY;
 ALTER TABLE gateway.usage_holds FORCE ROW LEVEL SECURITY;
+ALTER TABLE gateway.usage_notices ENABLE ROW LEVEL SECURITY;
+ALTER TABLE gateway.usage_notices FORCE ROW LEVEL SECURITY;
 ALTER TABLE gateway.usage_daily ENABLE ROW LEVEL SECURITY;
 ALTER TABLE gateway.usage_daily FORCE ROW LEVEL SECURITY;
 ALTER TABLE gateway.usage_daily_state ENABLE ROW LEVEL SECURITY;
@@ -818,17 +842,17 @@ CREATE POLICY routes_insert ON gateway.routes
   WITH CHECK (
     NOT installed
     AND owner_user_id = NULLIF(current_setting('upmo.user_id', true), '')::uuid
-    AND identity.may_manage(owner_user_id, visibility)
+    AND identity.may_manage_route(owner_user_id, visibility)
   );
 
 CREATE POLICY routes_update ON gateway.routes
   FOR UPDATE
-  USING (NOT installed AND identity.may_manage(owner_user_id, visibility))
-  WITH CHECK (NOT installed AND identity.may_manage(owner_user_id, visibility));
+  USING (NOT installed AND identity.may_manage_route(owner_user_id, visibility))
+  WITH CHECK (NOT installed AND identity.may_manage_route(owner_user_id, visibility));
 
 CREATE POLICY routes_delete ON gateway.routes
   FOR DELETE
-  USING (NOT installed AND identity.may_manage(owner_user_id, visibility));
+  USING (NOT installed AND identity.may_manage_route(owner_user_id, visibility));
 
 CREATE POLICY route_links_service ON gateway.route_links
   FOR ALL
@@ -848,7 +872,7 @@ CREATE POLICY route_links_insert ON gateway.route_links
     SELECT 1 FROM gateway.routes AS r
     WHERE r.id = route_id
       AND NOT r.installed
-      AND identity.may_manage(r.owner_user_id, r.visibility)
+      AND identity.may_manage_route(r.owner_user_id, r.visibility)
   ));
 
 CREATE POLICY route_links_update ON gateway.route_links
@@ -857,13 +881,13 @@ CREATE POLICY route_links_update ON gateway.route_links
     SELECT 1 FROM gateway.routes AS r
     WHERE r.id = route_id
       AND NOT r.installed
-      AND identity.may_manage(r.owner_user_id, r.visibility)
+      AND identity.may_manage_route(r.owner_user_id, r.visibility)
   ))
   WITH CHECK (EXISTS (
     SELECT 1 FROM gateway.routes AS r
     WHERE r.id = route_id
       AND NOT r.installed
-      AND identity.may_manage(r.owner_user_id, r.visibility)
+      AND identity.may_manage_route(r.owner_user_id, r.visibility)
   ));
 
 CREATE POLICY route_links_delete ON gateway.route_links
@@ -872,7 +896,7 @@ CREATE POLICY route_links_delete ON gateway.route_links
     SELECT 1 FROM gateway.routes AS r
     WHERE r.id = route_id
       AND NOT r.installed
-      AND identity.may_manage(r.owner_user_id, r.visibility)
+      AND identity.may_manage_route(r.owner_user_id, r.visibility)
   ));
 
 CREATE POLICY ledger_service ON gateway.ledger
@@ -919,6 +943,11 @@ CREATE POLICY usage_spend_select ON gateway.usage_spend
   );
 
 CREATE POLICY usage_holds_service ON gateway.usage_holds
+  FOR ALL
+  USING (gateway.serving())
+  WITH CHECK (gateway.serving());
+
+CREATE POLICY usage_notices_service ON gateway.usage_notices
   FOR ALL
   USING (gateway.serving())
   WITH CHECK (gateway.serving());
@@ -1051,6 +1080,8 @@ GRANT EXECUTE ON FUNCTION identity.may_use(uuid, text, uuid[]) TO upmo_gateway;
 GRANT EXECUTE ON FUNCTION identity.may_manage(uuid, text) TO upmo_gateway;
 GRANT EXECUTE ON FUNCTION identity.may_manage_provider(uuid, text) TO upmo_gateway;
 GRANT EXECUTE ON FUNCTION identity.member_providers_allowed() TO upmo_gateway;
+GRANT EXECUTE ON FUNCTION identity.may_manage_route(uuid, text) TO upmo_gateway;
+GRANT EXECUTE ON FUNCTION identity.member_routes_allowed() TO upmo_gateway;
 
 -- The schema heads /version reports, for roles that may not read the goose
 -- tables.
@@ -1298,6 +1329,98 @@ REVOKE ALL ON FUNCTION gateway.task_ledger_totals(uuid, uuid) FROM PUBLIC;
 GRANT USAGE ON SCHEMA gateway TO upmo_runner;
 GRANT EXECUTE ON FUNCTION gateway.task_ledger_totals(uuid, uuid) TO upmo_runner;
 
+CREATE TABLE gateway.embedding_reindex (
+  id bool PRIMARY KEY DEFAULT true CHECK (id),
+  run_id uuid NOT NULL,
+  account_id uuid NOT NULL,
+  model text NOT NULL CHECK (model <> ''),
+  state text NOT NULL CHECK (state IN ('running', 'done', 'failed')),
+  total bigint NOT NULL DEFAULT 0,
+  done bigint NOT NULL DEFAULT 0,
+  error text NOT NULL DEFAULT '',
+  started_by uuid NOT NULL,
+  started_at timestamptz NOT NULL,
+  progress_at timestamptz NOT NULL,
+  -- The first failed batch since the last stored one; NULL while batches work.
+  failing_since timestamptz,
+  finished_at timestamptz
+);
+
+ALTER TABLE gateway.embedding_reindex ENABLE ROW LEVEL SECURITY;
+ALTER TABLE gateway.embedding_reindex FORCE ROW LEVEL SECURITY;
+
+CREATE POLICY embedding_reindex_settings ON gateway.embedding_reindex
+  FOR SELECT TO upmo_app
+  USING (
+    NULLIF(current_setting('upmo.user_id', true), '') IS NOT NULL
+    AND COALESCE(
+      'settings:manage' = ANY(string_to_array(NULLIF(current_setting('upmo.allow', true), ''), ',')),
+      false
+    )
+  );
+CREATE POLICY embedding_reindex_gateway ON gateway.embedding_reindex
+  FOR SELECT TO upmo_gateway USING (true);
+GRANT SELECT ON gateway.embedding_reindex TO upmo_app, upmo_gateway;
+
+-- +goose StatementBegin
+CREATE FUNCTION gateway.start_embedding_reindex(p_account uuid, p_model text)
+RETURNS void
+LANGUAGE plpgsql
+SECURITY DEFINER
+SET search_path = pg_catalog, pg_temp
+AS $$
+DECLARE
+  v_user uuid := NULLIF(current_setting('upmo.user_id', true), '')::uuid;
+  v_model text := btrim(COALESCE(p_model, ''));
+  v_state text;
+  v_inserted boolean := false;
+BEGIN
+  IF v_user IS NULL OR NOT COALESCE(
+    'settings:manage' = ANY(string_to_array(NULLIF(current_setting('upmo.allow', true), ''), ',')),
+    false
+  ) THEN
+    RAISE EXCEPTION 'gateway: starting embedding reindex needs settings:manage' USING ERRCODE = '42501';
+  END IF;
+  IF v_model = '' OR NOT EXISTS (
+    SELECT 1
+    FROM gateway.provider_accounts AS a
+    WHERE a.id = p_account
+      AND a.enabled
+      AND (a.house OR a.visibility = 'everyone')
+      AND NOT EXISTS (
+        SELECT 1 FROM gateway.provider_models AS pm
+        WHERE pm.account_id = a.id AND pm.model = v_model AND pm.retired
+      )
+  ) THEN
+    RAISE EXCEPTION 'gateway: embedding reindex account refused'
+      USING CONSTRAINT = 'embedding_reindex_account';
+  END IF;
+
+  INSERT INTO gateway.embedding_reindex (id, run_id, account_id, model, state, started_by, started_at, progress_at)
+  VALUES (true, uuidv7(), p_account, v_model, 'running', v_user, now(), now())
+  ON CONFLICT (id) DO NOTHING
+  RETURNING true INTO v_inserted;
+  SELECT state INTO v_state FROM gateway.embedding_reindex WHERE id FOR UPDATE;
+  IF NOT COALESCE(v_inserted, false) AND v_state = 'running' THEN
+    RAISE EXCEPTION 'gateway: embedding reindex is already running'
+      USING CONSTRAINT = 'embedding_reindex_running';
+  END IF;
+  IF NOT COALESCE(v_inserted, false) THEN
+    UPDATE gateway.embedding_reindex
+    SET run_id = uuidv7(), account_id = p_account, model = v_model, state = 'running',
+        total = 0, done = 0, error = '', started_by = v_user,
+        started_at = now(), progress_at = now(), failing_since = NULL, finished_at = NULL
+    WHERE id;
+  END IF;
+  DELETE FROM knowledge.chunk_vectors_next;
+  DELETE FROM memory.fact_vectors_next;
+END;
+$$;
+-- +goose StatementEnd
+
+REVOKE ALL ON FUNCTION gateway.start_embedding_reindex(uuid, text) FROM PUBLIC;
+GRANT EXECUTE ON FUNCTION gateway.start_embedding_reindex(uuid, text) TO upmo_app;
+
 -- The one credential read the gateway has: before every completion request,
 -- one statement checks that the caller may still use the account, that the
 -- account still holds the ref and the endpoint the attempt will use, and
@@ -1326,7 +1449,7 @@ BEGIN
      OR credential_for_dispatch.mode IS NULL
      OR credential_for_dispatch.ref IS NULL
      OR credential_for_dispatch.ref !~ '^[A-Za-z0-9_]+$'
-     OR credential_for_dispatch.mode NOT IN ('person', 'byo', 'house')
+     OR credential_for_dispatch.mode NOT IN ('person', 'byo', 'house', 'workspace', 'reindex')
      OR (credential_for_dispatch.mode = 'person' AND credential_for_dispatch.person IS NULL) THEN
     RAISE EXCEPTION 'gateway: dispatch credential refused' USING ERRCODE = '42501', CONSTRAINT = 'credential_for_dispatch';
   END IF;
@@ -1357,6 +1480,20 @@ BEGIN
       AND CASE credential_for_dispatch.mode
         WHEN 'house' THEN a.house
         WHEN 'byo' THEN NOT a.house
+        WHEN 'workspace' THEN a.id = (SELECT account_id FROM identity.embedding_model())
+          AND (a.house OR a.visibility = 'everyone')
+          AND NOT EXISTS (
+            SELECT 1 FROM gateway.provider_models AS pm
+            WHERE pm.account_id = a.id AND pm.model = (SELECT model FROM identity.embedding_model()) AND pm.retired
+          )
+        WHEN 'reindex' THEN a.id = (SELECT account_id FROM gateway.embedding_reindex WHERE id AND state = 'running')
+          AND (a.house OR a.visibility = 'everyone')
+          AND NOT EXISTS (
+            SELECT 1 FROM gateway.provider_models AS pm
+            WHERE pm.account_id = a.id
+              AND pm.model = (SELECT model FROM gateway.embedding_reindex WHERE id AND state = 'running')
+              AND pm.retired
+          )
         ELSE identity.can_use(credential_for_dispatch.person, t.teams, a.owner_user_id, a.visibility, a.team_ids)
           AND (a.visibility <> 'private' OR identity.member_providers_allowed_for(credential_for_dispatch.person))
       END;
@@ -1373,6 +1510,8 @@ GRANT EXECUTE ON FUNCTION gateway.credential_for_dispatch(uuid, text, text, text
 -- +goose Down
 
 DROP FUNCTION IF EXISTS gateway.credential_for_dispatch(uuid, text, text, text, text, text, uuid, uuid);
+DROP FUNCTION IF EXISTS gateway.start_embedding_reindex(uuid, text);
+DROP TABLE IF EXISTS gateway.embedding_reindex;
 DROP FUNCTION IF EXISTS gateway.task_ledger_totals(uuid, uuid);
 REVOKE USAGE ON SCHEMA gateway FROM upmo_runner;
 
@@ -1406,6 +1545,7 @@ DROP FUNCTION IF EXISTS gateway.provider_account_used_by_shared_route(uuid);
 DROP FUNCTION IF EXISTS gateway.shared_route_name_taken(text, uuid);
 DROP FUNCTION IF EXISTS gateway.set_provider_pricing_map(uuid, text, jsonb);
 
+DROP TABLE IF EXISTS gateway.usage_notices;
 DROP TABLE IF EXISTS gateway.usage_holds;
 DROP TABLE IF EXISTS gateway.usage_spend;
 DROP TABLE IF EXISTS gateway.usage_limits;

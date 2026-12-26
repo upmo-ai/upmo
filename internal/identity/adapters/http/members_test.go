@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"net/http"
 	"net/http/httptest"
 	"strings"
@@ -35,7 +36,7 @@ func TestMemberRefusals(t *testing.T) {
 	}
 	now := time.Date(2026, 10, 30, 12, 0, 0, 0, time.UTC)
 	store := &memberFake{actor: actor, system: "owner", memberRole: memberRole, ownerRole: ownerRole, signedIn: now}
-	mux := memberMux(store, actor, now, now)
+	mux := memberMux(store, actor, now, now, "")
 
 	body := map[string]string{"email": "ada@example.com", "name": "Ada", "role_id": memberRole.String()}
 	if rec := memberCall(mux, http.MethodPost, "/api/members", body, true); rec.Code != http.StatusOK {
@@ -51,11 +52,15 @@ func TestMemberRefusals(t *testing.T) {
 		cookie bool
 		body   map[string]string
 		setup  func(*memberFake)
-		status int
-		error  string
+		// session is the sign-in method, "passkey" when empty.
+		session string
+		status  int
+		error   string
 	}{
 		{name: "signed out", method: http.MethodGet, path: "/api/members", status: http.StatusUnauthorized, error: "unauthorized"},
 		{name: "stale", method: http.MethodPost, path: "/api/members", cookie: true, body: body, setup: func(f *memberFake) { f.signedIn = now.Add(-11 * time.Minute) }, status: http.StatusForbidden, error: "sign in again"},
+		{name: "password session with a passkey", method: http.MethodPost, path: "/api/members", cookie: true, body: body, session: "password", setup: func(f *memberFake) { f.passkeys = true }, status: http.StatusForbidden, error: "sign in again"},
+		{name: "passkey lookup fails", method: http.MethodPost, path: "/api/members", cookie: true, body: body, setup: func(f *memberFake) { f.listErr = errors.New("passkeys down") }, status: http.StatusForbidden, error: "sign in again"},
 		{name: "member cannot invite", method: http.MethodPost, path: "/api/members", cookie: true, body: body, setup: func(f *memberFake) { f.system = "member" }, status: http.StatusForbidden, error: "only owners and admins manage members"},
 		{name: "admin cannot invite an owner", method: http.MethodPost, path: "/api/members", cookie: true, body: map[string]string{"email": "a@example.com", "name": "A", "role_id": ownerRole.String()}, setup: func(f *memberFake) { f.system = "admin" }, status: http.StatusForbidden, error: "only an owner can change the owner role"},
 		{name: "already a member", method: http.MethodPost, path: "/api/members", cookie: true, body: map[string]string{"email": "taken@example.com", "name": "A", "role_id": memberRole.String()}, status: http.StatusConflict, error: "already a member"},
@@ -72,10 +77,12 @@ func TestMemberRefusals(t *testing.T) {
 			store.signedIn = now
 			store.removeErr = nil
 			store.invited = false
+			store.passkeys = false
+			store.listErr = nil
 			if tc.setup != nil {
 				tc.setup(store)
 			}
-			rec := memberCall(memberMux(store, actor, now, store.signedIn), tc.method, tc.path, tc.body, tc.cookie)
+			rec := memberCall(memberMux(store, actor, now, store.signedIn, tc.session), tc.method, tc.path, tc.body, tc.cookie)
 			if rec.Code != tc.status {
 				t.Fatalf("status = %d, want %d, body %s", rec.Code, tc.status, rec.Body.String())
 			}
@@ -92,11 +99,11 @@ func TestMemberRefusals(t *testing.T) {
 	}
 }
 
-func memberMux(store *memberFake, actor domain.UserID, now, signed time.Time) *http.ServeMux {
+func memberMux(store *memberFake, actor domain.UserID, now, signed time.Time, method string) *http.ServeMux {
 	mux := http.NewServeMux()
 	Members{
 		Members:  app.Members{Store: store, Now: func() time.Time { return now }},
-		Sessions: app.Service{Store: sessionFake{user: actor, at: signed}, Idle: domain.IdleTimeout, MaxAge: domain.MaxAge, Now: func() time.Time { return now }},
+		Sessions: app.Service{Store: sessionFake{user: actor, at: signed, method: method}, Idle: domain.IdleTimeout, MaxAge: domain.MaxAge, Now: func() time.Time { return now }},
 	}.Mount(mux)
 	return mux
 }
@@ -124,13 +131,19 @@ func memberCall(mux *http.ServeMux, method, path string, body map[string]string,
 type sessionFake struct {
 	user domain.UserID
 	at   time.Time
+	// method is the sign-in method, "passkey" when empty.
+	method string
 }
 
 func (s sessionFake) Insert(context.Context, domain.UserID, []byte, time.Time, time.Time, string, string) (string, error) {
 	return "", nil
 }
 func (s sessionFake) Find(context.Context, []byte) (app.Row, bool, error) {
-	return app.Row{ID: "session", UserID: s.user, LastSeen: s.at, Expires: s.at.Add(time.Hour), Method: "passkey", SignedIn: s.at}, true, nil
+	method := s.method
+	if method == "" {
+		method = "passkey"
+	}
+	return app.Row{ID: "session", UserID: s.user, LastSeen: s.at, Expires: s.at.Add(time.Hour), Method: method, SignedIn: s.at}, true, nil
 }
 func (s sessionFake) Touch(context.Context, string, time.Time) error { return nil }
 func (s sessionFake) Delete(context.Context, string) error           { return nil }
@@ -152,8 +165,16 @@ type memberFake struct {
 	ownerRole  domain.RoleID
 	removeErr  error
 	invited    bool
+	passkeys   bool
+	listErr    error
 }
 
+func (f *memberFake) ListPasskeys(context.Context, domain.UserID) ([]app.PasskeyRecord, error) {
+	if f.passkeys {
+		return []app.PasskeyRecord{{ID: "passkey"}}, f.listErr
+	}
+	return nil, f.listErr
+}
 func (f *memberFake) ListRoles(context.Context, []byte) ([]domain.MemberRole, error) {
 	return []domain.MemberRole{{ID: f.memberRole, Name: "Member", System: "member"}}, nil
 }

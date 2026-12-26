@@ -46,7 +46,7 @@ func TestFireOpensOneTaskPerKey(t *testing.T) {
 			DROP TABLE IF EXISTS tasks.budget_touch_upm402`)
 	})
 	templateID := saveAutomationTemplate(t, store, "File the {{kind}}", 40)
-	automationID, err := app.SaveAutomation(ctx, store, ownerAccess, templateID, domain.KindCron, " 0 9 * * 1 ")
+	automationID, err := app.SaveAutomation(ctx, store, ownerAccess, domain.NewAutomation{TemplateID: templateID, Name: "Morning digest", Kind: domain.KindCron, Spec: " 0 9 * * 1 ", TimeZone: "UTC"})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -57,6 +57,9 @@ func TestFireOpensOneTaskPerKey(t *testing.T) {
 	}
 	if kind != domain.KindCron || spec != "0 9 * * 1" {
 		t.Fatalf("trigger = %s %q", kind, spec)
+	}
+	if err := app.SetMode(ctx, store, ownerAccess, automationID, domain.ModeOn); err != nil {
+		t.Fatal(err)
 	}
 
 	first, reused, err := app.Fire(ctx, store, ownerAccess, automationID, "monday", map[string]string{"kind": "{{no}}"}, "")
@@ -121,8 +124,11 @@ func TestBreakerAndOwnerLeave(t *testing.T) {
 	store := postgres.Store{Pool: pgtest.App(t, owner)}
 	ctx := context.Background()
 	templateID := saveAutomationTemplate(t, store, "File the {{kind}}", 40)
-	automationID, err := app.SaveAutomation(ctx, store, ownerAccess, templateID, domain.KindEvent, "receipts.filed")
+	automationID, err := app.SaveAutomation(ctx, store, ownerAccess, domain.NewAutomation{TemplateID: templateID, Name: "Receipt filed", Kind: domain.KindEvent, Spec: "receipts.filed", TimeZone: "UTC"})
 	if err != nil {
+		t.Fatal(err)
+	}
+	if err := app.SetMode(ctx, store, ownerAccess, automationID, domain.ModeOn); err != nil {
 		t.Fatal(err)
 	}
 
@@ -177,7 +183,7 @@ func TestBreakerAndOwnerLeave(t *testing.T) {
 	defer func() { _ = tx.Rollback(ctx) }()
 	if _, err := tx.Exec(ctx, `
 		SELECT set_config('upmo.user_id', $1, true),
-		       set_config('upmo.allow', 'task:view,task:edit', true)`, ownerUser); err != nil {
+		       set_config('upmo.allow', 'task:view,task:edit,automation:view,automation:edit', true)`, ownerUser); err != nil {
 		t.Fatal(err)
 	}
 	tag, err := tx.Exec(ctx, `UPDATE tasks.automations SET owner_user_id = $2::uuid WHERE id = $1::uuid`, automationID, otherUser)
@@ -200,7 +206,7 @@ func TestBreakerAndOwnerLeave(t *testing.T) {
 		t.Fatalf("reassigned owner %s mode %s reason %q", ownerID, mode, reason)
 	}
 
-	next := app.Access{UserID: otherUser, Allow: "task:create,task:view,task:edit"}
+	next := app.Access{UserID: otherUser, Allow: "task:create,task:view,task:edit,automation:create,automation:view,automation:edit"}
 	if err := app.SetMode(ctx, store, next, automationID, domain.ModeOn); err != nil {
 		t.Fatal(err)
 	}

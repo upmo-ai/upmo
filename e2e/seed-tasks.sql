@@ -56,6 +56,8 @@ DELETE FROM tasks.runs WHERE task_id IN (SELECT id FROM mine);
 DELETE FROM tasks.checks WHERE task_id IN (SELECT id FROM mine);
 DELETE FROM tasks.chat_events WHERE task_id IN (SELECT id FROM mine);
 DELETE FROM tasks.task_events WHERE task_id IN (SELECT id FROM mine);
+-- Replica mode skips ON DELETE CASCADE, so the live rows go by hand.
+DELETE FROM tasks.live_turns WHERE task_id IN (SELECT id FROM mine);
 DELETE FROM tasks.approvals WHERE task_id IN (SELECT id FROM mine);
 -- The shares of the seeded tasks live in identity, not under the task rows,
 -- so they go too: the e2e flow shares one of these tasks and puts it back.
@@ -206,9 +208,14 @@ SELECT pg_temp.step('e2e00000-0000-7000-8000-000000000009', 'hold', 'Working', '
 -- One pending approval for each waiting task, the way the brain's run asks:
 -- owned by the one who decides, with the action the card shows. The decide_once
 -- trigger only guards updates, so a pending insert needs no tricks.
-INSERT INTO tasks.approvals (id, task_id, user_id, tool, reason, action, created_at) VALUES
+-- The email holds one call as the batch hold stores it, so the card shows
+-- what will run.
+INSERT INTO tasks.approvals (id, task_id, user_id, tool, reason, action, calls, created_at) VALUES
   ('e2e00000-0000-7000-8000-00000000a003', 'e2e00000-0000-7000-8000-000000000003', :'ada'::uuid,
-    'smtp', 'ask', 'Email the October supplier statements to ap@supplier.example', now() - interval '46 minutes'),
+    'smtp', 'ask', 'Email the October supplier statements to ap@supplier.example',
+    ARRAY['{"call_id":"e2e-call-a003","tool_name":"smtp","op":"change","arguments":{"to":"ap@supplier.example","subject":"October supplier statements"},"action":"Email the October supplier statements to ap@supplier.example","preview":"to: ap@supplier.example\nsubject: October supplier statements","untrusted_origin":false}'::jsonb],
+    now() - interval '46 minutes');
+INSERT INTO tasks.approvals (id, task_id, user_id, tool, reason, action, created_at) VALUES
   ('e2e00000-0000-7000-8000-00000000a008', 'e2e00000-0000-7000-8000-000000000008', :'ada'::uuid,
     'smtp', 'ask', 'Send the renewal notice to billing@registrar.example', now() - interval '26 minutes');
 
@@ -220,8 +227,11 @@ INSERT INTO tasks.approvals (id, task_id, user_id, tool, reason, action, preview
     'Which currency should the October invoices use?' || E'\n' || 'The supplier quotes in EUR and USD.',
     'Working', true, now() - interval '20 minutes');
 
--- The bell's notifications: finished and failed are about seeded tasks, a
--- proposal is about no task (the table's CHECK says so), and none is dismissed.
+-- The bell's notifications: finished, failed and paused are about seeded
+-- tasks, a proposal and a spend limit notice are about no task (the table's
+-- CHECK says so for a proposal), and none is dismissed. The rows the task
+-- trigger wrote for the seeded tasks go first, so these are the only ones.
+DELETE FROM notices.notifications WHERE user_id = :'ada'::uuid;
 INSERT INTO notices.notifications (id, user_id, kind, title, task_id, created_at) VALUES
   ('e2e00000-0000-7000-8000-00000000b001', :'ada'::uuid, 'failed', 'The weekly close failed',
     'e2e00000-0000-7000-8000-000000000004', now() - interval '43 minutes'),
@@ -230,7 +240,11 @@ INSERT INTO notices.notifications (id, user_id, kind, title, task_id, created_at
   ('e2e00000-0000-7000-8000-00000000b003', :'ada'::uuid, 'proposal', 'Archive the October statements',
     NULL, now() - interval '21 minutes'),
   ('e2e00000-0000-7000-8000-00000000b004', :'ada'::uuid, 'question', 'Renew the domain before Friday?',
-    NULL, now() - interval '20 minutes');
+    NULL, now() - interval '20 minutes'),
+  ('e2e00000-0000-7000-8000-00000000b005', :'ada'::uuid, 'limit_reached',
+    'Your $50.00 monthly spend limit is reached. It resets on January 1.', NULL, now() - interval '19 minutes'),
+  ('e2e00000-0000-7000-8000-00000000b006', :'ada'::uuid, 'paused', 'Plan the launch email',
+    'e2e00000-0000-7000-8000-000000000002', now() - interval '18 minutes');
 
 \o
 COMMIT;

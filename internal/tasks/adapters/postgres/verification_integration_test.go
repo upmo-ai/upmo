@@ -748,9 +748,10 @@ func TestApprovalReasonRoutingSharedViewerSelectAndEditorDecide(t *testing.T) {
 		UserID: otherUser, Allow: "task:view,task:edit",
 		SharedView: "{" + planTask.ID + "}", SharedEdit: "{" + planTask.ID + "}",
 	}
+	// UPM-238: a viewer who neither owns nor edits the task reads no approval row.
 	var seen int
 	if err := asAccess(t, appPool, viewer, `
-		SELECT count(*) FROM tasks.approvals WHERE id = $1::uuid`, approval.ID).Scan(&seen); err != nil || seen != 1 {
+		SELECT count(*) FROM tasks.approvals WHERE id = $1::uuid`, approval.ID).Scan(&seen); err != nil || seen != 0 {
 		t.Fatalf("viewer select = %d %v", seen, err)
 	}
 	if _, err := store.DecideWithInput(ctx, viewer, approval.ID, domain.Deny, "Split step 1"); !errors.Is(err, app.ErrNoApproval) {
@@ -759,16 +760,22 @@ func TestApprovalReasonRoutingSharedViewerSelectAndEditorDecide(t *testing.T) {
 	if _, err := store.DecideWithInput(ctx, editorBlind, approval.ID, domain.Deny, "Split step 1"); !errors.Is(err, app.ErrNoApproval) {
 		t.Fatalf("editor without view = %v", err)
 	}
-	if _, err := store.DecideWithInput(ctx, editor, approval.ID, domain.Deny, "Split step 1"); err != nil {
+	var planChat int
+	if err := owner.QueryRow(ctx, `SELECT count(*) FROM tasks.chat_events WHERE task_id = $1`, planTask.ID).Scan(&planChat); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := store.DecideWithInput(ctx, editor, approval.ID, domain.Deny, "  Split step 1  "); err != nil {
 		t.Fatal(err)
 	}
 	if got := taskStatus(t, owner, planTask.ID); got != string(domain.Planning) {
 		t.Fatalf("plan status = %s", got)
 	}
+	if got := taskText(t, owner, `SELECT answer FROM tasks.approvals WHERE id = $1`, approval.ID); got != "Split step 1" {
+		t.Fatalf("note answer = %q, want Split step 1", got)
+	}
 	var notes int
-	if err := owner.QueryRow(ctx, `
-		SELECT count(*) FROM tasks.chat_events WHERE task_id = $1 AND body = 'Split step 1'`, planTask.ID).Scan(&notes); err != nil || notes != 1 {
-		t.Fatalf("note = %d %v", notes, err)
+	if err := owner.QueryRow(ctx, `SELECT count(*) FROM tasks.chat_events WHERE task_id = $1`, planTask.ID).Scan(&notes); err != nil || notes != planChat {
+		t.Fatalf("plan chat = %d %v, want %d", notes, err, planChat)
 	}
 
 	question := reach(t, store, "Ask the books", domain.Working)

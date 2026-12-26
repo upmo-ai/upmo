@@ -1,3 +1,10 @@
+import { configure } from "@testing-library/react";
+
+// The first findBy after a render waits on a lazy chunk and a fetch, and a failed load is
+// retried for 750ms before its error shows. The 1000ms default is too short on a loaded
+// machine (UPM-384, UPM-562).
+configure({ asyncUtilTimeout: 4000 });
+
 // Mantine reads matchMedia, which jsdom does not provide. Min-width queries
 // are answered from window.innerWidth (1024 in jsdom, a desktop width), so a
 // test can pick a layout by setting innerWidth before it renders.

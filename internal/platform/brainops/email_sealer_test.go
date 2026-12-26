@@ -24,8 +24,7 @@ func TestEmailSealerRoundTrip(t *testing.T) {
 	if parts[0] != "k1" {
 		t.Fatalf("key id = %s, want k1", parts[0])
 	}
-	low := strings.ToLower(stored)
-	if strings.Contains(low, "ada") || strings.Contains(low, "example") {
+	if carriesAddress(stored, "ada@example.com") {
 		t.Fatalf("stored form carries the address: %s", stored)
 	}
 	if len(hash) != 32 {
@@ -170,6 +169,36 @@ func TestEmailSealerRefusesALongAddress(t *testing.T) {
 	if !errors.Is(err, errEmptyEmail) || stored != "" || hash != nil || keyID != "" {
 		t.Fatalf("Seal of 321 bytes = %q %x %q, %v", stored, hash, keyID, err)
 	}
+}
+
+func TestCarriesAddress(t *testing.T) {
+	for _, c := range []struct {
+		stored string
+		want   bool
+	}{
+		{"k1:x:y:z:Ada@Example.com", true},
+		{"k1:x:y:z:ada@example.com", true},
+		{"k1:x:y:z:" + base64.StdEncoding.EncodeToString([]byte("Ada@Example.com")), true},
+		{"k1:x:y:z:Kada1Q", false},
+	} {
+		if got := carriesAddress(c.stored, "ada@example.com"); got != c.want {
+			t.Errorf("carriesAddress(%q) = %v, want %v", c.stored, got, c.want)
+		}
+	}
+}
+
+func carriesAddress(stored, address string) bool {
+	want := strings.ToLower(address)
+	if strings.Contains(strings.ToLower(stored), want) {
+		return true
+	}
+	for _, field := range strings.Split(stored, ":") {
+		b, err := base64.StdEncoding.DecodeString(field)
+		if err == nil && strings.Contains(strings.ToLower(string(b)), want) {
+			return true
+		}
+	}
+	return false
 }
 
 func indexHashes(t *testing.T, s identity.EmailSealer, address string) [][]byte {

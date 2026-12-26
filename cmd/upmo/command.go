@@ -24,6 +24,7 @@ import (
 	"github.com/upmo-ai/upmo/internal/agents"
 	"github.com/upmo-ai/upmo/internal/gateway"
 	"github.com/upmo-ai/upmo/internal/identity"
+	"github.com/upmo-ai/upmo/internal/knowledge"
 	"github.com/upmo-ai/upmo/internal/platform/audit"
 	"github.com/upmo-ai/upmo/internal/platform/backup"
 	"github.com/upmo-ai/upmo/internal/platform/brainops"
@@ -717,8 +718,41 @@ func openWorkerJobs(owner *pgxpool.Pool, cfg config.Config, secrets secretchain.
 		_, err = notices.InsertTx(ctx, tx, uid, notices.KindFailed, title, nil)
 		return err
 	}
+	var reindexEmbedder interface {
+		Embed(context.Context, []string) (string, [][]float32, error)
+	}
+	if cfg.GatewayURL != "" && cfg.GatewayKey != "" {
+		client, err := knowledge.OpenEmbedder(cfg.GatewayURL, cfg.GatewayKey, cfg.Env == config.EnvDevelopment, cfg.TLSCAFile)
+		if err != nil {
+			return nil, err
+		}
+		reindexEmbedder = client.Reindex()
+	}
+	brainops.AddEmbeddingReindex(workers, brainops.EmbeddingReindexDeps{
+		Owner: owner, Embedder: reindexEmbedder, SettingsManagers: settingsManagers, Notify: notify, Log: log,
+	})
 	gateway.AddSpendChecker(workers, owner, workspaceZone, reg, log)
 	gateway.AddHoldSweeper(workers, owner, log)
+	if cfg.EmbedRoute != "" {
+		gateway.AddEmbeddingSeeder(workers, owner, cfg.EmbedRoute, log)
+	}
+	gateway.AddLimitNotifier(workers, gateway.LimitNoticeDeps{
+		Owner:    owner,
+		TimeZone: workspaceZone,
+		ActiveUser: func(ctx context.Context, userID string) (bool, error) {
+			return identity.ActiveUser(ctx, owner, userID)
+		},
+		SettingsManagers: settingsManagers,
+		Notify: func(ctx context.Context, tx pgx.Tx, userID, kind, title string) error {
+			uid, err := uuid.Parse(userID)
+			if err != nil {
+				return err
+			}
+			_, err = notices.InsertTx(ctx, tx, uid, kind, title, nil)
+			return err
+		},
+		Log: log,
+	})
 	gateway.AddUsageRollup(workers, owner, workspaceZone, log)
 	gateway.AddProviderChecker(workers, gateway.ProviderCheckDeps{
 		Owner:   owner,
@@ -745,12 +779,17 @@ func openWorkerJobs(owner *pgxpool.Pool, cfg config.Config, secrets secretchain.
 	emails := brainops.NewEmailSealer(ring)
 	provision.AddNonceSweep(workers, identity.Provision(owner, emails, cfg.PublicURL))
 	brainops.AddPasswordWindowSweep(workers, owner)
+	tasks.AddFireSweep(workers, owner)
 	periodic := []*river.PeriodicJob{
 		audit.SealPeriodic(), audit.RetentionPeriodic(), audit.VerifyPeriodic(),
 		provision.NonceSweepPeriodic(), brainops.PasswordWindowSweepPeriodic(), gateway.SpendCheckPeriodic(),
-		gateway.HoldSweepPeriodic(),
+		tasks.FireSweepPeriodic(),
+		gateway.HoldSweepPeriodic(), gateway.LimitNoticePeriodic(),
 		gateway.ProviderCheckPeriodic(), gateway.CatalogRefreshPeriodic(),
-		gateway.UsageRollupPeriodic(),
+		gateway.UsageRollupPeriodic(), brainops.EmbeddingReindexPeriodic(),
+	}
+	if cfg.EmbedRoute != "" {
+		periodic = append(periodic, gateway.EmbeddingSeedPeriodic())
 	}
 	if cfg.AuditWebhookURL != "" || cfg.AuditSyslogAddr != "" {
 		audit.AddPusher(workers, owner, audit.PushConfig{

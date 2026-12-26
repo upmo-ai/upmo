@@ -44,6 +44,8 @@ func newKit(t *testing.T) *kit {
 	log := slog.New(slog.NewTextHandler(io.Discard, nil))
 	sessions := identity.Sessions(appPool, identity.IdleTimeout, identity.MaxAge)
 	emails := sealer.WorkerEmail(t, owner)
+	members := identity.Members(appPool, emails, "http://localhost:5173", nil, log)
+	tokens := identity.APITokens(appPool, log)
 	passkeys, err := identity.Passkeys(appPool, emails, sessions, "http://localhost:5173", "localhost", log)
 	if err != nil {
 		t.Fatal(err)
@@ -53,13 +55,14 @@ func newKit(t *testing.T) *kit {
 	mux := http.NewServeMux()
 	// MountAPITokens registers the session routes and accepts a bearer on
 	// GET /api/session, as brain does; there is no separate MountSessions.
-	identity.MountAPITokens(mux, sessions, identity.APITokens(appPool, log), log, passwords.HasPassword, appPool, nil)
+	identity.MountAPITokens(mux, sessions, tokens, log, passwords.HasPassword, appPool, nil)
 	identity.MountPasskeys(mux, passkeys, passwords, nil)
-	identity.MountMembers(mux, identity.Members(appPool, emails, "http://localhost:5173", nil, log), sessions)
+	identity.MountMembers(mux, members, sessions)
 	identity.MountRoles(mux, identity.Roles(appPool, log), sessions)
 	identity.MountTeams(mux, identity.Teams(appPool, log), sessions)
 	identity.MountConnectorGrants(mux, identity.ConnectorGrants(appPool), passkeys)
 	identity.MountWorkspace(mux, identity.Workspace(appPool), passkeys)
+	(&audit.ReadHandler{Pool: appPool}).Mount(mux, audit.Guard(auditCallers{sessions: sessions, tokens: tokens, members: members}))
 	return &kit{owner: owner, app: appPool, served: mount(t, mux, appPool), passkeys: passkeys}
 }
 
@@ -89,7 +92,9 @@ func (k *kit) sessionCall(method, path, session string, payload any) *httptest.R
 }
 
 // signInOwner bootstraps the first owner and signs them in through the audited
-// link route. TestLinkSignInSealsTheEvent asserts that event.
+// link route. TestLinkSignInSealsTheEvent asserts that event. The session is
+// then marked a passkey sign-in (passkeySessions), so the step-up routes pass
+// without the step-up's own event.
 func (k *kit) signInOwner(t *testing.T, email string) string {
 	t.Helper()
 	token, err := k.passkeys.Bootstrap(context.Background(), email, "Ada")
@@ -100,7 +105,9 @@ func (k *kit) signInOwner(t *testing.T, email string) string {
 	if err != nil {
 		t.Fatal(err)
 	}
-	return k.finishLink(t, soft, token)
+	session := k.finishLink(t, soft, token)
+	k.passkeySessions(t)
+	return session
 }
 
 func (k *kit) finishLink(t *testing.T, soft *webauthn.Soft, token string) string {
@@ -376,6 +383,44 @@ func TestLinkSignInSealsTheEvent(t *testing.T) {
 	freeOf(t, rowDump(t, k.owner, position), "ada@example.com", "ada", "Ada")
 }
 
+// A link session on a passkey account is refused a sensitive change, and the
+// refusal seals one denied event with no reason; add options seal none.
+func TestRefusedStepUpSealsDenied(t *testing.T) {
+	k := newKit(t)
+	token, err := k.passkeys.Bootstrap(context.Background(), "ada@example.com", "Ada")
+	if err != nil {
+		t.Fatal(err)
+	}
+	soft, err := webauthn.NewSoft()
+	if err != nil {
+		t.Fatal(err)
+	}
+	cookie := k.finishLink(t, soft, token)
+	userID, _ := lookupPerson(t, k.owner, "ada@example.com")
+
+	for _, tc := range []struct {
+		method, path string
+		payload      any
+		action       audit.Action
+	}{
+		{http.MethodPost, "/api/members", map[string]string{"email": "lee@example.com", "name": "Lee", "role_id": roleIDOf(t, k.owner, "member")}, audit.MemberInvite},
+		{http.MethodPut, "/api/password", map[string]string{"password": "correct horse battery"}, audit.PasswordSet},
+	} {
+		if rec := k.sessionCall(tc.method, tc.path, cookie, tc.payload); rec.Code != http.StatusForbidden {
+			t.Fatalf("%s %s = %d %s, want 403", tc.method, tc.path, rec.Code, rec.Body.String())
+		}
+		row, _ := lastEvent(t, k.owner)
+		if row.Action != tc.action || row.Outcome != audit.Denied || row.Reason != "" || row.ActorID != userID {
+			t.Fatalf("event = %s %s %q %s, want %s denied \"\" %s", row.Action, row.Outcome, row.Reason, row.ActorID, tc.action, userID)
+		}
+	}
+	_, position := lastEvent(t, k.owner)
+	if rec := k.sessionCall(http.MethodPost, "/api/passkeys/options", cookie, nil); rec.Code != http.StatusForbidden {
+		t.Fatalf("add options = %d %s, want 403", rec.Code, rec.Body.String())
+	}
+	noNewEvent(t, k.owner, position)
+}
+
 func TestPasswordSignInSealsAndAnnotates(t *testing.T) {
 	k := newKit(t)
 	cookie := k.signInOwner(t, "ada@example.com")
@@ -576,8 +621,13 @@ func TestPasskeyLifecycleSealsEvents(t *testing.T) {
 
 	// The fresh sign-in may remove the spare passkey.
 	fresh := cookieValue(t, finish, httpapi.CookieName)
-	if rec := k.sessionCall(http.MethodDelete, "/api/passkeys/"+ids[2], fresh, nil); rec.Code != http.StatusOK {
-		t.Fatalf("remove = %d %s", rec.Code, rec.Body.String())
+	var credential []byte
+	if err := k.owner.QueryRow(context.Background(), `SELECT credential_id FROM identity.passkeys WHERE id = $1::uuid`, ids[2]).Scan(&credential); err != nil {
+		t.Fatal(err)
+	}
+	rec = k.sessionCall(http.MethodDelete, "/api/passkeys/"+ids[2], fresh, nil)
+	if want := `{"credential_id":"` + base64.RawURLEncoding.EncodeToString(credential) + `"}` + "\n"; rec.Code != http.StatusOK || rec.Body.String() != want {
+		t.Fatalf("remove = %d %q, want 200 %q", rec.Code, rec.Body.String(), want)
 	}
 	row, _ = lastEvent(t, k.owner)
 	if row.Action != audit.PasskeyRemove || row.TargetID != ids[2] {
@@ -1525,6 +1575,7 @@ func TestWorkspaceUpdateAndSSOSignInAudit(t *testing.T) {
 		"allow_member_routes":     true,
 		"allow_member_connectors": true,
 		"allow_member_agents":     true,
+		"audit_client_details":    true,
 		"sso_required":            false,
 	})
 	if deniedPut.Code != http.StatusForbidden {
@@ -1547,6 +1598,7 @@ func TestWorkspaceUpdateAndSSOSignInAudit(t *testing.T) {
 		"allow_member_routes":     true,
 		"allow_member_connectors": true,
 		"allow_member_agents":     true,
+		"audit_client_details":    true,
 		"sso_required":            true,
 	}
 	k.passkeySessions(t)

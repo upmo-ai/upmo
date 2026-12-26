@@ -16,6 +16,9 @@ var (
 	ErrRouteShareOnly        = errors.New("gateway: sharing a route needs settings:manage")
 	ErrRouteDuplicate        = errors.New("gateway: route name in use")
 	ErrRouteAccountForbidden = errors.New("gateway: cannot use provider account in route")
+	// ErrMemberRoutesDisabled is the workspace switch that lets only settings
+	// managers keep private routes.
+	ErrMemberRoutesDisabled = errors.New("gateway: member routes disabled")
 )
 
 // RouteSpec is the validated route payload passed to RouteStore on create/update.
@@ -80,7 +83,9 @@ type RouteService struct {
 	Allow func(ctx context.Context, user string) (string, error)
 	Teams func(ctx context.Context, user string) ([]string, error)
 	Names func(ctx context.Context, teams []string) (map[string]string, error)
-	Log   *slog.Logger
+	// MemberRoutesAllowed reads the workspace switch for user. Nil means allowed.
+	MemberRoutesAllowed func(ctx context.Context, user string) (bool, error)
+	Log                 *slog.Logger
 }
 
 func (s RouteService) caller(ctx context.Context, user string) (Caller, error) {
@@ -98,6 +103,14 @@ func (s RouteService) caller(ctx context.Context, user string) (Caller, error) {
 			return Caller{}, fmt.Errorf("gateway: teams: %w", err)
 		}
 		who.Teams = teams
+	}
+	who.MemberRoutesAllowed = true
+	if s.MemberRoutesAllowed != nil {
+		allowed, err := s.MemberRoutesAllowed(ctx, user)
+		if err != nil {
+			return Caller{}, fmt.Errorf("gateway: member routes: %w", err)
+		}
+		who.MemberRoutesAllowed = allowed || who.mayShare()
 	}
 	return who, nil
 }
@@ -126,6 +139,13 @@ func (c Caller) managesRoute(r ListedRoute) bool {
 		return c.User != "" && r.OwnerUserID == c.User
 	}
 	return c.mayShare()
+}
+
+// routeOff is the person's own private route while the workspace switch has
+// turned it off for them.
+func (c Caller) routeOff(r ListedRoute) bool {
+	return !c.MemberRoutesAllowed && !r.Installed && routeVisibility(r) == domain.VisibilityPrivate &&
+		c.User != "" && r.OwnerUserID == c.User
 }
 
 func (c Caller) usesRoute(r ListedRoute) bool {
@@ -160,8 +180,8 @@ func routeVisibility(r ListedRoute) string {
 }
 
 func (s RouteService) note(r *ListedRoute, who Caller) {
-	r.CanManage = who.managesRoute(*r)
-	r.CanUse = who.usesRoute(*r)
+	r.CanManage = who.managesRoute(*r) && !who.routeOff(*r)
+	r.CanUse = who.usesRoute(*r) && !who.routeOff(*r)
 	r.IsOwner = !r.Installed && who.User != "" && r.OwnerUserID == who.User
 	if r.TeamIDs == nil {
 		r.TeamIDs = []string{}
@@ -178,6 +198,9 @@ func (s RouteService) manageable(ctx context.Context, who Caller, id string) (Li
 	cur, err := s.Store.Get(ctx, who, id)
 	if err != nil {
 		return ListedRoute{}, err
+	}
+	if who.routeOff(cur) {
+		return ListedRoute{}, ErrMemberRoutesDisabled
 	}
 	if !who.managesRoute(cur) {
 		return ListedRoute{}, ErrRouteForbidden
@@ -212,6 +235,9 @@ func (s RouteService) Create(ctx context.Context, user string, in NewRoute) (Lis
 		return ListedRoute{}, err
 	}
 	plain := (in.Visibility == "" || in.Visibility == domain.VisibilityPrivate) && len(in.TeamIDs) == 0
+	if plain && !who.MemberRoutesAllowed {
+		return ListedRoute{}, ErrMemberRoutesDisabled
+	}
 	if !plain && !who.mayShare() {
 		return ListedRoute{}, ErrRouteShareOnly
 	}
@@ -360,6 +386,16 @@ func (s RouteService) Share(ctx context.Context, user, id, visibility string, te
 	who, err := s.caller(ctx, user)
 	if err != nil {
 		return ListedRoute{}, err
+	}
+	if !who.MemberRoutesAllowed {
+		// Their own private route answers with the switch, not with sharing.
+		cur, err := s.Store.Get(ctx, who, id)
+		if err != nil && !errors.Is(err, ErrNotFound) {
+			return ListedRoute{}, err
+		}
+		if err == nil && who.routeOff(cur) {
+			return ListedRoute{}, ErrMemberRoutesDisabled
+		}
 	}
 	if !who.mayShare() {
 		return ListedRoute{}, ErrRouteShareOnly

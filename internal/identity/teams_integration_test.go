@@ -33,7 +33,7 @@ func TestTeamsIntegration(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	ownerCookie := finishLink(t, mux, soft, link)
+	ownerCookie := steppedLink(t, mux, soft, link)
 
 	var memberRole string
 	if err := pool.QueryRow(ctx, `SELECT id::text FROM identity.roles WHERE key = 'member'`).Scan(&memberRole); err != nil {
@@ -85,7 +85,7 @@ func TestTeamsIntegration(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	bobCookie := finishLink(t, mux, bobSoft, bob.Token)
+	bobCookie := steppedLink(t, mux, bobSoft, bob.Token)
 	added := call(mux, http.MethodPost, "/api/teams/"+team.ID+"/members", ownerCookie, jsonBody(t, map[string]string{"user_id": bob.ID}))
 	if added.Code != http.StatusNoContent {
 		t.Fatalf("add %d %s", added.Code, added.Body.String())
@@ -117,7 +117,7 @@ func TestTeamCreateAsAdmin(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	adminCookie := finishLink(t, mux, soft, link)
+	adminCookie := steppedLink(t, mux, soft, link)
 	seedOwner(t, ownerPool, ctx, "another-owner@example.com")
 	if _, err := ownerPool.Exec(ctx, `UPDATE identity.users SET role_id = (SELECT id FROM identity.roles WHERE key = 'admin') WHERE id = $1`, userByEmail(t, pool, ctx, "ada@example.com")); err != nil {
 		t.Fatal(err)
