@@ -30,21 +30,37 @@ func TestSaveAutomationRejectsAnUnknownKind(t *testing.T) {
 }
 
 func TestFireNeutralisesSlotValues(t *testing.T) {
-	book := &fakeAutomations{}
+	book := &fakeAutomations{agentID: "018f3b2c-7a10-7c4a-8e11-aaaaaaaaaaaa"}
 	access := Access{UserID: userID, Allow: "task:create"}
 	automationID := "018f3b2c-7a10-7c4a-8e11-bbbbbbbbbbbb"
-	_, _, err := Fire(context.Background(), book, access, automationID, " monday ", map[string]string{"kind": " {{no}} "}, "")
+	gate := AutoGate{Registered: func() bool { return true }, AgentUsable: func(context.Context, string, string) (domain.PlanApproval, bool, error) {
+		return domain.PlanApprovalAlways, true, nil
+	}}
+	_, _, err := Fire(context.Background(), book, gate, access, automationID, " monday ", map[string]string{"kind": " {{no}} "}, "")
 	if err != nil {
 		t.Fatal(err)
 	}
 	if book.dedup != "monday" || book.values["kind"] != "{ {no}}" {
 		t.Fatalf("dedup = %q values = %#v", book.dedup, book.values)
 	}
-	if _, _, err := Fire(context.Background(), book, access, automationID, "  ", nil, ""); !errors.Is(err, domain.ErrInput) {
+	if book.input.AgentID != book.agentID || book.input.PlanApproval != domain.PlanApprovalAlways || book.input.GateErr != nil {
+		t.Fatalf("fire input = %#v", book.input)
+	}
+	if _, _, err := Fire(context.Background(), book, gate, access, automationID, "  ", nil, ""); !errors.Is(err, domain.ErrInput) {
 		t.Fatalf("blank key error = %v", err)
 	}
 	if book.fires != 1 {
 		t.Fatalf("fires = %d", book.fires)
+	}
+}
+
+func TestFireSkipsTheGateWithoutATemplateAgent(t *testing.T) {
+	book := &fakeAutomations{}
+	called := false
+	gate := AutoGate{Registered: func() bool { called = true; return true }}
+	_, _, err := Fire(context.Background(), book, gate, Access{UserID: userID, Allow: "task:create"}, "018f3b2c-7a10-7c4a-8e11-bbbbbbbbbbbb", "monday", nil, "")
+	if err != nil || called || book.input.GateErr != nil {
+		t.Fatalf("fire = %v gate called %t input %#v", err, called, book.input)
 	}
 }
 
@@ -67,6 +83,8 @@ type fakeAutomations struct {
 	reassigns int
 	dedup     string
 	values    map[string]string
+	agentID   string
+	input     FireInput
 }
 
 func (f *fakeAutomations) SaveAutomation(context.Context, Access, domain.NewAutomation) (string, error) {
@@ -74,10 +92,15 @@ func (f *fakeAutomations) SaveAutomation(context.Context, Access, domain.NewAuto
 	return "", nil
 }
 
-func (f *fakeAutomations) Fire(_ context.Context, _ Access, _, dedup string, values map[string]string, _ string) (string, bool, error) {
+func (f *fakeAutomations) FireAgent(context.Context, Access, string) (string, error) {
+	return f.agentID, nil
+}
+
+func (f *fakeAutomations) Fire(_ context.Context, _ Access, in FireInput) (string, bool, error) {
 	f.fires++
-	f.dedup = dedup
-	f.values = values
+	f.dedup = in.Dedup
+	f.values = in.Values
+	f.input = in
 	return "018f3b2c-7a10-7c4a-8e11-cccccccccccc", false, nil
 }
 

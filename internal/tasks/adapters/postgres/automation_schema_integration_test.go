@@ -193,7 +193,7 @@ func TestManagerCannotSwitchOn(t *testing.T) {
 
 func TestAutomationNeedsBothPermissions(t *testing.T) {
 	owner := up(t)
-	store := postgres.Store{Pool: pgtest.App(t, owner)}
+	store, gate := automationFireStore(t, owner)
 	ctx := context.Background()
 	id := saveSchemaAutomation(t, store, "Both permissions", domain.KindEvent)
 	if err := app.SetMode(ctx, store, ownerAccess, id, domain.ModeOn); err != nil {
@@ -257,7 +257,7 @@ func TestAutomationNeedsBothPermissions(t *testing.T) {
 				t.Fatalf("save = %v with %d rows, want %v", err, saved, tc.save)
 			}
 
-			taskID, _, err := app.Fire(ctx, store, tc.access, id, "pair "+tc.name, nil, "")
+			taskID, _, err := app.Fire(ctx, store, gate, tc.access, id, "pair "+tc.name, nil, "")
 			fires := countRows(t, owner, `SELECT count(*) FROM tasks.automation_fires WHERE dedup_key = $1`, "pair "+tc.name)
 			if !errors.Is(err, tc.fire) || (taskID != "") != (tc.fire == nil) || (fires == 1) != (tc.fire == nil) {
 				t.Fatalf("fire = %q %v with %d rows, want %v", taskID, err, fires, tc.fire)
@@ -306,17 +306,17 @@ func TestFireInsertAndUsesNeedTheAutomationNames(t *testing.T) {
 
 func TestDailyFireLimit(t *testing.T) {
 	owner := up(t)
-	store := postgres.Store{Pool: pgtest.App(t, owner)}
+	store, gate := automationFireStore(t, owner)
 	id := saveSchemaAutomation(t, store, "Daily limit", domain.KindEvent)
 	if err := app.SetMode(context.Background(), store, ownerAccess, id, domain.ModeOn); err != nil {
 		t.Fatal(err)
 	}
 	for n := 0; n < domain.MaxFiresPerDay; n++ {
-		if _, _, err := app.Fire(context.Background(), store, ownerAccess, id, fmt.Sprintf("key-%d", n), nil, ""); err != nil {
+		if _, _, err := app.Fire(context.Background(), store, gate, ownerAccess, id, fmt.Sprintf("key-%d", n), nil, ""); err != nil {
 			t.Fatalf("fire %d = %v", n, err)
 		}
 	}
-	_, reused, err := app.Fire(context.Background(), store, ownerAccess, id, "refused", nil, "")
+	_, reused, err := app.Fire(context.Background(), store, gate, ownerAccess, id, "refused", nil, "")
 	var notOpened domain.NotOpened
 	if reused || !errors.As(err, &notOpened) || notOpened.Outcome != domain.OutcomeRefused || notOpened.Reason != domain.ReasonDailyLimit {
 		t.Fatalf("limit fire = reused:%t err:%v", reused, err)
@@ -331,7 +331,7 @@ func TestDailyFireLimit(t *testing.T) {
 	if refused != 1 || tasks != domain.MaxFiresPerDay || failures != 0 {
 		t.Fatalf("refused fire = rows:%d tasks:%d failures:%d", refused, tasks, failures)
 	}
-	_, reused, err = app.Fire(context.Background(), store, ownerAccess, id, "refused", nil, "")
+	_, reused, err = app.Fire(context.Background(), store, gate, ownerAccess, id, "refused", nil, "")
 	if !reused || !errors.As(err, &notOpened) || notOpened.Reason != domain.ReasonDailyLimit {
 		t.Fatalf("dedup refused fire = reused:%t err:%v", reused, err)
 	}
@@ -345,13 +345,13 @@ func TestDailyFireLimit(t *testing.T) {
 
 func TestDailyFireLimitExpiresAfterTwentyFourHours(t *testing.T) {
 	owner := up(t)
-	store := postgres.Store{Pool: pgtest.App(t, owner)}
+	store, gate := automationFireStore(t, owner)
 	id := saveSchemaAutomation(t, store, "Expired fire", domain.KindEvent)
 	if err := app.SetMode(context.Background(), store, ownerAccess, id, domain.ModeOn); err != nil {
 		t.Fatal(err)
 	}
 	for n := 0; n < domain.MaxFiresPerDay; n++ {
-		if _, _, err := app.Fire(context.Background(), store, ownerAccess, id, fmt.Sprintf("old-%d", n), nil, ""); err != nil {
+		if _, _, err := app.Fire(context.Background(), store, gate, ownerAccess, id, fmt.Sprintf("old-%d", n), nil, ""); err != nil {
 			t.Fatal(err)
 		}
 	}
@@ -360,7 +360,7 @@ func TestDailyFireLimitExpiresAfterTwentyFourHours(t *testing.T) {
 		WHERE automation_id = $1::uuid AND dedup_key = 'old-0'`, id); err != nil {
 		t.Fatal(err)
 	}
-	if opened, _, err := app.Fire(context.Background(), store, ownerAccess, id, "new", nil, ""); err != nil || opened == "" {
+	if opened, _, err := app.Fire(context.Background(), store, gate, ownerAccess, id, "new", nil, ""); err != nil || opened == "" {
 		t.Fatalf("fire after expiry = %q %v", opened, err)
 	}
 }
@@ -374,7 +374,7 @@ func TestDailyLimitRace(t *testing.T) {
 
 func TestAutomationDefinersUnderPlainOwner(t *testing.T) {
 	owner := up(t)
-	store := postgres.Store{Pool: pgtest.App(t, owner)}
+	store, gate := automationFireStore(t, owner)
 	limitIDs := make([]string, domain.MaxOn+1)
 	for n := range limitIDs {
 		limitIDs[n] = saveSchemaAutomation(t, store, fmt.Sprintf("Plain limit %d", n), domain.KindCron)
@@ -418,11 +418,11 @@ func TestAutomationDefinersUnderPlainOwner(t *testing.T) {
 		t.Fatal(err)
 	}
 	for n := 0; n < domain.MaxFiresPerDay; n++ {
-		if _, _, err := app.Fire(context.Background(), store, ownerAccess, dailyID, fmt.Sprintf("plain-%d", n), nil, ""); err != nil {
+		if _, _, err := app.Fire(context.Background(), store, gate, ownerAccess, dailyID, fmt.Sprintf("plain-%d", n), nil, ""); err != nil {
 			t.Fatalf("plain fire %d = %v", n, err)
 		}
 	}
-	if _, _, err := app.Fire(context.Background(), store, ownerAccess, dailyID, "plain-refused", nil, ""); err == nil {
+	if _, _, err := app.Fire(context.Background(), store, gate, ownerAccess, dailyID, "plain-refused", nil, ""); err == nil {
 		t.Fatal("plain daily limit opened a task")
 	} else {
 		var notOpened domain.NotOpened
@@ -434,7 +434,7 @@ func TestAutomationDefinersUnderPlainOwner(t *testing.T) {
 		t.Fatal(err)
 	}
 	for n := 0; n < domain.BreakerLimit; n++ {
-		if _, _, err := app.Fire(context.Background(), store, ownerAccess, breakerID, fmt.Sprintf("miss-%d", n), nil, ""); !errors.Is(err, domain.ErrSlot) {
+		if _, _, err := app.Fire(context.Background(), store, gate, ownerAccess, breakerID, fmt.Sprintf("miss-%d", n), nil, ""); !errors.Is(err, domain.ErrSlot) {
 			t.Fatalf("plain breaker miss %d = %v", n, err)
 		}
 	}
@@ -595,12 +595,12 @@ func TestArmClearsNextFire(t *testing.T) {
 
 func TestFireStoresTaskAllow(t *testing.T) {
 	owner := up(t)
-	store := postgres.Store{Pool: pgtest.App(t, owner)}
+	store, gate := automationFireStore(t, owner)
 	id := saveSchemaAutomation(t, store, "Allow filter", domain.KindEvent)
 	if err := app.SetMode(context.Background(), store, ownerAccess, id, domain.ModeOn); err != nil {
 		t.Fatal(err)
 	}
-	taskID, _, err := app.Fire(context.Background(), store, ownerAccess, id, "allow", nil, "")
+	taskID, _, err := app.Fire(context.Background(), store, gate, ownerAccess, id, "allow", nil, "")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -757,20 +757,27 @@ func TestAutomationColumnChecks(t *testing.T) {
 
 func TestManagerFireDoesNotTripBreaker(t *testing.T) {
 	owner := up(t)
-	store := postgres.Store{Pool: pgtest.App(t, owner)}
+	store, gate := automationFireStore(t, owner)
 	id := saveSchemaAutomation(t, store, "Manager fire", domain.KindEvent)
 	if err := app.SetMode(context.Background(), store, ownerAccess, id, domain.ModeOn); err != nil {
 		t.Fatal(err)
 	}
 	manager := app.Access{UserID: adminUser, Allow: "members:manage"}
 	for n := 0; n < domain.BreakerLimit; n++ {
-		if _, _, err := app.Fire(context.Background(), store, manager, id, fmt.Sprintf("manager-%d", n), nil, ""); !errors.Is(err, app.ErrGone) {
+		if _, _, err := app.Fire(context.Background(), store, gate, manager, id, fmt.Sprintf("manager-%d", n), nil, ""); !errors.Is(err, app.ErrGone) {
 			t.Fatalf("manager fire %d = %v, want %v", n, err, app.ErrGone)
 		}
 	}
 	failures, mode, _ := automationState(t, owner, id)
 	if failures != 0 || mode != domain.ModeOn {
 		t.Fatalf("manager fire state = failures:%d mode:%s", failures, mode)
+	}
+	// An automation that is off is as gone to a manager as one that is on.
+	if err := app.SetMode(context.Background(), store, ownerAccess, id, domain.ModeOff); err != nil {
+		t.Fatal(err)
+	}
+	if _, _, err := app.Fire(context.Background(), store, gate, manager, id, "manager-off", nil, ""); !errors.Is(err, app.ErrGone) {
+		t.Fatalf("manager fire while off = %v, want %v", err, app.ErrGone)
 	}
 }
 
@@ -826,13 +833,13 @@ func raceOnLimit(t *testing.T, first int) {
 func raceDailyLimit(t *testing.T, firstKey string) {
 	t.Helper()
 	owner := up(t)
-	store := postgres.Store{Pool: pgtest.App(t, owner)}
+	store, gate := automationFireStore(t, owner)
 	id := saveSchemaAutomation(t, store, "Daily race", domain.KindEvent)
 	if err := app.SetMode(context.Background(), store, ownerAccess, id, domain.ModeOn); err != nil {
 		t.Fatal(err)
 	}
 	for n := 0; n < domain.MaxFiresPerDay-1; n++ {
-		if _, _, err := app.Fire(context.Background(), store, ownerAccess, id, fmt.Sprintf("seed-%d", n), nil, ""); err != nil {
+		if _, _, err := app.Fire(context.Background(), store, gate, ownerAccess, id, fmt.Sprintf("seed-%d", n), nil, ""); err != nil {
 			t.Fatal(err)
 		}
 	}
@@ -848,13 +855,19 @@ func raceDailyLimit(t *testing.T, firstKey string) {
 	if _, err := tx.Exec(context.Background(), `SELECT set_config('upmo.user_id', $1, true), set_config('upmo.allow', $2, true)`, ownerUser, ownerAccess.Allow); err != nil {
 		t.Fatal(err)
 	}
+	if _, err := tx.Exec(context.Background(), `SELECT pg_advisory_xact_lock(hashtextextended('tasks:admit:' || $1::text, 0::bigint))`, ownerUser); err != nil {
+		t.Fatal(err)
+	}
 	var mode string
 	if err := tx.QueryRow(context.Background(), `SELECT mode FROM tasks.automations WHERE id = $1::uuid FOR UPDATE`, id).Scan(&mode); err != nil || mode != domain.ModeOn {
 		t.Fatalf("lock daily fire = mode:%q err:%v", mode, err)
 	}
 	pid := automationPID(t, tx)
 	done := make(chan error, 1)
-	go func() { _, _, err := app.Fire(context.Background(), store, ownerAccess, id, secondKey, nil, ""); done <- err }()
+	go func() {
+		_, _, err := app.Fire(context.Background(), store, gate, ownerAccess, id, secondKey, nil, "")
+		done <- err
+	}()
 	waitAutomationBlocked(t, store.Pool, pid)
 	rawOpenAutomationFire(t, tx, id, firstKey)
 	if err := tx.Commit(context.Background()); err != nil {
@@ -912,19 +925,29 @@ func rawOpenAutomationFire(t *testing.T, tx pgx.Tx, automationID, key string) {
 	if err := tx.QueryRow(ctx, `SELECT count(*) FROM tasks.automation_fires WHERE automation_id = $1::uuid AND outcome = 'opened' AND fired_at > now() - interval '24 hours'`, automationID).Scan(&opened); err != nil || opened != domain.MaxFiresPerDay-1 {
 		t.Fatalf("opened fires before raw fire = %d, %v", opened, err)
 	}
-	var goal string
+	var goal, agentID, kind string
 	var budget int64
-	if err := tx.QueryRow(ctx, `SELECT goal, budget FROM tasks.automation_template($1::uuid)`, automationID).Scan(&goal, &budget); err != nil {
+	if err := tx.QueryRow(ctx, `
+		SELECT template.goal, template.budget, template.agent_id::text, automation.kind
+		FROM tasks.automation_template($1::uuid) AS template
+		JOIN tasks.automations AS automation ON automation.id = $1::uuid`, automationID).Scan(&goal, &budget, &agentID, &kind); err != nil {
 		t.Fatal(err)
 	}
 	var taskID string
 	if err := tx.QueryRow(ctx, `
-		INSERT INTO tasks.tasks (owner_user_id, visibility, goal, status, allow, automation_id, budget)
-		VALUES ($1::uuid, 'private', $2, 'Preparing', 'task:create,task:view,task:edit', $3::uuid, $4)
-		RETURNING id::text`, ownerUser, goal, automationID, budget).Scan(&taskID); err != nil {
+		INSERT INTO tasks.tasks (owner_user_id, visibility, goal, status, allow, automation_id, budget, runner_owned, agent_id, plan_approval, tainted)
+		VALUES ($1::uuid, 'private', $2, 'Planning', 'task:create,task:view,task:edit', $3::uuid, $4, true, $5::uuid, 'risky', $6)
+		RETURNING id::text`, ownerUser, goal, automationID, budget, agentID, kind != domain.KindCron).Scan(&taskID); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := tx.Exec(ctx, `INSERT INTO tasks.task_events (task_id, seq, from_status, to_status, input, actor) VALUES ($1::uuid, 1, '', 'Preparing', 'open', 'person')`, taskID); err != nil {
+	if _, err := tx.Exec(ctx, `INSERT INTO tasks.task_events (task_id, seq, from_status, to_status, input, actor) VALUES ($1::uuid, 1, '', 'Planning', 'open', 'person')`, taskID); err != nil {
+		t.Fatal(err)
+	}
+	var runID string
+	if err := tx.QueryRow(ctx, `INSERT INTO tasks.runs (task_id, state) VALUES ($1::uuid, 'queued') RETURNING id::text`, taskID).Scan(&runID); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := tx.Exec(ctx, `INSERT INTO tasks.run_events (run_id, seq, from_state, to_state, input) VALUES ($1::uuid, 1, '', 'queued', 'admit')`, runID); err != nil {
 		t.Fatal(err)
 	}
 	if _, err := tx.Exec(ctx, `INSERT INTO tasks.automation_fires (automation_id, dedup_key, task_id, outcome) VALUES ($1::uuid, $2, $3::uuid, 'opened')`, automationID, key, taskID); err != nil {

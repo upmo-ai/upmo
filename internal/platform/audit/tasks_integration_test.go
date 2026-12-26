@@ -243,11 +243,36 @@ func TestTaskShareSealsGrantsAndVisibility(t *testing.T) {
 	}
 }
 
+type idleTaskRunner struct{}
+
+func (idleTaskRunner) RunTaskTurn(context.Context, *river.Job[app.RunJobArgs]) error { return nil }
+
 func TestAutomationFireSealsTheSystemCreate(t *testing.T) {
 	owner, appPool := tasksRig(t)
 	sealed := newSealer(t, owner)
-	store := tasks.NewStore(appPool, pgtest.Runner(t, owner), nil)
 	ctx := context.Background()
+	if err := jobs.Up(ctx, owner); err != nil {
+		t.Fatal(err)
+	}
+	// Fire rechecks the owner's live role, and an install needs a joined owner.
+	if _, err := owner.Exec(ctx, `
+		INSERT INTO identity.users (id, email, email_hash, email_hash_key_id, name, role_id, joined_at)
+		SELECT people.id, people.email, people.email_hash, 'test', people.name, role.id, now()
+		FROM (VALUES
+			($1::uuid, 'fire-owner@example.test', decode(repeat('11', 32), 'hex'), 'Fire Owner', 'member'),
+			('018f3b2c-7a10-7c4a-8e11-333333333333'::uuid, 'install-owner@example.test', decode(repeat('33', 32), 'hex'), 'Install Owner', 'owner')
+		) AS people(id, email, email_hash, name, role_key)
+		JOIN identity.roles AS role ON role.key = people.role_key`, taskAccess.UserID); err != nil {
+		t.Fatal(err)
+	}
+	workers := river.NewWorkers()
+	app.AddRunWorker(workers, idleTaskRunner{})
+	enqueuer, err := jobs.Open(appPool, jobs.WithWorkers(workers))
+	if err != nil {
+		t.Fatal(err)
+	}
+	store := tasks.NewStore(appPool, pgtest.Runner(t, owner), enqueuer)
+	store.RunnerReady = func() bool { return true }
 
 	templateID, err := app.SaveTemplate(ctx, store, taskAccess, "", domain.Template{
 		Goal:    "File the {{kind}}",
@@ -266,23 +291,28 @@ func TestAutomationFireSealsTheSystemCreate(t *testing.T) {
 	}
 	sealed()
 
-	opened, reused, err := app.Fire(ctx, store, taskAccess, automationID, "monday", map[string]string{"kind": "receipts"}, "")
+	gate := app.AutoGate{Registered: func() bool { return true }, AgentUsable: func(context.Context, string, string) (domain.PlanApproval, bool, error) {
+		return domain.PlanApprovalRisky, true, nil
+	}}
+	opened, reused, err := app.Fire(ctx, store, gate, taskAccess, automationID, "monday", map[string]string{"kind": "receipts"}, "")
 	if err != nil || reused || opened == "" {
 		t.Fatalf("fire = %s reused %t %v", opened, reused, err)
 	}
 
 	rows := sealed()
-	if len(rows) != 1 || rows[0].Action != audit.TaskCreate || rows[0].TargetID != opened {
-		t.Fatalf("events = %v, want the fired task's task.create", actions(rows))
+	if len(rows) != 2 || rows[0].Action != audit.TaskRun || rows[1].Action != audit.TaskCreate || rows[0].TargetID == "" || rows[1].TargetID != opened {
+		t.Fatalf("events = %v, want the fired task's task.run and task.create", actions(rows))
 	}
 	// The automation fired on its own schedule, so the system acted, with the
 	// run credential of the fire.
-	if rows[0].ActorType != "system" || rows[0].CredentialType != "run" {
-		t.Fatalf("actor = %s %s, want system run", rows[0].ActorType, rows[0].CredentialType)
+	for _, row := range rows {
+		if row.ActorType != "system" || row.CredentialType != "run" {
+			t.Fatalf("actor = %s %s, want system run", row.ActorType, row.CredentialType)
+		}
 	}
 
 	// The same dedup key opens nothing new, so it seals nothing either.
-	again, reused, err := app.Fire(ctx, store, taskAccess, automationID, "monday", map[string]string{"kind": "other"}, "")
+	again, reused, err := app.Fire(ctx, store, gate, taskAccess, automationID, "monday", map[string]string{"kind": "other"}, "")
 	if err != nil || !reused || again != opened {
 		t.Fatalf("refire = %s reused %t %v", again, reused, err)
 	}

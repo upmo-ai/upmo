@@ -13,12 +13,11 @@ import (
 	"github.com/upmo-ai/upmo/internal/tasks/adapters/postgres"
 	"github.com/upmo-ai/upmo/internal/tasks/app"
 	"github.com/upmo-ai/upmo/internal/tasks/domain"
-	"github.com/upmo-ai/upmo/internal/testutil/pgtest"
 )
 
 func TestFireOpensOneTaskPerKey(t *testing.T) {
 	owner := up(t)
-	store := postgres.Store{Pool: pgtest.App(t, owner)}
+	store, gate := automationFireStore(t, owner)
 	ctx := context.Background()
 	if _, err := owner.Exec(ctx, `
 		CREATE TABLE tasks.budget_touch_upm402 (task_id uuid NOT NULL);
@@ -62,11 +61,11 @@ func TestFireOpensOneTaskPerKey(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	first, reused, err := app.Fire(ctx, store, ownerAccess, automationID, "monday", map[string]string{"kind": "{{no}}"}, "")
+	first, reused, err := app.Fire(ctx, store, gate, ownerAccess, automationID, "monday", map[string]string{"kind": "{{no}}"}, "")
 	if err != nil || reused {
 		t.Fatalf("first = %s reused %v err %v", first, reused, err)
 	}
-	again, reused, err := app.Fire(ctx, store, ownerAccess, automationID, "monday", map[string]string{"kind": "other"}, "")
+	again, reused, err := app.Fire(ctx, store, gate, ownerAccess, automationID, "monday", map[string]string{"kind": "other"}, "")
 	if err != nil || !reused || again != first {
 		t.Fatalf("again = %s reused %v err %v", again, reused, err)
 	}
@@ -83,7 +82,7 @@ func TestFireOpensOneTaskPerKey(t *testing.T) {
 		WHERE id = $1`, first).Scan(&goal, &budget, &automation, &children, &runs); err != nil {
 		t.Fatal(err)
 	}
-	if goal != "File the { {no}}" || budget != 40 || automation != automationID || children != 0 || runs != 0 {
+	if goal != "File the { {no}}" || budget != 40 || automation != automationID || children != 0 || runs != 1 {
 		t.Fatalf("task goal %q budget %d automation %s children %d runs %d", goal, budget, automation, children, runs)
 	}
 	var touches int
@@ -100,8 +99,11 @@ func TestFireOpensOneTaskPerKey(t *testing.T) {
 	if opened != 1 {
 		t.Fatalf("opened = %d", opened)
 	}
+	if jobs := taskInt(t, owner, `SELECT count(*) FROM platform.river_job WHERE kind = 'task_run' AND args->>'task_id' = $1`, first); jobs != 1 {
+		t.Fatalf("task_run jobs = %d, want 1", jobs)
+	}
 
-	if _, _, err := app.Fire(ctx, store, ownerAccess, automationID, "later", map[string]string{"kind": "receipts"}, first); !errors.Is(err, domain.ErrSelf) {
+	if _, _, err := app.Fire(ctx, store, gate, ownerAccess, automationID, "later", map[string]string{"kind": "receipts"}, first); !errors.Is(err, domain.ErrSelf) {
 		t.Fatalf("self error = %v", err)
 	}
 	if err := owner.QueryRow(ctx, `SELECT count(*) FROM tasks.tasks WHERE automation_id = $1`, automationID).Scan(&opened); err != nil {
@@ -110,7 +112,7 @@ func TestFireOpensOneTaskPerKey(t *testing.T) {
 	if opened != 1 {
 		t.Fatalf("opened after self = %d", opened)
 	}
-	if _, _, err := app.Fire(ctx, store, otherAccess, automationID, "else", map[string]string{"kind": "receipts"}, ""); !errors.Is(err, app.ErrGone) {
+	if _, _, err := app.Fire(ctx, store, gate, otherAccess, automationID, "else", map[string]string{"kind": "receipts"}, ""); !errors.Is(err, app.ErrGone) {
 		t.Fatalf("other person error = %v", err)
 	}
 	failures, _, _ := automationState(t, owner, automationID)
@@ -121,7 +123,7 @@ func TestFireOpensOneTaskPerKey(t *testing.T) {
 
 func TestBreakerAndOwnerLeave(t *testing.T) {
 	owner := up(t)
-	store := postgres.Store{Pool: pgtest.App(t, owner)}
+	store, gate := automationFireStore(t, owner)
 	ctx := context.Background()
 	templateID := saveAutomationTemplate(t, store, "File the {{kind}}", 40)
 	automationID, err := app.SaveAutomation(ctx, store, ownerAccess, domain.NewAutomation{TemplateID: templateID, Name: "Receipt filed", Kind: domain.KindEvent, Spec: "receipts.filed", TimeZone: "UTC"})
@@ -133,11 +135,11 @@ func TestBreakerAndOwnerLeave(t *testing.T) {
 	}
 
 	for i := 0; i < 2; i++ {
-		if _, _, err := app.Fire(ctx, store, ownerAccess, automationID, "miss", nil, ""); !errors.Is(err, domain.ErrSlot) {
+		if _, _, err := app.Fire(ctx, store, gate, ownerAccess, automationID, "miss", nil, ""); !errors.Is(err, domain.ErrSlot) {
 			t.Fatalf("miss %d error = %v", i, err)
 		}
 	}
-	if _, _, err := app.Fire(ctx, store, ownerAccess, automationID, "ok", map[string]string{"kind": "receipts"}, ""); err != nil {
+	if _, _, err := app.Fire(ctx, store, gate, ownerAccess, automationID, "ok", map[string]string{"kind": "receipts"}, ""); err != nil {
 		t.Fatal(err)
 	}
 	failures, mode, reason := automationState(t, owner, automationID)
@@ -146,18 +148,18 @@ func TestBreakerAndOwnerLeave(t *testing.T) {
 	}
 
 	for i := 0; i < 2; i++ {
-		if _, _, err := app.Fire(ctx, store, ownerAccess, automationID, "again", nil, ""); !errors.Is(err, domain.ErrSlot) {
+		if _, _, err := app.Fire(ctx, store, gate, ownerAccess, automationID, "again", nil, ""); !errors.Is(err, domain.ErrSlot) {
 			t.Fatalf("again %d error = %v", i, err)
 		}
 	}
-	if _, _, err := app.Fire(ctx, store, ownerAccess, automationID, "third", nil, ""); !errors.Is(err, domain.ErrSlot) {
+	if _, _, err := app.Fire(ctx, store, gate, ownerAccess, automationID, "third", nil, ""); !errors.Is(err, domain.ErrSlot) {
 		t.Fatalf("third error = %v", err)
 	}
 	failures, mode, reason = automationState(t, owner, automationID)
 	if failures != domain.BreakerLimit || mode != domain.ModeOff || reason != domain.ReasonBreaker {
 		t.Fatalf("breaker = %d %s %q", failures, mode, reason)
 	}
-	if _, _, err := app.Fire(ctx, store, ownerAccess, automationID, "fourth", map[string]string{"kind": "receipts"}, ""); !errors.Is(err, domain.ErrMode) {
+	if _, _, err := app.Fire(ctx, store, gate, ownerAccess, automationID, "fourth", map[string]string{"kind": "receipts"}, ""); !errors.Is(err, domain.ErrMode) {
 		t.Fatalf("off error = %v", err)
 	}
 
@@ -210,7 +212,7 @@ func TestBreakerAndOwnerLeave(t *testing.T) {
 	if err := app.SetMode(ctx, store, next, automationID, domain.ModeOn); err != nil {
 		t.Fatal(err)
 	}
-	opened, _, err := app.Fire(ctx, store, next, automationID, "handed", map[string]string{"kind": "receipts"}, "")
+	opened, _, err := app.Fire(ctx, store, gate, next, automationID, "handed", map[string]string{"kind": "receipts"}, "")
 	if err != nil || opened == "" {
 		t.Fatalf("handed fire = %s %v", opened, err)
 	}

@@ -7,6 +7,7 @@ import (
 	"context"
 	"encoding/base64"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"log/slog"
@@ -22,6 +23,8 @@ import (
 	"github.com/upmo-ai/upmo/internal/agents"
 	"github.com/upmo-ai/upmo/internal/identity"
 	"github.com/upmo-ai/upmo/internal/platform/brainops"
+	"github.com/upmo-ai/upmo/internal/tasks"
+	taskapp "github.com/upmo-ai/upmo/internal/tasks/app"
 	taskdomain "github.com/upmo-ai/upmo/internal/tasks/domain"
 	"github.com/upmo-ai/upmo/internal/testutil/pgtest"
 )
@@ -514,4 +517,85 @@ func TestAutoRunPinsPlanApproval(t *testing.T) {
 			t.Fatalf("tasks for key = %d %v, want 1", count, err)
 		}
 	})
+}
+
+func TestFireUsesTheRealAgentCheck(t *testing.T) {
+	ctx := context.Background()
+	owner := pgtest.New(t)
+	if err := brainops.MigrateAll(ctx, owner); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := owner.Exec(ctx, `
+		INSERT INTO identity.users (email, email_hash, email_hash_key_id, name, role_id, joined_at)
+		VALUES ('automation-fire-install@example.test', sha256('automation-fire-install@example.test'::bytea), 'test', 'Install Owner',
+		        (SELECT id FROM identity.roles WHERE key = 'owner'), now())`); err != nil {
+		t.Fatal(err)
+	}
+	const userID = "018f3b2c-7a10-7c4a-8e11-111111111571"
+	if _, err := owner.Exec(ctx, `
+		INSERT INTO identity.users (id, email, email_hash, email_hash_key_id, name, role_id, joined_at)
+		VALUES ($1::uuid, 'automation-fire-owner@example.test', sha256('automation-fire-owner@example.test'::bytea), 'test', 'Task Owner',
+		        (SELECT id FROM identity.roles WHERE key = 'owner'), now())`, userID); err != nil {
+		t.Fatal(err)
+	}
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		http.Error(w, "unused gateway", http.StatusServiceUnavailable)
+	}))
+	defer server.Close()
+	secret := "upmo_svc_gateway_" + base64.RawStdEncoding.EncodeToString(bytes.Repeat([]byte{'g'}, 32))
+	cfg := Config{
+		Env: "development", PublicURL: "http://localhost:5173", WebAuthnRPID: "localhost",
+		SessionIdle: identity.IdleTimeout, SessionMaxAge: identity.MaxAge, ShutdownTimeout: 2 * time.Second,
+		GatewayURL: server.URL, GatewayKey: secret, ChatRoute: "test", TaskWorkers: 1,
+	}
+	withWorker(t, owner, &cfg)
+	brain, err := New(ctx, cfg, servingPools(t, owner), WithLogger(slog.New(slog.NewTextHandler(io.Discard, nil))))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer brain.Close()
+
+	access := taskapp.Access{UserID: userID, Allow: "task:create,task:view,task:edit,automation:create,automation:view,automation:edit"}
+	agentStore := agents.NewStore(brain.deps.App)
+	agent, err := agents.CreateAgent(ctx, agentStore, nil, agents.Access{UserID: userID, Allow: "agent:create,agent:view,agent:edit"}, agents.AgentFields{
+		Name: "Automation agent", Enabled: true, DefaultRoute: "test", PlanApproval: "always", Visibility: agents.VisibilityPrivate,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	store := tasks.NewStore(brain.deps.App, nil, brain.deps.Jobs)
+	templateID, err := taskapp.SaveTemplate(ctx, store, access, "", taskdomain.Template{Goal: "Use the real agent", AgentID: agent.ID, Budget: 40})
+	if err != nil {
+		t.Fatal(err)
+	}
+	automationID, err := taskapp.SaveAutomation(ctx, store, access, taskdomain.NewAutomation{Name: "Real agent", TemplateID: templateID, Kind: taskdomain.KindCron, Spec: "daily", TimeZone: "UTC"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := taskapp.SetMode(ctx, store, access, automationID, taskdomain.ModeOn); err != nil {
+		t.Fatal(err)
+	}
+	gate := taskapp.AutoGate{
+		Registered:  func() bool { return true },
+		AgentUsable: agentUsable(identity.Members(brain.deps.App, nil, "", nil, nil), agentStore),
+	}
+	taskID, reused, err := taskapp.Fire(ctx, store, gate, access, automationID, "enabled", nil, "")
+	if err != nil || reused || taskID == "" {
+		t.Fatalf("enabled Fire = %q reused=%t err=%v", taskID, reused, err)
+	}
+	if _, err := owner.Exec(ctx, `UPDATE agents.agents SET enabled = false WHERE id = $1::uuid`, agent.ID); err != nil {
+		t.Fatal(err)
+	}
+	if _, _, err := taskapp.Fire(ctx, store, gate, access, automationID, "disabled", nil, ""); !errors.Is(err, taskapp.ErrAgentUnusable) {
+		t.Fatalf("disabled Fire = %v, want %v", err, taskapp.ErrAgentUnusable)
+	}
+	var opened, failures int
+	if err := owner.QueryRow(ctx, `
+		SELECT (SELECT count(*) FROM tasks.tasks WHERE automation_id = $1::uuid),
+		       (SELECT failures FROM tasks.automations WHERE id = $1::uuid)`, automationID).Scan(&opened, &failures); err != nil {
+		t.Fatal(err)
+	}
+	if opened != 1 || failures != 1 {
+		t.Fatalf("opened/failures = %d/%d, want 1/1", opened, failures)
+	}
 }
