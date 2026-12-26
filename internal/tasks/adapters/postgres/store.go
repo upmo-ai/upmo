@@ -30,6 +30,9 @@ type Store struct {
 	// ReplaceTaskGrants runs identity's grant replacement inside a transaction
 	// the store already opened. cmd wires it from taskGrants.
 	ReplaceTaskGrants func(ctx context.Context, tx pgx.Tx, taskID string, grants []domain.ShareGrant, grantedBy string) error
+	// DismissProposal runs notices' proposal dismissal inside the open's
+	// transaction. false means the person has no such live proposal.
+	DismissProposal func(ctx context.Context, tx pgx.Tx, userID, proposalID string) (bool, error)
 }
 
 // Transition locks the task, applies Step, and appends its events.
@@ -406,7 +409,7 @@ func (s Store) OpenAuto(ctx context.Context, access app.Access, in app.AutoOpenI
 	if in.Budget < 1 || in.Budget > domain.TemplateBudgetMax {
 		return app.AutoOpenResult{}, domain.ErrBudget
 	}
-	if s.Enqueuer == nil {
+	if s.Enqueuer == nil || (in.ProposalID != "" && s.DismissProposal == nil) {
 		return app.AutoOpenResult{}, app.ErrRunnerUnavailable
 	}
 	next, effect, err := domain.Step("", domain.Input{Kind: domain.Open, Goal: in.Goal, To: domain.Planning})
@@ -464,6 +467,15 @@ func (s Store) OpenAuto(ctx context.Context, access app.Access, in app.AutoOpenI
 	}
 	if err := insertTaskEvent(ctx, tx, id, effect, "person"); err != nil {
 		return app.AutoOpenResult{}, err
+	}
+	if in.ProposalID != "" {
+		dismissed, err := s.DismissProposal(ctx, tx, access.UserID, in.ProposalID)
+		if err != nil {
+			return app.AutoOpenResult{}, err
+		}
+		if !dismissed {
+			return app.AutoOpenResult{}, app.ErrProposalGone
+		}
 	}
 	run, err := admitNewRunTx(ctx, tx, callerUUID.String(), id)
 	if err != nil {

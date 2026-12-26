@@ -620,6 +620,10 @@ func TestAutoRunOpenInputValidation(t *testing.T) {
 		{name: "agent_id on manual false", body: `{"goal":"Run","auto_run":false,"agent_id":"` + validAgent + `"}`, key: "", want: "agent_id needs auto_run"},
 		{name: "budget on manual absent", body: `{"goal":"Run","budget":1000}`, key: "", want: "budget needs auto_run"},
 		{name: "budget on manual false", body: `{"goal":"Run","auto_run":false,"budget":1000}`, key: "", want: "budget needs auto_run"},
+		{name: "proposal_id malformed", body: `{"goal":"Run","auto_run":true,"agent_id":"` + validAgent + `","proposal_id":"x"}`, key: validKey, want: "proposal_id must be a uuid"},
+		{name: "proposal_id number", body: `{"goal":"Run","auto_run":true,"agent_id":"` + validAgent + `","proposal_id":5}`, key: validKey, want: "proposal_id must be a uuid"},
+		{name: "proposal_id empty", body: `{"goal":"Run","auto_run":true,"agent_id":"` + validAgent + `","proposal_id":""}`, key: validKey, want: "proposal_id must be a uuid"},
+		{name: "proposal_id on manual", body: `{"goal":"Run","proposal_id":"018f3b2c-7a10-7c4a-8e11-bbbbbbbbbbbb"}`, key: "", want: "proposal_id needs auto_run"},
 	}
 
 	for _, tc := range badCases {
@@ -641,6 +645,35 @@ func TestAutoRunOpenInputValidation(t *testing.T) {
 			}
 		})
 	}
+
+	// A proposal id is passed on in canonical form and binds the digest; none leaves both as before.
+	t.Run("proposal_id canonical and in the digest", func(t *testing.T) {
+		_, auto, h := newHandler()
+		rec := post(h, `{"goal":"Archive","auto_run":true,"agent_id":"`+validAgent+`","proposal_id":"018F3B2C-7A10-7C4A-8E11-BBBBBBBBBBBB"}`, validKey)
+		if rec.Code != http.StatusCreated {
+			t.Fatalf("open with proposal = %d %s, want 201", rec.Code, rec.Body.String())
+		}
+		got := auto.inputs[len(auto.inputs)-1]
+		want, _ := app.ProposalOpenDigest("Archive", validAgent, domain.DefaultBudget, "018f3b2c-7a10-7c4a-8e11-bbbbbbbbbbbb")
+		if got.ProposalID != "018f3b2c-7a10-7c4a-8e11-bbbbbbbbbbbb" || got.OpenDigest != want {
+			t.Fatalf("input = %q %q, want canonical id and digest %q", got.ProposalID, got.OpenDigest, want)
+		}
+		rec = post(h, `{"goal":"Archive","auto_run":true,"agent_id":"`+validAgent+`","proposal_id":null}`, validKey)
+		if rec.Code != http.StatusCreated {
+			t.Fatalf("open with null proposal = %d %s, want 201", rec.Code, rec.Body.String())
+		}
+		got = auto.inputs[len(auto.inputs)-1]
+		plain, _ := app.AutoOpenDigest("Archive", validAgent, domain.DefaultBudget)
+		if got.ProposalID != "" || got.OpenDigest != plain {
+			t.Fatalf("input = %q %q, want no id and digest %q", got.ProposalID, got.OpenDigest, plain)
+		}
+		// Validated before step-up: above the default budget a bad id is 400, not 403.
+		_, _, noStep := newHandlerWith(false, nil)
+		rec = post(noStep, `{"goal":"Archive","auto_run":true,"agent_id":"`+validAgent+`","budget":3000000,"proposal_id":"x"}`, validKey)
+		if rec.Code != http.StatusBadRequest || strings.TrimSpace(rec.Body.String()) != `{"error":"proposal_id must be a uuid"}` {
+			t.Fatalf("bad proposal_id without step-up = %d %s, want 400", rec.Code, rec.Body.String())
+		}
+	})
 
 	// Null budget defaults to 2_000_000; min (1) and max (1_000_000_000) and non-sandbox tool classes succeed.
 	t.Run("budget null uses default and bounds accepted", func(t *testing.T) {

@@ -1176,6 +1176,25 @@ describe("createBrainApi task refusals", () => {
     expect(busy).toMatchObject({ status: 503, error: "task runner unavailable" });
     expect((busy as BrainError).taskId).toBeUndefined();
   });
+
+  it("UPM-241 sends proposal_id only when the open names a proposal", async () => {
+    const bodies: string[] = [];
+    vi.stubGlobal(
+      "fetch",
+      vi.fn<typeof fetch>(async (_input: RequestInfo | URL, init?: RequestInit) => {
+        bodies.push(typeof init?.body === "string" ? init.body : "");
+        return Response.json(head, { status: 201 });
+      }),
+    );
+    const api = createBrainApi();
+    const auto = { agentId: "a1", budgetMicroUsd: 2_000_000, idempotencyKey: "k1" };
+    await api.createTask("Archive", undefined, auto);
+    await api.createTask("Archive", undefined, { ...auto, proposalId: "p1" });
+    expect(bodies).toEqual([
+      '{"goal":"Archive","auto_run":true,"agent_id":"a1","budget":2000000}',
+      '{"goal":"Archive","auto_run":true,"agent_id":"a1","budget":2000000,"proposal_id":"p1"}',
+    ]);
+  });
 });
 
 describe("createBrainApi models", () => {

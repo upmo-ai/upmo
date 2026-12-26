@@ -98,7 +98,7 @@ function taskCount(count: number) {
   return count === 1 ? "1 task" : `${count} tasks`;
 }
 
-function pendingFor(approvals: Approval[] | undefined, taskId?: string) {
+export function pendingFor(approvals: Approval[] | undefined, taskId?: string) {
   return (approvals ?? []).filter(
     (item) => item.state === "pending" && (taskId === undefined || item.taskId === taskId),
   );
@@ -187,24 +187,31 @@ export function TasksPage() {
         <ul className="task-list" aria-label="Tasks">
           {visible.map((task) => (
             <li key={task.id}>
-              <Link to="/tasks/$taskId" params={{ taskId: task.id }} className="task-tile">
-                <div className="task-tile-head">
-                  <span className="task-tile-title">{task.title}</span>
-                  <StatusBadge
-                    className="task-tile-badge"
-                    status={taskStatus(task, task.runner_owned === true && task.pause_reason != null)}
-                    data-testid="task-status"
-                  />
-                </div>
-                {task.status === "Working" && task.run_state === "queued" ? <QueuedNotice /> : null}
-                {task.run_state === "awaiting" ? <AwaitingNotice /> : null}
-                <TileMeta task={task} />
-              </Link>
+              <TaskTile task={task} />
             </li>
           ))}
         </ul>
       ) : null}
     </Stack>
+  );
+}
+
+/** One task in a list: its title, status and figures, linking to the task. */
+export function TaskTile({ task }: { task: Task }) {
+  return (
+    <Link to="/tasks/$taskId" params={{ taskId: task.id }} className="task-tile">
+      <div className="task-tile-head">
+        <span className="task-tile-title">{task.title}</span>
+        <StatusBadge
+          className="task-tile-badge"
+          status={taskStatus(task, task.runner_owned === true && task.pause_reason != null)}
+          data-testid="task-status"
+        />
+      </div>
+      {task.status === "Working" && task.run_state === "queued" ? <QueuedNotice /> : null}
+      {task.run_state === "awaiting" ? <AwaitingNotice /> : null}
+      <TileMeta task={task} />
+    </Link>
   );
 }
 

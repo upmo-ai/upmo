@@ -1632,7 +1632,10 @@ export function createBrainApi(): ApiClient {
       if (auto) {
         const task = toTask(await call("/api/tasks", {
           method: "POST",
-          body: { goal, auto_run: true, agent_id: auto.agentId, budget: auto.budgetMicroUsd },
+          body: {
+            goal, auto_run: true, agent_id: auto.agentId, budget: auto.budgetMicroUsd,
+            ...(auto.proposalId === undefined ? {} : { proposal_id: auto.proposalId }),
+          },
           headers: { "Idempotency-Key": auto.idempotencyKey },
         }));
         return { id: task.id, status: task.phase, goal: task.title };
