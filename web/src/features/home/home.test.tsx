@@ -209,7 +209,7 @@ describe("UPM-241 home feed", () => {
       },
     });
     const approvals = await screen.findByRole("region", { name: "Needs your approval" });
-    expect(within(approvals).getByRole("alert").textContent).toBe("Approvals could not be loaded.");
+    expect(within(approvals).getByRole("alert").textContent).toBe("Approvals could not be loaded.Retry");
     expect(row("Underway", "One task")).toBeTruthy();
     fail = false;
     fireEvent.click(within(approvals).getByRole("button", { name: "Retry" }));
@@ -229,7 +229,7 @@ describe("UPM-241 home feed", () => {
       },
     });
     const proposals = await screen.findByRole("region", { name: "Proposed for you" });
-    expect(within(proposals).getByRole("alert").textContent).toBe("Proposals could not be loaded.");
+    expect(within(proposals).getByRole("alert").textContent).toBe("Proposals could not be loaded.Retry");
     expect(row("Underway", "One task")).toBeTruthy();
     fail = false;
     fireEvent.click(within(proposals).getByRole("button", { name: "Retry" }));
