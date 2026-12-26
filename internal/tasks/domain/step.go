@@ -263,18 +263,13 @@ func approveTask(status Status, input Input) (Status, Effect, error) {
 			return status, Effect{}, ErrChat
 		}
 		return target, Effect{Kind: Approve, From: NeedsApproval, To: target, Reason: ReasonQuestion, Body: answer}, nil
-	case ReasonReviewLimit, ReasonUnknown:
-		// A review hold goes back to rework: Verifying would not readmit a run.
+	case ReasonStalled, ReasonFailing, ReasonReviewLimit, ReasonUnknown:
+		// A check hold goes back to rework: Verifying would not readmit a run.
+		// The optional note stays out of the Effect, so it reaches no event.
+		if utf8.RuneCountInString(strings.TrimSpace(input.Body)) > ChatRunes {
+			return status, Effect{}, ErrChat
+		}
 		return Working, Effect{Kind: Approve, From: NeedsApproval, To: Working, Reason: reason, ResetBrakes: true}, nil
-	case ReasonStalled, ReasonFailing:
-		target := input.From
-		if target == "" {
-			target = Working
-		}
-		if target != Working && target != Verifying {
-			return status, Effect{}, ErrInput
-		}
-		return target, Effect{Kind: Approve, From: NeedsApproval, To: target, Reason: reason, ResetBrakes: true}, nil
 	case ReasonAsk, ReasonExpired, ReasonTrifecta, ReasonWriteguard:
 		return Working, Effect{Kind: Approve, From: NeedsApproval, To: Working, Reason: reason}, nil
 	default:

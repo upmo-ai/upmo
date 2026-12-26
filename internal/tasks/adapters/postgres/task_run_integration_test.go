@@ -257,8 +257,14 @@ func TestVerifierTerminalSettlementOrdering(t *testing.T) {
 	if err := worker.RunTaskTurn(ctx, taskJob(task, run, 1, time.Now())); err != nil {
 		t.Fatal(err)
 	}
-	if !taskBool(t, owner, `SELECT status='Failed' AND cause='failing' AND spent=1050 AND claim_token IS NULL FROM tasks.tasks WHERE id=$1::uuid`, task.ID) {
-		t.Fatal("terminal verifier turn did not fail with 1050 micro-USD spent and a cleared claim")
+	if !taskBool(t, owner, `SELECT status='Needs approval' AND cause='' AND spent=1050 AND claim_token IS NULL FROM tasks.tasks WHERE id=$1::uuid`, task.ID) {
+		t.Fatal("third failed verifier turn did not hold with 1050 micro-USD spent and a cleared claim")
+	}
+	if got := taskText(t, owner, approvalQuery, task.ID); got != "failing|Verifying|submit_verdict|Verification failed 3 times|pending" {
+		t.Fatalf("approvals = %q", got)
+	}
+	if got := taskInt(t, owner, liveRunsQuery, task.ID); got != 0 {
+		t.Fatalf("live runs = %d, want 0", got)
 	}
 	select {
 	case claim := <-claims:
