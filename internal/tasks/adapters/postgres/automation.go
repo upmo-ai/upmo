@@ -48,20 +48,45 @@ func (s Store) SaveAutomation(ctx context.Context, access app.Access, in domain.
 	return id, nil
 }
 
-// Fire opens one task from the template. The same dedup key returns the task already opened.
-func (s Store) Fire(ctx context.Context, access app.Access, automationID, dedup string, values map[string]string, sourceTask string) (string, bool, error) {
+// FireAgent reads the template agent before the readiness gate runs.
+func (s Store) FireAgent(ctx context.Context, access app.Access, automationID string) (string, error) {
+	tx, err := s.beginWith(ctx, access, pgx.TxOptions{IsoLevel: pgx.ReadCommitted, AccessMode: pgx.ReadOnly})
+	if err != nil {
+		return "", err
+	}
+	defer func() { _ = tx.Rollback(ctx) }()
+	var agentID string
+	err = tx.QueryRow(ctx, `SELECT agent_id::text FROM tasks.automation_template($1::uuid)`, automationID).Scan(&agentID)
+	if errors.Is(err, pgx.ErrNoRows) {
+		return "", nil
+	}
+	if err != nil {
+		return "", fmt.Errorf("tasks: template agent: %w", err)
+	}
+	if err := tx.Commit(ctx); err != nil {
+		return "", err
+	}
+	return agentID, nil
+}
+
+// Fire opens one runner-owned task from the template. The same dedup key returns
+// the task already opened.
+func (s Store) Fire(ctx context.Context, access app.Access, in app.FireInput) (string, bool, error) {
 	tx, err := s.begin(ctx, access)
 	if err != nil {
 		return "", false, err
 	}
 	defer func() { _ = tx.Rollback(ctx) }()
 
-	var mode string
+	if err := lockOwnerAdmission(ctx, tx, access.UserID); err != nil {
+		return "", false, err
+	}
+	var mode, kind string
 	err = tx.QueryRow(ctx, `
-		SELECT mode
+		SELECT mode, kind
 		FROM tasks.automations
 		WHERE id = $1::uuid
-		FOR UPDATE`, automationID).Scan(&mode)
+		FOR UPDATE`, in.AutomationID).Scan(&mode, &kind)
 	if errors.Is(err, pgx.ErrNoRows) {
 		return "", false, app.ErrGone
 	}
@@ -71,12 +96,13 @@ func (s Store) Fire(ctx context.Context, access app.Access, automationID, dedup 
 	if mode != domain.ModeOn {
 		return "", false, domain.ErrMode
 	}
-	if sourceTask != "" {
+	sourceTainted := false
+	if in.SourceTask != "" {
 		var same bool
 		err = tx.QueryRow(ctx, `
-			SELECT COALESCE(automation_id = $2::uuid, false)
+			SELECT COALESCE(automation_id = $2::uuid, false), tainted
 			FROM tasks.tasks
-			WHERE id = $1::uuid`, sourceTask, automationID).Scan(&same)
+			WHERE id = $1::uuid`, in.SourceTask, in.AutomationID).Scan(&same, &sourceTainted)
 		if errors.Is(err, pgx.ErrNoRows) {
 			return "", false, app.ErrGone
 		}
@@ -92,7 +118,7 @@ func (s Store) Fire(ctx context.Context, access app.Access, automationID, dedup 
 	err = tx.QueryRow(ctx, `
 		SELECT task_id::text, outcome, reason
 		FROM tasks.automation_fires
-		WHERE automation_id = $1::uuid AND dedup_key = $2`, automationID, dedup).Scan(&existing, &outcome, &reason)
+		WHERE automation_id = $1::uuid AND dedup_key = $2`, in.AutomationID, in.Dedup).Scan(&existing, &outcome, &reason)
 	if err == nil {
 		if err := tx.Commit(ctx); err != nil {
 			return "", false, err
@@ -105,19 +131,22 @@ func (s Store) Fire(ctx context.Context, access app.Access, automationID, dedup 
 	if !errors.Is(err, pgx.ErrNoRows) {
 		return "", false, fmt.Errorf("tasks: dedup: %w", err)
 	}
+	if err := requireLiveAccessTx(ctx, tx, access.UserID, "task:create", "task:edit"); err != nil {
+		return "", false, err
+	}
 	var opened int
 	if err := tx.QueryRow(ctx, `
 		SELECT count(*)
 		FROM tasks.automation_fires
 		WHERE automation_id = $1::uuid
 		  AND outcome = 'opened'
-		  AND fired_at > now() - interval '24 hours'`, automationID).Scan(&opened); err != nil {
+		  AND fired_at > now() - interval '24 hours'`, in.AutomationID).Scan(&opened); err != nil {
 		return "", false, fmt.Errorf("tasks: fire count: %w", err)
 	}
 	if opened >= domain.MaxFiresPerDay {
 		_, err := tx.Exec(ctx, `
 			INSERT INTO tasks.automation_fires (automation_id, dedup_key, outcome, reason)
-			VALUES ($1::uuid, $2, 'refused', $3)`, automationID, dedup, domain.ReasonDailyLimit)
+			VALUES ($1::uuid, $2, 'refused', $3)`, in.AutomationID, in.Dedup, domain.ReasonDailyLimit)
 		if isAccessRefusal(err) {
 			return "", false, app.ErrAccess
 		}
@@ -130,29 +159,46 @@ func (s Store) Fire(ctx context.Context, access app.Access, automationID, dedup 
 		return "", false, domain.NotOpened{Outcome: domain.OutcomeRefused, Reason: domain.ReasonDailyLimit}
 	}
 
-	var goal string
+	var goal, agentID string
 	var budget int64
-	err = tx.QueryRow(ctx, `SELECT goal, budget FROM tasks.automation_template($1::uuid)`, automationID).Scan(&goal, &budget)
+	err = tx.QueryRow(ctx, `SELECT goal, budget, agent_id::text FROM tasks.automation_template($1::uuid)`, in.AutomationID).Scan(&goal, &budget, &agentID)
 	if errors.Is(err, pgx.ErrNoRows) {
-		return s.trip(ctx, tx, automationID, app.ErrGone)
+		return s.trip(ctx, tx, in.AutomationID, app.ErrGone)
 	}
 	if err != nil {
 		return "", false, fmt.Errorf("tasks: template body: %w", err)
 	}
-	filled, err := domain.Fill(goal, values)
-	if err != nil {
-		return s.trip(ctx, tx, automationID, err)
+	if agentID != in.AgentID {
+		return "", false, app.ErrBusy
 	}
-	next, effect, err := domain.Step("", domain.Input{Kind: domain.Open, Goal: filled})
+	if in.GateErr != nil {
+		if errors.Is(in.GateErr, app.ErrAgentUnusable) {
+			return s.trip(ctx, tx, in.AutomationID, in.GateErr)
+		}
+		return "", false, in.GateErr
+	}
+	if s.Enqueuer == nil {
+		return "", false, app.ErrRunnerUnavailable
+	}
+	filled, err := domain.Fill(goal, in.Values)
+	if err != nil {
+		return s.trip(ctx, tx, in.AutomationID, err)
+	}
+	next, effect, err := domain.Step("", domain.Input{Kind: domain.Open, Goal: filled, To: domain.Planning})
 	if err != nil {
 		return "", false, err
 	}
 	var taskID string
+	pref := in.PlanApproval
+	if pref == "" {
+		pref = domain.PlanApprovalRisky
+	}
+	tainted := kind != domain.KindCron || sourceTainted
 	err = tx.QueryRow(ctx, `
-		INSERT INTO tasks.tasks (owner_user_id, visibility, goal, status, allow, automation_id, budget)
-		VALUES ($1::uuid, 'private', $2, $3, $4, $5::uuid, $6)
+		INSERT INTO tasks.tasks (owner_user_id, visibility, goal, status, allow, automation_id, budget, runner_owned, agent_id, plan_approval, tainted)
+		VALUES ($1::uuid, 'private', $2, $3, $4, $5::uuid, $6, true, $7::uuid, $8, $9)
 		RETURNING id::text`,
-		access.UserID, filled, string(next), taskAllow(access.Allow), automationID, budgetOrDefault(budget)).Scan(&taskID)
+		access.UserID, filled, string(next), taskAllow(access.Allow), in.AutomationID, budgetOrDefault(budget), agentID, string(pref), tainted).Scan(&taskID)
 	if isAccessRefusal(err) {
 		return "", false, app.ErrAccess
 	}
@@ -162,26 +208,38 @@ func (s Store) Fire(ctx context.Context, access app.Access, automationID, dedup 
 	if err := insertTaskEvent(ctx, tx, taskID, effect, "person"); err != nil {
 		return "", false, err
 	}
+	run, err := admitNewRunTx(ctx, tx, access.UserID, taskID)
+	if err != nil {
+		return "", false, err
+	}
 	// The automation fired, so the system opened the task on its owner's
 	// behalf; the owner stays the task's owner, not the event's actor.
 	if err := audit.Record(audit.WithRunner(ctx, audit.CredentialRun), tx, audit.Event{
 		Action:   audit.TaskCreate,
 		Outcome:  audit.Success,
 		TargetID: taskID,
+		Changes: audit.Changes{Fields: []string{"runner_owned", "agent_id"}, Values: map[string]audit.Change{
+			"runner_owned": {To: true}, "agent_id": {To: agentID},
+		}},
 	}); err != nil {
 		return "", false, err
 	}
 	_, err = tx.Exec(ctx, `
 		INSERT INTO tasks.automation_fires (automation_id, dedup_key, task_id, outcome)
-		VALUES ($1::uuid, $2, $3::uuid, 'opened')`, automationID, dedup, taskID)
+		VALUES ($1::uuid, $2, $3::uuid, 'opened')`, in.AutomationID, in.Dedup, taskID)
 	if isAccessRefusal(err) {
 		return "", false, app.ErrAccess
 	}
 	if err != nil {
 		return "", false, fmt.Errorf("tasks: fire: %w", err)
 	}
-	if _, err := tx.Exec(ctx, `SELECT tasks.count_automation_fire($1::uuid, false)`, automationID); err != nil {
+	if _, err := tx.Exec(ctx, `SELECT tasks.count_automation_fire($1::uuid, false)`, in.AutomationID); err != nil {
 		return "", false, automationWriteErr(err)
+	}
+	if run.State == domain.RunAdmitted {
+		if err := enqueueTaskRunConfirmedTx(ctx, tx, s.Enqueuer, taskID); err != nil {
+			return "", false, err
+		}
 	}
 	if err := tx.Commit(ctx); err != nil {
 		return "", false, err
