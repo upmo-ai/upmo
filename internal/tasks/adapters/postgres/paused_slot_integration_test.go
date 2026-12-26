@@ -516,3 +516,35 @@ func TestFundAwaitingParentBothOrders(t *testing.T) {
 		want(t, r)
 	})
 }
+
+func TestSweepReleaseFailureStillAdmits(t *testing.T) {
+	ctx := context.Background()
+	r := newSlotRig(t)
+	a, runA := r.admitted(t, "Task A", domain.RunAdmitted)
+	_, runB := r.admitted(t, "Task B", domain.RunAdmitted)
+	_, runC := r.admitted(t, "Task C", domain.RunQueued)
+	// A's claim expires while paused; the ledger lookup its release needs fails.
+	token := r.claim(t, a, runA)
+	r.reserveRefused(t, a, token)
+	insertTaskLedger(t, r.owner, a.ID, token, 300)
+	for _, stmt := range []string{
+		`UPDATE tasks.tasks SET lease_until = now() - interval '1 second' WHERE id = '` + a.ID + `'::uuid`,
+		`REVOKE EXECUTE ON FUNCTION gateway.task_ledger_totals(uuid, uuid) FROM upmo_runner`,
+	} {
+		if _, err := r.owner.Exec(ctx, stmt); err != nil {
+			t.Fatal(err)
+		}
+	}
+	endRunnerRunFixture(t, r.owner, runB.ID)
+
+	worker := postgres.SweepWorker{Store: r.store}
+	if err := worker.Work(ctx, &river.Job[taskapp.SweepJobArgs]{Args: taskapp.SweepJobArgs{UserID: ownerUser}}); err == nil {
+		t.Fatal("SweepWorker.Work = nil, want the release error so River retries")
+	}
+	if got := r.runState(t, runC.ID); got != string(domain.RunAdmitted) {
+		t.Fatalf("C run = %s, want admitted", got)
+	}
+	if got := r.runState(t, runA.ID); got != string(domain.RunAdmitted) {
+		t.Fatalf("A run = %s, want admitted", got)
+	}
+}

@@ -729,9 +729,10 @@ func New(ctx context.Context, cfg Config, opts ...Option) (*App, error) {
 	memoryFacts := memory.NewFacts(pool)
 	chat.AddSweepWorker(workers, chat.NewStore(pool, nil))
 	tasks.AddSettleWorker(workers, tasks.NewStore(pool, runner, lazy))
-	tasks.AddReconcileWorker(workers, tasks.NewStore(pool, runner, lazy))
 	sweepStore := tasks.NewStore(pool, runner, lazy)
 	sweepStore.RunnerReady = func() bool { return ideps.taskWorkerRegistered }
+	// The reconcile resumes limit paused tasks, so it needs the enqueuer and RunnerReady too.
+	tasks.AddReconcileWorker(workers, sweepStore)
 	tasks.AddSweepWorker(workers, sweepStore)
 	// The task worker runs sandbox tools through the same TaskSandboxes the routes use.
 	boxes, err := taskSandboxes(internal, pool, log)
