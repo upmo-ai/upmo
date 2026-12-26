@@ -208,6 +208,45 @@ func TestAutoResumeSkipsBlockedTasksOldestFirst(t *testing.T) {
 	}
 }
 
+// TestLimitRiseBeforeTheSweepResumesTheSameRun is the interleaving where the
+// limit rises while a limit-paused run is still admitted and the sweep the
+// pause queued has not run yet: the reconcile job must resume that same run,
+// not release it and replace it with a new one.
+func TestLimitRiseBeforeTheSweepResumesTheSameRun(t *testing.T) {
+	ctx := context.Background()
+	r := newSlotRig(t)
+	a, runA := r.admitted(t, "Task A", domain.RunAdmitted)
+	token := r.claim(t, a, runA)
+	if err := r.store.PauseLimitRunner(ctx, ownerAccess, a.ID, token); err != nil {
+		t.Fatalf("PauseLimitRunner = %v", err)
+	}
+	if got := r.runState(t, runA.ID); got != string(domain.RunAdmitted) {
+		t.Fatalf("A run after the pause = %s, want admitted", got)
+	}
+	// The limit rises before the queued sweep releases the run.
+	workspaceSpend(t, r.owner, int64(2000), thisPeriod, 1000)
+	r.dropJobs(t)
+	beforeEvents := taskInt(t, r.owner, `SELECT count(*) FROM tasks.run_events WHERE run_id = $1::uuid`, runA.ID)
+
+	reconcileAll(t, r.store)
+	if !taskBool(t, r.owner, `SELECT NOT paused AND pause_reason IS NULL FROM tasks.tasks WHERE id = $1::uuid`, a.ID) {
+		t.Fatal("A is still paused after the reconcile")
+	}
+	id, state := r.liveRun(t, a.ID)
+	if id != runA.ID || state != string(domain.RunAdmitted) {
+		t.Fatalf("A live run = %s (%s), want the same run %s admitted", id, state, runA.ID)
+	}
+	if got := taskInt(t, r.owner, `SELECT count(*) FROM tasks.run_events WHERE run_id = $1::uuid AND to_state = 'ended'`, runA.ID); got != 0 {
+		t.Fatalf("A run ended events = %d, want 0", got)
+	}
+	if got := taskInt(t, r.owner, `SELECT count(*) FROM tasks.run_events WHERE run_id = $1::uuid`, runA.ID); got != beforeEvents {
+		t.Fatalf("A run events = %d, want %d", got, beforeEvents)
+	}
+	if got := taskInt(t, r.owner, `SELECT count(*) FROM platform.river_job WHERE kind = 'task_run' AND args->>'run_id' = $1 AND (args->>'seq')::int = 1`, runA.ID); got != 1 {
+		t.Fatalf("task_run jobs resuming run %s = %d, want 1 at seq 1", runA.ID, got)
+	}
+}
+
 func TestResumeAfterLimitDoesNotRepeat(t *testing.T) {
 	ctx := context.Background()
 	r := newSandboxRig(t, domain.Working, []string{"shell"})
