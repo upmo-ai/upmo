@@ -10,6 +10,10 @@ Environment variables are in [Configuration](../configuration.md).
 - `gateway` routes model calls and holds provider credentials. It listens on localhost:8082. It builds each chat request in this order: tools, system, messages. Each attempt writes one ledger row.
 - `sandboxd` serves the sandbox port, the egress proxy and the credential injector. It listens on localhost:8083. It runs each sandbox as a Docker container through the engine socket. If the engine does not answer, it uses an in-memory stub (`UPMO_SANDBOX_DRIVER`).
 
+## Embedding settings API
+
+Signed-in members can read `GET /api/settings/embedding`. People with `settings:manage` can request `POST /api/settings/embedding/estimate` and, after step-up, start `PUT /api/settings/embedding`. Starting a change tests the selected account with fixed text before it creates a reindex run; it does not switch the live embedding model.
+
 ## Create the first owner
 
 Run `upmo bootstrap --email <email> --name <name>`. It prints a one-time link. Open the link to register the owner's passkey.

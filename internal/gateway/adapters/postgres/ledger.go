@@ -40,10 +40,10 @@ func intOrNil(v *int) any {
 func (s Store) Price(ctx context.Context, vendor, model string) (domain.Price, bool, error) {
 	vendor = domain.VendorKey(vendor)
 	if vendor == "" {
-		row, ok, err := s.lookupPriceRow(ctx, "", model)
+		row, ok, err := s.lookupPriceRow(ctx, s.Pool, "", model)
 		return row, ok, err
 	}
-	exact, exactFound, cross, err := s.lookupCatalogPrices(ctx, vendor, model)
+	exact, exactFound, cross, err := s.lookupCatalogPrices(ctx, s.Pool, vendor, model)
 	if err != nil {
 		return domain.Price{}, false, err
 	}
@@ -56,9 +56,9 @@ func (s Store) Price(ctx context.Context, vendor, model string) (domain.Price, b
 	return domain.Price{}, false, nil
 }
 
-func (s Store) lookupPriceRow(ctx context.Context, vendor, model string) (domain.Price, bool, error) {
+func (s Store) lookupPriceRow(ctx context.Context, q querier, vendor, model string) (domain.Price, bool, error) {
 	var p domain.Price
-	err := s.Pool.QueryRow(ctx, `
+	err := q.QueryRow(ctx, `
 		SELECT version,
 			round(input_usd_per_mtok * $3)::bigint,
 			round(output_usd_per_mtok * $3)::bigint,
@@ -79,7 +79,7 @@ func (s Store) lookupPriceRow(ctx context.Context, vendor, model string) (domain
 		}
 		return domain.Price{}, false, err
 	}
-	tiers, err := s.lookupPriceTiers(ctx, vendor, model)
+	tiers, err := s.lookupPriceTiers(ctx, q, vendor, model)
 	if err != nil {
 		return domain.Price{}, false, err
 	}
@@ -87,8 +87,8 @@ func (s Store) lookupPriceRow(ctx context.Context, vendor, model string) (domain
 	return p, true, nil
 }
 
-func (s Store) lookupPriceTiers(ctx context.Context, vendor, model string) ([]domain.PriceTier, error) {
-	rows, err := s.Pool.Query(ctx, `SELECT context_min_tokens,
+func (s Store) lookupPriceTiers(ctx context.Context, q querier, vendor, model string) ([]domain.PriceTier, error) {
+	rows, err := q.Query(ctx, `SELECT context_min_tokens,
 		round(input_usd_per_mtok * $3)::bigint, round(output_usd_per_mtok * $3)::bigint,
 		round(cache_read_usd_per_mtok * $3)::bigint, round(cache_write_usd_per_mtok * $3)::bigint
 		FROM gateway.price_tiers WHERE vendor=$1 AND model=$2 ORDER BY context_min_tokens`, vendor, model, kernel.MicroUSDPerDollar)
@@ -107,14 +107,14 @@ func (s Store) lookupPriceTiers(ctx context.Context, vendor, model string) ([]do
 	return tiers, rows.Err()
 }
 
-func (s Store) lookupCatalogPrices(ctx context.Context, vendor, model string) (exact domain.Price, exactFound bool, cross *domain.Price, err error) {
+func (s Store) lookupCatalogPrices(ctx context.Context, q querier, vendor, model string) (exact domain.Price, exactFound bool, cross *domain.Price, err error) {
 	vendor = domain.VendorKey(vendor)
 	alias, hasAlias := domain.CatalogModelAlias(vendor, model)
 	models := []string{model}
 	if hasAlias {
 		models = append(models, alias)
 	}
-	rows, err := s.Pool.Query(ctx, `
+	rows, err := q.Query(ctx, `
 		SELECT vendor, model, version,
 			round(input_usd_per_mtok * $3)::bigint,
 			round(output_usd_per_mtok * $3)::bigint,
@@ -159,13 +159,13 @@ func (s Store) lookupCatalogPrices(ctx context.Context, vendor, model string) (e
 		return domain.Price{}, false, nil, err
 	}
 	if exactFound {
-		exact.Tiers, err = s.lookupPriceTiers(ctx, vendor, exactModel)
+		exact.Tiers, err = s.lookupPriceTiers(ctx, q, vendor, exactModel)
 		if err != nil {
 			return domain.Price{}, false, nil, err
 		}
 	}
 	if cross != nil {
-		cross.Tiers, err = s.lookupPriceTiers(ctx, "", crossModel)
+		cross.Tiers, err = s.lookupPriceTiers(ctx, q, "", crossModel)
 		if err != nil {
 			return domain.Price{}, false, nil, err
 		}
@@ -218,12 +218,16 @@ func (s Store) HighestRate(ctx context.Context, vendor string) (int64, bool, err
 // reservation headroom for possible one-hour cache writes; fallback billing
 // estimates must keep using the catalog's existing rate ceiling.
 func (s Store) EstimateRate(ctx context.Context, vendor string) (int64, bool, error) {
+	return s.estimateRate(ctx, s.Pool, vendor)
+}
+
+func (s Store) estimateRate(ctx context.Context, q querier, vendor string) (int64, bool, error) {
 	vendor = domain.VendorKey(vendor)
 	if vendor == "" {
 		return 0, false, nil
 	}
 	var rate *int64
-	err := s.Pool.QueryRow(ctx, `
+	err := q.QueryRow(ctx, `
 		SELECT max(rate) FROM (
 			SELECT greatest(
 				COALESCE(round(input_usd_per_mtok * $2)::bigint, 0),

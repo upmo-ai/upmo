@@ -1149,6 +1149,11 @@ func TestRunnerGrantMap(t *testing.T) {
 		if err := owner.QueryRow(ctx, `SELECT has_function_privilege($1, 'gateway.task_ledger_totals(uuid, uuid)', 'EXECUTE')`, role).Scan(&canRun); err != nil || canRun != (role == "upmo_runner") {
 			t.Errorf("%s EXECUTE gateway.task_ledger_totals = %t err=%v", role, canRun, err)
 		}
+		for _, fn := range []string{"gateway.start_embedding_reindex(uuid, text)", "gateway.embedding_reindex_size()"} {
+			if err := owner.QueryRow(ctx, `SELECT has_function_privilege($1, $2, 'EXECUTE')`, role, fn).Scan(&canRun); err != nil || canRun != (role == "upmo_app") {
+				t.Errorf("%s EXECUTE %s = %t err=%v", role, fn, canRun, err)
+			}
+		}
 	}
 	var super, bypass bool
 	if err := owner.QueryRow(ctx, `SELECT rolsuper, rolbypassrls FROM pg_roles WHERE rolname = 'upmo_runner'`).Scan(&super, &bypass); err != nil || super || bypass {

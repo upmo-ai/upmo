@@ -19,6 +19,12 @@ const MaxEmbedInputs = 64
 // so it never mixes with a real route.
 const WorkspaceEmbedRoute = "workspace:embedding"
 
+// TestEmbeddingRoute is the ledger route of the fixed candidate-model test.
+const TestEmbeddingRoute = "embedding:test"
+
+// TestEmbeddingText is the only text sent while checking a candidate model.
+const TestEmbeddingText = "Upmo embedding test"
+
 // Refusals of an embed call that names no route.
 var (
 	// ErrNoEmbeddingModel is a workspace that names no embedding model.
@@ -34,6 +40,12 @@ var (
 	ErrReindexEmbeddingAccount = errors.New("gateway: the reindex embedding account cannot be used")
 	// ErrReindexEmbedBody is a reindex call that names a caller-controlled route or payer.
 	ErrReindexEmbedBody error = Invalid("A reindex embed call takes no route, credential or person.")
+	// ErrTestEmbedBody is a test embed call with caller-controlled routing or text.
+	ErrTestEmbedBody error = Invalid("A test embed call names one account and one person.")
+	// ErrTestEmbedding is a test response that cannot become an Upmo vector.
+	ErrTestEmbedding error = Invalid("The test embedding is not usable.")
+	// ErrEmbedVector marks a provider response whose vectors are unusable.
+	ErrEmbedVector = errors.New("gateway: invalid embedding vector")
 )
 
 // CheckEmbedInputs rejects an empty batch, a blank text, or a batch over the cap.
@@ -55,22 +67,22 @@ func CheckEmbedInputs(inputs []string) error {
 // CheckEmbeddings requires one finite, non-zero vector of EmbedDim per input.
 func CheckEmbeddings(n int, vectors [][]float32) error {
 	if len(vectors) != n {
-		return fmt.Errorf("gateway: embed count %d, want %d", len(vectors), n)
+		return fmt.Errorf("%w: count %d, want %d", ErrEmbedVector, len(vectors), n)
 	}
 	for _, v := range vectors {
 		if len(v) != EmbedDim {
-			return fmt.Errorf("gateway: embed dimension %d, want %d", len(v), EmbedDim)
+			return fmt.Errorf("%w: dimension %d, want %d", ErrEmbedVector, len(v), EmbedDim)
 		}
 		var norm float64
 		for _, x := range v {
 			f := float64(x)
 			if math.IsNaN(f) || math.IsInf(f, 0) {
-				return fmt.Errorf("gateway: embed values must be finite")
+				return fmt.Errorf("%w: values must be finite", ErrEmbedVector)
 			}
 			norm += f * f
 		}
 		if norm == 0 {
-			return fmt.Errorf("gateway: embed vector has zero norm")
+			return fmt.Errorf("%w: vector has zero norm", ErrEmbedVector)
 		}
 	}
 	return nil

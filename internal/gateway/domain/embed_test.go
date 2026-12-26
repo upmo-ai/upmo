@@ -1,6 +1,7 @@
 package domain
 
 import (
+	"errors"
 	"math"
 	"testing"
 )
@@ -50,5 +51,11 @@ func TestCheckEmbeddings(t *testing.T) {
 	inf[0] = float32(math.Inf(1))
 	if err := CheckEmbeddings(1, [][]float32{inf}); err == nil {
 		t.Fatal("inf")
+	}
+}
+
+func TestCheckEmbeddingsMarksVectorFailures(t *testing.T) {
+	if err := CheckEmbeddings(1, [][]float32{{1}}); !errors.Is(err, ErrEmbedVector) {
+		t.Fatalf("CheckEmbeddings = %v, want ErrEmbedVector", err)
 	}
 }

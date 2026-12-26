@@ -288,6 +288,13 @@ func NewUsage(pool *pgxpool.Pool) app.UsageService {
 	return app.UsageService{Store: postgres.Usage{Pool: pool}}
 }
 
+// NewEmbeddingSettings is the use case behind the embedding-model setting.
+func NewEmbeddingSettings(pool *pgxpool.Pool) app.EmbeddingSettings {
+	return app.EmbeddingSettings{
+		Store: postgres.EmbeddingSettings{Pool: pool, CanEmbed: EmbedAdapter},
+	}
+}
+
 // RoutesHandler serves the routing rows to a signed-in settings manager.
 type RoutesHandler = httpapi.RoutesHandler
 
@@ -299,6 +306,9 @@ type UsageLimitsHandler = httpapi.UsageLimitsHandler
 
 // UsageHandler serves the usage reports to a signed-in person.
 type UsageHandler = httpapi.UsageHandler
+
+// EmbeddingSettingsHandler serves the embedding-model settings routes.
+type EmbeddingSettingsHandler = httpapi.EmbeddingSettingsHandler
 
 // A model request and the input it is built from.
 type (
@@ -320,6 +330,7 @@ type (
 	RouteBook             = app.RouteBook
 	RouteService          = app.RouteService
 	UsageLimits           = app.UsageLimits
+	EmbeddingSettings     = app.EmbeddingSettings
 	UsageService          = app.UsageService
 	UsageLimitsView       = app.UsageLimitsView
 	UsageLimitRow         = app.UsageLimitRow

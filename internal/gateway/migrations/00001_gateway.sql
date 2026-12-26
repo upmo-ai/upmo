@@ -1363,6 +1363,33 @@ CREATE POLICY embedding_reindex_gateway ON gateway.embedding_reindex
 GRANT SELECT ON gateway.embedding_reindex TO upmo_app, upmo_gateway;
 
 -- +goose StatementBegin
+CREATE FUNCTION gateway.embedding_reindex_size()
+RETURNS TABLE (chunks bigint, facts bigint, bytes bigint)
+LANGUAGE plpgsql
+SECURITY DEFINER
+SET search_path = pg_catalog, pg_temp
+AS $$
+BEGIN
+  IF NULLIF(current_setting('upmo.user_id', true), '') IS NULL OR NOT COALESCE(
+    'settings:manage' = ANY(string_to_array(NULLIF(current_setting('upmo.allow', true), ''), ',')),
+    false
+  ) THEN
+    RAISE EXCEPTION 'gateway: embedding reindex size needs settings:manage' USING ERRCODE = '42501';
+  END IF;
+  RETURN QUERY
+  SELECT
+    (SELECT count(*)::bigint FROM knowledge.chunks),
+    (SELECT count(*)::bigint FROM memory.facts),
+    COALESCE((SELECT sum(octet_length(CASE WHEN context_prefix = '' THEN body ELSE context_prefix || E'\n' || body END)) FROM knowledge.chunks), 0)::bigint
+      + COALESCE((SELECT sum(octet_length(left(claim, 4000))) FROM memory.facts), 0)::bigint;
+END;
+$$;
+-- +goose StatementEnd
+
+REVOKE ALL ON FUNCTION gateway.embedding_reindex_size() FROM PUBLIC;
+GRANT EXECUTE ON FUNCTION gateway.embedding_reindex_size() TO upmo_app;
+
+-- +goose StatementBegin
 CREATE FUNCTION gateway.start_embedding_reindex(p_account uuid, p_model text)
 RETURNS void
 LANGUAGE plpgsql
@@ -1510,6 +1537,7 @@ GRANT EXECUTE ON FUNCTION gateway.credential_for_dispatch(uuid, text, text, text
 -- +goose Down
 
 DROP FUNCTION IF EXISTS gateway.credential_for_dispatch(uuid, text, text, text, text, text, uuid, uuid);
+DROP FUNCTION IF EXISTS gateway.embedding_reindex_size();
 DROP FUNCTION IF EXISTS gateway.start_embedding_reindex(uuid, text);
 DROP TABLE IF EXISTS gateway.embedding_reindex;
 DROP FUNCTION IF EXISTS gateway.task_ledger_totals(uuid, uuid);

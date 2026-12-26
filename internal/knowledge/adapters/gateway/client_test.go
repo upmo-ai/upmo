@@ -77,6 +77,31 @@ func TestCallEmbedGatewayError(t *testing.T) {
 	}
 }
 
+func TestTestUsesOnlyCandidateAndPerson(t *testing.T) {
+	secret := serviceKey(t, 'k')
+	const user = "018f3b2c-7a10-7c4a-8e11-111111111111"
+	const account = "018f3b2c-7a10-7c4a-8e11-222222222222"
+	srv := httptest.NewServer(mustGateway(t, secret, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		var body map[string]any
+		if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
+			t.Fatal(err)
+		}
+		test, _ := body["test"].(map[string]any)
+		if body["user_id"] != user || body["source"] != "system" || test["account_id"] != account || test["model"] != "candidate" || body["inputs"] != nil || body["route"] != nil || body["credential_ref"] != nil {
+			t.Fatalf("test body = %#v", body)
+		}
+		_ = json.NewEncoder(w).Encode(map[string]any{"model": "candidate", "vectors": [][]float64{{1}}})
+	})))
+	t.Cleanup(srv.Close)
+	client, err := Open(srv.URL, secret, true, "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := client.Test(context.Background(), user, account, "candidate"); err != nil {
+		t.Fatal(err)
+	}
+}
+
 func TestOpenRejectsRelativeURL(t *testing.T) {
 	if _, err := Open("gateway:8080", serviceKey(t, 'k'), true, ""); err == nil {
 		t.Fatal("relative url")
