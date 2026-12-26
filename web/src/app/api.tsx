@@ -2037,6 +2037,8 @@ export function createStubApi(options: StubOptions = {}): ApiClient {
       task.spendLimit = formatMicroUsd(budgetMicroUsd);
       if (task.pause_reason === "budget" && task.spentMicroUsd !== undefined && task.spentMicroUsd < budgetMicroUsd) {
         task.pause_reason = null;
+        // The sweep ended the paused run, so Fund admits a new one; an awaiting task holds none.
+        if (task.runner_owned && task.run_state !== "awaiting") task.run_state = "admitted";
       }
       return copy(task);
     },

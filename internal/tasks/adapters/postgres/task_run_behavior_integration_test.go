@@ -283,7 +283,7 @@ func TestTaskRunFailClosedAndReserveAndLimitReached(t *testing.T) {
 		}
 		var count int
 		var body string
-		if err := owner.QueryRow(context.Background(), `SELECT count(*),min(body) FROM tasks.chat_events WHERE task_id=$1::uuid AND body='Model spend limit reached. Raise the limit or wait for the next period, then resume.'`, task.ID).Scan(&count, &body); err != nil || count != 1 || body != "Model spend limit reached. Raise the limit or wait for the next period, then resume." {
+		if err := owner.QueryRow(context.Background(), `SELECT count(*),min(body) FROM tasks.chat_events WHERE task_id=$1::uuid AND body='Model spend limit reached. The task resumes when the limit is raised or the month turns.'`, task.ID).Scan(&count, &body); err != nil || count != 1 || body != "Model spend limit reached. The task resumes when the limit is raised or the month turns." {
 			t.Fatalf("limit chat count=%d body=%q err=%v", count, body, err)
 		}
 		if got := taskInt(t, owner, `SELECT count(*) FROM tasks.chat_events WHERE task_id=$1::uuid AND body='Budget exhausted.'`, task.ID); got != 0 {

@@ -1043,7 +1043,37 @@ func TestSweepWorkerLostAndRestoredAccess(t *testing.T) {
 	})
 }
 
-func TestRunTaskTurnAndSweepLeavePausedTaskOnLostAccess(t *testing.T) {
+func disableOwner(t *testing.T, owner *pgxpool.Pool, disabled bool) {
+	t.Helper()
+	at := "now()"
+	if !disabled {
+		at = "NULL"
+	}
+	if _, err := owner.Exec(context.Background(), `UPDATE identity.users SET disabled_at = `+at+` WHERE id = $1::uuid`, ownerUser); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func assertFailedAccess(t *testing.T, owner *pgxpool.Pool, taskID string) {
+	t.Helper()
+	var status, cause string
+	if err := owner.QueryRow(context.Background(), `SELECT status, cause FROM tasks.tasks WHERE id = $1::uuid`, taskID).Scan(&status, &cause); err != nil || status != string(domain.Failed) || cause != domain.CauseAccess {
+		t.Fatalf("task %s = %s cause %q, err = %v, want Failed cause access", taskID, status, cause, err)
+	}
+	if got := taskInt(t, owner, `SELECT count(*) FROM tasks.runs WHERE task_id = $1::uuid AND state IN ('queued', 'admitted')`, taskID); got != 0 {
+		t.Fatalf("task %s live runs = %d, want 0", taskID, got)
+	}
+}
+
+// pausedBudgetUnreleased pauses task on its budget and clears the claim; its run stays admitted until a sweep.
+func (r slotRig) pausedBudgetUnreleased(t *testing.T, task taskapp.Task, run taskapp.Run) {
+	t.Helper()
+	token := r.claim(t, task, run)
+	r.reserveRefused(t, task, token)
+	r.release(t, task, token)
+}
+
+func TestSweepFailsPausedTasksOnLostAccess(t *testing.T) {
 	t.Run("RunTaskTurn leaves limit-paused Working task paused and admitted when owner disabled", func(t *testing.T) {
 		ctx := context.Background()
 		owner, store, task, run, _ := setupRunnerTask(t, 1_000_000, domain.Working)
@@ -1081,52 +1111,128 @@ func TestRunTaskTurnAndSweepLeavePausedTaskOnLostAccess(t *testing.T) {
 		if got := taskInt(t, owner, `SELECT count(*) FROM tasks.task_events WHERE task_id = $1::uuid AND to_status = 'Failed'`, task.ID); got != 0 {
 			t.Fatalf("failure events = %d, want 0", got)
 		}
-	})
 
-	t.Run("SweepWorker leaves paused queued task paused and queued when owner disabled", func(t *testing.T) {
-		ctx := context.Background()
-		owner := up(t)
-		store, _, stop := openRunnerSweepRig(t, owner)
-		defer stop()
-		taskA := createRunnerWorkingTask(t, owner, store, "Paused sweep slot A")
-		taskB := createRunnerWorkingTask(t, owner, store, "Paused sweep slot B")
-		taskC := createRunnerWorkingTask(t, owner, store, "Paused sweep queued C")
-		if _, err := taskapp.Admit(ctx, store, ownerAccess, taskA.ID, ""); err != nil {
-			t.Fatal(err)
-		}
-		if _, err := taskapp.Admit(ctx, store, ownerAccess, taskB.ID, ""); err != nil {
-			t.Fatal(err)
-		}
-		runC, err := taskapp.Admit(ctx, store, ownerAccess, taskC.ID, "")
-		if err != nil || runC.State != domain.RunQueued {
-			t.Fatalf("admit C = %+v, %v", runC, err)
-		}
-		if _, err := owner.Exec(ctx, `UPDATE tasks.tasks SET paused = true WHERE id = $1::uuid`, taskC.ID); err != nil {
-			t.Fatal(err)
-		}
-		if _, err := owner.Exec(ctx, `UPDATE identity.users SET disabled_at = now() WHERE id = $1::uuid`, ownerUser); err != nil {
-			t.Fatal(err)
-		}
-
-		if err := (postgres.SweepWorker{Store: store}).Work(ctx, &river.Job[taskapp.SweepJobArgs]{
-			Args: taskapp.SweepJobArgs{UserID: ownerUser},
-		}); err != nil {
+		// The sweep fails the task it was left to.
+		if err := (postgres.SweepWorker{Store: store}).Work(ctx, &river.Job[taskapp.SweepJobArgs]{Args: taskapp.SweepJobArgs{UserID: ownerUser}}); err != nil {
 			t.Fatalf("SweepWorker.Work = %v, want nil", err)
 		}
-		if got := taskStatus(t, owner, taskC.ID); got != string(domain.Working) {
-			t.Fatalf("task C status = %q, want Working", got)
-		}
-		if !taskBool(t, owner, `SELECT paused FROM tasks.tasks WHERE id = $1::uuid`, taskC.ID) {
-			t.Fatal("task C paused became false")
-		}
-		var runState string
-		if err := owner.QueryRow(ctx, `SELECT state FROM tasks.runs WHERE id = $1::uuid`, runC.ID).Scan(&runState); err != nil || runState != string(domain.RunQueued) {
-			t.Fatalf("run C state = %q, err = %v, want queued", runState, err)
-		}
-		if got := taskInt(t, owner, `SELECT count(*) FROM tasks.task_events WHERE task_id = $1::uuid AND to_status = 'Failed'`, taskC.ID); got != 0 {
-			t.Fatalf("task C failure events = %d, want 0", got)
+		assertFailedAccess(t, owner, task.ID)
+		if err := owner.QueryRow(ctx, `SELECT state FROM tasks.runs WHERE id = $1::uuid`, run.ID).Scan(&runState); err != nil || runState != string(domain.RunEnded) {
+			t.Fatalf("run state after the sweep = %q, err = %v, want ended", runState, err)
 		}
 	})
+
+	t.Run("disabled owner fails paused budget, limit and ended tasks with access", func(t *testing.T) {
+		ctx := context.Background()
+		r := newSlotRig(t)
+		limit, _ := r.limitPausedTask(t, "Paused limit")
+		ended, _ := r.admitted(t, "Paused ended", domain.RunAdmitted)
+		if _, err := r.store.EndTask(ctx, ownerAccess, ended.ID); err != nil {
+			t.Fatalf("EndTask = %v", err)
+		}
+		budget, runBudget := r.admitted(t, "Paused budget", domain.RunAdmitted)
+		r.pausedBudgetUnreleased(t, budget, runBudget)
+		disableOwner(t, r.owner, true)
+
+		r.sweep(t)
+		for _, task := range []taskapp.Task{budget, limit, ended} {
+			assertFailedAccess(t, r.owner, task.ID)
+		}
+		assertRunEndedWithAudit(t, r.owner, runBudget.ID, string(domain.RunAdmitted), 2)
+	})
+
+	t.Run("listed run ended before the fail step still fails the task", func(t *testing.T) {
+		ctx := context.Background()
+		r := newSlotRig(t)
+		a, runA := r.admitted(t, "Paused budget", domain.RunAdmitted)
+		r.pausedBudgetUnreleased(t, a, runA)
+		disableOwner(t, r.owner, true)
+
+		lockTx, err := r.owner.Begin(ctx)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer func() { _ = lockTx.Rollback(ctx) }()
+		var pid int32
+		if err := lockTx.QueryRow(ctx, `SELECT pg_backend_pid()`).Scan(&pid); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := lockTx.Exec(ctx, `SELECT id FROM tasks.tasks WHERE id = $1::uuid FOR UPDATE`, a.ID); err != nil {
+			t.Fatal(err)
+		}
+		errs := make(chan error, 1)
+		done := make(chan struct{})
+		go func() {
+			defer close(done)
+			errs <- (postgres.SweepWorker{Store: r.store}).Work(ctx, &river.Job[taskapp.SweepJobArgs]{Args: taskapp.SweepJobArgs{UserID: ownerUser}})
+		}()
+		// The sweep listed A and waits on its row; the run ends before the fail step.
+		waitUntilBlocked(t, r.owner, pid, "", done)
+		if _, err := lockTx.Exec(ctx, `
+			INSERT INTO tasks.run_events (run_id, seq, from_state, to_state, input)
+			VALUES ($1::uuid, 2, 'admitted', 'ended', 'end')`, runA.ID); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := lockTx.Exec(ctx, `UPDATE tasks.runs SET state = 'ended' WHERE id = $1::uuid`, runA.ID); err != nil {
+			t.Fatal(err)
+		}
+		if err := lockTx.Commit(ctx); err != nil {
+			t.Fatal(err)
+		}
+		if err := <-errs; err != nil {
+			t.Fatalf("SweepWorker.Work = %v, want nil", err)
+		}
+		assertFailedAccess(t, r.owner, a.ID)
+	})
+
+	t.Run("access restored before the sweep keeps the task paused", func(t *testing.T) {
+		r := newSlotRig(t)
+		a, runA := r.admitted(t, "Paused budget", domain.RunAdmitted)
+		r.pausedBudgetUnreleased(t, a, runA)
+		disableOwner(t, r.owner, true)
+		disableOwner(t, r.owner, false)
+
+		r.sweep(t)
+		if !taskBool(t, r.owner, `SELECT status = 'Working' AND paused AND pause_reason = 'budget' FROM tasks.tasks WHERE id = $1::uuid`, a.ID) {
+			t.Fatal("A is not Working and paused budget")
+		}
+		if got := taskInt(t, r.owner, `SELECT count(*) FROM tasks.task_events WHERE task_id = $1::uuid AND to_status = 'Failed'`, a.ID); got != 0 {
+			t.Fatalf("A failure events = %d, want 0", got)
+		}
+	})
+}
+
+func TestSweepRetriesBusyLostAccess(t *testing.T) {
+	ctx := context.Background()
+	r := newSlotRig(t)
+	busy, runBusy := r.admitted(t, "Busy", domain.RunAdmitted)
+	token := r.claim(t, busy, runBusy)
+	r.reserveRefused(t, busy, token)
+	free, runFree := r.admitted(t, "Free", domain.RunAdmitted)
+	if err := r.store.PauseLimitRunner(ctx, ownerAccess, free.ID, r.claim(t, free, runFree)); err != nil {
+		t.Fatalf("PauseLimitRunner = %v", err)
+	}
+	disableOwner(t, r.owner, true)
+	work := func() error {
+		return (postgres.SweepWorker{Store: r.store}).Work(ctx, &river.Job[taskapp.SweepJobArgs]{Args: taskapp.SweepJobArgs{UserID: ownerUser}})
+	}
+
+	var snooze *river.JobSnoozeError
+	if err := work(); !errors.As(err, &snooze) || snooze.Duration != taskapp.SnoozeBase {
+		t.Fatalf("Work with a live claim = %v, want JobSnooze(%s)", err, taskapp.SnoozeBase)
+	}
+	assertFailedAccess(t, r.owner, free.ID)
+	if !taskBool(t, r.owner, `SELECT status = 'Working' AND paused AND claim_token = '`+token+`'::uuid FROM tasks.tasks WHERE id = $1::uuid`, busy.ID) {
+		t.Fatal("busy task is not Working, paused and claimed")
+	}
+
+	if _, err := r.owner.Exec(ctx, `UPDATE tasks.tasks SET lease_until = now() - interval '1 second' WHERE id = $1::uuid`, busy.ID); err != nil {
+		t.Fatal(err)
+	}
+	if err := work(); err != nil {
+		t.Fatalf("Work after the lease = %v, want nil", err)
+	}
+	assertFailedAccess(t, r.owner, busy.ID)
 }
 
 func TestRunTaskTurnRecordSnoozeFencedReturns30sSnooze(t *testing.T) {

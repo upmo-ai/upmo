@@ -25,7 +25,7 @@ const (
 
 // FailLostAccess checks in one runner transaction whether userID lost access
 // to taskID/runID and fails the task with CauseAccess when confirmed. An empty
-// runID names an awaiting parent, which holds no run while its subtasks work.
+// runID names a paused task or an awaiting parent, with or without a run.
 func (s Store) FailLostAccess(ctx context.Context, userID, taskID, runID, token string) (LostAccess, error) {
 	if _, err := uuid.Parse(userID); err != nil {
 		return LostObsolete, app.ErrAccess
@@ -61,7 +61,7 @@ func (s Store) FailLostAccess(ctx context.Context, userID, taskID, runID, token 
 	}
 
 	if runID == "" {
-		if !awaiting {
+		if !awaiting && !paused {
 			return LostObsolete, nil
 		}
 	} else {
@@ -81,7 +81,7 @@ func (s Store) FailLostAccess(ctx context.Context, userID, taskID, runID, token 
 			return LostObsolete, nil
 		}
 	}
-	if !runnerOwned || paused || !isRunnerActiveStatus(domain.Status(status)) {
+	if !runnerOwned || paused && runID != "" || !isRunnerActiveStatus(domain.Status(status)) {
 		return LostObsolete, nil
 	}
 	if token == "" && claimToken != "" && leaseLive {
@@ -227,7 +227,7 @@ func (s Store) PauseLimitRunner(ctx context.Context, access app.Access, taskID, 
 	if tag.RowsAffected() != 1 {
 		return app.ErrFenced
 	}
-	const line = "Model spend limit reached. Raise the limit or wait for the next period, then resume."
+	const line = "Model spend limit reached. The task resumes when the limit is raised or the month turns."
 	var exists bool
 	if err := tx.QueryRow(ctx, `SELECT EXISTS(SELECT 1 FROM tasks.chat_events WHERE task_id=$1::uuid AND body=$2)`, taskID, line).Scan(&exists); err != nil {
 		return err
