@@ -251,6 +251,9 @@ type TaskTurnStore struct {
 	// CanRun reports that the task can run exists and command checks: the
 	// worker sets it from the agent's shell class and a Ready sandboxd.
 	CanRun bool
+	// Impact reports that the agent has the shell or file class, read from the
+	// agent and not from sandboxd, so a plan from it always asks a person.
+	Impact bool
 	// CoreChecks and CoreReplaced are the core checks the worker ran before
 	// a verify turn; the settle path merges them, never from the messages.
 	CoreChecks   []domain.Check
@@ -258,6 +261,9 @@ type TaskTurnStore struct {
 	// ParentSeen is the highest parent line seq this turn's history got; the
 	// commit moves the cursor to it.
 	ParentSeen int
+	// DecisionSeen is the id of the last plan denial this turn's history got;
+	// the commit moves the cursor to it.
+	DecisionSeen string
 	// WorkerModel is the newest model that served the worker; a verify turn
 	// on the same model records same_model.
 	WorkerModel string

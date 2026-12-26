@@ -101,7 +101,7 @@ func run() error {
 }
 
 // maxBody caps every signed request body gateway reads and hashes.
-const maxBody = 8 << 20
+const maxBody = 36 << 20
 
 // openWorkerKeys builds the key service client and checks, signed, that
 // the worker is ready. Gateway opens every saved provider key through it,

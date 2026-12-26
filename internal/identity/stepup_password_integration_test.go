@@ -8,21 +8,33 @@ import (
 	"log/slog"
 	"net/http"
 	"testing"
+	"time"
 
 	"github.com/upmo-ai/upmo/internal/identity"
+	httpapi "github.com/upmo-ai/upmo/internal/identity/adapters/http"
 	"github.com/upmo-ai/upmo/internal/identity/domain"
 	"github.com/upmo-ai/upmo/internal/testutil/sealer"
 )
 
 const usePasswordBody = "{\"error\":\"use password\"}\n"
 
-// mountAdmin adds the team, role and member routes to the rig.
+// mountAdmin adds the team, role, member and token routes to the rig, on its clock.
 func (r *stepUpRig) mountAdmin(t *testing.T) {
 	t.Helper()
 	log := slog.New(slog.NewTextHandler(io.Discard, nil))
-	identity.MountTeams(r.mux, identity.Teams(r.pool, log), r.passkeys.Sessions)
-	identity.MountRoles(r.mux, identity.Roles(r.pool, log), r.passkeys.Sessions)
-	identity.MountMembers(r.mux, identity.Members(r.pool, sealer.NewEmail(t), "https://upmo.test", nil, log), r.passkeys.Sessions)
+	now := func() time.Time { return *r.clock }
+	teams := identity.Teams(r.pool, log)
+	teams.Now = now
+	roles := identity.Roles(r.pool, log)
+	roles.Now = now
+	members := identity.Members(r.pool, sealer.NewEmail(t), "https://upmo.test", nil, log)
+	members.Now = now
+	tokens := identity.APITokens(r.pool, log)
+	tokens.Now = now
+	identity.MountTeams(r.mux, teams, r.passkeys.Sessions)
+	identity.MountRoles(r.mux, roles, r.passkeys.Sessions)
+	identity.MountMembers(r.mux, members, r.passkeys.Sessions)
+	(httpapi.Tokens{Tokens: tokens, Sessions: r.passkeys.Sessions}).Mount(r.mux)
 }
 
 // passwordSession adds a person with a system role, a password, no passkey and
@@ -110,6 +122,12 @@ func TestPasswordOnlyStepUpUnlocksTeamsRolesMembers(t *testing.T) {
 	added := call(r.mux, http.MethodPost, "/api/teams/"+madeTeam.ID+"/members", pat, jsonBody(t, map[string]string{"user_id": r.ada.String()}))
 	if added.Code < 200 || added.Code >= 300 {
 		t.Fatalf("team member after verify = %d %s, want 2xx", added.Code, added.Body.String())
+	}
+	if rec := call(r.mux, http.MethodPost, "/api/tokens", pat, []byte(`{"name":"ci","scope":["task:view"],"days":7}`)); rec.Code != http.StatusCreated {
+		t.Fatalf("token after verify = %d %s, want 201", rec.Code, rec.Body.String())
+	}
+	if rec := call(r.mux, http.MethodPut, "/api/password", pat, verify); rec.Code != http.StatusNoContent {
+		t.Fatalf("password set after verify = %d %s, want 204", rec.Code, rec.Body.String())
 	}
 }
 

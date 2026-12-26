@@ -31,15 +31,31 @@ type rowTx struct {
 }
 
 func (s Store) InTx(ctx context.Context, access app.Access, fn func(app.Tx) error) error {
+	for attempt := 0; attempt < 2; attempt++ {
+		err := s.inTxAttempt(ctx, access, fn)
+		if attempt == 0 && oneEmbeddingModel(err) {
+			continue
+		}
+		return denied(err)
+	}
+	return nil
+}
+
+func (s Store) inTxAttempt(ctx context.Context, access app.Access, fn func(app.Tx) error) error {
 	tx, err := s.begin(ctx, access)
 	if err != nil {
 		return err
 	}
 	defer func() { _ = tx.Rollback(ctx) }()
 	if err := fn(rowTx{tx: tx, store: &s, access: access}); err != nil {
-		return denied(err)
+		return err
 	}
-	return denied(tx.Commit(ctx))
+	return tx.Commit(ctx)
+}
+
+func oneEmbeddingModel(err error) bool {
+	var pgErr *pgconn.PgError
+	return errors.As(err, &pgErr) && pgErr.ConstraintName == "one_embedding_model"
 }
 
 // denied turns a row security refusal (SQLSTATE 42501) into app.ErrAccess and
@@ -340,7 +356,7 @@ func (s Store) Lexical(ctx context.Context, access app.Access, folderID, query s
 }
 
 // Near returns the closest embedded chunks in a folder.
-func (s Store) Near(ctx context.Context, access app.Access, folderID string, vector []float32, limit int) ([]app.Lexical, error) {
+func (s Store) Near(ctx context.Context, access app.Access, folderID, model string, vector []float32, limit int) ([]app.Lexical, error) {
 	tx, err := s.begin(ctx, access)
 	if err != nil {
 		return nil, err
@@ -360,8 +376,9 @@ func (s Store) Near(ctx context.Context, access app.Access, folderID string, vec
 		 AND source.revision = chunk.revision
 		WHERE source.folder_id = $1::uuid
 		  AND chunk.embedding IS NOT NULL
-		ORDER BY chunk.embedding <=> $2::halfvec(1024)
-		LIMIT $3`, folderID, formatHalfvec(vector), limit)
+		  AND chunk.embedding_model = $2
+		ORDER BY chunk.embedding <=> $3::halfvec(1024)
+		LIMIT $4`, folderID, model, formatHalfvec(vector), limit)
 	if err != nil {
 		return nil, fmt.Errorf("knowledge: near: %w", err)
 	}

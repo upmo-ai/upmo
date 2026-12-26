@@ -93,8 +93,15 @@ CREATE INDEX chunks_body_fts ON knowledge.chunks USING gin (folder_id, body_tsv)
 CREATE INDEX chunks_embedding_hnsw
   ON knowledge.chunks USING hnsw (embedding halfvec_cosine_ops);
 
-CREATE TABLE knowledge.embed_models (
-  model text PRIMARY KEY
+CREATE TABLE knowledge.chunk_vectors_next (
+  source_id uuid NOT NULL,
+  revision int NOT NULL,
+  seq int NOT NULL,
+  embedding halfvec(1024) NOT NULL,
+  PRIMARY KEY (source_id, revision, seq),
+  FOREIGN KEY (source_id, revision, seq)
+    REFERENCES knowledge.chunks (source_id, revision, seq)
+    ON DELETE CASCADE
 );
 
 -- +goose StatementBegin
@@ -107,15 +114,8 @@ BEGIN
   IF NEW.embedding IS NULL THEN
     RETURN NEW;
   END IF;
-  INSERT INTO knowledge.embed_models (model)
-  VALUES (NEW.embedding_model)
-  ON CONFLICT (model) DO NOTHING;
-  IF EXISTS (
-    SELECT 1
-    FROM knowledge.embed_models
-    WHERE model <> NEW.embedding_model
-  ) THEN
-    RAISE EXCEPTION 'mixed embedding_model';
+  IF NEW.embedding_model IS DISTINCT FROM (SELECT model FROM identity.embedding_model()) THEN
+    RAISE EXCEPTION 'mixed embedding_model' USING CONSTRAINT = 'one_embedding_model';
   END IF;
   RETURN NEW;
 END;
@@ -131,6 +131,8 @@ ALTER TABLE knowledge.sources ENABLE ROW LEVEL SECURITY;
 ALTER TABLE knowledge.sources FORCE ROW LEVEL SECURITY;
 ALTER TABLE knowledge.chunks ENABLE ROW LEVEL SECURITY;
 ALTER TABLE knowledge.chunks FORCE ROW LEVEL SECURITY;
+ALTER TABLE knowledge.chunk_vectors_next ENABLE ROW LEVEL SECURITY;
+ALTER TABLE knowledge.chunk_vectors_next FORCE ROW LEVEL SECURITY;
 
 CREATE POLICY sources_select ON knowledge.sources
   FOR SELECT
@@ -204,7 +206,6 @@ GRANT SELECT, INSERT, DELETE ON knowledge.sources TO upmo_app;
 GRANT UPDATE (title, body, sha256, revision, updated_at, kind, source_ref, provenance, status, error, blob_key, language)
   ON knowledge.sources TO upmo_app;
 GRANT SELECT, INSERT, DELETE ON knowledge.chunks TO upmo_app;
-GRANT SELECT, INSERT ON knowledge.embed_models TO upmo_app;
 GRANT EXECUTE ON FUNCTION knowledge.one_embedding_model() TO upmo_app;
 REVOKE ALL ON FUNCTION knowledge.one_embedding_model() FROM PUBLIC;
 
@@ -214,7 +215,7 @@ SELECT identity.protect('knowledge.folders');
 
 DROP TRIGGER IF EXISTS chunks_one_embedding_model ON knowledge.chunks;
 DROP FUNCTION IF EXISTS knowledge.one_embedding_model();
-DROP TABLE IF EXISTS knowledge.embed_models;
+DROP TABLE IF EXISTS knowledge.chunk_vectors_next;
 DROP TABLE IF EXISTS knowledge.chunks;
 DROP TABLE IF EXISTS knowledge.sources;
 DROP TABLE IF EXISTS knowledge.folders;

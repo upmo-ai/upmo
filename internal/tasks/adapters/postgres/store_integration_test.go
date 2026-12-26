@@ -351,8 +351,8 @@ const (
 )
 
 var (
-	ownerAccess = app.Access{UserID: ownerUser, Allow: "task:create,task:view,task:edit"}
-	otherAccess = app.Access{UserID: otherUser, Allow: "task:view,task:edit"}
+	ownerAccess = app.Access{UserID: ownerUser, Allow: "task:create,task:view,task:edit,automation:create,automation:view,automation:edit"}
+	otherAccess = app.Access{UserID: otherUser, Allow: "task:view,task:edit,automation:view,automation:edit"}
 	adminAccess = app.Access{UserID: adminUser, Allow: "task:create,task:view,task:edit,members:manage,settings:manage"}
 )
 

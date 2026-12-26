@@ -501,3 +501,45 @@ describe("UPM-477 route form", () => {
     }
   });
 });
+
+describe("member routes switch on the New route page", () => {
+  beforeEach(() => {
+    localStorage.clear();
+  });
+
+  afterEach(() => {
+    cleanup();
+    vi.unstubAllGlobals();
+  });
+
+  function newRouteWith(memberRoutes: boolean, canShare: boolean) {
+    const { client } = clientWith([]);
+    sharingAnswers(canShare);
+    renderAt("/settings/models/routes/new", {
+      ...client,
+      async workspace() {
+        return { ...(await client.workspace()), allow_member_routes: memberRoutes };
+      },
+    });
+  }
+
+  it("says member routes are off and shows no form while off and the person may not share", async () => {
+    newRouteWith(false, false);
+    expect(await screen.findByRole("heading", { level: 1, name: "New route" })).toBeTruthy();
+    expect(await screen.findByText("Your workspace has turned off member routes.")).toBeTruthy();
+    expect(screen.queryByRole("textbox", { name: "Name" })).toBeNull();
+    expect(screen.queryByRole("button", { name: "Save" })).toBeNull();
+  });
+
+  it.each([
+    ["off and may share", false, true],
+    ["on and may not share", true, false],
+  ])("shows the form with the switch %s", async (_, memberRoutes, canShare) => {
+    newRouteWith(memberRoutes, canShare);
+    expect(await screen.findByRole("heading", { level: 1, name: "New route" })).toBeTruthy();
+    await waitFor(() => expect(vi.mocked(fetch)).toHaveBeenCalledWith("/api/providers/sharing", expect.anything()));
+    await new Promise((resolve) => setTimeout(resolve, 50));
+    expect(screen.getByRole("textbox", { name: "Name" })).toBeTruthy();
+    expect(screen.queryByText("Your workspace has turned off member routes.")).toBeNull();
+  });
+});

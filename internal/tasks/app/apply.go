@@ -35,12 +35,14 @@ var (
 )
 
 // AutoOpenInput holds the normalized inputs for opening a runner-owned task.
+// PlanApproval is the agent's preference; OpenAutoChecked sets it from the gate.
 type AutoOpenInput struct {
-	Goal       string
-	AgentID    string
-	Budget     int64
-	OpenKey    string
-	OpenDigest string
+	Goal         string
+	AgentID      string
+	Budget       int64
+	OpenKey      string
+	OpenDigest   string
+	PlanApproval domain.PlanApproval
 }
 
 // AutoOpenResult is the full task view returned by OpenAuto and whether it was an idempotent replay.
@@ -56,25 +58,27 @@ type AutoOpener interface {
 }
 
 // AutoGate is the readiness check every auto open passes before it opens:
-// a registered task worker and an agent the person may use.
+// a registered task worker and an agent the person may use. AgentUsable
+// also returns the agent's plan approval preference.
 type AutoGate struct {
 	Registered  func() bool
-	AgentUsable func(ctx context.Context, userID, agentID string) (bool, error)
+	AgentUsable func(ctx context.Context, userID, agentID string) (domain.PlanApproval, bool, error)
 }
 
 // Check fails closed: a missing hook or a failed lookup is ErrRunnerUnavailable.
-func (g AutoGate) Check(ctx context.Context, userID, agentID string) error {
+// It returns the agent's plan approval preference.
+func (g AutoGate) Check(ctx context.Context, userID, agentID string) (domain.PlanApproval, error) {
 	if g.Registered == nil || !g.Registered() || g.AgentUsable == nil {
-		return ErrRunnerUnavailable
+		return "", ErrRunnerUnavailable
 	}
-	usable, err := g.AgentUsable(ctx, userID, agentID)
+	pref, usable, err := g.AgentUsable(ctx, userID, agentID)
 	if err != nil {
-		return ErrRunnerUnavailable
+		return "", ErrRunnerUnavailable
 	}
 	if !usable {
-		return ErrAgentUnusable
+		return "", ErrAgentUnusable
 	}
-	return nil
+	return pref, nil
 }
 
 // AutoOpenDigest is the digest of an auto open's payload that an open key
@@ -123,9 +127,11 @@ func OpenAutoChecked(ctx context.Context, o AutoOpener, g AutoGate, a Access, in
 	if o == nil {
 		return AutoOpenResult{}, ErrRunnerUnavailable
 	}
-	if err := g.Check(ctx, a.UserID, in.AgentID); err != nil {
+	pref, err := g.Check(ctx, a.UserID, in.AgentID)
+	if err != nil {
 		return AutoOpenResult{}, err
 	}
+	in.PlanApproval = pref
 	return o.OpenAuto(ctx, a, in)
 }
 

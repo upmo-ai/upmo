@@ -253,15 +253,16 @@ func newPinWorld(t *testing.T, fail map[string]domain.FailureClass) pinWorld {
 		pool:    pool,
 		adapter: adapter,
 		disp: app.Dispatch{
-			Routes:  store,
-			Pins:    store,
-			Ledger:  store,
-			Limits:  store,
-			Secrets: pinSecrets(pinKeys),
-			Caps:    func(string) ([]string, bool) { return []string{"tools"}, true },
-			Chat:    map[string]app.Chatter{domain.AdapterFake: adapter},
-			Stream:  map[string]app.StreamChatter{domain.AdapterFake: adapter},
-			Embed:   map[string]app.Embedder{domain.AdapterFake: adapter},
+			Routes:    store,
+			Pins:      store,
+			Workspace: store,
+			Ledger:    store,
+			Limits:    store,
+			Secrets:   pinSecrets(pinKeys),
+			Caps:      func(string) ([]string, bool) { return []string{"tools"}, true },
+			Chat:      map[string]app.Chatter{domain.AdapterFake: adapter},
+			Stream:    map[string]app.StreamChatter{domain.AdapterFake: adapter},
+			Embed:     map[string]app.Embedder{domain.AdapterFake: adapter},
 		},
 	}
 }
@@ -616,6 +617,7 @@ func seedFakeVendorRate(t *testing.T, w *pinWorld, rateUSDPerMTok float64) {
 func TestFeature_UPM353_EachSourceWritesItsSourceAndPayer(t *testing.T) {
 	w := newPinWorld(t, nil)
 	seedFakeVendorRate(t, &w, 75.0)
+	pgtest.SetEmbeddingModel(t, w.pool, pinHouse, "m1")
 	mux := http.NewServeMux()
 	httpapi.Handler{Dispatch: w.disp}.Mount(mux)
 	srv := httptest.NewServer(mux)
@@ -632,7 +634,7 @@ func TestFeature_UPM353_EachSourceWritesItsSourceAndPayer(t *testing.T) {
 	}, nil, nil); err != nil {
 		t.Fatal(err)
 	}
-	memory, err := memorygateway.Open(srv.URL, serviceKey, "pin-house", "pin-ledger-embed", true, "")
+	memory, err := memorygateway.Open(srv.URL, serviceKey, "pin-house", true, "")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -642,7 +644,7 @@ func TestFeature_UPM353_EachSourceWritesItsSourceAndPayer(t *testing.T) {
 	if _, err := memory.ForTask(pinAuthor).Propose(context.Background(), "task"); err != nil {
 		t.Fatal(err)
 	}
-	knowledge, err := knowledgegateway.Open(srv.URL, serviceKey, "pin-ledger-embed", true, "")
+	knowledge, err := knowledgegateway.Open(srv.URL, serviceKey, true, "")
 	if err != nil {
 		t.Fatal(err)
 	}

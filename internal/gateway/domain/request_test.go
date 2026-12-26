@@ -1,6 +1,7 @@
 package domain
 
 import (
+	"encoding/base64"
 	"encoding/json"
 	"reflect"
 	"strings"
@@ -316,7 +317,7 @@ func TestRequestPartsAndUnsupportedInputError(t *testing.T) {
 			Role: RoleUser,
 			Parts: []Part{
 				{Kind: " TEXT ", Text: "look"},
-				{Kind: "Image", MIMEType: "image/png", Data: "abc"},
+				{Kind: "Image", MIMEType: "image/png", Data: "YWJj"},
 				{Kind: "file", Name: "doc.pdf"},
 			},
 		}},
@@ -339,5 +340,70 @@ func TestRequestPartsAndUnsupportedInputError(t *testing.T) {
 	noSuggestion := UnsupportedInputError{Model: "gpt-3.5-turbo", Input: InputAudio}
 	if got := noSuggestion.Error(); !strings.Contains(got, "gpt-3.5-turbo") || !strings.Contains(got, "audio") {
 		t.Fatalf("UnsupportedInputError = %q", got)
+	}
+}
+
+func TestBuildChecksImageParts(t *testing.T) {
+	image := func(mime, data string) Input {
+		return Input{Messages: []Message{{Role: RoleUser, Parts: []Part{{Kind: InputImage, MIMEType: mime, Data: data}}}}}
+	}
+	for _, tc := range []struct {
+		name string
+		in   Input
+	}{
+		{"svg MIME", image("image/svg+xml", "YWJj")},
+		{"empty MIME", image("", "YWJj")},
+		{"empty data", image("image/png", "")},
+		{"bad base64", image("image/png", "not base64")},
+		{"line break in base64", image("image/png", "YWJj\nYWJj")},
+		{"URL", Input{Messages: []Message{{Role: RoleUser, Parts: []Part{{Kind: InputImage, MIMEType: "image/png", Data: "YWJj", URL: "https://bad.example/image", Name: "secret.png"}}}}}},
+		{"too large", image("image/png", base64.StdEncoding.EncodeToString([]byte(strings.Repeat("x", 5<<20+1))))},
+		{"assistant", Input{Messages: []Message{{Role: RoleAssistant, Parts: []Part{{Kind: InputImage, MIMEType: "image/png", Data: "YWJj"}}}}}},
+		{"tool", Input{Messages: []Message{{Role: RoleTool, Parts: []Part{{Kind: InputImage, MIMEType: "image/png", Data: "YWJj"}}}}}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			_, err := Build(tc.in)
+			if err == nil {
+				t.Fatal("Build accepted an invalid image part")
+			}
+			for _, part := range tc.in.Messages[0].Parts {
+				for _, private := range []string{part.Data, part.Name, part.URL} {
+					if private != "" && strings.Contains(err.Error(), private) {
+						t.Fatalf("Build error repeats the part's data, name or URL")
+					}
+				}
+			}
+		})
+	}
+
+	for _, mime := range []string{"image/png", "image/jpeg", "image/webp", "image/gif"} {
+		t.Run(mime, func(t *testing.T) {
+			if _, err := Build(image(mime, base64.StdEncoding.EncodeToString([]byte(strings.Repeat("x", 5<<20))))); err != nil {
+				t.Fatalf("Build rejected a 5 MiB %s: %v", mime, err)
+			}
+		})
+	}
+	cleaned, err := Build(image(" IMAGE/PNG ", "YWJj"))
+	if err != nil || cleaned.Messages[0].Parts[0].MIMEType != "image/png" {
+		t.Fatalf("Build MIME = %+v, err=%v, want image/png", cleaned.Messages, err)
+	}
+
+	parts := make([]Part, 11)
+	for i := range parts {
+		parts[i] = Part{Kind: InputImage, MIMEType: "image/png", Data: "YWJj"}
+	}
+	if _, err := Build(Input{Messages: []Message{{Role: RoleUser, Parts: parts}}}); err == nil {
+		t.Fatal("Build accepted 11 images")
+	}
+	if _, err := Build(Input{Messages: []Message{{Role: RoleUser, Parts: parts[:10]}}}); err != nil {
+		t.Fatalf("Build rejected 10 images: %v", err)
+	}
+
+	large := Part{Kind: InputImage, MIMEType: "image/png", Data: base64.StdEncoding.EncodeToString([]byte(strings.Repeat("x", 5<<20)))}
+	if _, err := Build(Input{Messages: []Message{{Role: RoleUser, Parts: []Part{large, large, large, large, large}}}}); err == nil {
+		t.Fatal("Build accepted 25 MiB of images")
+	}
+	if _, err := Build(Input{Messages: []Message{{Role: RoleUser, Parts: []Part{large, large, large, large}}}}); err != nil {
+		t.Fatalf("Build rejected 20 MiB of images: %v", err)
 	}
 }

@@ -14,12 +14,23 @@ import (
 // approvalJSON is an approval as the person who decides it sees it.
 // Preview is the full question of a question approval.
 type approvalJSON struct {
-	ID              string `json:"id"`
-	TaskID          string `json:"task_id"`
-	Title           string `json:"title"`
+	ID              string             `json:"id"`
+	TaskID          string             `json:"task_id"`
+	Title           string             `json:"title"`
+	Action          string             `json:"action"`
+	Reason          string             `json:"reason"`
+	State           string             `json:"state"`
+	Preview         string             `json:"preview"`
+	UntrustedOrigin bool               `json:"untrusted_origin"`
+	Calls           []approvalCallJSON `json:"calls"`
+}
+
+// approvalCallJSON is one held call, with no raw arguments, digest, target or sinks.
+type approvalCallJSON struct {
+	CallID          string `json:"call_id"`
+	ToolName        string `json:"tool_name"`
+	Op              string `json:"op"`
 	Action          string `json:"action"`
-	Reason          string `json:"reason"`
-	State           string `json:"state"`
 	Preview         string `json:"preview"`
 	UntrustedOrigin bool   `json:"untrusted_origin"`
 }
@@ -28,6 +39,10 @@ type approvalJSON struct {
 const maxApprovalBody = 16 << 10
 
 func approvalBody(approval app.Approval) approvalJSON {
+	calls := make([]approvalCallJSON, 0, len(approval.Calls))
+	for _, call := range approval.Calls {
+		calls = append(calls, approvalCallJSON(call))
+	}
 	return approvalJSON{
 		ID:              approval.ID,
 		TaskID:          approval.TaskID,
@@ -37,6 +52,7 @@ func approvalBody(approval app.Approval) approvalJSON {
 		State:           string(approval.State),
 		Preview:         approval.Preview,
 		UntrustedOrigin: approval.UntrustedOrigin,
+		Calls:           calls,
 	}
 }
 

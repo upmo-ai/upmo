@@ -240,7 +240,7 @@ func (r *Registry) ObserveHTTP(service, route string, status int, d time.Duratio
 	r.httpDuration.Observe(d.Seconds(), service, route, st)
 }
 
-// IncSSEStream increments active SSE streams for kind (for example "chat" or "tasks").
+// IncSSEStream increments active SSE streams for kind: "chat", "tasks" or "account".
 func (r *Registry) IncSSEStream(kind string) {
 	if r == nil {
 		return

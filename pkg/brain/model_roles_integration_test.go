@@ -13,6 +13,7 @@ import (
 	"time"
 
 	"github.com/upmo-ai/upmo/internal/identity"
+	"github.com/upmo-ai/upmo/internal/testutil/pgtest"
 )
 
 // roleJSON is one row of the roles answer as the handler writes it.
@@ -57,7 +58,8 @@ func TestModelRolesMatchDispatch(t *testing.T) {
 		}
 	}
 	extractMissing := roleJSON("memory_extract", "configured", "route_missing", routeJSON("", "memory-extract"), "null")
-	embedMissing := roleJSON("memory_embed", "configured", "route_missing", routeJSON("", "memory-embed"), "null")
+	// With no workspace embedding model, and with one that cannot be used.
+	embedNone := roleJSON("memory_embed", "configured", "no_usable_model", "null", "null")
 	installed := roleJSON("chat", "automatic", "ready", routeJSON(defInstall, "chat"), "null")
 
 	requireAnswer(t, "GET signed out", e.send(t, http.MethodGet, "/api/models/roles", "", nil, ""), http.StatusUnauthorized, `{"error":"unauthorized"}`)
@@ -69,10 +71,9 @@ func TestModelRolesMatchDispatch(t *testing.T) {
 		}
 	}
 
-	want(t, "installed chat route", defMember, rolesJSON(installed, extractMissing, embedMissing))
+	want(t, "installed chat route", defMember, rolesJSON(installed, extractMissing, embedNone))
 
-	// The memory routes are read for the caller: extraction on a chat route
-	// they can use, embedding with no house hop.
+	// The extraction route is read for the caller. An embed route changes nothing.
 	e.exec(t, `
 		WITH r AS (
 			INSERT INTO gateway.routes (id, owner_user_id, visibility, installed, name, capability)
@@ -82,28 +83,27 @@ func TestModelRolesMatchDispatch(t *testing.T) {
 		INSERT INTO gateway.route_links (route_id, position, provider_account_id, model, retry_budget)
 		SELECT id, 1, $2::uuid, CASE capability WHEN 'chat' THEN 'own-1' ELSE 'embed-1' END, 0 FROM r`, defMember, defOwn)
 	extractReady := roleJSON("memory_extract", "configured", "ready", routeJSON("00000000-0000-4000-8000-000000000041", "memory-extract"), "null")
-	embedNoHouse := roleJSON("memory_embed", "configured", "no_usable_model", routeJSON("00000000-0000-4000-8000-000000000042", "memory-embed"), "null")
-	want(t, "member memory routes", defMember, rolesJSON(installed, extractReady, embedNoHouse))
-	want(t, "manager does not see the member's memory routes", defManager, rolesJSON(installed, extractMissing, embedMissing))
+	want(t, "member memory routes", defMember, rolesJSON(installed, extractReady, embedNone))
+	want(t, "manager does not see the member's memory routes", defManager, rolesJSON(installed, extractMissing, embedNone))
 
 	// A present chat route that cannot carry chat stays the route.
 	e.exec(t, `UPDATE gateway.routes SET capability = 'stream' WHERE id = $1::uuid`, defInstall)
 	want(t, "installed chat route made stream", defMember, rolesJSON(
-		roleJSON("chat", "automatic", "no_usable_model", routeJSON(defInstall, "chat"), "null"), extractReady, embedNoHouse))
+		roleJSON("chat", "automatic", "no_usable_model", routeJSON(defInstall, "chat"), "null"), extractReady, embedNone))
 
 	// With no chat route the first implicit link of each caller answers.
 	e.exec(t, `DELETE FROM gateway.routes WHERE id = $1::uuid`, defInstall)
-	want(t, "member implicit", defMember, rolesJSON(roleJSON("chat", "automatic", "ready", "null", modelJSON(defOffline, "offline-1")), extractReady, embedNoHouse))
-	want(t, "manager implicit", defManager, rolesJSON(roleJSON("chat", "automatic", "ready", "null", modelJSON(defOther, "other-1")), extractMissing, embedMissing))
-	want(t, "admin implicit", defAdmin, rolesJSON(roleJSON("chat", "automatic", "ready", "null", modelJSON(defWorkspace, "workspace-1")), extractMissing, embedMissing))
+	want(t, "member implicit", defMember, rolesJSON(roleJSON("chat", "automatic", "ready", "null", modelJSON(defOffline, "offline-1")), extractReady, embedNone))
+	want(t, "manager implicit", defManager, rolesJSON(roleJSON("chat", "automatic", "ready", "null", modelJSON(defOther, "other-1")), extractMissing, embedNone))
+	want(t, "admin implicit", defAdmin, rolesJSON(roleJSON("chat", "automatic", "ready", "null", modelJSON(defWorkspace, "workspace-1")), extractMissing, embedNone))
 
 	// A saved model stays ready while dispatch would still try it, Offline too.
 	requireAnswer(t, "PUT own-1", e.do(t, http.MethodPut, "/api/chat/default", `{"account_id":"`+defOwn+`","model_id":"own-1"}`), http.StatusOK,
 		`{"role":"chat","account_id":"`+defOwn+`","model_id":"own-1"}`)
 	savedOwn := roleJSON("chat", "saved", "ready", "null", modelJSON(defOwn, "own-1"))
-	want(t, "saved own-1", defMember, rolesJSON(savedOwn, extractReady, embedNoHouse))
+	want(t, "saved own-1", defMember, rolesJSON(savedOwn, extractReady, embedNone))
 	e.exec(t, `UPDATE gateway.provider_accounts SET status = 'Offline' WHERE id = $1::uuid`, defOwn)
-	want(t, "saved own-1 offline", defMember, rolesJSON(savedOwn, extractReady, embedNoHouse))
+	want(t, "saved own-1 offline", defMember, rolesJSON(savedOwn, extractReady, embedNone))
 
 	// Choices dispatch would skip are stale, and one the member may not use
 	// is never named, even through a visible route that still has its hop.
@@ -118,8 +118,8 @@ func TestModelRolesMatchDispatch(t *testing.T) {
 		e.exec(t, `INSERT INTO chat.defaults (user_id, role, route_id, account_id, model_id) VALUES ($1::uuid, 'chat', NULLIF($2, '')::uuid, NULLIF($3, '')::uuid, NULLIF($4, ''))`,
 			defMember, c.route, c.account, c.model)
 		got := roles(t, defMember)
-		if got != rolesJSON(c.row, extractReady, embedNoHouse) {
-			t.Fatalf("%s:\n got %s\nwant %s", c.name, got, rolesJSON(c.row, extractReady, embedNoHouse))
+		if got != rolesJSON(c.row, extractReady, embedNone) {
+			t.Fatalf("%s:\n got %s\nwant %s", c.name, got, rolesJSON(c.row, extractReady, embedNone))
 		}
 		if strings.Contains(got, "000000000015") || strings.Contains(got, "other-1") {
 			t.Fatalf("%s names an account the member may not use: %s", c.name, got)
@@ -127,24 +127,37 @@ func TestModelRolesMatchDispatch(t *testing.T) {
 	}
 
 	savedRoute := roleJSON("chat", "saved", "ready", routeJSON(defRoute, "mine"), "null")
-	embedRoute := routeJSON("00000000-0000-4000-8000-000000000042", "memory-embed")
-	embedReady := roleJSON("memory_embed", "configured", "ready", embedRoute, "null")
 
-	// Embedding takes only a house hop, and an OpenAI-compatible one only
-	// where its base URL has an embed path.
+	// Embedding uses the workspace's account and model, for every person.
+	const house = "00000000-0000-4000-8000-000000000018"
+	embedReady := roleJSON("memory_embed", "configured", "ready", "null", modelJSON(house, "house-embed-1"))
 	e.exec(t, `
 		INSERT INTO gateway.provider_accounts (id, owner_user_id, visibility, name, provider, adapter, credential_ref, plan_kind, house, status)
-		VALUES ('00000000-0000-4000-8000-000000000018', NULL, 'everyone', 'house', 'openai', 'fake', 'house', 'metered', true, 'Connected')`)
-	e.exec(t, `INSERT INTO gateway.provider_models (account_id, model, position) VALUES ('00000000-0000-4000-8000-000000000018', 'house-embed-1', 1)`)
-	e.exec(t, `
-		INSERT INTO gateway.route_links (route_id, position, provider_account_id, model, retry_budget)
-		VALUES ('00000000-0000-4000-8000-000000000042', 2, '00000000-0000-4000-8000-000000000018', 'house-embed-1', 0)`)
-	want(t, "embed on a house hop", defMember, rolesJSON(savedRoute, extractReady, embedReady))
-	e.exec(t, `UPDATE gateway.provider_accounts SET adapter = 'openai_compat', base_url = 'https://bedrock-mantle.us-east-1.api.aws' WHERE id = '00000000-0000-4000-8000-000000000018'`)
-	want(t, "embed on an OpenAI-compatible house hop with no embed path", defMember, rolesJSON(savedRoute, extractReady,
-		roleJSON("memory_embed", "configured", "no_usable_model", embedRoute, "null")))
-	e.exec(t, `UPDATE gateway.provider_accounts SET base_url = 'https://api.openai.com' WHERE id = '00000000-0000-4000-8000-000000000018'`)
-	want(t, "embed on an OpenAI house hop", defMember, rolesJSON(savedRoute, extractReady, embedReady))
+		VALUES ($1::uuid, NULL, 'everyone', 'house', 'openai', 'fake', 'house', 'metered', true, 'Connected')`, house)
+	e.exec(t, `INSERT INTO gateway.provider_models (account_id, model, position) VALUES ($1::uuid, 'house-embed-1', 1)`, house)
+	want(t, "no embedding model set", defMember, rolesJSON(savedRoute, extractReady, embedNone))
+	pgtest.SetEmbeddingModel(t, e.owner, house, "house-embed-1")
+	want(t, "embedding model set", defMember, rolesJSON(savedRoute, extractReady, embedReady))
+	for _, c := range []struct{ name, account, model, breaks, mends string }{
+		{"disabled", house, "house-embed-1",
+			`UPDATE gateway.provider_accounts SET enabled = false WHERE id = $1::uuid`,
+			`UPDATE gateway.provider_accounts SET enabled = true WHERE id = $1::uuid`},
+		{"retired", house, "house-embed-1",
+			`UPDATE gateway.provider_models SET retired = true WHERE account_id = $1::uuid`,
+			`UPDATE gateway.provider_models SET retired = false WHERE account_id = $1::uuid`},
+		{"no embed path", house, "house-embed-1",
+			`UPDATE gateway.provider_accounts SET adapter = 'openai_compat', base_url = 'https://bedrock-mantle.us-east-1.api.aws' WHERE id = $1::uuid`,
+			`UPDATE gateway.provider_accounts SET adapter = 'fake', base_url = '' WHERE id = $1::uuid`},
+		{"deleted", "00000000-0000-4000-8000-0000000000ff", "house-embed-1", `SELECT $1::uuid`, `SELECT $1::uuid`},
+		{"private, asked by its owner", defOwn, "own-1", `SELECT $1::uuid`, `SELECT $1::uuid`},
+	} {
+		pgtest.SetEmbeddingModel(t, e.owner, c.account, c.model)
+		e.exec(t, c.breaks, c.account)
+		want(t, "embedding account "+c.name, defMember, rolesJSON(savedRoute, extractReady, embedNone))
+		e.exec(t, c.mends, c.account)
+	}
+	pgtest.SetEmbeddingModel(t, e.owner, house, "house-embed-1")
+	want(t, "embedding model usable again", defMember, rolesJSON(savedRoute, extractReady, embedReady))
 
 	// With no gateway URL or key both memory roles are off.
 	for _, off := range []struct{ url, key string }{{"", "k"}, {"http://gateway.invalid", ""}} {
@@ -165,7 +178,7 @@ func TestModelRolesMatchDispatch(t *testing.T) {
 		app.Close()
 		requireAnswer(t, "memory off "+off.url, rec, http.StatusOK, rolesJSON(savedRoute,
 			roleJSON("memory_extract", "configured", "memory_off", routeJSON("", "memory-extract"), "null"),
-			roleJSON("memory_embed", "configured", "memory_off", routeJSON("", "memory-embed"), "null")))
+			roleJSON("memory_embed", "configured", "memory_off", "null", "null")))
 	}
 
 	// A saved model the member could once use is no longer named once the
@@ -190,7 +203,7 @@ func TestModelRolesMatchDispatch(t *testing.T) {
 	e.exec(t, `UPDATE gateway.provider_accounts SET enabled = false`)
 	want(t, "nothing usable", defMember, rolesJSON(roleJSON("chat", "automatic", "no_usable_model", "null", "null"),
 		roleJSON("memory_extract", "configured", "no_usable_model", routeJSON("00000000-0000-4000-8000-000000000041", "memory-extract"), "null"),
-		roleJSON("memory_embed", "configured", "no_usable_model", embedRoute, "null")))
+		roleJSON("memory_embed", "configured", "no_usable_model", "null", "null")))
 
 	if calls := e.adapter.take(); len(calls) != 0 {
 		t.Fatalf("provider calls = %v, want none", calls)

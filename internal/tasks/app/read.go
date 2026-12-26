@@ -1,6 +1,7 @@
 package app
 
 import (
+	"context"
 	"time"
 
 	"github.com/upmo-ai/upmo/internal/tasks/domain"
@@ -40,6 +41,8 @@ type TaskView struct {
 	PlanDigest string
 	Checks     []domain.Check
 	Findings   []domain.ReviewFinding
+	// WaitingReason is the reason of the pending approval, empty when none waits.
+	WaitingReason string
 }
 
 // SubtaskView is a direct child of a task.
@@ -62,3 +65,16 @@ type Event struct {
 
 // MessageType is the Type of an Event that holds a chat line.
 const MessageType = "message"
+
+// TurnType is the Type of an Event that holds the text of a saved agent turn.
+const TurnType = "turn"
+
+// LiveType is the Type of an Event that holds the whole text so far of the
+// agent turn in flight. Only a task stream sends it; "" clears it.
+const LiveType = "live"
+
+// LiveReader reads the live text of a task's turn in flight under the
+// person's own row security. It reports false for no row the person may see.
+type LiveReader interface {
+	LiveText(ctx context.Context, access Access, taskID string) (string, bool, error)
+}

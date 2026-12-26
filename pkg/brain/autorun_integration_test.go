@@ -70,7 +70,7 @@ func TestBrainAutoRunOpenPlanApproveVerifying(t *testing.T) {
 		call := calls.Add(1)
 		w.Header().Set("Content-Type", "application/x-ndjson")
 		if call == 1 {
-			_, _ = fmt.Fprintln(w, `{"done":{"model":"fake","input_tokens":10,"output_tokens":2,"cost_micro_usd":null,"tool_calls":[{"id":"plan","name":"submit_plan","arguments":{"units":[{"unit":1,"title":"Plan","criteria":[{"criterion":1,"text":"Check input files","kind":"rule"},{"criterion":2,"text":"Verify output summary","kind":"rule"}]}]}}]}}`)
+			_, _ = fmt.Fprintln(w, `{"done":{"model":"fake","input_tokens":10,"output_tokens":2,"cost_micro_usd":null,"tool_calls":[{"id":"plan","name":"submit_plan","arguments":{"has_impact":true,"units":[{"unit":1,"title":"Plan","criteria":[{"criterion":1,"text":"Check input files","kind":"rule"},{"criterion":2,"text":"Verify output summary","kind":"rule"}]}]}}]}}`)
 			return
 		}
 		if call == 2 {
@@ -251,7 +251,7 @@ func TestAutoRunAgentUsabilityAtOpen(t *testing.T) {
 
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
 		w.Header().Set("Content-Type", "application/x-ndjson")
-		_, _ = fmt.Fprintln(w, `{"done":{"model":"fake","input_tokens":10,"output_tokens":2,"cost_micro_usd":null,"tool_calls":[{"id":"plan","name":"submit_plan","arguments":{"units":[{"unit":1,"title":"Plan","criteria":[{"criterion":1,"text":"Check input","kind":"rule"},{"criterion":2,"text":"Verify output","kind":"rule"}]}]}}]}}`)
+		_, _ = fmt.Fprintln(w, `{"done":{"model":"fake","input_tokens":10,"output_tokens":2,"cost_micro_usd":null,"tool_calls":[{"id":"plan","name":"submit_plan","arguments":{"has_impact":true,"units":[{"unit":1,"title":"Plan","criteria":[{"criterion":1,"text":"Check input","kind":"rule"},{"criterion":2,"text":"Verify output","kind":"rule"}]}]}}]}}`)
 	}))
 	defer server.Close()
 
@@ -390,4 +390,128 @@ func TestAutoRunAgentUsabilityAtOpen(t *testing.T) {
 			}
 		})
 	}
+}
+
+// An auto_run task stores the plan approval of its agent at open; a replay
+// of the same key and body keeps the first value after the agent changed.
+func TestAutoRunPinsPlanApproval(t *testing.T) {
+	ctx := context.Background()
+	owner := pgtest.New(t)
+	if err := brainops.MigrateAll(ctx, owner); err != nil {
+		t.Fatal(err)
+	}
+	const userID = "018f3b2c-7a10-7c4a-8e11-111111111291"
+	if _, err := owner.Exec(ctx, `
+		INSERT INTO identity.users (email, email_hash, email_hash_key_id, name, role_id, joined_at)
+		VALUES ('pin-install@example.test', sha256('pin-install@example.test'::bytea), 'test', 'Install Owner',
+		        (SELECT id FROM identity.roles WHERE key = 'owner'), now())`); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := owner.Exec(ctx, `
+		INSERT INTO identity.users (id, email, email_hash, email_hash_key_id, name, role_id, joined_at)
+		VALUES ($1::uuid, 'pin-owner@example.test', sha256('pin-owner@example.test'::bytea), 'test', 'Task Owner',
+		        (SELECT id FROM identity.roles WHERE key = 'owner'), now())`, userID); err != nil {
+		t.Fatal(err)
+	}
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		http.Error(w, "no model in this test", http.StatusServiceUnavailable)
+	}))
+	defer server.Close()
+	secret := "upmo_svc_gateway_" + base64.RawStdEncoding.EncodeToString(bytes.Repeat([]byte{'g'}, 32))
+	cfg := Config{
+		Env: "development", PublicURL: "http://localhost:5173", WebAuthnRPID: "localhost",
+		SessionIdle: identity.IdleTimeout, SessionMaxAge: identity.MaxAge, ShutdownTimeout: 2 * time.Second,
+		GatewayURL: server.URL, GatewayKey: secret, ChatRoute: "test", TaskWorkers: 1,
+	}
+	withWorker(t, owner, &cfg)
+	brain, err := New(ctx, cfg, servingPools(t, owner), WithLogger(slog.New(slog.NewTextHandler(io.Discard, nil))))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer brain.Close()
+
+	agentStore := agents.NewStore(brain.deps.App)
+	uid, err := identity.ParseUserID(userID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	token, _, err := identity.Sessions(brain.deps.App, cfg.SessionIdle, cfg.SessionMaxAge).Start(ctx, uid, "passkey", "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	cookie := &http.Cookie{Name: "__Host-upmo_session", Value: token, Path: "/", Secure: true, HttpOnly: true}
+	open := func(body, key string) *httptest.ResponseRecorder {
+		t.Helper()
+		req := httptest.NewRequest(http.MethodPost, "/api/tasks", strings.NewReader(body))
+		req.AddCookie(cookie)
+		req.Header.Set("Idempotency-Key", key)
+		rec := httptest.NewRecorder()
+		brain.Handler().ServeHTTP(rec, req)
+		return rec
+	}
+	openedID := func(t *testing.T, rec *httptest.ResponseRecorder) string {
+		t.Helper()
+		var opened struct {
+			ID string `json:"id"`
+		}
+		if err := json.Unmarshal(rec.Body.Bytes(), &opened); err != nil || opened.ID == "" {
+			t.Fatalf("open body = %s, %v", rec.Body.String(), err)
+		}
+		return opened.ID
+	}
+	approvalOf := func(t *testing.T, taskID string) string {
+		t.Helper()
+		var got string
+		if err := owner.QueryRow(ctx, `SELECT plan_approval FROM tasks.tasks WHERE id = $1::uuid`, taskID).Scan(&got); err != nil {
+			t.Fatal(err)
+		}
+		return got
+	}
+
+	agentIDs := map[string]string{}
+	for _, pref := range []string{"always", "risky", "never"} {
+		agent, err := agents.CreateAgent(ctx, agentStore, nil, agents.Access{UserID: userID, Allow: "agent:create,agent:view,agent:edit"}, agents.AgentFields{
+			Name: "Agent " + pref, Enabled: true, DefaultRoute: "test", PlanApproval: pref, Visibility: agents.VisibilityPrivate,
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		agentIDs[pref] = agent.ID
+		t.Run("1.a "+pref, func(t *testing.T) {
+			rec := open(`{"goal":"Pin `+pref+`","auto_run":true,"agent_id":"`+agent.ID+`"}`, uuid.NewString())
+			if rec.Code != http.StatusCreated {
+				t.Fatalf("open = %d %s, want 201", rec.Code, rec.Body.String())
+			}
+			if got := approvalOf(t, openedID(t, rec)); got != pref {
+				t.Fatalf("task plan_approval = %s, want %s", got, pref)
+			}
+		})
+	}
+
+	t.Run("8.a replay keeps the first preference", func(t *testing.T) {
+		key := uuid.NewString()
+		body := `{"goal":"Pin on replay","auto_run":true,"agent_id":"` + agentIDs["risky"] + `"}`
+		first := open(body, key)
+		if first.Code != http.StatusCreated {
+			t.Fatalf("open = %d %s, want 201", first.Code, first.Body.String())
+		}
+		firstID := openedID(t, first)
+		if _, err := owner.Exec(ctx, `UPDATE agents.agents SET plan_approval = 'always' WHERE id = $1::uuid`, agentIDs["risky"]); err != nil {
+			t.Fatal(err)
+		}
+		again := open(body, key)
+		if again.Code != http.StatusOK {
+			t.Fatalf("replay = %d %s, want 200", again.Code, again.Body.String())
+		}
+		if got := openedID(t, again); got != firstID {
+			t.Fatalf("replay id = %s, want %s", got, firstID)
+		}
+		if got := approvalOf(t, firstID); got != "risky" {
+			t.Fatalf("task plan_approval after agent change = %s, want risky", got)
+		}
+		var count int
+		if err := owner.QueryRow(ctx, `SELECT count(*) FROM tasks.tasks WHERE open_key = $1::uuid`, key).Scan(&count); err != nil || count != 1 {
+			t.Fatalf("tasks for key = %d %v, want 1", count, err)
+		}
+	})
 }

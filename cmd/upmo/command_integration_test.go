@@ -262,6 +262,7 @@ func TestMigrateCommandAppliesAllSchemasAndAgents(t *testing.T) {
 			Insert: []string{"check_criteria", "connector_ids", "created_at", "default_model_id", "default_model_provider", "default_route", "description", "enabled", "id", "installed", "instructions", "knowledge_folder_ids", "name", "owner_user_id", "pack_version", "plan_approval", "role", "slug", "team_ids", "tool_classes", "updated_at", "version", "visibility"},
 			Update: []string{"check_criteria", "connector_ids", "default_model_id", "default_model_provider", "default_route", "description", "enabled", "instructions", "knowledge_folder_ids", "name", "plan_approval", "role", "slug", "team_ids", "tool_classes", "updated_at", "version", "visibility"},
 		},
+		"agents.goose_checksums":  {},
 		"agents.goose_db_version": {},
 		"agents.lessons": {
 			Table:  []string{"DELETE", "INSERT", "SELECT"},
@@ -279,6 +280,7 @@ func TestMigrateCommandAppliesAllSchemasAndAgents(t *testing.T) {
 			Select: []string{"created_at", "id", "kind", "mime", "name", "object_key", "object_type", "owner_user_id", "size_bytes", "store", "task_id", "visibility", "visibility_team_id"},
 			Insert: []string{"created_at", "id", "kind", "mime", "name", "object_key", "object_type", "owner_user_id", "size_bytes", "store", "task_id", "visibility", "visibility_team_id"},
 		},
+		"artifacts.goose_checksums":  {},
 		"artifacts.goose_db_version": {},
 		"audit.anchors":              {},
 		"audit.events": {
@@ -289,6 +291,7 @@ func TestMigrateCommandAppliesAllSchemasAndAgents(t *testing.T) {
 		"audit.events_y2026m11":  {},
 		"audit.events_y2026m12":  {},
 		"audit.events_y2027m01":  {},
+		"audit.goose_checksums":  {},
 		"audit.goose_db_version": {},
 		"audit.head":             {},
 		"audit.pending": {
@@ -324,6 +327,7 @@ func TestMigrateCommandAppliesAllSchemasAndAgents(t *testing.T) {
 			Select: []string{"author_id", "body", "chat_id", "created_at", "id", "kind", "line_id", "private_read", "source_ref", "title", "untrusted"},
 			Insert: []string{"author_id", "body", "chat_id", "created_at", "id", "kind", "line_id", "private_read", "source_ref", "title", "untrusted"},
 		},
+		"chat.goose_checksums":  {},
 		"chat.goose_db_version": {},
 		"chat.holds": {
 			Table:  []string{"INSERT", "SELECT"},
@@ -358,6 +362,7 @@ func TestMigrateCommandAppliesAllSchemasAndAgents(t *testing.T) {
 			Insert: []string{"bar", "fingerprint", "hit", "kind", "route", "total", "updated_at", "verdict"},
 			Update: []string{"bar", "fingerprint", "hit", "kind", "route", "total", "updated_at", "verdict"},
 		},
+		"decisions.goose_checksums":  {},
 		"decisions.goose_db_version": {},
 		"gateway.account_models_seen": {
 			Table:  []string{"DELETE", "INSERT", "SELECT"},
@@ -372,6 +377,11 @@ func TestMigrateCommandAppliesAllSchemasAndAgents(t *testing.T) {
 			Insert: []string{"ciphertext", "created_at", "key_id", "nonce", "ref", "wrap_nonce", "wrapped_key"},
 			Update: []string{"ciphertext", "created_at", "key_id", "nonce", "wrap_nonce", "wrapped_key"},
 		},
+		"gateway.embedding_reindex": {
+			Table:  []string{"SELECT"},
+			Select: []string{"account_id", "done", "error", "failing_since", "finished_at", "id", "model", "progress_at", "run_id", "started_at", "started_by", "state", "total"},
+		},
+		"gateway.goose_checksums":  {},
 		"gateway.goose_db_version": {},
 		"gateway.ledger": {
 			Table:  []string{"SELECT"},
@@ -429,6 +439,7 @@ func TestMigrateCommandAppliesAllSchemasAndAgents(t *testing.T) {
 		"gateway.usage_limits": {
 			Select: []string{"amount_micro_usd", "kind", "subject_id", "updated_at"},
 		},
+		"gateway.usage_notices": {},
 		"gateway.usage_spend": {
 			Select: []string{"held_micro_usd", "kind", "period_start", "spent_micro_usd", "subject_id"},
 		},
@@ -438,17 +449,14 @@ func TestMigrateCommandAppliesAllSchemasAndAgents(t *testing.T) {
 			Update: []string{"last_used_at"},
 		},
 		"identity.connector_grants": {
-			Table:  []string{"DELETE", "INSERT", "SELECT"},
+			Table:  []string{"SELECT"},
 			Select: []string{"changes", "connector", "resource_ids", "resource_scope", "user_id"},
-			Insert: []string{"changes", "connector", "resource_ids", "resource_scope", "user_id"},
-			Update: []string{"changes", "resource_ids", "resource_scope"},
 		},
+		"identity.goose_checksums":  {},
 		"identity.goose_db_version": {},
 		"identity.passkeys": {
-			Table:  []string{"DELETE", "INSERT", "SELECT", "UPDATE"},
+			Table:  []string{"SELECT"},
 			Select: []string{"aaguid", "attestation", "backup_eligible", "backup_state", "created_at", "credential_id", "id", "last_used_at", "name", "public_key", "sign_count", "transports", "user_id"},
-			Insert: []string{"aaguid", "attestation", "backup_eligible", "backup_state", "created_at", "credential_id", "id", "last_used_at", "name", "public_key", "sign_count", "transports", "user_id"},
-			Update: []string{"aaguid", "attestation", "backup_eligible", "backup_state", "created_at", "credential_id", "id", "last_used_at", "name", "public_key", "sign_count", "transports", "user_id"},
 		},
 		"identity.password_verify_window": {},
 		"identity.provision_nonces":       {},
@@ -480,54 +488,40 @@ func TestMigrateCommandAppliesAllSchemasAndAgents(t *testing.T) {
 			Table:  []string{"SELECT"},
 			Select: []string{"external_id", "id", "name"},
 		},
-		"identity.throttle": {
-			Table:  []string{"DELETE", "INSERT", "SELECT", "UPDATE"},
-			Select: []string{"key", "tokens", "updated_at"},
-			Insert: []string{"key", "tokens", "updated_at"},
-			Update: []string{"key", "tokens", "updated_at"},
-		},
+		"identity.throttle": {},
 		"identity.users": {
 			Select: []string{"avatar_key", "disabled_at", "email_hash", "email_hash_key_id", "external_id", "id", "invited_at", "joined_at", "locale", "name", "passkey_offered_at", "role_id", "time_zone", "webauthn_handle"},
 			Update: []string{"joined_at", "passkey_offered_at", "password_hash", "webauthn_handle"},
 		},
 		"identity.webauthn_challenges": {
-			Table:  []string{"DELETE", "INSERT", "UPDATE"},
+			Table:  []string{"DELETE"},
 			Select: []string{"expires_at", "purpose", "user_id"},
 			Insert: []string{"expires_at", "purpose", "session", "token_hash", "user_id"},
-			Update: []string{"expires_at", "purpose", "session", "token_hash", "user_id"},
 		},
 		"identity.workspace": {
 			Table:  []string{"SELECT"},
-			Select: []string{"allow_member_agents", "allow_member_connectors", "allow_member_providers", "allow_member_routes", "default_agent_id", "default_route", "id", "locale", "logo_url", "name", "spend_ceiling_micro_usd", "sso_required", "time_zone", "updated_at"},
-			Update: []string{"allow_member_agents", "allow_member_connectors", "allow_member_providers", "allow_member_routes", "default_agent_id", "default_route", "locale", "logo_url", "name", "sso_required", "time_zone", "updated_at"},
+			Select: []string{"allow_member_agents", "allow_member_connectors", "allow_member_providers", "allow_member_routes", "audit_client_details", "default_agent_id", "default_route", "embed_account_id", "embed_model", "id", "locale", "logo_url", "name", "spend_ceiling_micro_usd", "sso_required", "time_zone", "updated_at"},
+			Update: []string{"allow_member_agents", "allow_member_connectors", "allow_member_providers", "allow_member_routes", "audit_client_details", "default_agent_id", "default_route", "locale", "logo_url", "name", "sso_required", "time_zone", "updated_at"},
 		},
 		"knowledge.chunks": {
 			Table:  []string{"DELETE", "INSERT", "SELECT"},
 			Select: []string{"body", "body_tsv", "context_prefix", "embedding", "embedding_model", "folder_id", "heading_path", "language", "prefix_tsv", "revision", "seq", "source_id", "trust"},
 			Insert: []string{"body", "body_tsv", "context_prefix", "embedding", "embedding_model", "folder_id", "heading_path", "language", "prefix_tsv", "revision", "seq", "source_id", "trust"},
 		},
-		"knowledge.embed_models": {
-			Table:  []string{"INSERT", "SELECT"},
-			Select: []string{"model"},
-			Insert: []string{"model"},
-		},
+		"knowledge.chunk_vectors_next": {},
 		"knowledge.folders": {
 			Table:  []string{"DELETE", "INSERT", "SELECT"},
 			Select: []string{"id", "name", "object_type", "owner_user_id", "visibility", "visibility_team_id"},
 			Insert: []string{"id", "name", "object_type", "owner_user_id", "visibility", "visibility_team_id"},
 			Update: []string{"id", "name", "object_type", "visibility", "visibility_team_id"},
 		},
+		"knowledge.goose_checksums":  {},
 		"knowledge.goose_db_version": {},
 		"knowledge.sources": {
 			Table:  []string{"DELETE", "INSERT", "SELECT"},
 			Select: []string{"blob_key", "body", "error", "folder_id", "id", "kind", "language", "provenance", "revision", "sha256", "source_ref", "status", "title", "updated_at"},
 			Insert: []string{"blob_key", "body", "error", "folder_id", "id", "kind", "language", "provenance", "revision", "sha256", "source_ref", "status", "title", "updated_at"},
 			Update: []string{"blob_key", "body", "error", "kind", "language", "provenance", "revision", "sha256", "source_ref", "status", "title", "updated_at"},
-		},
-		"memory.embed_models": {
-			Table:  []string{"DELETE", "INSERT", "SELECT"},
-			Select: []string{"model", "user_id"},
-			Insert: []string{"model", "user_id"},
 		},
 		"memory.extracts": {
 			Table:  []string{"INSERT", "SELECT"},
@@ -540,13 +534,16 @@ func TestMigrateCommandAppliesAllSchemasAndAgents(t *testing.T) {
 			Insert: []string{"claim", "claim_hash", "claim_tsv", "created_at", "embedding", "embedding_model", "id", "invalid_at", "last_confirmed_at", "source_id", "source_kind", "source_seq", "superseded_by", "trust", "user_id", "valid_from"},
 			Update: []string{"embedding", "embedding_model", "invalid_at", "last_confirmed_at", "superseded_by"},
 		},
-		"memory.goose_db_version": {},
+		"memory.fact_vectors_next": {},
+		"memory.goose_checksums":   {},
+		"memory.goose_db_version":  {},
 		"memory.profiles": {
 			Table:  []string{"INSERT", "SELECT"},
 			Select: []string{"body", "updated_at", "user_id"},
 			Insert: []string{"body", "updated_at", "user_id"},
 			Update: []string{"body", "updated_at"},
 		},
+		"notices.goose_checksums":  {},
 		"notices.goose_db_version": {},
 		"notices.notifications": {
 			Table:  []string{"INSERT", "SELECT"},
@@ -554,6 +551,7 @@ func TestMigrateCommandAppliesAllSchemasAndAgents(t *testing.T) {
 			Insert: []string{"created_at", "dismissed_at", "id", "kind", "task_id", "title", "user_id"},
 			Update: []string{"dismissed_at"},
 		},
+		"platform.goose_checksums":  {},
 		"platform.goose_db_version": {},
 		"platform.outbox": {
 			Table:  []string{"DELETE", "INSERT", "SELECT", "UPDATE"},
@@ -586,6 +584,7 @@ func TestMigrateCommandAppliesAllSchemasAndAgents(t *testing.T) {
 			Insert: []string{"created_at", "metadata", "name", "paused_at", "updated_at"},
 			Update: []string{"created_at", "metadata", "name", "paused_at", "updated_at"},
 		},
+		"runtime.goose_checksums":  {},
 		"runtime.goose_db_version": {},
 		"runtime.task_sandboxes": {
 			Table:  []string{"DELETE"},
@@ -606,15 +605,14 @@ func TestMigrateCommandAppliesAllSchemasAndAgents(t *testing.T) {
 			Update: []string{"answer", "decided_at", "state"},
 		},
 		"tasks.automation_fires": {
-			Table:  []string{"INSERT", "SELECT"},
-			Select: []string{"automation_id", "dedup_key", "task_id"},
-			Insert: []string{"automation_id", "dedup_key", "task_id"},
+			Table:  []string{"SELECT"},
+			Select: []string{"automation_id", "dedup_key", "fired_at", "outcome", "reason", "task_id"},
+			Insert: []string{"automation_id", "dedup_key", "outcome", "reason", "task_id"},
 		},
 		"tasks.automations": {
-			Table:  []string{"INSERT", "SELECT"},
-			Select: []string{"failures", "id", "kind", "mode", "owner_user_id", "reason", "spec", "template_id"},
-			Insert: []string{"failures", "id", "kind", "mode", "owner_user_id", "reason", "spec", "template_id"},
-			Update: []string{"failures", "mode", "owner_user_id", "reason"},
+			Select: []string{"armed_at", "failures", "id", "kind", "mode", "name", "next_fire_at", "notify", "owner_user_id", "reason", "spec", "template_id", "time_zone"},
+			Insert: []string{"kind", "name", "notify", "owner_user_id", "spec", "template_id", "time_zone"},
+			Update: []string{"mode", "owner_user_id", "reason"},
 		},
 		"tasks.chat_events": {
 			Table:  []string{"SELECT"},
@@ -634,6 +632,7 @@ func TestMigrateCommandAppliesAllSchemasAndAgents(t *testing.T) {
 			Table:  []string{"SELECT"},
 			Select: []string{"body", "created_at", "id", "kind", "private_read", "run_id", "source_ref", "task_id", "title", "untrusted"},
 		},
+		"tasks.goose_checksums":  {},
 		"tasks.goose_db_version": {},
 		"tasks.orphan_charges":   {},
 		"tasks.run_events": {
@@ -655,8 +654,8 @@ func TestMigrateCommandAppliesAllSchemasAndAgents(t *testing.T) {
 		},
 		"tasks.tasks": {
 			Table:  []string{"DELETE", "INSERT", "SELECT"},
-			Select: []string{"agent_id", "agent_version", "allow", "automation_id", "awaiting", "budget", "cause", "claim_token", "dry_run", "failures", "flow", "goal", "held", "id", "last_gap", "lease_until", "object_type", "open_digest", "open_key", "owner_user_id", "parent_id", "parent_seen", "passes", "pause_reason", "paused", "plan", "plan_approval", "plan_digest", "private_read", "replanned", "repo", "reserved", "result", "runner_owned", "source_chat_id", "spent", "stalls", "status", "tainted", "template_id", "up_to_line_id", "updated_at", "visibility", "visibility_team_id", "worktree"},
-			Insert: []string{"agent_id", "agent_version", "allow", "automation_id", "awaiting", "budget", "cause", "claim_token", "dry_run", "failures", "flow", "goal", "held", "id", "last_gap", "lease_until", "object_type", "open_digest", "open_key", "owner_user_id", "parent_id", "parent_seen", "passes", "pause_reason", "paused", "plan", "plan_approval", "plan_digest", "private_read", "replanned", "repo", "reserved", "result", "runner_owned", "source_chat_id", "spent", "stalls", "status", "tainted", "template_id", "up_to_line_id", "updated_at", "visibility", "visibility_team_id", "worktree"},
+			Select: []string{"agent_id", "agent_version", "allow", "automation_id", "awaiting", "budget", "cause", "claim_token", "decision_seen", "dry_run", "failures", "flow", "goal", "held", "id", "last_gap", "lease_until", "object_type", "open_digest", "open_key", "owner_user_id", "parent_id", "parent_seen", "passes", "pause_reason", "paused", "plan", "plan_approval", "plan_digest", "private_read", "replanned", "repo", "reserved", "result", "runner_owned", "source_chat_id", "spent", "stalls", "status", "tainted", "template_id", "up_to_line_id", "updated_at", "visibility", "visibility_team_id", "worktree"},
+			Insert: []string{"agent_id", "agent_version", "allow", "automation_id", "awaiting", "budget", "cause", "claim_token", "decision_seen", "dry_run", "failures", "flow", "goal", "held", "id", "last_gap", "lease_until", "object_type", "open_digest", "open_key", "owner_user_id", "parent_id", "parent_seen", "passes", "pause_reason", "paused", "plan", "plan_approval", "plan_digest", "private_read", "replanned", "repo", "reserved", "result", "runner_owned", "source_chat_id", "spent", "stalls", "status", "tainted", "template_id", "up_to_line_id", "updated_at", "visibility", "visibility_team_id", "worktree"},
 			Update: []string{"allow", "automation_id", "budget", "cause", "goal", "id", "object_type", "parent_id", "paused", "result", "status", "updated_at", "visibility", "visibility_team_id", "worktree"},
 		},
 		"tasks.template_deliveries": {
@@ -681,10 +680,26 @@ func TestMigrateCommandAppliesAllSchemasAndAgents(t *testing.T) {
 			Table:  []string{"SELECT"},
 			Select: []string{"actor", "body", "cost_micro_usd", "created_at", "id", "input_tokens", "is_error", "model", "offloaded", "output_tokens", "private_read", "role", "run_id", "seq", "tainted", "task_id", "tool_calls", "tool_id", "tool_name"},
 		},
+		"tasks.live_turns": {
+			Table:  []string{"SELECT"},
+			Select: []string{"body", "id", "private_read", "task_id", "updated_at"},
+		},
 	}
 
 	gotPrivs := grantMap(t, owner, "upmo_app", wantSchemas)
 	compareGrantMap(t, "upmo_app", gotPrivs, wantPrivs)
+	// The spend limit notice markers are the worker's alone.
+	for _, role := range []string{"upmo_app", "upmo_gateway"} {
+		var granted bool
+		if err := owner.QueryRow(ctx, `
+			SELECT has_table_privilege($1, 'gateway.usage_notices', 'SELECT, INSERT, UPDATE, DELETE, TRUNCATE')
+			    OR has_any_column_privilege($1, 'gateway.usage_notices', 'SELECT, INSERT, UPDATE')`, role).Scan(&granted); err != nil {
+			t.Fatal(err)
+		}
+		if granted {
+			t.Errorf("%s has a privilege on gateway.usage_notices, want none", role)
+		}
+	}
 	var redactedTurnsAppExec, redactedTurnsPublicExec bool
 	if err := owner.QueryRow(ctx, `
 		SELECT has_function_privilege('upmo_app', p.oid, 'EXECUTE'),
@@ -754,6 +769,34 @@ func TestMigrateCommandAppliesAllSchemasAndAgents(t *testing.T) {
 	if !endAppExec || endRunnerExec || endPublicExec || endPublicACL || !endDefiner || !endPinned {
 		t.Fatalf("tasks.end_task: upmo_app=%t upmo_runner=%t public=%t public_acl=%t prosecdef=%t search_path=%t, want true/false/false/false/true/true",
 			endAppExec, endRunnerExec, endPublicExec, endPublicACL, endDefiner, endPinned)
+	}
+	for _, want := range []struct {
+		fn              string
+		appExec, runner bool
+	}{
+		{"tasks.count_automation_fire(uuid, boolean)", true, false},
+		{"tasks.automations_due(integer)", false, true},
+	} {
+		var appExec, runnerExec, publicExec, publicACL, definer, pinned bool
+		if err := owner.QueryRow(ctx, `
+			SELECT has_function_privilege('upmo_app', p.oid, 'EXECUTE'),
+			       has_function_privilege('upmo_runner', p.oid, 'EXECUTE'),
+			       has_function_privilege('public', p.oid, 'EXECUTE'),
+			       EXISTS (
+			         SELECT 1 FROM pg_catalog.aclexplode(COALESCE(p.proacl, pg_catalog.acldefault('f', p.proowner))) AS acl
+			         WHERE acl.grantee = 0 AND acl.privilege_type = 'EXECUTE'
+			       ),
+			       p.prosecdef,
+			       'search_path=pg_catalog' = ANY (COALESCE(p.proconfig, '{}'))
+			FROM pg_catalog.pg_proc AS p
+			WHERE p.oid = $1::regprocedure`, want.fn).Scan(
+			&appExec, &runnerExec, &publicExec, &publicACL, &definer, &pinned,
+		); err != nil {
+			t.Fatalf("%s: %v", want.fn, err)
+		}
+		if appExec != want.appExec || runnerExec != want.runner || publicExec || publicACL || !definer || !pinned {
+			t.Errorf("%s: app=%t runner=%t public=%t public_acl=%t definer=%t pinned=%t", want.fn, appExec, runnerExec, publicExec, publicACL, definer, pinned)
+		}
 	}
 	for _, fn := range []string{
 		"runtime.fill_task_sandbox(uuid, text, timestamptz, bytea)",
@@ -934,11 +977,11 @@ func TestRunnerGrantMap(t *testing.T) {
 	for tbl := range got {
 		want[tbl] = rolePrivs{}
 	}
-	taskCols := []string{"agent_id", "agent_version", "allow", "automation_id", "awaiting", "budget", "cause", "claim_token", "dry_run", "failures", "flow", "goal", "held", "id", "last_gap", "lease_until", "object_type", "open_digest", "open_key", "owner_user_id", "parent_id", "parent_seen", "passes", "pause_reason", "paused", "plan", "plan_approval", "plan_digest", "private_read", "replanned", "repo", "reserved", "result", "runner_owned", "source_chat_id", "spent", "stalls", "status", "tainted", "template_id", "up_to_line_id", "updated_at", "visibility", "visibility_team_id", "worktree"}
+	taskCols := []string{"agent_id", "agent_version", "allow", "automation_id", "awaiting", "budget", "cause", "claim_token", "decision_seen", "dry_run", "failures", "flow", "goal", "held", "id", "last_gap", "lease_until", "object_type", "open_digest", "open_key", "owner_user_id", "parent_id", "parent_seen", "passes", "pause_reason", "paused", "plan", "plan_approval", "plan_digest", "private_read", "replanned", "repo", "reserved", "result", "runner_owned", "source_chat_id", "spent", "stalls", "status", "tainted", "template_id", "up_to_line_id", "updated_at", "visibility", "visibility_team_id", "worktree"}
 	want["tasks.tasks"] = rolePrivs{
 		Table:  []string{"SELECT"},
 		Select: taskCols,
-		Update: []string{"awaiting", "cause", "claim_token", "failures", "last_gap", "lease_until", "parent_seen", "passes", "paused", "plan", "plan_digest", "private_read", "replanned", "reserved", "result", "spent", "stalls", "status", "tainted", "updated_at"},
+		Update: []string{"awaiting", "cause", "claim_token", "decision_seen", "failures", "last_gap", "lease_until", "parent_seen", "passes", "paused", "plan", "plan_digest", "private_read", "replanned", "reserved", "result", "spent", "stalls", "status", "tainted", "updated_at"},
 	}
 	checkCols := []string{"at", "batch", "code", "criterion", "digest", "excerpt", "kind", "model", "name", "regressed", "same_model", "seq", "task_id", "unit", "verdict"}
 	want["tasks.checks"] = rolePrivs{Table: []string{"INSERT", "SELECT"}, Select: checkCols, Insert: checkCols}
@@ -953,6 +996,8 @@ func TestRunnerGrantMap(t *testing.T) {
 	want["tasks.findings"] = rolePrivs{Table: []string{"INSERT", "SELECT"}, Select: findingsTableCols, Insert: findingsTableCols}
 	turnCols := []string{"actor", "body", "cost_micro_usd", "created_at", "id", "input_tokens", "is_error", "model", "offloaded", "output_tokens", "private_read", "role", "run_id", "seq", "tainted", "task_id", "tool_calls", "tool_id", "tool_name"}
 	want["tasks.turns"] = rolePrivs{Table: []string{"INSERT", "SELECT"}, Select: turnCols, Insert: turnCols}
+	liveCols := []string{"body", "id", "private_read", "task_id", "updated_at"}
+	want["tasks.live_turns"] = rolePrivs{Table: []string{"INSERT", "SELECT", "UPDATE"}, Select: liveCols, Insert: liveCols, Update: liveCols}
 	approvalCols := []string{"action", "answer", "calls", "created_at", "decided_at", "from_status", "id", "preview", "reason", "state", "task_id", "tool", "untrusted_origin", "user_id"}
 	want["tasks.approvals"] = rolePrivs{Table: []string{"INSERT", "SELECT"}, Select: approvalCols, Insert: approvalCols, Update: []string{"decided_at", "state"}}
 	eventCols := []string{"actor", "at", "from_status", "id", "input", "seq", "task_id", "to_status"}
@@ -967,6 +1012,8 @@ func TestRunnerGrantMap(t *testing.T) {
 	want["tasks.settlements"] = rolePrivs{Table: []string{"INSERT", "SELECT"}, Select: settlementCols, Insert: settlementCols, Update: []string{"amount"}}
 	orphanChargeCols := []string{"amount", "created_at", "task_id", "token"}
 	want["tasks.orphan_charges"] = rolePrivs{Table: []string{"INSERT", "SELECT"}, Select: orphanChargeCols, Insert: orphanChargeCols}
+	automationCols := []string{"armed_at", "id", "kind", "mode", "next_fire_at", "owner_user_id", "spec", "time_zone"}
+	want["tasks.automations"] = rolePrivs{Select: automationCols, Update: []string{"next_fire_at"}}
 	want["audit.pending"] = rolePrivs{
 		Table:  []string{"INSERT"},
 		Insert: []string{"action", "actor_id", "actor_role_id", "actor_type", "changes", "credential_id", "credential_type", "id", "occurred_at", "outcome", "reason", "request_id", "service", "source_ip", "target_id", "target_type", "user_agent"},

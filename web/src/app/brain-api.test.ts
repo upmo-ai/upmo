@@ -60,6 +60,7 @@ describe("toTask", () => {
       agent_id: null,
       run_state: null,
       pause_reason: null,
+      waiting_reason: null,
       cost: "US$2.10",
       spendLimit: "US$5.00",
       spentMicroUsd: 2_100_000,
@@ -93,6 +94,13 @@ describe("toTask", () => {
 
   it("maps the awaiting run state", () => {
     expect(toTask({ ...head, runner_owned: true, run_state: "awaiting" })).toMatchObject({ run_state: "awaiting" });
+  });
+
+  it("UPM-238 maps waiting_reason, null when absent, and refuses a number", () => {
+    expect(toTask({ ...head, waiting_reason: "plan" }).waiting_reason).toBe("plan");
+    expect(toTask({ ...head, waiting_reason: null }).waiting_reason).toBeNull();
+    expect(toTask(head).waiting_reason).toBeNull();
+    expect(() => toTask({ ...head, waiting_reason: 7 })).toThrow("The brain sent no waiting_reason.");
   });
 
   it("refuses unknown run states and pause reasons", () => {
@@ -187,8 +195,20 @@ describe("toApproval", () => {
       state: "pending",
       preview: "",
       untrustedOrigin: false,
+      calls: [],
     });
     expect(toApproval({ ...sent, state: "denied" }).state).toBe("denied");
+  });
+
+  it("UPM-238 maps the held calls, [] when absent, and refuses a call with no text preview", () => {
+    const call = { call_id: "c1", tool_name: "mail.send", op: "change", action: "Reply to Sam", preview: "to: sam@example.test", untrusted_origin: true };
+    expect(toApproval({ ...sent, calls: [call] }).calls).toEqual([
+      { callId: "c1", toolName: "mail.send", op: "change", action: "Reply to Sam", preview: "to: sam@example.test", untrustedOrigin: true },
+    ]);
+    expect(toApproval({ ...sent, calls: [] }).calls).toEqual([]);
+    expect(toApproval(sent).calls).toEqual([]);
+    expect(() => toApproval({ ...sent, calls: [{ ...call, preview: 7 }] })).toThrow("The brain sent no preview.");
+    expect(() => toApproval({ ...sent, calls: [{ ...call, untrusted_origin: "yes" }] })).toThrow("The brain sent no untrusted_origin.");
   });
 
   it("UPM-432 maps preview and untrusted_origin, with defaults when absent", () => {
@@ -502,6 +522,28 @@ describe("toChat and toChatLine", () => {
       status: "done",
     });
     expect(() => toChatLine({ ...failed, attempts: [{ model: "gpt-x" }] })).toThrow("no reason");
+  });
+
+  it("keeps a spend limit and its reset day only when both are ones chat shows", () => {
+    const limited = (limit: unknown, resets_on: unknown) =>
+      toChatLine({
+        ...assistantLine,
+        status: "failed",
+        attempts: [{ model: "", reason: "spend limit reached", limit, resets_on }],
+      }).attempts;
+    for (const kind of ["person", "workspace", "ceiling"]) {
+      expect(limited(kind, "2027-01-01")).toEqual([{ model: "", reason: "spend limit reached", limit: kind, resets_on: "2027-01-01" }]);
+    }
+    for (const [kind, day] of [
+      ["automation", "2027-01-01"],
+      ["other", "2027-01-01"],
+      ["person", "soon"],
+      ["person", "2027-02-30"],
+      ["person", undefined],
+      [undefined, "2027-01-01"],
+    ]) {
+      expect(limited(kind, day)).toEqual([{ model: "", reason: "spend limit reached" }]);
+    }
   });
 
   it("keeps an unknown assistant cost null, never zero", () => {
@@ -1145,7 +1187,7 @@ describe("createBrainApi models", () => {
     { role: "chat", source: "saved", state: "ready", route: null, model: { account_id: "a1", model_id: "m1" } },
     { role: "summarize", source: "reply", state: "same_as_reply", route: null, model: null },
     { role: "memory_extract", source: "configured", state: "route_missing", route: { id: null, name: "memory-extract" }, model: null },
-    { role: "memory_embed", source: "configured", state: "memory_off", route: { id: null, name: "memory-embed" }, model: null },
+    { role: "memory_embed", source: "configured", state: "memory_off", route: null, model: null },
   ];
 
   it("reads the roles, saves and clears the chat default, and has no decisions client", async () => {

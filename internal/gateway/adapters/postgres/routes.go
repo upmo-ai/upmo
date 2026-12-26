@@ -23,11 +23,88 @@ type Store struct {
 }
 
 var (
-	_ app.Teams        = Store{}
-	_ app.UserRoutes   = Store{}
-	_ app.IDRoutes     = Store{}
-	_ app.ChatAccounts = Store{}
+	_ app.Teams              = Store{}
+	_ app.UserRoutes         = Store{}
+	_ app.IDRoutes           = Store{}
+	_ app.ChatAccounts       = Store{}
+	_ app.WorkspaceEmbedding = Store{}
+	_ app.ReindexEmbedding   = Store{}
 )
+
+// EmbeddingLink reads the workspace setting and only returns an account that
+// remains enabled, house or shared with everyone, and has not retired it.
+func (s Store) EmbeddingLink(ctx context.Context) (domain.Link, error) {
+	var link domain.Link
+	err := s.Pool.QueryRow(ctx, `
+		SELECT a.id::text, COALESCE(NULLIF(a.provider, ''), a.adapter), a.adapter,
+		       a.credential_ref, a.plan_kind, NOT a.enabled, a.house, a.base_url,
+		       `+accountReach("a")+`, setting.model
+		FROM identity.embedding_model() AS setting
+		JOIN gateway.provider_accounts AS a ON a.id = setting.account_id
+		WHERE setting.account_id IS NOT NULL
+		  AND setting.model <> ''
+		  AND a.enabled
+		  AND (a.house OR a.visibility = 'everyone')
+		  AND NOT EXISTS (
+		    SELECT 1 FROM gateway.provider_models AS pm
+		    WHERE pm.account_id = a.id AND pm.model = setting.model AND pm.retired
+		  )`).Scan(
+		&link.Account.ID, &link.Account.Provider, &link.Account.Adapter, &link.Account.CredentialRef,
+		&link.Account.PlanKind, &link.Account.Disabled, &link.Account.House, &link.Account.BaseURL,
+		&link.Account.OwnerUserID, &link.Account.Visibility, &link.Account.TeamIDs, &link.Model,
+	)
+	if err == nil {
+		return link, nil
+	}
+	if !errors.Is(err, pgx.ErrNoRows) {
+		return domain.Link{}, err
+	}
+	var model string
+	if err := s.Pool.QueryRow(ctx, `SELECT model FROM identity.embedding_model()`).Scan(&model); err != nil {
+		return domain.Link{}, err
+	}
+	if model == "" {
+		return domain.Link{}, domain.ErrNoEmbeddingModel
+	}
+	return domain.Link{}, domain.ErrEmbeddingAccount
+}
+
+// ReindexLink reads the running reindex target and applies the same usable
+// account checks as the workspace embedding setting.
+func (s Store) ReindexLink(ctx context.Context) (domain.Link, error) {
+	var link domain.Link
+	err := s.Pool.QueryRow(ctx, `
+		SELECT a.id::text, COALESCE(NULLIF(a.provider, ''), a.adapter), a.adapter,
+		       a.credential_ref, a.plan_kind, NOT a.enabled, a.house, a.base_url,
+		       `+accountReach("a")+`, reindex.model
+		FROM gateway.embedding_reindex AS reindex
+		JOIN gateway.provider_accounts AS a ON a.id = reindex.account_id
+		WHERE reindex.id AND reindex.state = 'running'
+		  AND a.enabled
+		  AND (a.house OR a.visibility = 'everyone')
+		  AND NOT EXISTS (
+		    SELECT 1 FROM gateway.provider_models AS pm
+		    WHERE pm.account_id = a.id AND pm.model = reindex.model AND pm.retired
+		  )`).Scan(
+		&link.Account.ID, &link.Account.Provider, &link.Account.Adapter, &link.Account.CredentialRef,
+		&link.Account.PlanKind, &link.Account.Disabled, &link.Account.House, &link.Account.BaseURL,
+		&link.Account.OwnerUserID, &link.Account.Visibility, &link.Account.TeamIDs, &link.Model,
+	)
+	if err == nil {
+		return link, nil
+	}
+	if !errors.Is(err, pgx.ErrNoRows) {
+		return domain.Link{}, err
+	}
+	var running bool
+	if err := s.Pool.QueryRow(ctx, `SELECT EXISTS (SELECT 1 FROM gateway.embedding_reindex WHERE id AND state = 'running')`).Scan(&running); err != nil {
+		return domain.Link{}, err
+	}
+	if !running {
+		return domain.Link{}, domain.ErrNoReindex
+	}
+	return domain.Link{}, domain.ErrReindexEmbeddingAccount
+}
 
 // accountTeams is the ids of the teams an account is shared with, as text. It
 // is empty for a private account and for one shared with everyone.
@@ -97,7 +174,8 @@ func (s Store) ByName(ctx context.Context, name string) (domain.Route, error) {
 // ByNameFor loads one route by name for the calling principal. System workers
 // (who.User == "") only resolve installed or shared routes; user requests
 // resolve routes the user can use via identity.can_use, narrowed to who.TeamID
-// when set.
+// when set. A private route resolves only while the workspace lets the person
+// have one (identity.member_routes_allowed).
 func (s Store) ByNameFor(ctx context.Context, name string, who domain.Principal) (domain.Route, error) {
 	if who.User == "" {
 		return s.ByName(ctx, name)
@@ -143,7 +221,8 @@ func (s Store) ByNameFor(ctx context.Context, name string, who domain.Principal)
 		SELECT id::text, name, capability, decision
 		FROM gateway.routes
 		WHERE name = $1
-		  AND (installed OR identity.can_use($2::uuid, COALESCE($3::uuid[], '{}'), owner_user_id, visibility, team_ids))
+		  AND (installed OR (identity.can_use($2::uuid, COALESCE($3::uuid[], '{}'), owner_user_id, visibility, team_ids)
+		    AND (visibility <> 'private' OR identity.member_routes_allowed())))
 		ORDER BY installed DESC, (visibility <> 'private') DESC, id
 		LIMIT 1`, name, who.User, teams).Scan(&routeID, &r.Name, &cap, &decision)
 	if errors.Is(err, pgx.ErrNoRows) {
@@ -198,7 +277,8 @@ func (s Store) ByIDFor(ctx context.Context, id string, who domain.Principal) (do
 			EXISTS (SELECT 1 FROM gateway.route_links AS link WHERE link.route_id = r.id)
 		FROM gateway.routes AS r
 		WHERE id = $1::uuid
-		  AND (installed OR identity.can_use($2::uuid, COALESCE($3::uuid[], '{}'), owner_user_id, visibility, team_ids))`,
+		  AND (installed OR (identity.can_use($2::uuid, COALESCE($3::uuid[], '{}'), owner_user_id, visibility, team_ids)
+		    AND (visibility <> 'private' OR identity.member_routes_allowed())))`,
 		id, who.User, teams).Scan(&routeID, &r.Name, &cap, &decision, &hasLinks)
 	if errors.Is(err, pgx.ErrNoRows) {
 		return domain.Route{}, missing

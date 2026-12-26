@@ -328,7 +328,7 @@ func TestTwoRemovalsCannotBothPass(t *testing.T) {
 	}
 	ids := make([]string, 2)
 	for i := range ids {
-		if err := pool.QueryRow(ctx, `
+		if err := ownerPool.QueryRow(ctx, `
 			INSERT INTO identity.passkeys (
 			  user_id, credential_id, public_key, sign_count, aaguid, transports,
 			  backup_eligible, backup_state, attestation, name, created_at)
@@ -338,13 +338,17 @@ func TestTwoRemovalsCannotBothPass(t *testing.T) {
 		}
 	}
 	store := postgres.Passkeys{Pool: pool}
+	_, actor, err := identity.Sessions(pool, domain.IdleTimeout, domain.MaxAge).Start(ctx, uid, "passkey", "")
+	if err != nil {
+		t.Fatal(err)
+	}
 	errs := make(chan error, 2)
 	var wg sync.WaitGroup
 	for _, id := range ids {
 		wg.Add(1)
 		go func() {
 			defer wg.Done()
-			_, err := store.DeletePasskey(ctx, uid, id)
+			_, err := store.RemovePasskey(ctx, uid, actor.ID, actor.TokenHash, id)
 			errs <- err
 		}()
 	}
@@ -408,8 +412,14 @@ func TestRecoverLinkJoinsAnInvitedPerson(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	old := randomHash(t)
+	seedSess(t, ownerPool, ctx, lee, old, now.Add(time.Hour))
 	if finishLink(t, mux, leeSoft, recover) == "" {
 		t.Fatal("recover link did not sign in")
+	}
+	var oldLeft int
+	if err := ownerPool.QueryRow(ctx, `SELECT count(*) FROM identity.sessions WHERE token_hash = $1`, old).Scan(&oldLeft); err != nil || oldLeft != 0 {
+		t.Fatalf("old sessions after a recover = %d %v, want 0", oldLeft, err)
 	}
 	var leeJoined *time.Time
 	if err := pool.QueryRow(ctx, `SELECT joined_at FROM identity.users WHERE id = $1`, leeID).Scan(&leeJoined); err != nil {
@@ -645,11 +655,28 @@ func limited(mux http.Handler, remote, header, value string) *httptest.ResponseR
 
 func finishLink(t *testing.T, mux http.Handler, soft *webauthn.Soft, token string) string {
 	t.Helper()
+	session, _ := linkSession(t, mux, soft, token)
+	return session
+}
+
+// steppedLink is finishLink then a passkey step-up, so the link session may
+// make a sensitive change.
+func steppedLink(t *testing.T, mux http.Handler, soft *webauthn.Soft, token string) string {
+	t.Helper()
+	session, handle := linkSession(t, mux, soft, token)
+	passkeyStepUp(t, mux, soft, session, handle)
+	return session
+}
+
+// linkSession redeems the link with a new passkey and returns the session and the user handle.
+func linkSession(t *testing.T, mux http.Handler, soft *webauthn.Soft, token string) (string, []byte) {
+	t.Helper()
 	rec := callJSON(mux, http.MethodPost, "/api/passkeys/link/options", "", map[string]string{"token": token})
 	if rec.Code != http.StatusOK {
 		t.Fatalf("link options %d %s", rec.Code, rec.Body.String())
 	}
-	body, err := soft.Register("localhost", "http://localhost:5173", publicChallenge(t, rec.Body.Bytes()), userHandle(t, rec.Body.Bytes()))
+	handle := userHandle(t, rec.Body.Bytes())
+	body, err := soft.Register("localhost", "http://localhost:5173", publicChallenge(t, rec.Body.Bytes()), handle)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -657,7 +684,7 @@ func finishLink(t *testing.T, mux http.Handler, soft *webauthn.Soft, token strin
 	if finish.Code != http.StatusNoContent {
 		t.Fatalf("link finish %d %s", finish.Code, finish.Body.String())
 	}
-	return cookie(t, finish, httpapi.CookieName)
+	return cookie(t, finish, httpapi.CookieName), handle
 }
 
 func spend(t *testing.T, mux http.Handler, token string) *httptest.ResponseRecorder {

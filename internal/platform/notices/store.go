@@ -35,11 +35,23 @@ const KindFinished = "finished"
 // KindFailed is a task failed notice.
 const KindFailed = "failed"
 
+// KindLimitNear says 80% of a monthly spend limit is used.
+const KindLimitNear = "limit_near"
+
+// KindLimitReached says a monthly spend limit is reached.
+const KindLimitReached = "limit_reached"
+
+// KindPaused says a task paused for its budget or a spend limit.
+const KindPaused = "paused"
+
 var allowedKinds = map[string]struct{}{
-	KindProposal: {},
-	KindQuestion: {},
-	KindFinished: {},
-	KindFailed:   {},
+	KindProposal:     {},
+	KindQuestion:     {},
+	KindFinished:     {},
+	KindFailed:       {},
+	KindLimitNear:    {},
+	KindLimitReached: {},
+	KindPaused:       {},
 }
 
 // Notice is one persisted bell item.

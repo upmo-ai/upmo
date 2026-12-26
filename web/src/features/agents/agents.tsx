@@ -457,7 +457,7 @@ function AgentDialog({ agent, onClose }: { agent?: AgentProfile; onClose: () => 
           />
           <Select
             label="Plan approval"
-            description="When a task on this agent waits for a person to approve its plan."
+            description="When a task on this agent waits for you to approve its plan. Whatever you choose, a plan always waits if the agent can use a shell or files, the task read untrusted content, its budget is above $2, or the plan changed."
             allowDeselect={false}
             data={planOptions}
             value={draft.plan_approval}

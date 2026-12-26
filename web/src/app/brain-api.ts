@@ -49,6 +49,7 @@ import {
 import {
   noticeKinds,
   type Approval,
+  type ApprovalCall,
   type ApprovalState,
   type AppNotification,
   type NotificationKind,
@@ -97,7 +98,7 @@ import {
   type SourceProvenance,
   type SourceStatus,
 } from "../features/knowledge/types";
-import type { Chat, ChatAttachment, ChatHold, ChatHoldCall, ChatLine, ChatSummary, LineRole } from "../features/chat/types";
+import type { Chat, ChatAttachment, ChatAttempt, ChatHold, ChatHoldCall, ChatLimitKind, ChatLine, ChatSummary, LineRole } from "../features/chat/types";
 import {
   routeCapabilities,
   type ChatDefaultChoice,
@@ -148,6 +149,18 @@ function isShareLevel(value: unknown): value is ShareLevel {
 
 function isRole(value: unknown): value is LineRole {
   return value === "user" || value === "assistant";
+}
+
+/** An automation limit never stops a chat line, so it is not one chat shows. */
+function isChatLimit(value: unknown): value is ChatLimitKind {
+  return value === "person" || value === "workspace" || value === "ceiling";
+}
+
+/** A real calendar day written YYYY-MM-DD. */
+function isCalendarDay(value: unknown): value is string {
+  if (typeof value !== "string" || !/^\d{4}-\d{2}-\d{2}$/.test(value)) return false;
+  const time = Date.parse(`${value}T00:00:00Z`);
+  return !Number.isNaN(time) && new Date(time).toISOString().startsWith(value);
 }
 
 function record(value: unknown, what: string): Json {
@@ -283,6 +296,7 @@ export function toTask(value: unknown): Task {
     agent_id: "agent_id" in source ? textOrNull(source, "agent_id") : null,
     run_state: runState,
     pause_reason: pauseReason,
+    waiting_reason: "waiting_reason" in source ? textOrNull(source, "waiting_reason") : null,
   };
   // No budget is no figure: a task without a limit has nothing to show against.
   if (limit > 0) {
@@ -320,6 +334,19 @@ export function toApproval(value: unknown): Approval {
     state: stateOf(source),
     preview: source.preview === undefined ? "" : text(source, "preview"),
     untrustedOrigin: source.untrusted_origin === undefined ? false : flag(source, "untrusted_origin"),
+    calls: source.calls === undefined ? [] : list(source.calls, "calls").map(toApprovalCall),
+  };
+}
+
+function toApprovalCall(value: unknown): ApprovalCall {
+  const source = record(value, "call");
+  return {
+    callId: text(source, "call_id"),
+    toolName: text(source, "tool_name"),
+    op: text(source, "op"),
+    action: text(source, "action"),
+    preview: text(source, "preview"),
+    untrustedOrigin: flag(source, "untrusted_origin"),
   };
 }
 
@@ -445,7 +472,13 @@ export function toChatLine(value: unknown): ChatLine {
   if (Array.isArray(source.attempts) && source.attempts.length > 0) {
     parsed.attempts = source.attempts.map((item) => {
       const attempt = record(item, "attempt");
-      return { model: text(attempt, "model"), reason: text(attempt, "reason") };
+      const parsedAttempt: ChatAttempt = { model: text(attempt, "model"), reason: text(attempt, "reason") };
+      // A limit is kept only with a reset day; anything else reads as a plain attempt.
+      if (isChatLimit(attempt.limit) && isCalendarDay(attempt.resets_on)) {
+        parsedAttempt.limit = attempt.limit;
+        parsedAttempt.resets_on = attempt.resets_on;
+      }
+      return parsedAttempt;
     });
   }
   if (Array.isArray(source.attachments) && source.attachments.length > 0) {
@@ -1296,17 +1329,25 @@ export function toWorkspaceSettings(value: unknown): WorkspaceSettings {
     allow_member_routes: flag(source, "allow_member_routes"),
     allow_member_connectors: flag(source, "allow_member_connectors"),
     allow_member_agents: flag(source, "allow_member_agents"),
+    audit_client_details: flag(source, "audit_client_details"),
     sso_required: flag(source, "sso_required"),
     updated_at: text(source, "updated_at"),
   };
 }
 
 /**
- * The PUT /api/workspace body: the fresh settings with only the name and the
- * default agent changed. It names each field, so updated_at is never sent
- * (the brain refuses unknown fields). An empty agent clears to null.
+ * The PUT /api/workspace body: the fresh settings with only the name, the
+ * default agent and, when given, either switch changed. It names each field,
+ * so updated_at is never sent (the brain refuses unknown fields).
+ * An empty agent clears to null.
  */
-export function workspaceUpdate(fresh: WorkspaceSettingsUpdate, name: string, agentId: string): WorkspaceSettingsUpdate {
+export function workspaceUpdate(
+  fresh: WorkspaceSettingsUpdate,
+  name: string,
+  agentId: string,
+  allowMemberRoutes?: boolean,
+  auditClientDetails?: boolean,
+): WorkspaceSettingsUpdate {
   return {
     name,
     logo_url: fresh.logo_url,
@@ -1315,9 +1356,10 @@ export function workspaceUpdate(fresh: WorkspaceSettingsUpdate, name: string, ag
     default_route: fresh.default_route,
     default_agent_id: agentId === "" ? null : agentId,
     allow_member_providers: fresh.allow_member_providers,
-    allow_member_routes: fresh.allow_member_routes,
+    allow_member_routes: allowMemberRoutes ?? fresh.allow_member_routes,
     allow_member_connectors: fresh.allow_member_connectors,
     allow_member_agents: fresh.allow_member_agents,
+    audit_client_details: auditClientDetails ?? fresh.audit_client_details,
     sso_required: fresh.sso_required,
   };
 }
@@ -1553,6 +1595,7 @@ export function createBrainApi(): ApiClient {
   return {
     live: true,
     taskEventsStream: true,
+    accountStream: true,
     chatStream: true,
     async listTasks() {
       return list(await call("/api/tasks"), "tasks").map(toTask);

@@ -50,7 +50,7 @@ func TestTaskRunPlanningWorkingVerifying(t *testing.T) {
 		t.Fatal(err)
 	}
 	agentID := "018f3b2c-7a10-7c4a-8e11-aaaaaaaaaa03"
-	if _, err := owner.Exec(ctx, `UPDATE tasks.tasks SET runner_owned=true, agent_id=$2::uuid, plan_approval='never', flow='light', budget=10000000 WHERE id=$1::uuid`, task.ID, agentID); err != nil {
+	if _, err := owner.Exec(ctx, `UPDATE tasks.tasks SET runner_owned=true, agent_id=$2::uuid, plan_approval='never', flow='light' WHERE id=$1::uuid`, task.ID, agentID); err != nil {
 		t.Fatal(err)
 	}
 	run, err := taskapp.Admit(ctx, store, ownerAccess, task.ID, "")
@@ -63,6 +63,10 @@ func TestTaskRunPlanningWorkingVerifying(t *testing.T) {
 	}
 	defer listener.Release()
 	if _, err := listener.Exec(ctx, `LISTEN "platform.river_insert"`); err != nil {
+		t.Fatal(err)
+	}
+	// Other queues share the channel, so the test proves the loop below skips them.
+	if _, err := owner.Exec(ctx, `SELECT pg_notify('platform.river_insert', '{"queue":"default"}')`); err != nil {
 		t.Fatal(err)
 	}
 	var callCount atomic.Int32
@@ -130,16 +134,19 @@ func TestTaskRunPlanningWorkingVerifying(t *testing.T) {
 		t.Fatal(err)
 	}
 	waitForTaskStatus(t, owner, task.ID, domain.Done)
-	for i := 0; i < 2; i++ {
-		notifyCtx, cancel := context.WithTimeout(ctx, 2*time.Second)
+	notifyCtx, cancel := context.WithTimeout(ctx, 2*time.Second)
+	defer cancel()
+	for got := 0; got < 2; {
 		notification, err := listener.Conn().WaitForNotification(notifyCtx)
-		cancel()
 		var payload map[string]string
 		if err == nil {
 			err = json.Unmarshal([]byte(notification.Payload), &payload)
 		}
-		if err != nil || payload["queue"] != taskapp.RunQueue {
-			t.Fatalf("river insert notification %d = %#v, err=%v", i+1, notification, err)
+		if err != nil {
+			t.Fatalf("river insert notifications for %s = %d of 2, last %#v, err=%v", taskapp.RunQueue, got, notification, err)
+		}
+		if payload["queue"] == taskapp.RunQueue {
+			got++
 		}
 	}
 	if got := callCount.Load(); got != 3 {

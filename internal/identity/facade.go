@@ -33,11 +33,6 @@ func New(sessions app.Service, passkeys app.Passkeys, passwords app.Passwords) I
 	}
 }
 
-// Fresh reports whether the session may change a credential.
-func (id Identity) Fresh(session app.Session) bool {
-	return id.Passkeys.Fresh(session)
-}
-
 // StepUp reports whether the session may make a sensitive change. It is
 // false when the passkeys could not be read.
 func (id Identity) StepUp(ctx context.Context, session app.Session) bool {
@@ -180,6 +175,11 @@ func MountWorkspace(mux *http.ServeMux, workspace app.Workspace, passkeys app.Pa
 // definer any serving pool may call.
 func WorkspaceTimeZone(ctx context.Context, pool *pgxpool.Pool) (string, error) {
 	return postgres.WorkspaceTimeZone(ctx, pool)
+}
+
+// PersonTimeZone returns the person's configured time zone, or the workspace zone.
+func PersonTimeZone(ctx context.Context, pool *pgxpool.Pool, userID string) (string, error) {
+	return postgres.PersonTimeZone(ctx, pool, userID)
 }
 
 // SettingsManagers returns the IDs of all active users holding settings:manage,

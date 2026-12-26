@@ -20,6 +20,8 @@ const providerName = "e2e-autorun";
 const agentName = "Auto runner";
 const goal = "Run the live approval flow";
 const planGroup = "Approve the plan: Execute the e2e plan";
+// What fake-task writes while it plans (internal/gateway/adapters/fake).
+const planText = "I am planning the e2e task.";
 
 const [taskSeed, gatewaySeed, chatSeed] = await Promise.all(
   ["seed-tasks.sql", "seed-gateway.sql", "seed-chats.sql"].map((file) =>
@@ -107,6 +109,24 @@ try {
     const text = (await bell.textContent())?.trim();
     const want = count === 0 ? "" : String(count);
     if (text !== want) throw new Error(`bell badge shows ${JSON.stringify(text)}, expected ${JSON.stringify(want)}`);
+  }
+
+  // The bell holds exactly one unread row, wantRow; it closes again after.
+  async function expectOneRow(wantRow) {
+    await expectBell(page, 1);
+    await button(page, "Notifications, 1 unread").click();
+    const bellDialog = page.getByRole("dialog", { name: /^Notifications/ });
+    await bellDialog.waitFor();
+    const rowTexts = (
+      await bellDialog.getByRole("list", { name: "Notifications" }).getByRole("listitem").allInnerTexts()
+    ).map((text) => text.replace(/\s+/g, " ").trim());
+    if (JSON.stringify(rowTexts) !== JSON.stringify([wantRow])) {
+      throw new Error(`bell rows ${JSON.stringify(rowTexts)}, expected ${JSON.stringify([wantRow])}`);
+    }
+    // Escape closes only once focus is inside the popover.
+    await page.waitForFunction(() => document.activeElement?.closest("[role='dialog']") != null);
+    await page.keyboard.press("Escape");
+    await bellDialog.waitFor({ state: "hidden" });
   }
 
   async function headerStatus(want, timeout) {
@@ -215,22 +235,17 @@ try {
     // 5.f: the plan approval shows up live on the task page and in the bell.
     // River may take up to about a minute to see the resume if the notify is missed.
     await page.bringToFront();
+    // 11.a: the planning text streams into the Agent block, then stays as the saved turn.
+    await page.locator("[data-testid='task-agent'][aria-busy='true']").waitFor({ timeout: 90_000 });
+    await page.waitForFunction(
+      (want) => (document.querySelector("[data-testid='task-agent']")?.textContent ?? "").trim() === want,
+      planText,
+      { timeout: 30_000 },
+    );
     const group = page.getByRole("group", { name: planGroup });
     await group.waitFor({ timeout: 90_000 });
     await headerStatus("Needs approval", 30_000);
-    await expectBell(page, 1);
-    await page.getByRole("button", { name: "Notifications, 1 unread", exact: true }).click();
-    const bellDialog = page.getByRole("dialog", { name: /^Notifications/ });
-    await bellDialog.waitFor();
-    const rowTexts = (
-      await bellDialog.getByRole("list", { name: "Notifications" }).getByRole("listitem").allInnerTexts()
-    ).map((text) => text.replace(/\s+/g, " ").trim());
-    const wantRow = `Unread: ${goal} Needs your approval Review`;
-    if (JSON.stringify(rowTexts) !== JSON.stringify([wantRow])) {
-      throw new Error(`bell rows ${JSON.stringify(rowTexts)}, expected ${JSON.stringify([wantRow])}`);
-    }
-    await page.keyboard.press("Escape");
-    await bellDialog.waitFor({ state: "hidden" });
+    await expectOneRow(`Unread: ${goal} Needs your approval Review`);
 
     // 5.g and 5.h: approve, and the task runs to Done without a reload.
     await button(group, "Approve").click();
@@ -243,10 +258,15 @@ try {
       await result.elementHandle(),
       { timeout: 30_000 },
     );
-    await expectBell(page, 0);
+    // The finished task leaves one notice for its owner.
+    await expectOneRow(`Unread: ${goal} Finished Dismiss`);
     if ((await page.getByText("Continue by calling submit_plan or task_done.").count()) !== 0) {
       throw new Error("the runner nudged the fake-task model, so a turn was spent on plain text");
     }
+    // 11.a: the saved planning turn is an Activity entry.
+    await page.getByRole("tab", { name: "Activity" }).click();
+    await page.getByText("All events", { exact: true }).click();
+    await page.getByRole("region", { name: "Activity" }).getByText(`Agent: ${planText}`).waitFor({ timeout: 5_000 });
 
     // 5.i: the second tab catches up when it comes back into view.
     secondAsks.length = 0;

@@ -100,7 +100,9 @@ func validID(v string) bool {
 	return err == nil && len(v) == 36
 }
 
-func (c Client) Complete(ctx context.Context, req Request) (Done, error) {
+// Complete runs one model call. onDelta, when not nil, is called with each
+// text delta as it arrives, on the calling goroutine.
+func (c Client) Complete(ctx context.Context, req Request, onDelta func(string)) (Done, error) {
 	if !validID(req.TaskID) || !validID(req.ClaimToken) || !validID(req.RunID) || !validID(req.AgentID) || !validID(req.UserID) || (req.TeamID != "" && !validID(req.TeamID)) || strings.TrimSpace(req.Route) == "" || strings.TrimSpace(req.Route) != req.Route || (req.PinAccount != "" && req.PinProvider != "") {
 		return Done{}, fmt.Errorf("tasks: invalid gateway request")
 	}
@@ -180,6 +182,9 @@ func (c Client) Complete(ctx context.Context, req Request) (Done, error) {
 			switch {
 			case frame.Delta != nil:
 				text.WriteString(*frame.Delta)
+				if onDelta != nil {
+					onDelta(*frame.Delta)
+				}
 			case frame.Done != nil:
 				frame.Done.Text = text.String()
 				return *frame.Done, nil

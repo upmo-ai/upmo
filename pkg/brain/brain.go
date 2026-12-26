@@ -31,6 +31,7 @@ import (
 	"github.com/upmo-ai/upmo/internal/kernel"
 	"github.com/upmo-ai/upmo/internal/knowledge"
 	"github.com/upmo-ai/upmo/internal/memory"
+	"github.com/upmo-ai/upmo/internal/platform/account"
 	"github.com/upmo-ai/upmo/internal/platform/audit"
 	"github.com/upmo-ai/upmo/internal/platform/brainops"
 	"github.com/upmo-ai/upmo/internal/platform/buildinfo"
@@ -41,6 +42,7 @@ import (
 	"github.com/upmo-ai/upmo/internal/platform/logging"
 	"github.com/upmo-ai/upmo/internal/platform/metrics"
 	"github.com/upmo-ai/upmo/internal/platform/notices"
+	"github.com/upmo-ai/upmo/internal/platform/stream"
 	"github.com/upmo-ai/upmo/internal/platform/svcsig"
 	"github.com/upmo-ai/upmo/internal/platform/tlscheck"
 	"github.com/upmo-ai/upmo/internal/platform/trustfence"
@@ -272,6 +274,7 @@ type App struct {
 	boxes       *runtime.TaskSandboxes
 	streams     *tasks.StreamHub
 	chatStreams *chat.StreamHub
+	accounts    *account.Hub[identity.UserID]
 	runner      *pgxpool.Pool
 	ownsRunner  bool
 	ownsApp     bool
@@ -350,6 +353,9 @@ func (a *App) closeStreams() {
 	}
 	if a.chatStreams != nil {
 		a.chatStreams.Close()
+	}
+	if a.accounts != nil {
+		a.accounts.Close()
 	}
 }
 
@@ -628,6 +634,9 @@ func New(ctx context.Context, cfg Config, opts ...Option) (*App, error) {
 	routesSvc.Allow = providers.Allow
 	routesSvc.Teams = providers.Teams
 	routesSvc.Names = providers.Names
+	routesSvc.MemberRoutesAllowed = func(ctx context.Context, user string) (bool, error) {
+		return brainops.MemberRoutesAllowed(ctx, pool, user)
+	}
 	routeBook := gateway.NewRouteBook(pool)
 	usageLimits := gateway.NewUsageLimits(pool, log)
 	usageLimits.Allow = func(ctx context.Context, user string) (string, error) {
@@ -664,23 +673,11 @@ func New(ctx context.Context, cfg Config, opts ...Option) (*App, error) {
 		if err != nil {
 			return nil, err
 		}
-		access, ok, err := taskAccessFor(ctx, members, person)
-		if err != nil {
-			return nil, err
-		}
-		// The task allow list carries only task permissions. The automations
-		// policy also lets a person who manages members read every automation,
-		// so that permission is added here for this lookup.
 		allow, err := members.EffectiveAllow(ctx, person)
 		if err != nil {
 			return nil, err
 		}
-		if slices.Contains(strings.Split(allow, ","), "members:manage") {
-			access.UserID = person.String()
-			access.Allow = strings.Trim(access.Allow+",members:manage", ",")
-		} else if !ok {
-			return []string{}, nil
-		}
+		access := tasks.Access{UserID: person.String(), Allow: allow}
 		agentIDs, err := agents.SystemProviderAgentIDs(ctx, pool, provider, models, routes)
 		if err != nil {
 			return nil, err
@@ -743,11 +740,7 @@ func New(ctx context.Context, cfg Config, opts ...Option) (*App, error) {
 		return nil, err
 	}
 	if cfg.GatewayURL != "" && cfg.GatewayKey != "" {
-		embedRoute := cfg.EmbedRoute
-		if embedRoute == "" {
-			embedRoute = "memory-embed"
-		}
-		gw, err := memory.OpenGateway(cfg.GatewayURL, cfg.GatewayKey, "memory-extract", embedRoute, env == config.EnvDevelopment, cfg.TLSCAFile)
+		gw, err := memory.OpenGateway(cfg.GatewayURL, cfg.GatewayKey, "memory-extract", env == config.EnvDevelopment, cfg.TLSCAFile)
 		if err != nil {
 			cleanupPools()
 			return nil, fmt.Errorf("brain: memory gateway: %w", err)
@@ -861,11 +854,16 @@ func New(ctx context.Context, cfg Config, opts ...Option) (*App, error) {
 	streams.Start(ctx)
 	chatStreams := chat.NewStreamHub(pool, listenConn, log, chat.StreamConfig{})
 	chatStreams.Start(ctx)
+	accounts := newAccountHub(pool, ideps.runner, ideps.members, ideps.notices, stream.Listener{
+		Config: listenConn, Log: log, Channel: "account_stream", Subject: "person", ApplicationName: "upmo-account-stream",
+	}, log, stream.Config{Replay: 15 * time.Second})
+	accounts.Start(ctx)
 
-	handler, err := buildHandler(deps, ideps, boxes, work, streams, chatStreams, o)
+	handler, err := buildHandler(deps, ideps, boxes, work, streams, chatStreams, accounts, o)
 	if err != nil {
 		streams.Close()
 		chatStreams.Close()
+		accounts.Close()
 		_ = work.Stop(ctx)
 		cleanupPools()
 		return nil, err
@@ -880,6 +878,7 @@ func New(ctx context.Context, cfg Config, opts ...Option) (*App, error) {
 		boxes:       boxes,
 		streams:     streams,
 		chatStreams: chatStreams,
+		accounts:    accounts,
 		runner:      runner,
 		ownsRunner:  ownsRunner,
 		ownsApp:     ownsApp,
@@ -895,6 +894,7 @@ func buildHandler(
 	work *jobs.Client,
 	streams *tasks.StreamHub,
 	chatStreams *chat.StreamHub,
+	accounts *account.Hub[identity.UserID],
 	o options,
 ) (http.Handler, error) {
 	pool := deps.App
@@ -979,6 +979,29 @@ func buildHandler(
 				return tasks.Access{}, false, err
 			}
 			return taskAccess(ctx, person.UserID)
+		},
+	}.Mount(mux, func(next http.Handler) http.Handler {
+		return identity.RequireSession(sessions, next)
+	})
+
+	// The account stream's access is the person alone: each read resolves the
+	// task access again, and only a lost session ends the stream.
+	account.Handler[identity.UserID]{
+		Hub:     accounts,
+		Metrics: reg,
+		Access: func(r *http.Request) (string, identity.UserID, bool) {
+			person, ok := identity.SessionFrom(r.Context())
+			if !ok {
+				return "", identity.UserID{}, false
+			}
+			return person.UserID.String(), person.UserID, true
+		},
+		Renew: func(ctx context.Context, r *http.Request) (identity.UserID, bool, error) {
+			person, ok, err := identity.Recheck(ctx, sessions, r)
+			if err != nil || !ok {
+				return identity.UserID{}, false, err
+			}
+			return person.UserID, true, nil
 		},
 	}.Mount(mux, func(next http.Handler) http.Handler {
 		return identity.RequireSession(sessions, next)
@@ -1071,7 +1094,12 @@ func buildHandler(
 	})
 	modelRoles{
 		defaults: chatBook, providers: ideps.providers, routes: ideps.routes,
-		chatRoute: cfg.ChatRoute, embedRoute: cfg.EmbedRoute,
+		chatRoute: cfg.ChatRoute,
+		embedding: func(ctx context.Context) (string, string, error) {
+			var accountID, model string
+			err := pool.QueryRow(ctx, `SELECT COALESCE(account_id::text, ''), model FROM identity.embedding_model()`).Scan(&accountID, &model)
+			return accountID, model, err
+		},
 		memoryOn: cfg.GatewayURL != "" && cfg.GatewayKey != "", log: log,
 	}.mount(mux, func(next http.Handler) http.Handler {
 		return identity.RequireSession(sessions, next)
@@ -1079,8 +1107,8 @@ func buildHandler(
 
 	knowledgeBook := knowledge.NewStore(pool, work)
 	var knowledgeEmbedFor func(userID string) knowledge.Embedder
-	if cfg.GatewayURL != "" && cfg.GatewayKey != "" && cfg.EmbedRoute != "" {
-		embedClient, err := knowledge.OpenEmbedder(cfg.GatewayURL, cfg.GatewayKey, cfg.EmbedRoute, cfg.Env == string(config.EnvDevelopment), cfg.TLSCAFile)
+	if cfg.GatewayURL != "" && cfg.GatewayKey != "" {
+		embedClient, err := knowledge.OpenEmbedder(cfg.GatewayURL, cfg.GatewayKey, cfg.Env == string(config.EnvDevelopment), cfg.TLSCAFile)
 		if err != nil {
 			return nil, fmt.Errorf("brain: knowledge embedder: %w", err)
 		}
@@ -1424,6 +1452,53 @@ func taskAccessFor(ctx context.Context, members identity.MemberService, user ide
 	}, true, nil
 }
 
+// newAccountHub is the account stream over the three lists the task pages and
+// the bell read, each through its existing read and with the person's own
+// access. The task access is resolved on every read, so a share or a lost
+// permission counts within one replay. A refused task or approvals read is an
+// empty list.
+func newAccountHub(pool, runner *pgxpool.Pool, members identity.MemberService, noticeStore notices.Store, feed stream.Feed, log *slog.Logger, cfg stream.Config) *account.Hub[identity.UserID] {
+	book := tasks.NewStore(pool, runner, nil)
+	return account.NewHub([]account.Reader[identity.UserID]{
+		{List: "tasks", Read: func(ctx context.Context, person identity.UserID) (any, error) {
+			access, ok, err := taskAccessFor(ctx, members, person)
+			if err != nil || !ok {
+				return nil, err
+			}
+			list, err := tasks.ListTasks(ctx, book, access)
+			if errors.Is(err, tasks.ErrAccess) {
+				return nil, nil
+			}
+			if err != nil {
+				return nil, err
+			}
+			// A lease renewal moves updated_at, and with it the order. The
+			// page shows neither, so neither counts as a change.
+			for i := range list {
+				list[i].UpdatedAt = time.Time{}
+			}
+			slices.SortFunc(list, func(a, b tasks.TaskSummary) int { return strings.Compare(a.ID, b.ID) })
+			return list, nil
+		}},
+		{List: "approvals", Read: func(ctx context.Context, person identity.UserID) (any, error) {
+			// No task access (an empty allow list too) is refused, as the
+			// approvals route refuses it.
+			access, ok, err := taskAccessFor(ctx, members, person)
+			if err != nil || !ok {
+				return nil, err
+			}
+			list, err := book.Approvals(ctx, access)
+			if errors.Is(err, tasks.ErrAccess) {
+				return nil, nil
+			}
+			return list, err
+		}},
+		{List: "notifications", Read: func(ctx context.Context, person identity.UserID) (any, error) {
+			return noticeStore.List(ctx, person.UUID, notices.MaxLimit)
+		}},
+	}, feed, log, cfg)
+}
+
 func agentAccess(ctx context.Context, members identity.MemberService, user identity.UserID) (agents.Access, bool, error) {
 	allow, err := members.EffectiveAllow(ctx, user)
 	if err != nil {
@@ -1702,26 +1777,26 @@ func (s chatKnowledgeLookup) SearchKnowledge(ctx context.Context, chatAccess cha
 	return out, nil
 }
 
-// agentUsable reports whether the person may run the agent: the one check
-// of HTTP auto_run and chat start_task.
-func agentUsable(members identity.MemberService, store agents.Store) func(ctx context.Context, userID, agentID string) (bool, error) {
-	return func(ctx context.Context, userID, agentID string) (bool, error) {
+// agentUsable reports whether the person may run the agent and the agent's
+// plan approval preference: the one check of HTTP auto_run and chat start_task.
+func agentUsable(members identity.MemberService, store agents.Store) func(ctx context.Context, userID, agentID string) (tasks.PlanApproval, bool, error) {
+	return func(ctx context.Context, userID, agentID string) (tasks.PlanApproval, bool, error) {
 		person, err := identity.ParseUserID(userID)
 		if err != nil {
-			return false, err
+			return "", false, err
 		}
 		who, ok, err := agentAccess(ctx, members, person)
 		if err != nil || !ok {
-			return false, err
+			return "", false, err
 		}
-		_, _, err = store.AgentForUse(ctx, who, agentID)
+		agent, _, err := store.AgentForUse(ctx, who, agentID)
 		if errors.Is(err, agents.ErrAgentNotFound) {
-			return false, nil
+			return "", false, nil
 		}
 		if err != nil {
-			return false, err
+			return "", false, err
 		}
-		return true, nil
+		return tasks.PlanApproval(agent.PlanApproval), true, nil
 	}
 }
 
@@ -1903,6 +1978,27 @@ func (t chatActionTools) CreateAutomation(ctx context.Context, current chat.Acce
 	if err != nil {
 		return "", "", err
 	}
+	person, err := identity.ParseUserID(current.UserID)
+	if err != nil {
+		return "", "", err
+	}
+	allow, err := t.members.EffectiveAllow(ctx, person)
+	if err != nil {
+		return "", "", err
+	}
+	// Refuse before the template is saved, so a refusal leaves none behind. The
+	// automation insert returns its id, so it needs the view name too.
+	held := strings.Split(allow, ",")
+	for _, name := range []string{"task:create", "automation:create", "automation:view"} {
+		if !slices.Contains(held, name) {
+			return "", "", tasks.ErrAccess
+		}
+	}
+	access.Allow = allow
+	zone, err := identity.PersonTimeZone(ctx, t.tasks.Pool, current.UserID)
+	if err != nil {
+		return "", "", err
+	}
 	templateID, err := tasks.SaveTemplate(ctx, t.tasks, access, "", tasks.Template{
 		Goal:    in.Goal,
 		AgentID: in.AgentID,
@@ -1911,7 +2007,7 @@ func (t chatActionTools) CreateAutomation(ctx context.Context, current chat.Acce
 	if err != nil {
 		return "", "", err
 	}
-	automationID, err := tasks.SaveAutomation(ctx, t.tasks, access, templateID, in.Kind, in.Spec)
+	automationID, err := tasks.SaveAutomation(ctx, t.tasks, access, tasks.NewAutomation{TemplateID: templateID, Name: in.Name, Kind: in.Kind, Spec: in.Spec, TimeZone: zone})
 	if err != nil {
 		return "", "", err
 	}

@@ -357,7 +357,7 @@ func queryTablesAndPartitions(ctx context.Context, tx pgx.Tx, schemas []string) 
 		WHERE n.nspname = ANY($1)
 		  AND c.relkind IN ('r', 'p')
 		  AND NOT c.relispartition
-		  AND c.relname NOT IN ('goose_db_version', 'river_migration')
+		  AND c.relname NOT IN ('goose_db_version', 'river_migration', 'goose_checksums')
 		ORDER BY n.nspname, c.relname`, schemas)
 	if err != nil {
 		return nil, nil, fmt.Errorf("backup: list tables: %w", err)

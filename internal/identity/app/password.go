@@ -80,11 +80,6 @@ func (p Passwords) now() time.Time {
 	return time.Now()
 }
 
-// Fresh reports whether the session may change a password.
-func (p Passwords) Fresh(session Session) bool {
-	return domain.Fresh(session.SignedIn, p.now())
-}
-
 // SignIn starts a session when the password matches. offer is true when a passkey should be offered.
 func (p Passwords) SignIn(ctx context.Context, email, password, ip, agent string) (token string, offer bool, retry time.Duration, err error) {
 	now := p.now()

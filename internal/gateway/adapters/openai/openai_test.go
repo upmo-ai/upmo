@@ -57,6 +57,53 @@ func TestAdapterMapsStatusToClass(t *testing.T) {
 	}
 }
 
+func TestOpenAISendsImageParts(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		msg  domain.Message
+		want string
+	}{
+		{
+			name: "image then message text",
+			msg:  domain.Message{Role: domain.RoleUser, Text: "What is this?", Parts: []domain.Part{{Kind: domain.InputImage, MIMEType: "image/png", Data: "YWJj"}}},
+			want: `[{"type":"image_url","image_url":{"url":"data:image/png;base64,YWJj","detail":"high"}},{"type":"text","text":"What is this?"}]`,
+		},
+		{
+			name: "image and blank text",
+			msg:  domain.Message{Role: domain.RoleUser, Text: " \n", Parts: []domain.Part{{Kind: domain.InputImage, MIMEType: "image/png", Data: "YWJj"}}},
+			want: `[{"type":"image_url","image_url":{"url":"data:image/png;base64,YWJj","detail":"high"}}]`,
+		},
+		{
+			name: "text parts preserve order",
+			msg:  domain.Message{Role: domain.RoleUser, Parts: []domain.Part{{Kind: domain.InputText, Text: "first"}, {Kind: domain.InputText, Text: "second"}}},
+			want: `[{"type":"text","text":"first"},{"type":"text","text":"second"}]`,
+		},
+		{
+			name: "no parts remains a string",
+			msg:  domain.Message{Role: domain.RoleUser, Text: "What is this?"},
+			want: `"What is this?"`,
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			raw, err := encodeChat("m", domain.Request{Messages: []domain.Message{tc.msg}})
+			if err != nil {
+				t.Fatal(err)
+			}
+			var body struct {
+				Messages []struct {
+					Content json.RawMessage `json:"content"`
+				} `json:"messages"`
+			}
+			if err := json.Unmarshal(raw, &body); err != nil {
+				t.Fatal(err)
+			}
+			if len(body.Messages) != 1 || string(body.Messages[0].Content) != tc.want {
+				t.Fatalf("content = %s, want %s", body.Messages[0].Content, tc.want)
+			}
+		})
+	}
+}
+
 func TestAdapterEmbedOrdersByIndex(t *testing.T) {
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if r.URL.Path != "/v1/embeddings" {
@@ -91,6 +138,32 @@ func TestAdapterEmbedOrdersByIndex(t *testing.T) {
 	}
 	if len(got) != 2 || got[0][0] != 1 || got[1][1] != 1 || !usage.Arrived || usage.Input != 4 {
 		t.Fatalf("got=%v usage=%+v", got, usage)
+	}
+}
+
+// UPM-338: a full batch of vectors printed at double precision is over 1 MiB.
+func TestEmbedReadsAFullBatch(t *testing.T) {
+	const number = "-0.012345678918063641"
+	vector := "[" + strings.TrimSuffix(strings.Repeat(number+",", domain.EmbedDim), ",") + "]"
+	var body strings.Builder
+	body.WriteString(`{"data":[`)
+	inputs := make([]string, domain.MaxEmbedInputs)
+	for i := range inputs {
+		inputs[i] = "text"
+		if i > 0 {
+			body.WriteString(",")
+		}
+		fmt.Fprintf(&body, `{"index":%d,"embedding":%s}`, i, vector)
+	}
+	body.WriteString(`]}`)
+	rt := roundTripFunc(func(*http.Request) (*http.Response, error) {
+		return &http.Response{StatusCode: http.StatusOK, Header: http.Header{}, Body: io.NopCloser(strings.NewReader(body.String()))}, nil
+	})
+	vectors, _, class, err := (Adapter{Client: &http.Client{Transport: rt}}).Embed(context.Background(), app.Attempt{
+		BaseURL: "https://api.openai.com", Model: "m1", Secret: "sk-test",
+	}, inputs)
+	if err != nil || class != domain.ClassOK || len(vectors) != domain.MaxEmbedInputs || len(vectors[63]) != domain.EmbedDim {
+		t.Fatalf("embed of %d bytes = %d vectors, class %s, %v, want 64 vectors", body.Len(), len(vectors), class, err)
 	}
 }
 
@@ -835,8 +908,8 @@ func TestChatStreamToolsAndGeminiCompat(t *testing.T) {
 	if next.Messages[1].ToolCalls[0].ExtraContent == nil || next.Messages[1].ToolCalls[0].ExtraContent.Google.ThoughtSignature != "sig-abc" {
 		t.Fatalf("replayed thought_signature = %+v", next.Messages[1].ToolCalls[0].ExtraContent)
 	}
-	if *next.Messages[2].Content != "Error: err" {
-		t.Fatalf("tool error content = %q", *next.Messages[2].Content)
+	if content, ok := next.Messages[2].Content.(*string); !ok || *content != "Error: err" {
+		t.Fatalf("tool error content = %#v", next.Messages[2].Content)
 	}
 }
 

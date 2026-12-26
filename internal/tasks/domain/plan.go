@@ -522,7 +522,7 @@ func PlanNeedsPerson(pref PlanApproval, facts Facts) bool {
 	case PlanApprovalAlways:
 		return true
 	case PlanApprovalRisky, "":
-		return facts.FirstPlan || facts.DeciderAsk
+		return facts.DeciderAsk
 	case PlanApprovalNever:
 		return false
 	default:

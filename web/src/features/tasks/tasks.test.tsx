@@ -1049,6 +1049,38 @@ describe("tasks", () => {
     expect(within(stream).getByText("You: Skip the newsletters")).toBeTruthy();
   });
 
+  it("UPM-235 shows the newest saved turn under Agent as plain text, and each turn as Agent: in All events", async () => {
+    const stub = createStubApi();
+    renderAt("/tasks/aster-mail", {
+      ...stub,
+      async getTask(taskId) {
+        const task = await stub.getTask(taskId);
+        return {
+          ...task,
+          events: [
+            ...(task.events ?? []),
+            { id: "t1", time: "08:20:00", phase: "Planning", type: "turn", message: "First plan" },
+            { id: "t2", time: "08:21:00", phase: "Working", type: "turn", message: "**Not bold**\n<b>two</b>" },
+          ],
+        };
+      },
+    });
+    expect(await screen.findByRole("heading", { level: 1, name: "Mail triage" })).toBeTruthy();
+    expect(screen.getByRole("heading", { level: 2, name: "Agent" })).toBeTruthy();
+    const agent = screen.getByTestId("task-agent");
+    expect(agent.textContent).toBe("**Not bold**\n<b>two</b>");
+    expect(agent.querySelector("b, strong")).toBeNull();
+    expect(agent.getAttribute("aria-busy")).toBeNull();
+    expect(agent.closest("[aria-live]")).toBeNull();
+    expect(screen.queryByRole("list", { name: "Messages" })).toBeNull();
+
+    act(() => {
+      screen.getByRole("radio", { name: "All events" }).click();
+    });
+    const stream = screen.getByRole("region", { name: "Activity" });
+    expect(within(stream).getByText("Agent: First plan")).toBeTruthy();
+  });
+
   it("UPM-199 sends the message with Enter and keeps Shift+Enter for a new line", async () => {
     const stub = createStubApi();
     const postTaskMessage = vi.fn<ApiClient["postTaskMessage"]>(stub.postTaskMessage);
@@ -1295,6 +1327,7 @@ describe("tasks", () => {
       state: "pending" as const,
       preview: "",
       untrustedOrigin: false,
+      calls: [],
     };
     const { rerender } = render(<ApprovalAnnouncer pending={undefined} />, { wrapper: AppProviders });
     const region = screen.getByRole("status");
@@ -1315,6 +1348,7 @@ describe("tasks", () => {
       state: "pending" as const,
       preview: "",
       untrustedOrigin: false,
+      calls: [],
     };
     render(<ApprovalAnnouncer pending={[approval]} />, { wrapper: AppProviders });
     expect(screen.getByRole("status").textContent).toBe("");
@@ -1350,6 +1384,7 @@ describe("UPM-540 task detail polish", () => {
               state: "pending",
               preview: "",
               untrustedOrigin: false,
+              calls: [],
               ...opts.approval,
             },
             ...items,
@@ -1375,6 +1410,24 @@ describe("UPM-540 task detail polish", () => {
     expect(screen.getByRole("tab", { name: "Activity" }).getAttribute("aria-selected")).toBe("true");
   });
 
+  it("UPM-227 draws a Done result as markdown, and keeps its markup as text", async () => {
+    const base = createStubApi();
+    const result = "The **receipts** are filed.\n\n```\ntotal 31\n```\n\n<img src=x onerror=alert(1)>";
+    renderAt("/tasks/aster-done", {
+      ...base,
+      async getTask(id) {
+        return { ...(await base.getTask(id)), result };
+      },
+    });
+    expect(await screen.findByRole("heading", { level: 1, name: "File the receipts" })).toBeTruthy();
+    const shown = screen.getByTestId("task-result");
+    expect(shown.tagName).not.toBe("P");
+    expect(shown.querySelector("strong")?.textContent).toBe("receipts");
+    expect(shown.querySelector("pre")?.textContent).toBe("total 31");
+    expect(shown.textContent).toContain("<img src=x onerror=alert(1)>");
+    expect(shown.querySelector("img")).toBeNull();
+  });
+
   it("leaves out a detail that only repeats the status, and keeps any other detail", async () => {
     renderAt("/tasks/aster-done", client({ detail: "done" }));
     expect(await screen.findByRole("heading", { level: 1, name: "File the receipts" })).toBeTruthy();
@@ -1395,5 +1448,119 @@ describe("UPM-540 task detail polish", () => {
     renderAt("/tasks/aster-mail", client({ approval: { preview: question } }));
     const bare = await screen.findByRole("group", { name: question });
     expect(bare.querySelector(".chat-hold-preview")).toBeNull();
+  });
+});
+
+describe("UPM-238 approval cards", () => {
+  afterEach(() => {
+    cleanup();
+  });
+
+  const askSentence = "The agent wants to make a change that needs approval.";
+  const planSentence = "The plan needs approval before work starts.";
+  const approveWarning = "This came from content the task read. Check it before you approve.";
+  const waiting = "Waiting for the task owner";
+
+  /** The stub, with one extra pending ask on aster-mail and the task fields given. */
+  function client(opts: { approval?: Partial<Approval>; task?: Partial<Task> } = {}): ApiClient {
+    const base = createStubApi();
+    return {
+      ...base,
+      async getTask(id) {
+        const task = await base.getTask(id);
+        return opts.task ? { ...task, ...opts.task } : task;
+      },
+      approvals: {
+        ...base.approvals,
+        async list() {
+          const items = await base.approvals.list();
+          if (!opts.approval) return items;
+          return [
+            {
+              id: "ask-238",
+              taskId: "aster-mail",
+              title: "Mail triage",
+              action: "Send 2 replies",
+              reason: "ask",
+              state: "pending",
+              preview: "",
+              untrustedOrigin: false,
+              calls: [],
+              ...opts.approval,
+            },
+            ...items,
+          ];
+        },
+      },
+    };
+  }
+
+  it("6.a shows each held call and its preview as text, a warning on the untrusted one, and the reason", async () => {
+    renderAt("/tasks/aster-mail", client({ approval: { calls: [
+      { callId: "c1", toolName: "mail.send", op: "change", action: "Reply to Sam", preview: "to: sam@example.test\nThanks", untrustedOrigin: false },
+      { callId: "c2", toolName: "mail.send", op: "change", action: "Reply to Lee", preview: "to: lee@example.test", untrustedOrigin: true },
+    ] } }));
+    const card = await screen.findByRole("group", { name: "Send 2 replies" });
+    const calls = [...card.querySelectorAll(".chat-hold-call")];
+    expect(calls.map((call) => call.querySelector(".chat-hold-action")?.textContent)).toEqual(["Reply to Sam", "Reply to Lee"]);
+    expect(calls.map((call) => call.querySelector(".chat-hold-preview")?.textContent)).toEqual(["to: sam@example.test\nThanks", "to: lee@example.test"]);
+    expect(calls.map((call) => call.querySelector(".chat-hold-warning")?.textContent ?? null)).toEqual([null, approveWarning]);
+    expect(within(card).getAllByText(approveWarning)).toHaveLength(1);
+    expect(within(card).getByText(askSentence)).toBeTruthy();
+  });
+
+  it("6.b shows the approval's preview and its warning when it holds no calls", async () => {
+    renderAt("/tasks/aster-mail", client({ approval: { preview: "Thanks for the invoice.", untrustedOrigin: true } }));
+    const card = await screen.findByRole("group", { name: "Send 2 replies" });
+    expect([...card.querySelectorAll(".chat-hold-preview")].map((node) => node.textContent)).toEqual(["Thanks for the invoice."]);
+    expect(within(card).getAllByText(approveWarning)).toHaveLength(1);
+    expect(within(card).getByText(askSentence)).toBeTruthy();
+  });
+
+  it("6.c shows a preview with HTML and markdown as plain text", async () => {
+    const preview = "<b>Pay</b> **now** [here](https://example.test) <script>x()</script>";
+    renderAt("/tasks/aster-mail", client({ approval: { preview } }));
+    const card = await screen.findByRole("group", { name: "Send 2 replies" });
+    expect(card.querySelector(".chat-hold-preview")?.textContent).toBe(preview);
+    expect(card.querySelector(".chat-hold-preview b, .chat-hold-preview strong, .chat-hold-preview a, .chat-hold-preview script")).toBeNull();
+  });
+
+  it("6.e keeps the action as the group name with nothing to preview, and the plan card's name", async () => {
+    renderAt("/tasks/aster-mail", client({ approval: {} }));
+    const card = await screen.findByRole("group", { name: "Send 2 replies" });
+    expect(card.querySelector(".chat-hold-preview")).toBeNull();
+    expect(within(card).queryByText(approveWarning)).toBeNull();
+    cleanup();
+
+    renderAt("/tasks/aster-digest");
+    const plan = await approvalCard();
+    expect(within(plan).getByText(planSentence)).toBeTruthy();
+  });
+
+  it("7.a shows another viewer the reason and no decision", async () => {
+    renderAt("/tasks/aster-digest", client({ task: { can_control: false, waiting_reason: "plan" } }));
+    const card = await screen.findByRole("group", { name: waiting });
+    expect(card.textContent).toContain(planSentence);
+    expect(within(card).queryAllByRole("button")).toHaveLength(0);
+    expect(screen.queryByRole("group", { name: approvalName })).toBeNull();
+    expect(screen.queryByRole("button", { name: "Approve" })).toBeNull();
+    expect(screen.queryByRole("button", { name: "Deny" })).toBeNull();
+  });
+
+  it("7.b 7.c shows the owner no viewer card, nor anyone when nothing waits", async () => {
+    renderAt("/tasks/aster-digest", client({ task: { can_control: true, waiting_reason: "plan" } }));
+    expect(await approvalCard()).toBeTruthy();
+    expect(screen.queryByRole("group", { name: waiting })).toBeNull();
+    cleanup();
+
+    renderAt("/tasks/aster-digest", client({ task: { can_control: false, waiting_reason: null } }));
+    expect(await screen.findByRole("heading", { level: 1, name: "Daily finance digest" })).toBeTruthy();
+    expect(screen.queryByRole("group", { name: waiting })).toBeNull();
+  });
+
+  it("7.d says the fallback sentence for a reason it does not know", async () => {
+    renderAt("/tasks/aster-digest", client({ task: { can_control: false, waiting_reason: "brand_new" } }));
+    const card = await screen.findByRole("group", { name: waiting });
+    expect(card.textContent).toContain("The task needs approval to go on.");
   });
 });

@@ -78,11 +78,13 @@ func viewTaskTx(ctx context.Context, tx pgx.Tx, viewerUserID, taskID string) (ap
 		       ), '') END,
 		       task.owner_user_id = $2::uuid,
 		       COALESCE(identity.may('edit', task.object_type, task.owner_user_id, task.visibility, task.visibility_team_id, task.id) IS TRUE, false),
-		       COALESCE(task.pause_reason, ''), task.plan, task.plan_digest
+		       COALESCE(task.pause_reason, ''), task.plan, task.plan_digest,
+		       COALESCE(tasks.waiting_reason(task.id), '')
 		FROM tasks.tasks AS task
 		WHERE task.id = $1::uuid`, taskID, viewerUserID).Scan(
 		&view.ID, &view.Title, &status, &view.BudgetMicroUSD, &view.SpentMicroUSD, &view.UpdatedAt, &view.Detail, &raw,
-		&view.RunnerOwned, &view.AgentID, &runState, &view.CanControl, &view.CanEdit, &pauseReason, &planRaw, &view.PlanDigest)
+		&view.RunnerOwned, &view.AgentID, &runState, &view.CanControl, &view.CanEdit, &pauseReason, &planRaw, &view.PlanDigest,
+		&view.WaitingReason)
 	if errors.Is(err, pgx.ErrNoRows) {
 		return app.TaskView{}, app.ErrGone
 	}
@@ -194,15 +196,45 @@ func fill(task *app.TaskSummary, status string, last domain.Status) error {
 	return nil
 }
 
-// entry is one row of either event table, before the two are merged.
+// entry is one row of an event table, before they are merged. typ is the
+// Event type of a text row (a chat line, a saved turn, the live text) and ""
+// for a transition.
 type entry struct {
 	id         string
 	at         time.Time
 	input      string
 	to         string
 	body       string
-	isChat     bool
+	typ        string
 	fromParent bool
+}
+
+// turnTextSQL reads the text of a task's saved agent turns: assistant rows
+// with text only, never a nudge, a tool result or tool arguments.
+const turnTextSQL = `
+	SELECT id::text, created_at, body
+	FROM tasks.turns
+	WHERE task_id = $1::uuid AND role = 'assistant' AND body <> ''`
+
+// readText appends the rows of query, each id, at and body, as text entries
+// of type typ.
+func readText(ctx context.Context, tx pgx.Tx, entries []entry, typ, query string, args ...any) ([]entry, error) {
+	rows, err := tx.Query(ctx, query, args...)
+	if err != nil {
+		return nil, fmt.Errorf("tasks: %s entries: %w", typ, err)
+	}
+	defer rows.Close()
+	for rows.Next() {
+		e := entry{typ: typ}
+		if err := rows.Scan(&e.id, &e.at, &e.body); err != nil {
+			return nil, fmt.Errorf("tasks: %s entries: %w", typ, err)
+		}
+		entries = append(entries, e)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, fmt.Errorf("tasks: %s entries: %w", typ, err)
+	}
+	return entries, nil
 }
 
 // readEvents returns a task's transition events and chat lines in time order,
@@ -241,7 +273,7 @@ func readEvents(ctx context.Context, tx pgx.Tx, taskID string) ([]app.Event, dom
 		return nil, "", fmt.Errorf("tasks: chat events: %w", err)
 	}
 	for rows.Next() {
-		e := entry{isChat: true}
+		e := entry{typ: app.MessageType}
 		if err := rows.Scan(&e.id, &e.at, &e.body, &e.fromParent); err != nil {
 			rows.Close()
 			return nil, "", fmt.Errorf("tasks: chat events: %w", err)
@@ -251,6 +283,9 @@ func readEvents(ctx context.Context, tx pgx.Tx, taskID string) ([]app.Event, dom
 	rows.Close()
 	if err := rows.Err(); err != nil {
 		return nil, "", fmt.Errorf("tasks: chat events: %w", err)
+	}
+	if entries, err = readText(ctx, tx, entries, app.TurnType, turnTextSQL, taskID); err != nil {
+		return nil, "", err
 	}
 
 	sort.SliceStable(entries, func(i, j int) bool {
@@ -269,8 +304,8 @@ func shape(entries []entry, phase domain.Status) ([]app.Event, domain.Status, er
 	events := make([]app.Event, 0, len(entries))
 	for _, e := range entries {
 		event := app.Event{ID: e.id, Time: e.at.UTC()}
-		if e.isChat {
-			event.Type = app.MessageType
+		if e.typ != "" {
+			event.Type = e.typ
 			event.Message = e.body
 			event.FromParent = e.fromParent
 			event.Phase = domain.PhaseOf("", phase)

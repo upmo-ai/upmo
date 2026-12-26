@@ -87,6 +87,9 @@ type allowFake struct {
 	askedTeams []string
 }
 
+func (f allowFake) ListPasskeys(context.Context, domain.UserID) ([]PasskeyRecord, error) {
+	return nil, nil
+}
 func (f allowFake) ListRoles(context.Context, []byte) ([]domain.MemberRole, error) { return nil, nil }
 func (f allowFake) ListMembers(context.Context, []byte) ([]domain.Member, error)   { return nil, nil }
 func (f allowFake) MemberActor(context.Context, domain.UserID) (domain.RoleID, string, bool, []string, error) {

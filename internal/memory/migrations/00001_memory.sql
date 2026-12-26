@@ -8,12 +8,6 @@ CREATE TABLE memory.profiles (
   updated_at timestamptz NOT NULL
 );
 
-CREATE TABLE memory.embed_models (
-  user_id uuid PRIMARY KEY,
-  model text NOT NULL,
-  CONSTRAINT embed_models_model_check CHECK (model <> '')
-);
-
 CREATE TABLE memory.facts (
   id uuid PRIMARY KEY DEFAULT uuidv7(),
   user_id uuid NOT NULL,
@@ -55,6 +49,11 @@ CREATE INDEX facts_embedding_hnsw ON memory.facts USING hnsw (embedding halfvec_
 
 CREATE INDEX facts_claim_fts ON memory.facts USING gin (claim_tsv);
 
+CREATE TABLE memory.fact_vectors_next (
+  fact_id uuid PRIMARY KEY REFERENCES memory.facts (id) ON DELETE CASCADE,
+  embedding halfvec(1024) NOT NULL
+);
+
 CREATE TABLE memory.extracts (
   user_id uuid NOT NULL,
   source_kind text NOT NULL,
@@ -75,16 +74,8 @@ BEGIN
   IF NEW.embedding IS NULL THEN
     RETURN NEW;
   END IF;
-  INSERT INTO memory.embed_models (user_id, model)
-  VALUES (NEW.user_id, NEW.embedding_model)
-  ON CONFLICT (user_id) DO NOTHING;
-  IF EXISTS (
-    SELECT 1
-    FROM memory.embed_models
-    WHERE user_id = NEW.user_id
-      AND model <> NEW.embedding_model
-  ) THEN
-    RAISE EXCEPTION 'mixed embedding_model';
+  IF NEW.embedding_model IS DISTINCT FROM (SELECT model FROM identity.embedding_model()) THEN
+    RAISE EXCEPTION 'mixed embedding_model' USING CONSTRAINT = 'one_embedding_model';
   END IF;
   RETURN NEW;
 END;
@@ -100,20 +91,16 @@ ALTER TABLE memory.profiles ENABLE ROW LEVEL SECURITY;
 ALTER TABLE memory.profiles FORCE ROW LEVEL SECURITY;
 ALTER TABLE memory.facts ENABLE ROW LEVEL SECURITY;
 ALTER TABLE memory.facts FORCE ROW LEVEL SECURITY;
-ALTER TABLE memory.embed_models ENABLE ROW LEVEL SECURITY;
-ALTER TABLE memory.embed_models FORCE ROW LEVEL SECURITY;
 ALTER TABLE memory.extracts ENABLE ROW LEVEL SECURITY;
 ALTER TABLE memory.extracts FORCE ROW LEVEL SECURITY;
+ALTER TABLE memory.fact_vectors_next ENABLE ROW LEVEL SECURITY;
+ALTER TABLE memory.fact_vectors_next FORCE ROW LEVEL SECURITY;
 
 CREATE POLICY profiles_own ON memory.profiles
   USING (user_id = NULLIF(current_setting('upmo.user_id', true), '')::uuid)
   WITH CHECK (user_id = NULLIF(current_setting('upmo.user_id', true), '')::uuid);
 
 CREATE POLICY facts_own ON memory.facts
-  USING (user_id = NULLIF(current_setting('upmo.user_id', true), '')::uuid)
-  WITH CHECK (user_id = NULLIF(current_setting('upmo.user_id', true), '')::uuid);
-
-CREATE POLICY embed_models_own ON memory.embed_models
   USING (user_id = NULLIF(current_setting('upmo.user_id', true), '')::uuid)
   WITH CHECK (user_id = NULLIF(current_setting('upmo.user_id', true), '')::uuid);
 
@@ -126,8 +113,6 @@ GRANT SELECT, INSERT ON memory.profiles TO upmo_app;
 GRANT UPDATE (body, updated_at) ON memory.profiles TO upmo_app;
 GRANT SELECT, INSERT ON memory.facts TO upmo_app;
 GRANT UPDATE (invalid_at, superseded_by, last_confirmed_at, embedding, embedding_model) ON memory.facts TO upmo_app;
-GRANT SELECT, INSERT ON memory.embed_models TO upmo_app;
-GRANT DELETE ON memory.embed_models TO upmo_app;
 GRANT SELECT, INSERT ON memory.extracts TO upmo_app;
 GRANT EXECUTE ON FUNCTION memory.one_embedding_model() TO upmo_app;
 REVOKE ALL ON FUNCTION memory.one_embedding_model() FROM PUBLIC;
@@ -158,9 +143,6 @@ BEGIN
     DELETE FROM memory.profiles
     WHERE user_id = p_user;
 
-    DELETE FROM memory.embed_models
-    WHERE user_id = p_user;
-
     DELETE FROM memory.extracts
     WHERE user_id = p_user;
   ELSE
@@ -183,14 +165,6 @@ BEGIN
     WHERE user_id = p_user
       AND source_id = p_task;
 
-    DELETE FROM memory.embed_models AS model
-    WHERE model.user_id = p_user
-      AND NOT EXISTS (
-        SELECT 1
-        FROM memory.facts AS fact
-        WHERE fact.user_id = p_user
-          AND fact.embedding IS NOT NULL
-      );
   END IF;
 END;
 $$;
@@ -203,7 +177,7 @@ REVOKE ALL ON FUNCTION memory.erase(uuid, uuid) FROM PUBLIC;
 
 DROP FUNCTION IF EXISTS memory.erase(uuid, uuid);
 DROP TABLE IF EXISTS memory.extracts;
+DROP TABLE IF EXISTS memory.fact_vectors_next;
 DROP TABLE IF EXISTS memory.facts;
-DROP TABLE IF EXISTS memory.embed_models;
 DROP TABLE IF EXISTS memory.profiles;
 DROP FUNCTION IF EXISTS memory.one_embedding_model();

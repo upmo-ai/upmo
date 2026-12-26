@@ -218,10 +218,12 @@ type ModelAttempt struct {
 }
 
 // ModelError is a reply that broke off: the failure class and the model that
-// was writing.
+// was writing. Limit and ResetsOn are the gateway's spend limit facts.
 type ModelError struct {
-	Class string
-	Model string
+	Class    string
+	Model    string
+	Limit    string
+	ResetsOn string
 }
 
 func (e *ModelError) Error() string {
@@ -1224,7 +1226,7 @@ func (w *replyWorker) end(ctx, replyCtx context.Context, live *liveAccess, claim
 	}
 	last := failure
 	if last.Model == "" {
-		last = &ModelError{Class: failure.Class, Model: model}
+		last = &ModelError{Class: failure.Class, Model: model, Limit: failure.Limit, ResetsOn: failure.ResetsOn}
 	}
 	return w.finish(ctx, current, claim, ReplyEnd{Model: model, Attempts: closeAttempts(all, last), Tail: tail})
 }
@@ -1273,13 +1275,16 @@ func failureOf(ctx context.Context, err error) *ModelError {
 
 // closeAttempts adds the failure that ended the reply to the notices that led
 // up to it. The gateway announces the failure of the last model too, so the
-// same model and class is not listed twice.
+// same model and class is not listed twice: the closing failure replaces it,
+// keeping any limit facts.
 func closeAttempts(attempts []domain.Attempt, last *ModelError) []domain.Attempt {
 	out := append([]domain.Attempt{}, attempts...)
+	closing := domain.Attempt{Model: last.Model, Class: last.Class, Limit: last.Limit, ResetsOn: last.ResetsOn}
 	if n := len(out); n > 0 && out[n-1].Model == last.Model && out[n-1].Class == last.Class {
+		out[n-1] = closing
 		return out
 	}
-	return append(out, domain.Attempt{Model: last.Model, Class: last.Class})
+	return append(out, closing)
 }
 
 func truncate(text string, runes int) string {

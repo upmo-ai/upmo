@@ -19,6 +19,7 @@ import {
 import { StepUpCanceled, StepUpRefused } from "../../app/passkeys";
 import { modelChoices, type ModelChoice } from "../chat/picks";
 import { fetchCanShare } from "../providers/sharing";
+import { memberRoutesOffCopy, useMemberRoutesOff } from "./member-routes";
 
 import "./models.css";
 
@@ -409,6 +410,16 @@ function ShareBlock({ route }: { route: GatewayRoute & { id: string } }) {
 export function NewRoutePage() {
   const api = useApi();
   const providers = useQuery({ queryKey: providersQueryKey(), queryFn: () => api.providers.list() });
+  const routesOff = useMemberRoutesOff();
+  if (routesOff) {
+    return (
+      <Stack gap="md" className="models-page">
+        <PageHeader title="New route" />
+        <Text>{memberRoutesOffCopy}</Text>
+        <BackToModels />
+      </Stack>
+    );
+  }
   return (
     <RouteForm
       route={null}

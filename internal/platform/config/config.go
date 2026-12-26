@@ -128,10 +128,11 @@ type Config struct {
 	// (UPMO_PROVISION_KEYS, comma-separated for zero-downtime key rotation).
 	// Empty disables all provisioning endpoints (returning 404).
 	ProvisionKeys []string
-	// GatewayURL is the model gateway (UPMO_GATEWAY_URL). Empty until brain calls it.
+	// GatewayURL is the model gateway (UPMO_GATEWAY_URL). Empty until brain or
+	// the worker's embedding reindex calls it.
 	GatewayURL string
-	// EmbedRoute is the gateway embed route name (UPMO_EMBED_ROUTE). Empty skips
-	// knowledge dense embed wiring in brain.
+	// EmbedRoute is the gateway route (UPMO_EMBED_ROUTE) the worker may use once
+	// to seed an empty workspace embedding setting.
 	EmbedRoute string
 	// ChatRoute is the gateway chat route that answers a chat line when the
 	// person picks none (UPMO_CHAT_ROUTE). "chat" by default.

@@ -47,6 +47,9 @@ export interface TaskEvent {
 /** The event type of a message a person posted to the task. */
 export const messageEventType = "message";
 
+/** The event type of the text an agent turn saved. */
+export const turnEventType = "turn";
+
 /** The created task descriptor returned by the web client. */
 export interface NewTask {
   id: string;
@@ -135,6 +138,8 @@ export interface Task {
   pause_reason?: "budget" | "limit" | "ended" | null;
   can_control?: boolean;
   can_edit?: boolean;
+  /** Why the task waits for its owner, sent to every viewer; null when nothing waits. */
+  waiting_reason?: string | null;
 }
 
 export const pendingResult = "The final result shows up here when the task is done.";
