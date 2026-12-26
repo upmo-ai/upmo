@@ -277,11 +277,11 @@ func (s Store) ParentLines(ctx context.Context, access app.Access, taskID string
 	return lines, last, nil
 }
 
-// PlanDenials reads the plan denials of taskID after its decision cursor as
-// the owner on the runner pool, in decision order: one message each and the
-// id of the last, "" for none. It moves no cursor; the commit that saves the
-// turn's history does.
-func (s Store) PlanDenials(ctx context.Context, access app.Access, taskID string) (messages []string, last string, err error) {
+// DecisionNotes reads the plan denials and the check hold retries with a note
+// of taskID after its decision cursor as the owner on the runner pool, in
+// decision order: one message each and the id of the last, "" for none. It
+// moves no cursor; the commit that saves the turn's history does.
+func (s Store) DecisionNotes(ctx context.Context, access app.Access, taskID string) (messages []string, last string, err error) {
 	if _, err := uuid.Parse(access.UserID); err != nil {
 		return nil, "", app.ErrAccess
 	}
@@ -294,26 +294,32 @@ func (s Store) PlanDenials(ctx context.Context, access app.Access, taskID string
 	}
 	defer func() { _ = tx.Rollback(ctx) }()
 	rows, err := tx.Query(ctx, `
-		SELECT approval.id::text, approval.answer
+		SELECT approval.id::text, approval.reason, approval.answer
 		FROM tasks.approvals AS approval
 		JOIN tasks.tasks AS task ON task.id = approval.task_id
-		WHERE approval.task_id = $1::uuid AND approval.reason = 'plan' AND approval.state = 'denied'
+		WHERE approval.task_id = $1::uuid
+		  AND ((approval.reason = 'plan' AND approval.state = 'denied')
+		    OR (approval.reason IN ('stalled', 'failing', 'review_limit', 'unknown') AND approval.state = 'approved' AND approval.answer <> ''))
 		  AND (task.decision_seen IS NULL OR approval.id > task.decision_seen)
 		ORDER BY approval.id`, taskID)
 	if err != nil {
-		return nil, "", fmt.Errorf("tasks: plan denials: %w", err)
+		return nil, "", fmt.Errorf("tasks: decision notes: %w", err)
 	}
 	for rows.Next() {
-		var note string
-		if err := rows.Scan(&last, &note); err != nil {
+		var reason, note string
+		if err := rows.Scan(&last, &reason, &note); err != nil {
 			rows.Close()
-			return nil, "", fmt.Errorf("tasks: plan denial: %w", err)
+			return nil, "", fmt.Errorf("tasks: decision note: %w", err)
 		}
-		messages = append(messages, planDenialMessage(note))
+		if reason == domain.ReasonPlan {
+			messages = append(messages, planDenialMessage(note))
+		} else {
+			messages = append(messages, "The task owner asked you to try again and said:\n"+note)
+		}
 	}
 	rows.Close()
 	if err := rows.Err(); err != nil {
-		return nil, "", fmt.Errorf("tasks: plan denials: %w", err)
+		return nil, "", fmt.Errorf("tasks: decision notes: %w", err)
 	}
 	if err := tx.Commit(ctx); err != nil {
 		return nil, "", err

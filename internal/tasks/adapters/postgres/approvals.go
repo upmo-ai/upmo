@@ -99,7 +99,7 @@ func (s Store) Decide(ctx context.Context, access app.Access, approvalID string,
 	return s.DecideWithInput(ctx, access, approvalID, kind, "")
 }
 
-// DecideWithInput settles a pending approval. body is the question answer or the plan note.
+// DecideWithInput settles a pending approval. body is the question answer, the plan note or the check hold note.
 func (s Store) DecideWithInput(ctx context.Context, access app.Access, approvalID string, kind domain.Kind, body string) (app.Approval, error) {
 	tx, err := s.begin(ctx, access)
 	if err != nil {
@@ -177,12 +177,12 @@ func (s Store) DecideWithInput(ctx context.Context, access app.Access, approvalI
 	decision := kind == domain.Approve || kind == domain.Deny
 	planDecision := decision && approval.Reason == domain.ReasonPlan
 	questionDecision := decision && approval.Reason == domain.ReasonQuestion
-	reviewDecision := decision && (approval.Reason == domain.ReasonReviewLimit || approval.Reason == domain.ReasonUnknown)
+	reviewDecision := decision && isCheckHold(approval.Reason)
 	if lockedRunnerOwned && isManualRunnerRefused(kind) && !planDecision && !questionDecision && !reviewDecision {
 		return app.Approval{}, app.ErrRunnerOwned
 	}
-	// Only a question takes an answer.
-	if kind == domain.Approve && approval.Reason != domain.ReasonQuestion && strings.TrimSpace(body) != "" {
+	// Only a question takes an answer, and a check hold a note.
+	if kind == domain.Approve && approval.Reason != domain.ReasonQuestion && !isCheckHold(approval.Reason) && strings.TrimSpace(body) != "" {
 		return app.Approval{}, domain.ErrChat
 	}
 	var reAdmitting bool
@@ -207,7 +207,7 @@ func (s Store) DecideWithInput(ctx context.Context, access app.Access, approvalI
 		SET state = $2, decided_at = now()
 		WHERE id = $1::uuid`
 	answerArgs := []any{approvalID, string(next)}
-	if (kind == domain.Approve && approval.Reason == domain.ReasonQuestion) || (kind == domain.Deny && approval.Reason == domain.ReasonPlan) {
+	if (kind == domain.Approve && (approval.Reason == domain.ReasonQuestion || isCheckHold(approval.Reason))) || (kind == domain.Deny && approval.Reason == domain.ReasonPlan) {
 		answerSQL = `
 		UPDATE tasks.approvals
 		SET state = $2, decided_at = now(), answer = $3
@@ -294,6 +294,15 @@ func approvalCalls(reason string, stored [][]byte) ([]app.ApprovalCall, error) {
 		})
 	}
 	return out, nil
+}
+
+// isCheckHold reports a hold the owner decides after the checks.
+func isCheckHold(reason string) bool {
+	switch reason {
+	case domain.ReasonStalled, domain.ReasonFailing, domain.ReasonReviewLimit, domain.ReasonUnknown:
+		return true
+	}
+	return false
 }
 
 func approvalEdge(status domain.Status, reason string) domain.Kind {

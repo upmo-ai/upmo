@@ -219,10 +219,13 @@ func TestStepVerificationEdgesAndDeterministicApproveDenyRouting(t *testing.T) {
 	if err != nil || status != Working || effect.Body != DeclinedToolResult || effect.Cause != "" {
 		t.Fatalf("deny question = %s %+v %v", status, effect, err)
 	}
-	for reason, want := range map[string]Status{ReasonStalled: Verifying, ReasonFailing: Verifying, ReasonReviewLimit: Working, ReasonUnknown: Working} {
-		status, effect, err = Step(NeedsApproval, Input{Kind: Approve, Reason: reason, From: Verifying})
-		if err != nil || status != want || effect.To != want || !effect.ResetBrakes {
-			t.Fatalf("approve %s = %s %+v %v, want %s", reason, status, effect, err, want)
+	for _, reason := range []string{ReasonStalled, ReasonFailing, ReasonReviewLimit, ReasonUnknown} {
+		status, effect, err = Step(NeedsApproval, Input{Kind: Approve, Reason: reason, From: Verifying, Body: strings.Repeat("é", ChatRunes)})
+		if err != nil || status != Working || effect.To != Working || !effect.ResetBrakes || effect.Body != "" {
+			t.Fatalf("approve %s = %s %+v %v, want Working", reason, status, effect, err)
+		}
+		if _, _, err := Step(NeedsApproval, Input{Kind: Approve, Reason: reason, From: Verifying, Body: strings.Repeat("é", ChatRunes+1)}); !errors.Is(err, ErrChat) {
+			t.Fatalf("approve %s with a long note = %v, want ErrChat", reason, err)
 		}
 		status, effect, err = Step(NeedsApproval, Input{Kind: Deny, Reason: reason})
 		if err != nil || status != Failed || effect.Cause != reason {
