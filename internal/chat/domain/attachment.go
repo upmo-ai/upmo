@@ -119,15 +119,15 @@ func CheckAttachments(files []RawAttachment) ([]Attachment, error) {
 		if len(f.Bytes) == 0 {
 			return nil, ErrAttachment
 		}
+		ext := strings.ToLower(path.Ext(name))
+		if imageExt[ext] && len(f.Bytes) > MaxImageBytes {
+			return nil, ErrImageSize
+		}
 		totalBytes += len(f.Bytes)
 		if totalBytes > MaxAttachmentBytes {
 			return nil, ErrAttachmentSize
 		}
-		ext := strings.ToLower(path.Ext(name))
 		if imageExt[ext] {
-			if len(f.Bytes) > MaxImageBytes {
-				return nil, ErrImageSize
-			}
 			if declared := baseMediaType(f.DeclaredMime); declared != "" && declared != "application/octet-stream" && !isImageMIME(declared) {
 				return nil, ErrAttachment
 			}

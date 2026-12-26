@@ -1148,6 +1148,38 @@ func TestAnAuthorWhoLostAccessBeforeTheJobStartedStillGetsAFailedReply(t *testin
 	}
 }
 
+// revokingDefaults takes the author's access away after the reply was claimed.
+type revokingDefaults struct {
+	app.DefaultLookup
+	revoke func()
+}
+
+func (d revokingDefaults) PersonalDefaults(ctx context.Context, access app.Access) (chatRow, summarize *domain.PersonalDefault, err error) {
+	defer d.revoke()
+	return d.DefaultLookup.PersonalDefaults(ctx, access)
+}
+
+func TestReplySendsNoImageWhenAccessEndsBeforeTheCall(t *testing.T) {
+	r := newRig(t, app.ReplyConfig{})
+	r.deps.Defaults = revokingDefaults{DefaultLookup: r.store, revoke: func() { r.dropAccess(ownerUser) }}
+	worker, err := app.NewReplyWorker(r.deps)
+	if err != nil {
+		t.Fatal(err)
+	}
+	r.worker = worker
+	chatID := r.open()
+	sayImage(t, r, ownerAccess, chatID)
+	if err := r.run(r.lastJob(), 1); err != nil {
+		t.Fatal(err)
+	}
+	if reply := failedReply(t, r, chatID); reasonOf(reply) != "you no longer have access to this chat" {
+		t.Fatalf("reply = %+v, want access failure", reply)
+	}
+	if calls := r.stub.seen(); len(calls) != 0 {
+		t.Fatalf("gateway calls = %d, want none", len(calls))
+	}
+}
+
 func TestReplyImagesAfterRevokedApproval(t *testing.T) {
 	r, _ := newToolsRig(t)
 	seedToolsIdentity(t, r)

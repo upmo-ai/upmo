@@ -24,6 +24,12 @@ import (
 
 func int64Ptr(v int64) *int64 { return &v }
 
+func TestEstimateMessagesCountsImages(t *testing.T) {
+	if got := estimateMessages([]Message{{Role: RoleUser, Images: make([]Image, 2)}}); got != 2*ImageTokenEstimate {
+		t.Fatalf("two images = %d tokens, want %d", got, 2*ImageTokenEstimate)
+	}
+}
+
 func TestCloneMessagesCopiesImages(t *testing.T) {
 	original := []Message{{Role: RoleUser, Images: []Image{{ID: "image-1", MIME: "image/png", SizeBytes: 3, Data: []byte("png")}}}}
 	cloned := cloneMessages(original)

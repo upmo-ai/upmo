@@ -57,8 +57,8 @@ func TestCheckAttachmentsImages(t *testing.T) {
 				name = "photo.jpg"
 			}
 			got, err := CheckAttachments([]RawAttachment{{Name: name, Bytes: encodedImage(t, format, 1, 1)}})
-			if err != nil || len(got) != 1 {
-				t.Fatalf("%s image = %+v, %v; want one accepted image", format, got, err)
+			if err != nil || len(got) != 1 || got[0].Mime != "image/"+format {
+				t.Fatalf("%s image = %+v, %v; want one accepted image/%s", format, got, err, format)
 			}
 		})
 	}
@@ -89,6 +89,10 @@ func TestCheckAttachmentsImages(t *testing.T) {
 		tooLarge := append(append([]byte(nil), ok...), 0)
 		if _, err := CheckAttachments([]RawAttachment{{Name: "large.png", Bytes: tooLarge}}); !errors.Is(err, ErrImageSize) {
 			t.Fatalf("5 MiB + 1 image = %v, want ErrImageSize", err)
+		}
+		overTotal := append(append([]byte(nil), ok...), make([]byte, MaxAttachmentBytes)...)
+		if _, err := CheckAttachments([]RawAttachment{{Name: "huge.png", Bytes: overTotal}}); !errors.Is(err, ErrImageSize) {
+			t.Fatalf("25 MiB image = %v, want ErrImageSize", err)
 		}
 		for _, size := range [][2]int{{8000, 1}, {8001, 1}, {1, 8001}} {
 			_, err := CheckAttachments([]RawAttachment{{Name: "dimensions.png", Bytes: encodedImage(t, "png", size[0], size[1])}})

@@ -164,6 +164,9 @@ func TestImagePromptTextAndTokens(t *testing.T) {
 	if got := LineTokens(line); got < 2*agentloop.ImageTokenEstimate {
 		t.Fatalf("image tokens = %d, want at least %d", got, 2*agentloop.ImageTokenEstimate)
 	}
+	if got := estimateAgentMessages(summaryMessages("", false, []Line{line})); got < 2*agentloop.ImageTokenEstimate {
+		t.Fatalf("prompt tokens = %d, want at least %d", got, 2*agentloop.ImageTokenEstimate)
+	}
 	if transcript := BuildSummarizerTranscript("", []Line{line}); !strings.Contains(transcript, "Attachment ({ {photo}}.png): image") {
 		t.Fatalf("image transcript = %q, want image attachment text", transcript)
 	}

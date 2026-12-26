@@ -14,6 +14,7 @@ import (
 	"time"
 
 	"github.com/google/uuid"
+
 	"github.com/upmo-ai/upmo/internal/chat/app"
 	"github.com/upmo-ai/upmo/internal/chat/domain"
 	"github.com/upmo-ai/upmo/internal/platform/metrics"
@@ -397,7 +398,7 @@ func (h Handler) image(w http.ResponseWriter, r *http.Request) {
 	if !ok {
 		return
 	}
-	if _, err := uuid.Parse(r.PathValue("image")); err != nil {
+	if !isUUID(r.PathValue("id")) || !isUUID(r.PathValue("image")) {
 		writeError(w, http.StatusNotFound, "no such image")
 		return
 	}
@@ -424,6 +425,12 @@ func (h Handler) image(w http.ResponseWriter, r *http.Request) {
 	w.Header().Set("Content-Length", strconv.Itoa(len(image.Bytes)))
 	w.WriteHeader(http.StatusOK)
 	_, _ = w.Write(image.Bytes) //nolint:gosec // stored image MIME, nosniff, and sandbox CSP constrain this response
+}
+
+func isUUID(v string) bool {
+	// uuid.Parse also takes urn: and braced forms that Postgres rejects.
+	_, err := uuid.Parse(v)
+	return err == nil && len(v) == 36
 }
 
 func ifNoneMatchMatches(header, etag string) bool {

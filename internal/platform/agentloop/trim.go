@@ -111,8 +111,9 @@ func cloneMessages(messages []Message) []Message {
 	cloned := make([]Message, len(messages))
 	copy(cloned, messages)
 	for i := range cloned {
-		cloned[i].ToolCalls = append([]ToolCall(nil), messages[i].ToolCalls...)
-		cloned[i].Images = append([]Image(nil), messages[i].Images...)
+		message := &cloned[i]
+		message.ToolCalls = append([]ToolCall(nil), message.ToolCalls...)
+		message.Images = append([]Image(nil), message.Images...)
 	}
 	return cloned
 }

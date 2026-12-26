@@ -7,6 +7,8 @@ import (
 	"encoding/base64"
 	"encoding/json"
 	"fmt"
+	"image"
+	"image/png"
 	"mime/multipart"
 	"net/http"
 	"net/http/httptest"
@@ -135,27 +137,46 @@ func TestImageAccess(t *testing.T) {
 	}{
 		{path: path, book: &fakeBook{err: app.ErrGone}},
 		{path: "/api/chats/" + chatID + "/images/x", book: book},
+		{path: "/api/chats/" + chatID + "/images/urn:uuid:" + book.image.ID, book: book},
+		{path: "/api/chats/x" + chatID + "x/images/" + book.image.ID, book: book},
 		{path: "/api/chats/" + chatID + "/images/018f3b2c-7a10-7c4a-8e11-dddddddddddd", book: &fakeBook{err: app.ErrGone}},
 	} {
-		if got := call(t, denied.book, http.MethodGet, denied.path, "", true); got.Code != http.StatusNotFound || got.Body.String() != "{\"error\":\"no such image\"}\n" {
+		request := httptest.NewRequest(http.MethodGet, denied.path, nil)
+		request.Header.Set("If-None-Match", rec.Header().Get("ETag"))
+		got := httptest.NewRecorder()
+		handler(denied.book, true).ServeHTTP(got, request)
+		if got.Code != http.StatusNotFound || got.Body.String() != "{\"error\":\"no such image\"}\n" {
 			t.Fatalf("denied image %q = %d %q, want 404 no such image", denied.path, got.Code, got.Body.String())
 		}
 	}
 }
 
 func TestImageRefusals(t *testing.T) {
+	var wide bytes.Buffer
+	if err := png.Encode(&wide, image.NewGray(image.Rect(0, 0, domain.MaxImageSide+1, 1))); err != nil {
+		t.Fatal(err)
+	}
 	for _, tc := range []struct {
-		err  error
+		name string
+		raw  []byte
 		want string
 	}{
-		{domain.ErrImageSize, "Each image must be 5 MB or smaller."},
-		{domain.ErrImageDimensions, "Each image must be at most 8,000 pixels wide and high."},
-		{domain.ErrAttachment, "the chat input was refused"},
+		{"large.png", make([]byte, domain.MaxImageBytes+1), "Each image must be 5 MB or smaller."},
+		{"wide.png", wide.Bytes(), "Each image must be at most 8,000 pixels wide and high."},
+		{"text.png", []byte("text"), "the chat input was refused"},
 	} {
+		req, err := makeMultipartSay(t, "look", []struct {
+			name, mime string
+			raw        []byte
+		}{{tc.name, "image/png", tc.raw}})
+		if err != nil {
+			t.Fatal(err)
+		}
+		book := &fakeBook{}
 		rec := httptest.NewRecorder()
-		refuse(rec, tc.err)
-		if rec.Code != http.StatusBadRequest || rec.Body.String() != `{"error":"`+tc.want+`"}`+"\n" {
-			t.Fatalf("refusal %v = %d %q, want 400 %q", tc.err, rec.Code, rec.Body.String(), tc.want)
+		handler(book, true).ServeHTTP(rec, req)
+		if rec.Code != http.StatusBadRequest || rec.Body.String() != `{"error":"`+tc.want+`"}`+"\n" || book.says != 0 {
+			t.Fatalf("%s = %d %q and %d lines said, want 400 %q and none", tc.name, rec.Code, rec.Body.String(), book.says, tc.want)
 		}
 	}
 }

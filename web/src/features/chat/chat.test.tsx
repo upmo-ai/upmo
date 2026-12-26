@@ -1293,7 +1293,7 @@ describe("UPM-318 chat attachments", () => {
     await screen.findByRole("button", { name: "Copy reply" });
 
     const fileInput = screen.getByLabelText("Attach files") as HTMLInputElement;
-    expect(fileInput.accept).toBe(".txt,.md,.pdf,.docx,.html,.htm");
+    expect(fileInput.accept).toBe(".txt,.md,.pdf,.docx,.html,.htm,.png,.jpg,.jpeg,.webp,.gif");
     const mdFile = new File(["# Launch notes"], "notes.md", { type: "text/markdown" });
     fireEvent.change(fileInput, { target: { files: [mdFile] } });
 
