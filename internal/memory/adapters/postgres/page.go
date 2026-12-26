@@ -99,18 +99,24 @@ func (p personTx) InsertUser(ctx context.Context, claim string, hash [32]byte, a
 // create and the edit paths store a row this way, and each records its own
 // action.
 func (p personTx) insertUserRow(ctx context.Context, claim string, hash [32]byte, at time.Time) (string, error) {
+	return p.insertUserRowKey(ctx, claim, hash, at, nil, "", false)
+}
+
+func (p personTx) insertUserRowKey(ctx context.Context, claim string, hash [32]byte, at time.Time, subjectID *string, attribute string, many bool) (string, error) {
 	var id string
 	err := p.tx.QueryRow(ctx, `
 		INSERT INTO memory.facts (
 			user_id, trust, claim, claim_hash,
 			valid_from, last_confirmed_at,
-			source_kind, source_id, source_seq, created_at
+			source_kind, source_id, source_seq, created_at,
+			subject_id, attribute, many
 		) VALUES (
 			$1::uuid, 'user', $2, $3,
 			$4, $4,
-			'person', $1::uuid, 0, $4
+			'person', $1::uuid, 0, $4,
+			$5::uuid, $6, $7
 		) RETURNING id::text`,
-		p.userID, claim, hash[:], at).Scan(&id)
+		p.userID, claim, hash[:], at, subjectID, attribute, many).Scan(&id)
 	if err != nil {
 		if dup(err) {
 			return "", app.ErrDuplicate
@@ -141,10 +147,14 @@ func (p personTx) Tombstone(ctx context.Context, id string, at time.Time) error 
 
 func (p personTx) Supersede(ctx context.Context, id, claim string, hash [32]byte, at time.Time) (string, error) {
 	var current []byte
+	var subjectID *string
+	var attribute string
+	var many bool
+	var validFrom time.Time
 	err := p.tx.QueryRow(ctx, `
-		SELECT claim_hash FROM memory.facts
+		SELECT claim_hash, subject_id::text, attribute, many, valid_from FROM memory.facts
 		WHERE user_id = $1::uuid AND id = $2::uuid AND invalid_at IS NULL`,
-		p.userID, id).Scan(&current)
+		p.userID, id).Scan(&current, &subjectID, &attribute, &many, &validFrom)
 	if errors.Is(err, pgx.ErrNoRows) {
 		return "", app.ErrGone
 	}
@@ -154,15 +164,29 @@ func (p personTx) Supersede(ctx context.Context, id, claim string, hash [32]byte
 	if len(current) == len(hash) && string(current) == string(hash[:]) {
 		return id, nil
 	}
-	next, err := p.insertUserRow(ctx, claim, hash, at)
-	if err != nil {
-		return "", err
+	if at.Before(validFrom) {
+		at = validFrom
 	}
 	tag, err := p.tx.Exec(ctx, `
 		UPDATE memory.facts
-		SET invalid_at = $3, superseded_by = $4::uuid
+		SET invalid_at = $3
 		WHERE user_id = $1::uuid AND id = $2::uuid AND invalid_at IS NULL`,
-		p.userID, id, at, next)
+		p.userID, id, at)
+	if err != nil {
+		return "", fmt.Errorf("memory: edit: %w", err)
+	}
+	if tag.RowsAffected() == 0 {
+		return "", app.ErrGone
+	}
+	next, err := p.insertUserRowKey(ctx, claim, hash, at, subjectID, attribute, many)
+	if err != nil {
+		return "", err
+	}
+	tag, err = p.tx.Exec(ctx, `
+		UPDATE memory.facts
+		SET superseded_by = $3::uuid
+		WHERE user_id = $1::uuid AND id = $2::uuid`,
+		p.userID, id, next)
 	if err != nil {
 		return "", fmt.Errorf("memory: edit: %w", err)
 	}

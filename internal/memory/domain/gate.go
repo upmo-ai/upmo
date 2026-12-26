@@ -9,6 +9,10 @@ import (
 type Candidate struct {
 	Claim           string
 	ChangesBehavior bool
+	Subject         string
+	Mention         string
+	Attribute       string
+	Many            bool
 }
 
 type Input struct {

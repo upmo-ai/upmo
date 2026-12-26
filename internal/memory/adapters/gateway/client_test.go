@@ -34,7 +34,7 @@ func TestCallProposeAndEmbed(t *testing.T) {
 		switch r.URL.Path {
 		case pathChat:
 			gotPrompt, _ = body["prompt"].(string)
-			_ = json.NewEncoder(w).Encode(map[string]string{"text": `[{"claim":"Ada prefers tea","changes_behavior":true}]`})
+			_ = json.NewEncoder(w).Encode(map[string]string{"text": `[{"claim":"Ada prefers tea","changes_behavior":true,"subject":"me","mention":"Ada","attribute":"drink","many":false}]`})
 		case pathEmbed:
 			raw, _ := body["inputs"].([]any)
 			for _, item := range raw {

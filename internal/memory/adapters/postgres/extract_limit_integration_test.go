@@ -26,7 +26,7 @@ func TestExtractLimitsRecentSource(t *testing.T) {
 	}
 
 	store := postgres.Facts{Pool: pgtest.App(t, owner)}
-	prop := &scriptPropose{bodies: []string{`[{"claim":"Ada prefers tea","changes_behavior":true}]`}}
+	prop := &scriptPropose{bodies: []string{`[{"claim":"Ada prefers tea","changes_behavior":true,"subject":"me","mention":"Ada","attribute":"drink","many":false}]`}}
 	rep, err := app.Extract(ctx, store, prop, &scriptEmbed{model: "model-a"}, src)
 	if err != nil {
 		t.Fatal(err)
@@ -67,7 +67,7 @@ func TestExtractAllowsSourceOutsideLimitWindow(t *testing.T) {
 	}
 
 	store := postgres.Facts{Pool: pgtest.App(t, owner)}
-	prop := &scriptPropose{bodies: []string{`[{"claim":"Ada prefers tea","changes_behavior":true}]`}}
+	prop := &scriptPropose{bodies: []string{`[{"claim":"Ada prefers tea","changes_behavior":true,"subject":"me","mention":"Ada","attribute":"drink","many":false}]`}}
 	rep, err := app.Extract(ctx, store, prop, &scriptEmbed{model: "model-a"}, src)
 	if err != nil {
 		t.Fatal(err)
@@ -85,7 +85,7 @@ func TestExtractWaitsForAWorkspaceModel(t *testing.T) {
 	ctx := context.Background()
 	store := postgres.Facts{Pool: pgtest.App(t, owner)}
 	src := canned(5, "Ada prefers tea every morning")
-	prop := &scriptPropose{bodies: []string{`[{"claim":"Ada prefers tea","changes_behavior":true}]`}}
+	prop := &scriptPropose{bodies: []string{`[{"claim":"Ada prefers tea","changes_behavior":true,"subject":"me","mention":"Ada","attribute":"drink","many":false}]`}}
 	counts := func() (facts, extracts int) {
 		t.Helper()
 		if err := owner.QueryRow(ctx, `SELECT (SELECT count(*) FROM memory.facts), (SELECT count(*) FROM memory.extracts)`).Scan(&facts, &extracts); err != nil {
