@@ -2133,6 +2133,14 @@ describe("the live shell", () => {
     expect(document.body.textContent).not.toContain("Kodeeo Limited");
   });
 
+  it("lets the user dismiss a read error alert", async () => {
+    brain({ members: failed, workspace: northwind });
+    await home();
+    expect(await screen.findByText("Failed to load members.")).toBeTruthy();
+    fireEvent.click(screen.getByRole("button", { name: "Dismiss" }));
+    expect(screen.queryByText("Failed to load members.")).toBeNull();
+  });
+
   it.each([
     ["Member", "member"],
     ["Viewer", "viewer"],

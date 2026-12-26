@@ -19,6 +19,7 @@ import {
   AppFrame,
   Breadcrumbs,
   Button,
+  Icon,
   IconButton,
   Menu,
   NavItem,
@@ -324,15 +325,21 @@ function ShellTopBar({ pathname, adminPaths }: { pathname: string; adminPaths: s
 
 /** A failed live read: the shell stays, and Retry reads it again. */
 function ReadError({ message, onRetry }: { message: string; onRetry: () => void }) {
+  const [dismissed, setDismissed] = useState(false);
+  if (dismissed) return null;
   return (
-    <Group gap="xs" className="shell-message">
-      <Text role="alert" c="red">
-        {message}
-      </Text>
-      <Button type="button" variant="default" size="xs" onClick={onRetry}>
-        Retry
-      </Button>
-    </Group>
+    <StatusAlert
+      tone="critical"
+      className="shell-message"
+      onDismiss={() => setDismissed(true)}
+    >
+      <Group justify="space-between" align="center" gap="sm" wrap="nowrap">
+        <span>{message}</span>
+        <IconButton aria-label="Retry" variant="subtle" size={28} onClick={onRetry}>
+          <Icon concept="action.retry" size={16} />
+        </IconButton>
+      </Group>
+    </StatusAlert>
   );
 }
 
