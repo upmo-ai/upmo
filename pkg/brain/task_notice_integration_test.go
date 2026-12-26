@@ -349,6 +349,16 @@ func TestTaskNoticeOwnActions(t *testing.T) {
 		t.Fatal(err)
 	}
 	r.wantRows(noticeRow{"ann", "failed", "Fail me runner", second})
+
+	// 4.d the same own Fail with the id in uppercase, and without hyphens.
+	for _, spell := range []func(string) string{strings.ToUpper, func(id string) string { return strings.ReplaceAll(id, "-", "") }} {
+		task := r.openTask("ann", "Spelled my way")
+		r.step("ann", task, domain.Input{Kind: domain.Plan})
+		if code := r.post("ann", "/api/tasks/"+spell(task), `{"kind":"fail"}`); code != http.StatusOK {
+			t.Fatalf("Ann's fail of %s = %d, want 200", spell(task), code)
+		}
+	}
+	r.wantRows(noticeRow{"ann", "failed", "Fail me runner", second})
 }
 
 // 5.a a subtask passes, another fails, then Ann ends the parent, which fails
@@ -384,7 +394,10 @@ func TestTaskNoticeSubtask(t *testing.T) {
 	if err := r.owner.QueryRow(r.ctx, `SELECT status FROM tasks.tasks WHERE id = $1::uuid`, children[2]).Scan(&status); err != nil || status != "Failed" {
 		t.Fatalf("open subtask = %s, %v; want Failed", status, err)
 	}
-	r.wantRows()
+	// A main task the runner fails in the same rig does notify.
+	main := r.openTask("ann", "Main fails")
+	r.runnerStatus(r.runner, main, "Failed")
+	r.wantRows(noticeRow{"ann", "failed", "Main fails", main})
 }
 
 // pauseChildren pauses two subtasks of parent as upmo_runner in two open
@@ -498,11 +511,12 @@ func TestTaskNoticePaused(t *testing.T) {
 	r.wantRows(want...)
 }
 
-// 7.a a rolled back pause writes no notice.
+// 7.a a pause writes its notice in its own transaction; rolled back, none.
 func TestTaskNoticeRollback(t *testing.T) {
 	r := newNoticeRig(t)
 	task := r.openTask("ann", "Never paused")
-	tx, err := r.runner.Begin(r.ctx)
+	// The owner pool, so the open transaction can read notices; upmo_runner has no grant there.
+	tx, err := r.owner.Begin(r.ctx)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -512,6 +526,13 @@ func TestTaskNoticeRollback(t *testing.T) {
 	}
 	if _, err := tx.Exec(r.ctx, `UPDATE tasks.tasks SET paused = true WHERE id = $1::uuid`, task); err != nil {
 		t.Fatal(err)
+	}
+	var inside noticeRow
+	if err := tx.QueryRow(r.ctx, `SELECT user_id::text, kind, title, task_id::text FROM notices.notifications`).Scan(&inside[0], &inside[1], &inside[2], &inside[3]); err != nil {
+		t.Fatalf("paused row inside the transaction: %v", err)
+	}
+	if want := (noticeRow{r.ids["ann"], "paused", "Never paused", task}); inside != want {
+		t.Fatalf("inside the transaction = %v, want %v", inside, want)
 	}
 	if err := tx.Rollback(r.ctx); err != nil {
 		t.Fatal(err)
@@ -550,7 +571,8 @@ func TestTaskNoticeMigration(t *testing.T) {
 }
 
 // 9.a tasks.tasks, notices.notifications and notices.task_notice() owned by
-// a role that is neither superuser nor bypasses row security: 1.a and 6.c hold.
+// a role that is neither superuser nor bypasses row security: 1.a and 6.c hold,
+// and Ben, an editor by share, failing Ann's task writes Ann's row only.
 func TestTaskNoticePlainOwner(t *testing.T) {
 	r := newNoticeRig(t)
 	const role = "task_notice_owner"
@@ -588,5 +610,15 @@ func TestTaskNoticePlainOwner(t *testing.T) {
 	r.runnerStatus(r.runner, task, "Done")
 	parent, children := r.spawnTwo("Wait for both")
 	r.pauseChildren(r.runner, children)
-	r.wantRows(noticeRow{"ann", "finished", "Close the books", task}, noticeRow{"ann", "paused", "First child", parent})
+	shared := r.openTask("ann", "Ann's shared work")
+	if _, err := r.owner.Exec(r.ctx, `INSERT INTO identity.shares (object_type, object_id, user_id, level, granted_by)
+		VALUES ('task', $1::uuid, $2::uuid, 'editor', $3::uuid)`, shared, r.ids["ben"], r.ids["ann"]); err != nil {
+		t.Fatal(err)
+	}
+	r.step("ann", shared, domain.Input{Kind: domain.Plan})
+	if code := r.post("ben", "/api/tasks/"+shared, `{"kind":"fail"}`); code != http.StatusOK {
+		t.Fatalf("Ben's fail = %d, want 200", code)
+	}
+	r.wantRows(noticeRow{"ann", "finished", "Close the books", task}, noticeRow{"ann", "paused", "First child", parent},
+		noticeRow{"ann", "failed", "Ann's shared work", shared})
 }

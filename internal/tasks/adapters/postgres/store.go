@@ -97,7 +97,7 @@ func (s Store) Transition(ctx context.Context, access app.Access, taskID string,
 		}
 		// A person's own Fail task writes no notice; the trigger checks the caller.
 		if input.Kind == domain.Fail && input.Reason != domain.ReasonSandbox {
-			if _, err := tx.Exec(ctx, `SELECT set_config('upmo.task_failed_by_person', $1, true)`, taskID); err != nil {
+			if _, err := tx.Exec(ctx, `SELECT set_config('upmo.task_failed_by_person', ($1::uuid)::text, true)`, taskID); err != nil {
 				return app.Task{}, fmt.Errorf("tasks: mark person fail: %w", err)
 			}
 		}
