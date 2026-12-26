@@ -170,10 +170,18 @@ type Book interface {
 	Stop(ctx context.Context, access Access, chatID string) error
 	Delete(ctx context.Context, access Access, chatID string) error
 	Read(ctx context.Context, access Access, chatID string) (Chat, error)
+	Image(ctx context.Context, access Access, chatID, imageID string) (Image, error)
 	ApproveHold(ctx context.Context, access Access, chatID, holdID string, allowForChat bool) error
 	DenyHold(ctx context.Context, access Access, chatID, holdID string) error
 	ListAllowances(ctx context.Context, access Access, chatID string) ([]Allowance, error)
 	RevokeAllowance(ctx context.Context, access Access, chatID, tool string) error
+}
+
+// Image is one stored chat image returned to an authorized viewer.
+type Image struct {
+	ID    string
+	MIME  string
+	Bytes []byte
 }
 
 // Allowance is one tool a person allowed for a chat, and when.
@@ -446,12 +454,15 @@ func ConvertAttachments(ctx context.Context, converter BodyConverter, raw []doma
 	if err != nil {
 		return nil, err
 	}
-	if converter == nil {
-		return nil, domain.ErrAttachment
-	}
 	cctx, cancel := context.WithTimeout(ctx, DefaultConvertTimeout)
 	defer cancel()
 	for i := range checked {
+		if checked[i].IsImage() {
+			continue
+		}
+		if converter == nil {
+			return nil, domain.ErrAttachment
+		}
 		markdown, err := converter.ToMarkdown(cctx, checked[i].Mime, raw[i].Bytes)
 		if err != nil {
 			return nil, domain.ErrAttachment

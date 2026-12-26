@@ -2,6 +2,7 @@ package gateway
 
 import (
 	"context"
+	"encoding/base64"
 	"errors"
 	"strings"
 
@@ -40,6 +41,10 @@ func (m turnModel) Complete(ctx context.Context, req agentloop.PromptRequest) (a
 		for _, call := range message.ToolCalls {
 			calls = append(calls, ToolCall{ID: call.ID, Name: call.Name, Arguments: call.Arguments, ThoughtSignature: call.ThoughtSignature})
 		}
+		parts := make([]Part, 0, len(message.Images))
+		for _, image := range message.Images {
+			parts = append(parts, Part{Kind: "image", MIMEType: image.MIME, Data: base64.StdEncoding.EncodeToString(image.Data)})
+		}
 		messages = append(messages, Message{
 			Role:      string(message.Role),
 			Text:      message.Text,
@@ -48,6 +53,7 @@ func (m turnModel) Complete(ctx context.Context, req agentloop.PromptRequest) (a
 			ToolID:    message.ToolID,
 			IsError:   message.IsError,
 			Offload:   message.Offload,
+			Parts:     parts,
 		})
 	}
 	var text strings.Builder

@@ -3,6 +3,7 @@ package app
 import (
 	"strings"
 
+	"github.com/upmo-ai/upmo/internal/chat/domain"
 	"github.com/upmo-ai/upmo/internal/platform/agentloop"
 	"github.com/upmo-ai/upmo/internal/platform/trustfence"
 )
@@ -44,19 +45,25 @@ func LinePromptText(line Line) string {
 	var b strings.Builder
 	b.WriteString(line.Body)
 	for _, att := range line.Attachments {
-		if att.Extracted == "" {
+		if !att.IsImage() && att.Extracted == "" {
 			continue
 		}
 		b.WriteString("\n\nAttachment (")
 		b.WriteString(trustfence.NeutralizeSlot(att.Name))
-		b.WriteString("):\n")
-		b.WriteString(att.Extracted)
+		if att.IsImage() {
+			b.WriteString("): image")
+		} else {
+			b.WriteString("):\n")
+			b.WriteString(att.Extracted)
+		}
 	}
 	return b.String()
 }
 
 // LineTokens is the single place to count extracted attachment text when it is available.
-func LineTokens(line Line) int { return agentloop.TokenEstimate(LinePromptText(line)) }
+func LineTokens(line Line) int {
+	return agentloop.TokenEstimate(LinePromptText(line)) + len(lineImages(line, nil))*agentloop.ImageTokenEstimate
+}
 
 type exchange struct{ start, end int }
 
@@ -175,15 +182,18 @@ func FallbackDropExchanges(lines []Line, rollingSummary string, tainted bool, co
 
 func summaryMessages(summary string, tainted bool, lines []Line) []agentloop.Message {
 	out := make([]agentloop.Message, 0, len(lines)+2)
+	kept := keptImageIDs(lines)
 	if text := FormatSummaryPrompt(summary, tainted); text != "" {
 		out = append(out, agentloop.Message{Role: agentloop.RoleUser, Text: "[ Prior chat summary ]\n" + text}, agentloop.Message{Role: agentloop.RoleAssistant, Text: "Understood."})
 	}
 	for _, line := range lines {
 		text := LinePromptText(line)
+		images := lineImages(line, kept)
 		if n := len(out); n > 0 && out[n-1].Role == agentloop.MessageRole(line.Role) {
 			out[n-1].Text += "\n\n" + text
+			out[n-1].Images = append(out[n-1].Images, images...)
 		} else {
-			out = append(out, agentloop.Message{Role: agentloop.MessageRole(line.Role), Text: text})
+			out = append(out, agentloop.Message{Role: agentloop.MessageRole(line.Role), Text: text, Images: images})
 		}
 	}
 	return out
@@ -192,7 +202,42 @@ func summaryMessages(summary string, tainted bool, lines []Line) []agentloop.Mes
 func estimateAgentMessages(messages []agentloop.Message) int {
 	n := 0
 	for _, message := range messages {
-		n += agentloop.TokenEstimate(message.Text)
+		n += agentloop.TokenEstimate(message.Text) + len(message.Images)*agentloop.ImageTokenEstimate
 	}
 	return n
+}
+
+func keptImageIDs(lines []Line) map[string]bool {
+	kept := make(map[string]bool)
+	bytes := 0
+	for i := len(lines) - 1; i >= 0; i-- {
+		if lines[i].Role != domain.RoleUser {
+			continue
+		}
+		for j := len(lines[i].Attachments) - 1; j >= 0; j-- {
+			attachment := lines[i].Attachments[j]
+			if !attachment.IsImage() {
+				continue
+			}
+			if len(kept) == domain.MaxAttachments || bytes+attachment.SizeBytes > domain.MaxAttachmentBytes {
+				return kept
+			}
+			kept[attachment.ID] = true
+			bytes += attachment.SizeBytes
+		}
+	}
+	return kept
+}
+
+func lineImages(line Line, kept map[string]bool) []agentloop.Image {
+	if line.Role != domain.RoleUser {
+		return nil
+	}
+	var images []agentloop.Image
+	for _, attachment := range line.Attachments {
+		if attachment.IsImage() && (kept == nil || kept[attachment.ID]) {
+			images = append(images, agentloop.Image{ID: attachment.ID, MIME: attachment.Mime, SizeBytes: attachment.SizeBytes})
+		}
+	}
+	return images
 }

@@ -1062,6 +1062,53 @@ CREATE POLICY chat_findings_insert ON chat.findings
 
 GRANT SELECT, INSERT ON chat.findings TO upmo_app;
 
+CREATE TABLE chat.images (
+  id uuid PRIMARY KEY DEFAULT uuidv7(),
+  chat_id uuid NOT NULL REFERENCES chat.chats (id) ON DELETE CASCADE,
+  line_id uuid NOT NULL,
+  author_id uuid NOT NULL,
+  mime text NOT NULL CHECK (mime IN ('image/png', 'image/jpeg', 'image/webp', 'image/gif')),
+  bytes bytea STORAGE EXTERNAL NOT NULL CHECK (octet_length(bytes) BETWEEN 1 AND 5242880),
+  created_at timestamptz NOT NULL DEFAULT now()
+);
+
+CREATE INDEX chat_images_chat_idx ON chat.images (chat_id);
+
+ALTER TABLE chat.images ENABLE ROW LEVEL SECURITY;
+ALTER TABLE chat.images FORCE ROW LEVEL SECURITY;
+
+CREATE POLICY chat_images_owner ON chat.images
+  FOR ALL
+  USING (
+    current_user = pg_catalog.pg_get_userbyid(
+      (SELECT relowner FROM pg_catalog.pg_class WHERE oid = 'chat.images'::regclass))
+  )
+  WITH CHECK (
+    current_user = pg_catalog.pg_get_userbyid(
+      (SELECT relowner FROM pg_catalog.pg_class WHERE oid = 'chat.images'::regclass))
+  );
+
+CREATE POLICY chat_images_select ON chat.images
+  FOR SELECT
+  USING (EXISTS (
+    SELECT 1 FROM chat.chats AS chat
+    WHERE chat.id = chat_id
+      AND identity.may('view', chat.object_type, chat.owner_user_id, chat.visibility, chat.visibility_team_id, chat.id)
+  ));
+
+CREATE POLICY chat_images_insert ON chat.images
+  FOR INSERT
+  WITH CHECK (
+    author_id = NULLIF(current_setting('upmo.user_id', true), '')::uuid
+    AND EXISTS (
+      SELECT 1 FROM chat.chats AS chat
+      WHERE chat.id = chat_id
+        AND identity.may('edit', chat.object_type, chat.owner_user_id, chat.visibility, chat.visibility_team_id, chat.id)
+    )
+  );
+
+GRANT SELECT, INSERT ON chat.images TO upmo_app;
+
 -- What a person allowed for one chat: a tool of change that then runs without a
 -- hold while the chat is untainted. One row per chat, person and tool.
 CREATE TABLE chat.tool_allowances (
@@ -1287,6 +1334,7 @@ DROP FUNCTION IF EXISTS chat.close_waiting_run(uuid, text, text);
 DROP FUNCTION IF EXISTS chat.delete_chat(uuid);
 DROP TABLE IF EXISTS chat.findings;
 DROP INDEX IF EXISTS chat.chat_findings_source_ref_idx;
+DROP TABLE IF EXISTS chat.images;
 DROP TABLE IF EXISTS chat.action_logs;
 DROP TABLE IF EXISTS chat.holds;
 DROP FUNCTION IF EXISTS chat.redacted_turn_metadata(uuid);

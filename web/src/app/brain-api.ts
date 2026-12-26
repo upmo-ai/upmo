@@ -498,6 +498,7 @@ export function toChatLine(value: unknown): ChatLine {
         mime: text(att, "mime"),
         size_bytes: whole(att, "size_bytes"),
       };
+      if (typeof att.image_id === "string" && att.image_id !== "") parsedAtt.image_id = att.image_id;
       if (typeof att.sha256 === "string" && att.sha256 !== "") parsedAtt.sha256 = att.sha256;
       return parsedAtt;
     });

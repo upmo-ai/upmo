@@ -67,6 +67,12 @@ func (visionPrices) SuggestModelForInput(context.Context, string, string, string
 	return "", false, nil
 }
 
+type noVisionPrices struct{ visionPrices }
+
+func (noVisionPrices) ModelInputs(context.Context, string, string, string) ([]string, bool, error) {
+	return []string{domain.InputText}, true, nil
+}
+
 func postChatStream(d app.Dispatch, fields string) *httptest.ResponseRecorder {
 	mux := http.NewServeMux()
 	Handler{Dispatch: d}.Mount(mux)
@@ -134,6 +140,35 @@ func TestChatStreamRefusesABadImagePart(t *testing.T) {
 	mux.ServeHTTP(rec, httptest.NewRequest(http.MethodPost, PathChatStream, strings.NewReader(body)))
 	if rec.Code != http.StatusBadRequest || provider.calls != 0 || ledger.rows != 0 || strings.Contains(rec.Body.String(), "bad base64") || strings.Contains(rec.Body.String(), "private.png") || strings.Contains(rec.Body.String(), "bad.example") {
 		t.Fatalf("status=%d calls=%d ledger rows=%d body=%q, want 400 without image data", rec.Code, provider.calls, ledger.rows, rec.Body.String())
+	}
+}
+
+func TestChatStreamNamesUnsupportedChatImages(t *testing.T) {
+	provider := &countingStream{}
+	d := app.Dispatch{
+		Routes:  fixedChatRoute{route: domain.Route{Name: "draft", Capability: domain.CapChat, Links: []domain.Link{{Position: 1, Account: domain.Account{ID: "a", Adapter: "recording", CredentialRef: "house", House: true}, Model: "text-only"}}}},
+		Secrets: fixedChatSecrets{},
+		Prices:  noVisionPrices{},
+		Stream:  map[string]app.StreamChatter{"recording": provider},
+	}
+	for _, tc := range []struct {
+		name, source string
+		status       int
+		want         string
+	}{
+		{"chat", "chat", http.StatusOK, `{"error":{"failure_class":"unsupported_input","model":"text-only","message":"the model cannot read the input"}}` + "\n"},
+		{"task", "task", http.StatusBadRequest, "Model text-only does not accept image input.\n"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			mux := http.NewServeMux()
+			Handler{Dispatch: d}.Mount(mux)
+			body := `{"route":"draft","source":"` + tc.source + `","source_id":"018f3b2c-7a10-7c4a-8e11-0000000000a1","user_id":"018f3b2c-7a10-7c4a-8e11-0000000000a1","messages":[{"role":"user","parts":[{"kind":"image","mime_type":"image/png","data":"cG5n"}]}]}`
+			rec := httptest.NewRecorder()
+			mux.ServeHTTP(rec, httptest.NewRequest(http.MethodPost, PathChatStream, strings.NewReader(body)))
+			if rec.Code != tc.status || rec.Body.String() != tc.want || provider.calls != 0 {
+				t.Fatalf("%s unsupported image = status %d body %q calls %d, want %d %q and no model call", tc.name, rec.Code, rec.Body.String(), provider.calls, tc.status, tc.want)
+			}
+		})
 	}
 }
 

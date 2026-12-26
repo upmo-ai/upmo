@@ -93,7 +93,16 @@ type Message struct {
 	Offload         bool        `json:"offload,omitempty"`
 	HeldPlaceholder bool        `json:"held_placeholder,omitempty"`
 	// Replay stores this tool result as a simulated turn. The prompt role stays tool.
-	Replay bool `json:"replay,omitempty"`
+	Replay bool    `json:"replay,omitempty"`
+	Images []Image `json:"images,omitempty"`
+}
+
+// Image is immutable image metadata carried with a user prompt message.
+type Image struct {
+	ID        string `json:"id"`
+	MIME      string `json:"mime"`
+	SizeBytes int    `json:"size_bytes"`
+	Data      []byte `json:"-"`
 }
 
 // ToolResult is the outcome of executing one tool call.

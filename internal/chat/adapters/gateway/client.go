@@ -37,6 +37,14 @@ type Message struct {
 	ToolID    string     `json:"tool_id,omitempty"`
 	IsError   bool       `json:"is_error,omitempty"`
 	Offload   bool       `json:"offload,omitempty"`
+	Parts     []Part     `json:"parts,omitempty"`
+}
+
+// Part is a typed input sent to the gateway with a prompt message.
+type Part struct {
+	Kind     string `json:"kind"`
+	MIMEType string `json:"mime_type,omitempty"`
+	Data     string `json:"data,omitempty"`
 }
 
 // ToolCall is a model's tool invocation, as returned and as replayed.
