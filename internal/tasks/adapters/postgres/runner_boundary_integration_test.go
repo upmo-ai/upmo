@@ -450,7 +450,7 @@ func TestTurnsAndFindingsEvidenceBoundary(t *testing.T) {
 
 func TestTaskEventsAndTurnsActorBoundary(t *testing.T) {
 	owner := up(t)
-	store := postgres.Store{Pool: pgtest.App(t, owner), Runner: pgtest.Runner(t, owner)}
+	store, gate := automationFireStore(t, owner)
 	ctx := context.Background()
 
 	task := reach(t, store, "Actor boundary task", domain.Working)
@@ -562,7 +562,7 @@ func TestTaskEventsAndTurnsActorBoundary(t *testing.T) {
 	if err := app.SetMode(ctx, store, ownerAccess, automationID, domain.ModeOn); err != nil {
 		t.Fatal(err)
 	}
-	firedID, _, err := app.Fire(ctx, store, ownerAccess, automationID, "k1", map[string]string{"kind": "test"}, "")
+	firedID, _, err := app.Fire(ctx, store, gate, ownerAccess, automationID, "k1", map[string]string{"kind": "test"}, "")
 	if err != nil {
 		t.Fatal(err)
 	}

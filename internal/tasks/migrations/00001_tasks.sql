@@ -1827,39 +1827,6 @@ REVOKE UPDATE (
   open_key, open_digest, repo, parent_seen, decision_seen
 ) ON tasks.tasks FROM upmo_app;
 
-CREATE POLICY tasks_runner_owned_insert ON tasks.tasks
-  AS RESTRICTIVE
-  FOR INSERT
-  TO upmo_app
-  WITH CHECK (
-    NOT runner_owned OR (
-      owner_user_id = NULLIF(current_setting('upmo.user_id', true), '')::uuid
-      AND parent_id IS NULL
-      AND automation_id IS NULL
-      AND agent_id IS NOT NULL
-      AND open_key IS NOT NULL
-      AND status = 'Planning'
-      AND budget >= 1
-      AND NOT paused
-      AND reserved = 0
-      AND held = 0
-      AND spent = 0
-      AND claim_token IS NULL
-      AND lease_until IS NULL
-      AND flow = 'standard'
-      AND plan IS NULL
-      AND plan_digest = ''
-      AND NOT passes
-      AND stalls = 0
-      AND failures = 0
-      AND NOT replanned
-      AND NOT tainted
-      AND NOT private_read
-      AND template_id IS NULL
-      AND source_chat_id IS NULL
-    )
-  );
-
 ALTER TABLE tasks.templates ENABLE ROW LEVEL SECURITY;
 ALTER TABLE tasks.templates FORCE ROW LEVEL SECURITY;
 ALTER TABLE tasks.template_steps ENABLE ROW LEVEL SECURITY;
@@ -2084,15 +2051,60 @@ CREATE POLICY automation_fires_insert ON tasks.automation_fires
     AND 'automation:view' = ANY (string_to_array(NULLIF(current_setting('upmo.allow', true), ''), ','))
   );
 
+CREATE POLICY tasks_runner_owned_insert ON tasks.tasks
+  AS RESTRICTIVE
+  FOR INSERT
+  TO upmo_app
+  WITH CHECK (
+    (NOT runner_owned AND automation_id IS NULL) OR (
+      runner_owned
+      AND owner_user_id = NULLIF(current_setting('upmo.user_id', true), '')::uuid
+      AND parent_id IS NULL
+      AND agent_id IS NOT NULL
+      AND status = 'Planning'
+      AND budget >= 1
+      AND NOT paused
+      AND reserved = 0
+      AND held = 0
+      AND spent = 0
+      AND claim_token IS NULL
+      AND lease_until IS NULL
+      AND flow = 'standard'
+      AND plan IS NULL
+      AND plan_digest = ''
+      AND NOT passes
+      AND stalls = 0
+      AND failures = 0
+      AND NOT replanned
+      AND NOT private_read
+      AND template_id IS NULL
+      AND source_chat_id IS NULL
+      AND (
+        (automation_id IS NULL AND open_key IS NOT NULL AND NOT tainted)
+        OR (
+          automation_id IS NOT NULL
+          AND open_key IS NULL
+          AND EXISTS (
+            SELECT 1 FROM tasks.automations AS a
+            WHERE a.id = tasks.automation_id
+              AND a.owner_user_id = NULLIF(current_setting('upmo.user_id', true), '')::uuid
+              AND a.mode = 'on'
+              AND (tasks.tainted OR a.kind = 'cron')
+          )
+        )
+      )
+    )
+  );
+
 -- +goose StatementBegin
 CREATE FUNCTION tasks.automation_template(automation uuid)
-RETURNS TABLE (goal text, budget bigint)
+RETURNS TABLE (goal text, budget bigint, agent_id uuid)
 LANGUAGE sql
 STABLE
 SECURITY DEFINER
 SET search_path = pg_catalog
 AS $$
-  SELECT template.goal, template.budget
+  SELECT template.goal, template.budget, template.agent_id
   FROM tasks.templates AS template
   JOIN tasks.automations AS automation_row ON automation_row.template_id = template.id
   WHERE automation_row.id = automation
@@ -3399,11 +3411,11 @@ DROP FUNCTION IF EXISTS tasks.arm_automation();
 DROP FUNCTION IF EXISTS tasks.count_automation_fire(uuid, boolean);
 DROP TRIGGER IF EXISTS tasks_own_template ON tasks.automations;
 DROP TABLE IF EXISTS tasks.automation_fires;
+DROP POLICY IF EXISTS tasks_runner_owned_insert ON tasks.tasks;
 DROP TABLE IF EXISTS tasks.automations;
 DROP FUNCTION IF EXISTS tasks.automation_uses(uuid[]);
 DROP FUNCTION IF EXISTS tasks.automation_template(uuid);
 DROP FUNCTION IF EXISTS tasks.own_template();
-DROP POLICY IF EXISTS tasks_runner_owned_insert ON tasks.tasks;
 DROP INDEX IF EXISTS tasks.tasks_open_key_idx;
 DROP INDEX IF EXISTS tasks.tasks_worktree_writer;
 DROP TRIGGER IF EXISTS tasks_keep_result ON tasks.tasks;

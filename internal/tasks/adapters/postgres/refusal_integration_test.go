@@ -65,7 +65,7 @@ func TestAutomationSaveWithoutCreateIsRefused(t *testing.T) {
 
 func TestFireWithoutCreateIsRefused(t *testing.T) {
 	owner := up(t)
-	store := postgres.Store{Pool: pgtest.App(t, owner)}
+	store, gate := automationFireStore(t, owner)
 	ctx := context.Background()
 	templateID := saveAutomationTemplate(t, store, "File the {{kind}}", 40)
 	automationID, err := app.SaveAutomation(ctx, store, ownerAccess, domain.NewAutomation{TemplateID: templateID, Name: "Receipt filed", Kind: domain.KindEvent, Spec: "receipts.filed", TimeZone: "UTC"})
@@ -77,7 +77,7 @@ func TestFireWithoutCreateIsRefused(t *testing.T) {
 	}
 	values := map[string]string{"kind": "receipts"}
 
-	if _, _, err := app.Fire(ctx, store, narrowAccess, automationID, "monday", values, ""); !errors.Is(err, app.ErrAccess) {
+	if _, _, err := app.Fire(ctx, store, gate, narrowAccess, automationID, "monday", values, ""); !errors.Is(err, app.ErrAccess) {
 		t.Fatalf("fire error = %v, want %v", err, app.ErrAccess)
 	}
 	tasks := countRows(t, owner, `SELECT count(*) FROM tasks.tasks WHERE automation_id = $1::uuid`, automationID)
@@ -86,7 +86,7 @@ func TestFireWithoutCreateIsRefused(t *testing.T) {
 		t.Fatalf("after refusal tasks=%d fires=%d, want 0 0", tasks, fires)
 	}
 
-	if _, _, err := app.Fire(ctx, store, ownerAccess, automationID, "monday", values, ""); err != nil {
+	if _, _, err := app.Fire(ctx, store, gate, ownerAccess, automationID, "monday", values, ""); err != nil {
 		t.Fatalf("fire with create: %v", err)
 	}
 	tasks = countRows(t, owner, `SELECT count(*) FROM tasks.tasks WHERE automation_id = $1::uuid`, automationID)
