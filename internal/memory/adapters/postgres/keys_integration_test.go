@@ -352,6 +352,99 @@ func TestMemberIsOneSubject(t *testing.T) {
 	}
 }
 
+func TestOwnFirstName(t *testing.T) {
+	owner := up(t)
+	seedUser(t, owner, adaID, "Ada Lovelace")
+	store := postgres.Facts{Pool: pgtest.App(t, owner)}
+	if _, err := app.Extract(context.Background(), store, proposal("Ada lives in Oslo", "Ada", "Ada", "home city", false), &scriptEmbed{model: "model-a"}, canned(81, "Ada lives in Oslo")); err != nil {
+		t.Fatal(err)
+	}
+	seedUser(t, owner, bobID, "Ada Byron")
+	if _, err := app.Extract(context.Background(), store, proposal("Ada works in Berlin", "Ada", "Ada", "work city", false), &scriptEmbed{model: "model-a"}, canned(82, "Ada works in Berlin")); err != nil {
+		t.Fatal(err)
+	}
+	var own, unlinked int
+	if err := owner.QueryRow(context.Background(), `SELECT count(*) FILTER (WHERE identity_id = $2::uuid), count(*) FILTER (WHERE identity_id IS NULL) FROM memory.subjects WHERE user_id = $1`, adaID, adaID).Scan(&own, &unlinked); err != nil {
+		t.Fatal(err)
+	}
+	if own != 1 || unlinked != 1 {
+		t.Fatalf("own=%d unlinked=%d, want 1 1", own, unlinked)
+	}
+}
+
+func TestResolveUsesEverySubject(t *testing.T) {
+	owner := up(t)
+	seedUser(t, owner, adaID, "Ada")
+	for i := 0; i < 35; i++ {
+		insertSubject(t, owner, adaID, fmt.Sprintf("Subject %d", i), "")
+	}
+	var last string
+	if err := owner.QueryRow(context.Background(), `SELECT id::text FROM memory.subjects WHERE user_id = $1 ORDER BY id OFFSET 34 LIMIT 1`, adaID).Scan(&last); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := owner.Exec(context.Background(), `UPDATE memory.subjects SET aliases = ARRAY['Last Alias'] WHERE user_id = $1 AND id = $2::uuid`, adaID, last); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := app.Extract(context.Background(), postgres.Facts{Pool: pgtest.App(t, owner)}, proposal("Last Alias lives in Oslo", "Last Alias", "Last Alias", "home city", false), &scriptEmbed{model: "model-a"}, canned(83, "Last Alias lives in Oslo")); err != nil {
+		t.Fatal(err)
+	}
+	var subjects int
+	if err := owner.QueryRow(context.Background(), `SELECT count(*) FROM memory.subjects WHERE user_id = $1`, adaID).Scan(&subjects); err != nil {
+		t.Fatal(err)
+	}
+	if subjects != 35 {
+		t.Fatalf("subjects=%d, want 35", subjects)
+	}
+}
+
+func TestActiveBeatsForgotten(t *testing.T) {
+	owner := up(t)
+	seedUser(t, owner, adaID, "Ada")
+	store := postgres.Facts{Pool: pgtest.App(t, owner)}
+	src := canned(84, "I live in Oslo")
+	if _, err := app.Extract(context.Background(), store, proposal("Lives in Oslo", "me", "I", "home city", false), &scriptEmbed{model: "model-a"}, src); err != nil {
+		t.Fatal(err)
+	}
+	var id string
+	if err := owner.QueryRow(context.Background(), `SELECT id::text FROM memory.facts WHERE user_id = $1 AND invalid_at IS NULL`, adaID).Scan(&id); err != nil {
+		t.Fatal(err)
+	}
+	if err := app.Forget(context.Background(), store, adaID, id, src.At.Add(time.Hour)); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := app.AddFact(context.Background(), store, adaID, "Lives in Oslo", src.At.Add(2*time.Hour)); err != nil {
+		t.Fatal(err)
+	}
+	src.Seq++
+	src.At = src.At.Add(3 * time.Hour)
+	rep, err := app.Extract(context.Background(), store, proposal("Lives in Oslo", "me", "I", "home city", false), &scriptEmbed{model: "model-a"}, src)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var confirmed time.Time
+	if err := owner.QueryRow(context.Background(), `SELECT last_confirmed_at FROM memory.facts WHERE user_id = $1 AND invalid_at IS NULL AND claim = 'Lives in Oslo'`, adaID).Scan(&confirmed); err != nil {
+		t.Fatal(err)
+	}
+	if rep.Reinforced != 1 || !confirmed.Equal(src.At) {
+		t.Fatalf("report=%+v confirmed=%s, want one confirmation at %s", rep, confirmed, src.At)
+	}
+}
+
+func TestBatchIsJudgedInOrder(t *testing.T) {
+	owner := up(t)
+	seedUser(t, owner, adaID, "Ada")
+	store := postgres.Facts{Pool: pgtest.App(t, owner)}
+	if _, err := app.Extract(context.Background(), store, proposal("Lives in Oslo", "me", "I", "home city", false), &scriptEmbed{model: "model-a"}, canned(85, "I live in Oslo")); err != nil {
+		t.Fatal(err)
+	}
+	prop := &scriptPropose{bodies: []string{`[{"claim":"Lives in Berlin","changes_behavior":true,"subject":"me","mention":"I","attribute":"home city","many":false},{"claim":"Lives in Oslo","changes_behavior":true,"subject":"me","mention":"I","attribute":"home city","many":false}]`}}
+	if _, err := app.Extract(context.Background(), store, prop, &scriptEmbed{model: "model-a", vecs: [][]float32{axisVec(0), axisVec(1)}}, canned(86, "I live in Berlin and Oslo")); err != nil {
+		t.Fatal(err)
+	}
+	assertCurrent(t, owner, adaID, "Lives in Oslo", 1)
+	assertCurrent(t, owner, adaID, "Lives in Berlin", 0)
+}
+
 func TestLateMessageDoesNotReplace(t *testing.T) {
 	owner := up(t)
 	seedUser(t, owner, adaID, "Ada")

@@ -27,6 +27,9 @@ func TestParseProposals(t *testing.T) {
 		`[{"claim":"Ada prefers tea","changes_behavior":"yes","subject":"me","mention":"Ada","attribute":"drink","many":false}]`,
 		`[{"claim":"Ada prefers tea","changes_behavior":true,"subject":"me","mention":"Ada","attribute":"drink"}]`,
 		`[{"claim":"Ada prefers tea","changes_behavior":true,"subject":"` + strings.Repeat("a", 81) + `","mention":"Ada","attribute":"drink","many":false}]`,
+		`[{"claim":"Ada prefers tea","changes_behavior":true,"subject":"@","mention":"Ada","attribute":"drink","many":false}]`,
+		`[{"claim":"Ada prefers tea","changes_behavior":true,"subject":"   ","mention":"Ada","attribute":"drink","many":false}]`,
+		`[{"claim":"Ada prefers tea","changes_behavior":true,"subject":"me","mention":"Ada","attribute":"   ","many":false}]`,
 	} {
 		if _, err := ParseProposals([]byte(raw)); err == nil {
 			t.Fatalf("accepted %s", raw)
