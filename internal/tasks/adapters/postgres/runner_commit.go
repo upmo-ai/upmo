@@ -140,6 +140,11 @@ func (s TaskTurnStore) CommitSettledRunnerTurn(ctx context.Context, commit agent
 					return fmt.Errorf("tasks: move parent cursor: %w", err)
 				}
 			}
+			if s.DecisionSeen != "" {
+				if _, err := tx.Exec(ctx, `UPDATE tasks.tasks SET decision_seen = GREATEST(decision_seen, $2::uuid), updated_at = now() WHERE id = $1::uuid`, commit.ObjectID, s.DecisionSeen); err != nil {
+					return fmt.Errorf("tasks: move decision cursor: %w", err)
+				}
+			}
 		}
 		if err := s.Store.SettleTx(audit.WithRunner(ctx, audit.CredentialRun), tx, commit.ObjectID, commit.RunID, s.ClaimToken, commit.CostMicroUSD, commit.SeqStart, len(commit.Messages)); err != nil {
 			return fmt.Errorf("tasks: settle runner turn: %w", err)

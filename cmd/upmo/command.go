@@ -779,9 +779,11 @@ func openWorkerJobs(owner *pgxpool.Pool, cfg config.Config, secrets secretchain.
 	emails := brainops.NewEmailSealer(ring)
 	provision.AddNonceSweep(workers, identity.Provision(owner, emails, cfg.PublicURL))
 	brainops.AddPasswordWindowSweep(workers, owner)
+	tasks.AddFireSweep(workers, owner)
 	periodic := []*river.PeriodicJob{
 		audit.SealPeriodic(), audit.RetentionPeriodic(), audit.VerifyPeriodic(),
 		provision.NonceSweepPeriodic(), brainops.PasswordWindowSweepPeriodic(), gateway.SpendCheckPeriodic(),
+		tasks.FireSweepPeriodic(),
 		gateway.HoldSweepPeriodic(), gateway.LimitNoticePeriodic(),
 		gateway.ProviderCheckPeriodic(), gateway.CatalogRefreshPeriodic(),
 		gateway.UsageRollupPeriodic(), brainops.EmbeddingReindexPeriodic(),

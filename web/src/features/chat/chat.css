@@ -315,8 +315,117 @@
 /* Room inside the scroller: the newest message clears the composer and the
    "Jump to newest" pill, and the scrollbar does not touch the bubbles. */
 .chat-thread > .chat-messages .upmo-chat-thread__list {
-  padding-block-end: var(--space-6);
+  padding-block-end: calc(var(--space-6) * 2);
   padding-inline-end: var(--space-2);
+}
+
+/* Rendered Markdown inside assistant replies: undo pre-wrap from ChatMessage
+   so block elements do not inherit extra newline spacing. */
+.upmo-chat-msg__text .artifact-markdown {
+  white-space: normal;
+  font-size: var(--text-body-size);
+  line-height: var(--text-body-line);
+}
+
+.upmo-chat-msg__text .artifact-markdown h4 {
+  font-size: 16px;
+  margin-top: var(--space-3);
+}
+
+.upmo-chat-msg__text .artifact-markdown h5 {
+  font-size: 15px;
+  margin-top: var(--space-3);
+}
+
+.upmo-chat-msg__text .artifact-markdown h6 {
+  font-size: 14px;
+  margin-top: var(--space-2);
+}
+
+.upmo-chat-msg__text .artifact-markdown li + li {
+  margin-top: var(--space-1);
+}
+
+/* Unified meta + action row (model, tokens, cost, Copy, Retry, Branch) inside
+   ChatMessage so all icons sit on the same line. */
+.chat-reply-message > .upmo-chat-msg__reply > .upmo-chat-msg__meta {
+  display: none;
+}
+
+.chat-reply-meta {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: var(--space-1);
+  margin-top: var(--space-2);
+  min-height: 24px;
+  line-height: 1.2;
+}
+
+.chat-reply-meta .upmo-icon-button {
+  width: 24px;
+  height: 24px;
+  min-width: 24px;
+  min-height: 24px;
+  color: var(--ink-muted);
+}
+
+.chat-reply-meta .upmo-icon-button:hover {
+  color: var(--ink);
+}
+
+.chat-user-turn {
+  display: flex;
+  flex-direction: column;
+  align-items: flex-end;
+  margin-bottom: var(--space-3);
+}
+
+.chat-user-turn > .upmo-chat-msg--user {
+  width: 100%;
+  margin-bottom: 0;
+}
+
+.chat-user-actions {
+  display: flex;
+  align-items: center;
+  justify-content: flex-end;
+  gap: var(--space-1);
+  margin-top: var(--space-1);
+}
+
+.chat-user-actions .upmo-icon-button {
+  width: 24px;
+  height: 24px;
+  min-width: 24px;
+  min-height: 24px;
+  color: var(--ink-muted);
+}
+
+.chat-user-actions .upmo-icon-button:hover {
+  color: var(--ink);
+}
+
+.chat-line-actions {
+  display: flex;
+  align-items: center;
+  gap: var(--space-1);
+}
+
+/* Align action icons under the assistant reply column (24px avatar + gap) on
+   stopped replies where actions sit outside ChatMessage. */
+.upmo-chat-msg--assistant + .chat-line-actions {
+  padding-left: calc(24px + var(--space-2));
+  margin-top: calc(-1 * var(--space-2));
+  margin-bottom: var(--space-4);
+}
+
+.chat-line-action-btn {
+  color: var(--ink-muted);
+}
+
+.chat-line-action-btn:hover {
+  color: var(--ink);
 }
 
 .chat-thread-empty {

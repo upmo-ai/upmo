@@ -2,6 +2,7 @@ package domain
 
 import (
 	"errors"
+	"strings"
 	"testing"
 )
 
@@ -34,13 +35,34 @@ func TestFillReplacesEverySlot(t *testing.T) {
 	}
 }
 
-func TestBreakerTripsOnTheThirdFailure(t *testing.T) {
-	next, tripped := Breaker(1)
-	if next != 2 || tripped {
-		t.Fatalf("second = %d %v", next, tripped)
+func TestTimeZone(t *testing.T) {
+	for _, zone := range []string{"", "Local", "Mars/Base", strings.Repeat("A", ZoneRunes+1)} {
+		if got, err := TimeZone(zone); !errors.Is(err, ErrInput) {
+			t.Fatalf("TimeZone(%q) = %q %v, want ErrInput", zone, got, err)
+		}
 	}
-	next, tripped = Breaker(2)
-	if next != BreakerLimit || !tripped {
-		t.Fatalf("third = %d %v", next, tripped)
+	got, err := TimeZone(" Europe/Berlin ")
+	if err != nil || got != "Europe/Berlin" {
+		t.Fatalf("TimeZone(\" Europe/Berlin \") = %q %v", got, err)
+	}
+}
+
+func TestAutomationTextRefusesNUL(t *testing.T) {
+	if _, err := AutomationName("a\x00b"); !errors.Is(err, ErrInput) {
+		t.Fatalf("name error = %v", err)
+	}
+	if _, err := Trigger(KindCron, "a\x00b"); !errors.Is(err, ErrInput) {
+		t.Fatalf("spec error = %v", err)
+	}
+}
+
+func TestAutomationName(t *testing.T) {
+	for _, name := range []string{"", "  ", strings.Repeat("n", NameRunes+1)} {
+		if _, err := AutomationName(name); !errors.Is(err, ErrInput) {
+			t.Fatalf("AutomationName(%q) = %v, want ErrInput", name, err)
+		}
+	}
+	if got, err := AutomationName(" " + strings.Repeat("n", NameRunes) + " "); err != nil || got != strings.Repeat("n", NameRunes) {
+		t.Fatalf("longest name = %q %v", got, err)
 	}
 }

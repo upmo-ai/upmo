@@ -277,6 +277,57 @@ func (s Store) ParentLines(ctx context.Context, access app.Access, taskID string
 	return lines, last, nil
 }
 
+// PlanDenials reads the plan denials of taskID after its decision cursor as
+// the owner on the runner pool, in decision order: one message each and the
+// id of the last, "" for none. It moves no cursor; the commit that saves the
+// turn's history does.
+func (s Store) PlanDenials(ctx context.Context, access app.Access, taskID string) (messages []string, last string, err error) {
+	if _, err := uuid.Parse(access.UserID); err != nil {
+		return nil, "", app.ErrAccess
+	}
+	if _, err := uuid.Parse(taskID); err != nil {
+		return nil, "", app.ErrTask
+	}
+	tx, err := s.beginRunner(ctx, access)
+	if err != nil {
+		return nil, "", err
+	}
+	defer func() { _ = tx.Rollback(ctx) }()
+	rows, err := tx.Query(ctx, `
+		SELECT approval.id::text, approval.answer
+		FROM tasks.approvals AS approval
+		JOIN tasks.tasks AS task ON task.id = approval.task_id
+		WHERE approval.task_id = $1::uuid AND approval.reason = 'plan' AND approval.state = 'denied'
+		  AND (task.decision_seen IS NULL OR approval.id > task.decision_seen)
+		ORDER BY approval.id`, taskID)
+	if err != nil {
+		return nil, "", fmt.Errorf("tasks: plan denials: %w", err)
+	}
+	for rows.Next() {
+		var note string
+		if err := rows.Scan(&last, &note); err != nil {
+			rows.Close()
+			return nil, "", fmt.Errorf("tasks: plan denial: %w", err)
+		}
+		messages = append(messages, planDenialMessage(note))
+	}
+	rows.Close()
+	if err := rows.Err(); err != nil {
+		return nil, "", fmt.Errorf("tasks: plan denials: %w", err)
+	}
+	if err := tx.Commit(ctx); err != nil {
+		return nil, "", err
+	}
+	return messages, last, nil
+}
+
+func planDenialMessage(note string) string {
+	if note == "" {
+		return "The task owner denied the plan without a note. Submit a changed plan."
+	}
+	return "The task owner denied the plan and said:\n" + note + "\nSubmit a changed plan."
+}
+
 // parentMessage is the user message that gives a child its parent lines,
 // each fenced as untrusted text.
 func parentMessage(lines []string) string {

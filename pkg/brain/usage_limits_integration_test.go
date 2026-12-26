@@ -114,8 +114,8 @@ func newLimitRig(t *testing.T) *limitRig {
 		t.Fatal(err)
 	}
 	if err := pool.QueryRow(ctx, `
-		INSERT INTO tasks.automations (owner_user_id, template_id, kind, spec)
-		VALUES ($1::uuid, $2::uuid, 'cron', '0 9 * * *')
+		INSERT INTO tasks.automations (owner_user_id, template_id, name, kind, spec, time_zone)
+		VALUES ($1::uuid, $2::uuid, 'Nightly summary', 'cron', '0 9 * * *', 'UTC')
 		RETURNING id::text`, limMemberA, tplID).Scan(&autoID); err != nil {
 		t.Fatal(err)
 	}

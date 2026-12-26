@@ -227,9 +227,11 @@ INSERT INTO tasks.approvals (id, task_id, user_id, tool, reason, action, preview
     'Which currency should the October invoices use?' || E'\n' || 'The supplier quotes in EUR and USD.',
     'Working', true, now() - interval '20 minutes');
 
--- The bell's notifications: finished and failed are about seeded tasks, a
--- proposal and a spend limit notice are about no task (the table's CHECK says
--- so for a proposal), and none is dismissed.
+-- The bell's notifications: finished, failed and paused are about seeded
+-- tasks, a proposal and a spend limit notice are about no task (the table's
+-- CHECK says so for a proposal), and none is dismissed. The rows the task
+-- trigger wrote for the seeded tasks go first, so these are the only ones.
+DELETE FROM notices.notifications WHERE user_id = :'ada'::uuid;
 INSERT INTO notices.notifications (id, user_id, kind, title, task_id, created_at) VALUES
   ('e2e00000-0000-7000-8000-00000000b001', :'ada'::uuid, 'failed', 'The weekly close failed',
     'e2e00000-0000-7000-8000-000000000004', now() - interval '43 minutes'),
@@ -240,7 +242,9 @@ INSERT INTO notices.notifications (id, user_id, kind, title, task_id, created_at
   ('e2e00000-0000-7000-8000-00000000b004', :'ada'::uuid, 'question', 'Renew the domain before Friday?',
     NULL, now() - interval '20 minutes'),
   ('e2e00000-0000-7000-8000-00000000b005', :'ada'::uuid, 'limit_reached',
-    'Your $50.00 monthly spend limit is reached. It resets on January 1.', NULL, now() - interval '19 minutes');
+    'Your $50.00 monthly spend limit is reached. It resets on January 1.', NULL, now() - interval '19 minutes'),
+  ('e2e00000-0000-7000-8000-00000000b006', :'ada'::uuid, 'paused', 'Plan the launch email',
+    'e2e00000-0000-7000-8000-000000000002', now() - interval '18 minutes');
 
 \o
 COMMIT;

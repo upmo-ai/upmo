@@ -11,7 +11,7 @@ import {
   tasksQueryKey,
   useApi,
 } from "../../app/api";
-import { LIVE_POLL_MS } from "../../app/live";
+import { useLivePollMs } from "../../app/account-stream";
 import { NOTIFICATION_LIMIT, type AppNotification, type NotificationKind } from "./types";
 
 const kindOrder = {
@@ -19,9 +19,10 @@ const kindOrder = {
   question: 1,
   limit_reached: 2,
   limit_near: 3,
-  proposal: 4,
-  finished: 5,
-  failed: 6,
+  paused: 4,
+  proposal: 5,
+  finished: 6,
+  failed: 7,
 } as const satisfies Record<NotificationKind, number>;
 
 const kindCopy = {
@@ -32,6 +33,7 @@ const kindCopy = {
   failed: { label: "Failed", icon: "status.failed" },
   limit_near: { label: "Near a spend limit", icon: "nav.usage" },
   limit_reached: { label: "Spend limit reached", icon: "nav.usage" },
+  paused: { label: "Paused", icon: "status.paused" },
 } as const satisfies Record<NotificationKind, { label: string; icon: IconConcept }>;
 
 // How long the empty-state announcement stays in the status region.
@@ -54,18 +56,19 @@ export function NotificationsBell() {
   const api = useApi();
   const queryClient = useQueryClient();
   const navigate = useNavigate();
+  const livePollMs = useLivePollMs();
   // One more than is shown, so a full page tells the bell that more exist.
   // Both are live: a change made elsewhere shows within a poll or on focus.
   const notifications = useQuery({
     queryKey: notificationsQueryKey(),
     queryFn: () => api.listNotifications({ limit: NOTIFICATION_LIMIT + 1 }),
-    refetchInterval: LIVE_POLL_MS,
+    refetchInterval: livePollMs,
     refetchOnWindowFocus: "always",
   });
   const approvals = useQuery({
     queryKey: approvalsQueryKey(),
     queryFn: () => api.approvals.list(),
-    refetchInterval: LIVE_POLL_MS,
+    refetchInterval: livePollMs,
     refetchOnWindowFocus: "always",
   });
   // The popover traps focus while it is open, and that trap swallows Tab when

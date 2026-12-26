@@ -2,6 +2,8 @@ import { useMemo, type ReactNode } from "react";
 
 import { parseMarkdown, type Block, type Inline } from "./markdown";
 
+import "./markdown-view.css";
+
 // The page already has an h1 and the viewer an h3, so a file's headings start at h4.
 const headingTags = ["h4", "h5", "h6", "h6", "h6", "h6"] as const;
 

@@ -5,10 +5,11 @@ export type NotificationKind =
   | "finished"
   | "failed"
   | "limit_near"
-  | "limit_reached";
+  | "limit_reached"
+  | "paused";
 
 /** The kinds the brain sends as notifications. An approval is never one: it waits on its own list. */
-export const noticeKinds = ["proposal", "question", "finished", "failed", "limit_near", "limit_reached"] as const;
+export const noticeKinds = ["proposal", "question", "finished", "failed", "limit_near", "limit_reached", "paused"] as const;
 
 export interface AppNotification {
   id: string;

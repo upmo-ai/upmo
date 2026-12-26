@@ -690,8 +690,8 @@ func TestFeature_UPM357_BrainUsageLimitsRoute(t *testing.T) {
 		t.Fatal(err)
 	}
 	if err := owner.QueryRow(ctx, `
-		INSERT INTO tasks.automations (owner_user_id, template_id, kind, spec)
-		VALUES ($1::uuid, $2::uuid, 'cron', '0 8 * * *')
+		INSERT INTO tasks.automations (owner_user_id, template_id, name, kind, spec, time_zone)
+		VALUES ($1::uuid, $2::uuid, 'Daily report', 'cron', '0 8 * * *', 'UTC')
 		RETURNING id::text`, memberID, tplID).Scan(&autoID); err != nil {
 		t.Fatal(err)
 	}

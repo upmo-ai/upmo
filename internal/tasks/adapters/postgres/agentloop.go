@@ -261,6 +261,9 @@ type TaskTurnStore struct {
 	// ParentSeen is the highest parent line seq this turn's history got; the
 	// commit moves the cursor to it.
 	ParentSeen int
+	// DecisionSeen is the id of the last plan denial this turn's history got;
+	// the commit moves the cursor to it.
+	DecisionSeen string
 	// WorkerModel is the newest model that served the worker; a verify turn
 	// on the same model records same_model.
 	WorkerModel string

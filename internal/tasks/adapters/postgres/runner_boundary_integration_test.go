@@ -555,8 +555,11 @@ func TestTaskEventsAndTurnsActorBoundary(t *testing.T) {
 
 	// Fire event reads back actor='person'.
 	templateID := saveAutomationTemplate(t, store, "Auto {{kind}}", 40)
-	automationID, err := app.SaveAutomation(ctx, store, ownerAccess, templateID, domain.KindEvent, "actor.check")
+	automationID, err := app.SaveAutomation(ctx, store, ownerAccess, domain.NewAutomation{TemplateID: templateID, Name: "Actor check", Kind: domain.KindEvent, Spec: "actor.check", TimeZone: "UTC"})
 	if err != nil {
+		t.Fatal(err)
+	}
+	if err := app.SetMode(ctx, store, ownerAccess, automationID, domain.ModeOn); err != nil {
 		t.Fatal(err)
 	}
 	firedID, _, err := app.Fire(ctx, store, ownerAccess, automationID, "k1", map[string]string{"kind": "test"}, "")

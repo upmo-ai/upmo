@@ -86,7 +86,7 @@ export function newestEventId(task: Task | undefined): string | undefined {
 }
 
 /** Whether an `end` event's data says the stream ended for lost access. */
-function endedForAccess(data: string): boolean {
+export function endedForAccess(data: string): boolean {
   try {
     const value: unknown = JSON.parse(data);
     return typeof value === "object" && value !== null && (value as Record<string, unknown>).reason === "access";

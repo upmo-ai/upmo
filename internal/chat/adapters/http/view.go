@@ -56,6 +56,9 @@ type lineJSON struct {
 	AuthorAvatar *string  `json:"author_avatar"`
 	Model        *string  `json:"model"`
 	Tokens       int      `json:"tokens"`
+	InputTokens  *int     `json:"input_tokens,omitempty"`
+	OutputTokens *int     `json:"output_tokens,omitempty"`
+	DurationMS   *int64   `json:"duration_ms,omitempty"`
 	CostUSD      *float64 `json:"cost_usd"`
 	At           string   `json:"at"`
 	// Status is done, failed, or stopped. ReplyTo is the user line a reply answers.
@@ -167,6 +170,9 @@ func lineBody(line app.Line) lineJSON {
 		AuthorAvatar: line.AuthorAvatar,
 		Model:        line.Model,
 		Tokens:       line.Tokens,
+		InputTokens:  line.InputTokens,
+		OutputTokens: line.OutputTokens,
+		DurationMS:   line.DurationMS,
 		CostUSD:      cost,
 		At:           line.At.UTC().Format(time.RFC3339Nano),
 		Status:       line.Status,

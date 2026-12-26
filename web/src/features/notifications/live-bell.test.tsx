@@ -173,6 +173,32 @@ describe("approvals and notifications from the brain", () => {
     ]);
   });
 
+  it("UPM-552 shows a paused task with its goal and link, after the spend limit and before the proposal", async () => {
+    vi.stubGlobal(
+      "fetch",
+      brain({
+        moreNotices: [
+          { id: "01990000-0000-7000-8000-0000000000c7", kind: "paused", title: "Plan the launch email", task_id: waitingId },
+          { id: "01990000-0000-7000-8000-0000000000c5", kind: "limit_near", title: "80% of your $50.00 monthly spend limit is used." },
+        ],
+      }).fetcher,
+    );
+    renderAt("/tasks");
+
+    const dialog = await openBell();
+    const rows = within(dialog).getAllByRole("listitem", { hidden: true });
+    expect(rows.map((row) => row.textContent)).toEqual([
+      `Unread: ${approvalTitle}Needs your approvalApprove`,
+      "Unread: Where should the invoices go?QuestionDismiss",
+      "Unread: 80% of your $50.00 monthly spend limit is used.Near a spend limitDismiss",
+      "Unread: Plan the launch emailPausedDismiss",
+      "Unread: Archive the old ledgersProposalDismiss",
+      "Unread: The accounts are reconciledFinishedDismiss",
+      "Unread: The weekly close failedFailedDismiss",
+    ]);
+    expect(within(rows[3]!).getByRole("link", { hidden: true }).getAttribute("href")).toBe(`/tasks/${waitingId}`);
+  });
+
   it("approves from the task page, and the task works again after the refetch", async () => {
     const { fetcher, calls } = brain();
     vi.stubGlobal("fetch", fetcher);

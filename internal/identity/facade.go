@@ -177,6 +177,11 @@ func WorkspaceTimeZone(ctx context.Context, pool *pgxpool.Pool) (string, error) 
 	return postgres.WorkspaceTimeZone(ctx, pool)
 }
 
+// PersonTimeZone returns the person's configured time zone, or the workspace zone.
+func PersonTimeZone(ctx context.Context, pool *pgxpool.Pool, userID string) (string, error) {
+	return postgres.PersonTimeZone(ctx, pool, userID)
+}
+
 // SettingsManagers returns the IDs of all active users holding settings:manage,
 // through a definer any serving pool may call.
 func SettingsManagers(ctx context.Context, pool *pgxpool.Pool) ([]string, error) {
