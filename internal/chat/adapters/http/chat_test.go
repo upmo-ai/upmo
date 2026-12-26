@@ -420,10 +420,13 @@ func TestSayOnAChatWithoutEditIsForbidden(t *testing.T) {
 func TestReadReturnsTheLines(t *testing.T) {
 	model := "claude-opus-5-5"
 	cost := int64(1234)
+	inTok := 24200
+	outTok := 1100
+	dur := int64(28100)
 	said := time.Date(2026, 11, 8, 10, 0, 0, 0, time.UTC)
 	book := &fakeBook{lines: []app.Line{
 		{ID: "l1", Role: "user", Body: "hello", At: said},
-		{ID: "l2", Role: "assistant", Body: "hi", Model: &model, Tokens: 9, CostMicroUSD: &cost, At: said},
+		{ID: "l2", Role: "assistant", Body: "hi", Model: &model, Tokens: 25300, InputTokens: &inTok, OutputTokens: &outTok, DurationMS: &dur, CostMicroUSD: &cost, At: said},
 	}}
 	rec := call(t, book, http.MethodGet, "/api/chats/"+chatID, "", true)
 	if rec.Code != http.StatusOK || book.reads != 1 {
@@ -435,9 +438,12 @@ func TestReadReturnsTheLines(t *testing.T) {
 			ID      string
 			Role    string
 			Body    string
-			Model   *string
-			Tokens  int
-			CostUSD *float64 `json:"cost_usd"`
+			Model        *string
+			Tokens       int
+			InputTokens  *int     `json:"input_tokens"`
+			OutputTokens *int     `json:"output_tokens"`
+			DurationMS   *int64   `json:"duration_ms"`
+			CostUSD      *float64 `json:"cost_usd"`
 			At      string
 		}
 	}
@@ -451,7 +457,7 @@ func TestReadReturnsTheLines(t *testing.T) {
 	if first.ID != "l1" || first.Role != "user" || first.Body != "hello" || first.Model != nil || first.Tokens != 0 || first.CostUSD != nil || first.At != "2026-11-08T10:00:00Z" {
 		t.Fatalf("user line = %+v", first)
 	}
-	if second.Model == nil || *second.Model != model || second.Tokens != 9 || second.CostUSD == nil || *second.CostUSD != 0.001234 {
+	if second.Model == nil || *second.Model != model || second.Tokens != 25300 || second.InputTokens == nil || *second.InputTokens != inTok || second.OutputTokens == nil || *second.OutputTokens != outTok || second.DurationMS == nil || *second.DurationMS != dur || second.CostUSD == nil || *second.CostUSD != 0.001234 {
 		t.Fatalf("assistant line = %+v", second)
 	}
 }

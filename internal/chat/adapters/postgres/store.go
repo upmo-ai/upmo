@@ -828,7 +828,7 @@ func lineColumnsFor(viewer string) string {
 		THEN '/api/users/' || line.author_id::text || '/avatar?v=' || person.avatar_key
 		ELSE NULL
 	END FROM identity.users AS person WHERE person.id = line.author_id),
-	line.model, line.tokens, line.cost_micro_usd, line.at,
+	line.model, line.tokens, line.input_tokens, line.output_tokens, line.duration_ms, line.cost_micro_usd, line.at,
 	line.status, line.reply_to::text, line.attempts, line.attachments,
 	line.route,
 	CASE WHEN line.author_id = ` + viewer + ` THEN line.pin_account_id::text END,
@@ -853,7 +853,7 @@ func scanLine(rows pgx.Rows, lead ...any) (app.Line, error) {
 	var attachments []byte
 	dest := append(lead, &line.ID, &line.Seq, &line.Role, &line.Body,
 		&line.AuthorID, &line.AuthorName, &line.AuthorAvatar,
-		&line.Model, &line.Tokens, &line.CostMicroUSD, &line.At,
+		&line.Model, &line.Tokens, &line.InputTokens, &line.OutputTokens, &line.DurationMS, &line.CostMicroUSD, &line.At,
 		&line.Status, &line.ReplyTo, &attempts, &attachments, &line.Route, &line.PinAccount, &line.PinModel, &line.AgentID, &line.Pending, &line.AskerID)
 	if err := rows.Scan(dest...); err != nil {
 		return app.Line{}, fmt.Errorf("chat: line: %w", err)
