@@ -41,6 +41,8 @@ type HTTPError struct{ Status int }
 
 func (e HTTPError) Error() string { return fmt.Sprintf("knowledge: gateway %d", e.Status) }
 
+func (e HTTPError) StatusCode() int { return e.Status }
+
 // Open builds a client. baseURL is the install setting and serviceKey the
 // gateway key (UPMO_GATEWAY_KEY).
 // development and caFile (UPMO_TLS_CA_FILE) decide the TLS the gateway must offer.
@@ -74,6 +76,18 @@ func (c Client) For(userID string) app.Embedder {
 
 // Reindex binds the client to the system-only gateway reindex request.
 func (c Client) Reindex() ReindexCall { return ReindexCall{client: c} }
+
+// Test calls one candidate embedding account with the gateway's fixed input.
+func (c Client) Test(ctx context.Context, userID, accountID, model string) error {
+	if userID == "" || accountID == "" || model == "" {
+		return fmt.Errorf("knowledge: test embed input")
+	}
+	return c.post(ctx, pathEmbed, map[string]any{
+		"user_id": userID,
+		"source":  gatewayapi.SourceSystem,
+		"test":    map[string]string{"account_id": accountID, "model": model},
+	}, &struct{}{})
+}
 
 // Embed implements app.Embedder for one person.
 func (c Call) Embed(ctx context.Context, texts []string) (string, [][]float32, error) {

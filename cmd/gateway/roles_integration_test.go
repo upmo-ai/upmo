@@ -232,18 +232,19 @@ func TestGatewayReindexPrivileges(t *testing.T) {
 		}
 	}
 	for _, role := range []string{"upmo_gateway", "upmo_runner"} {
-		var stateSelect, stateWrite, chunks, facts, start bool
+		var stateSelect, stateWrite, chunks, facts, start, size bool
 		if err := owner.QueryRow(ctx, `
 			SELECT has_table_privilege($1, 'gateway.embedding_reindex', 'SELECT'),
 			       has_table_privilege($1, 'gateway.embedding_reindex', 'INSERT, UPDATE, DELETE'),
 			       has_table_privilege($1, 'knowledge.chunk_vectors_next', 'SELECT, INSERT, UPDATE, DELETE'),
 			       has_table_privilege($1, 'memory.fact_vectors_next', 'SELECT, INSERT, UPDATE, DELETE'),
-			       has_function_privilege($1, 'gateway.start_embedding_reindex(uuid, text)', 'EXECUTE')`, role).
-			Scan(&stateSelect, &stateWrite, &chunks, &facts, &start); err != nil {
+			       has_function_privilege($1, 'gateway.start_embedding_reindex(uuid, text)', 'EXECUTE'),
+			       has_function_privilege($1, 'gateway.embedding_reindex_size()', 'EXECUTE')`, role).
+			Scan(&stateSelect, &stateWrite, &chunks, &facts, &start, &size); err != nil {
 			t.Fatal(err)
 		}
-		if stateWrite || chunks || facts || start || stateSelect != (role == "upmo_gateway") {
-			t.Fatalf("%s reindex privileges: state select=%t write=%t chunks=%t facts=%t start=%t", role, stateSelect, stateWrite, chunks, facts, start)
+		if stateWrite || chunks || facts || start || size || stateSelect != (role == "upmo_gateway") {
+			t.Fatalf("%s reindex privileges: state select=%t write=%t chunks=%t facts=%t start=%t size=%t", role, stateSelect, stateWrite, chunks, facts, start, size)
 		}
 	}
 }

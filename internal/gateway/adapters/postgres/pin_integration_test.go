@@ -68,7 +68,11 @@ func (s pinSecrets) Read(_ context.Context, req app.KeyRequest) (app.Key, error)
 }
 
 // pinCall is one provider call: the model asked for and the key spent.
-type pinCall struct{ Model, Key string }
+type pinCall struct {
+	Model  string
+	Key    string
+	Inputs []string
+}
 
 // pinAdapter answers every model except the ones in fail, which fail with the
 // class given. It records each call.
@@ -77,6 +81,7 @@ type pinAdapter struct {
 	fail             map[string]domain.FailureClass
 	streamBeforeFail map[string]string
 	usages           []domain.Usage
+	badDimensions    map[string]int
 	delay            time.Duration
 }
 
@@ -104,13 +109,17 @@ func (a *pinAdapter) Embed(_ context.Context, attempt app.Attempt, inputs []stri
 	if a.delay > 0 {
 		time.Sleep(a.delay)
 	}
-	a.calls = append(a.calls, pinCall{Model: attempt.Model, Key: attempt.Secret})
+	a.calls = append(a.calls, pinCall{Model: attempt.Model, Key: attempt.Secret, Inputs: append([]string(nil), inputs...)})
 	if class, bad := a.fail[attempt.Model]; bad {
 		return nil, domain.Usage{}, class, fmt.Errorf("pin test: %s", class)
 	}
 	vectors := make([][]float32, len(inputs))
+	dimension := domain.EmbedDim
+	if a.badDimensions != nil && a.badDimensions[attempt.Model] > 0 {
+		dimension = a.badDimensions[attempt.Model]
+	}
 	for i := range vectors {
-		vectors[i] = make([]float32, domain.EmbedDim)
+		vectors[i] = make([]float32, dimension)
 		vectors[i][0] = 1
 	}
 	return vectors, domain.Usage{Arrived: true, Input: 1}, domain.ClassOK, nil

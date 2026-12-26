@@ -31,6 +31,30 @@ var (
 	_ app.ReindexEmbedding   = Store{}
 )
 
+// TestEmbeddingLink reads a candidate embedding account without requiring it
+// to be listed. The caller has already supplied the person for key access.
+func (s Store) TestEmbeddingLink(ctx context.Context, accountID, model string) (domain.Link, error) {
+	var link domain.Link
+	err := s.Pool.QueryRow(ctx, `
+		SELECT a.id::text, COALESCE(NULLIF(a.provider, ''), a.adapter), a.adapter,
+		       a.credential_ref, a.plan_kind, NOT a.enabled, a.house, a.base_url,
+		       `+accountReach("a")+`, $2
+		FROM gateway.provider_accounts AS a
+		WHERE a.id = $1::uuid AND a.enabled AND (a.house OR a.visibility = 'everyone')
+		  AND NOT EXISTS (
+		    SELECT 1 FROM gateway.provider_models AS pm
+		    WHERE pm.account_id = a.id AND pm.model = $2 AND pm.retired
+		  )`, accountID, model).Scan(
+		&link.Account.ID, &link.Account.Provider, &link.Account.Adapter, &link.Account.CredentialRef,
+		&link.Account.PlanKind, &link.Account.Disabled, &link.Account.House, &link.Account.BaseURL,
+		&link.Account.OwnerUserID, &link.Account.Visibility, &link.Account.TeamIDs, &link.Model,
+	)
+	if errors.Is(err, pgx.ErrNoRows) {
+		return domain.Link{}, domain.ErrEmbeddingAccount
+	}
+	return link, err
+}
+
 // EmbeddingLink reads the workspace setting and only returns an account that
 // remains enabled, house or shared with everyone, and has not retired it.
 func (s Store) EmbeddingLink(ctx context.Context) (domain.Link, error) {

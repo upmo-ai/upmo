@@ -119,10 +119,24 @@ type embedBody struct {
 	Inputs        []string `json:"inputs"`
 	CredentialRef string   `json:"credential_ref"`
 	Reindex       bool     `json:"reindex"`
+	Test          *struct {
+		AccountID string `json:"account_id"`
+		Model     string `json:"model"`
+	} `json:"test"`
 	actorBody
 }
 
 func (b embedBody) check() error {
+	if b.Test != nil {
+		if b.Route != "" || b.CredentialRef != "" || b.Reindex || len(b.Inputs) != 0 || b.UserID == "" || b.Source != domain.SourceSystem ||
+			b.Test.AccountID == "" || b.Test.Model == "" {
+			return domain.ErrTestEmbedBody
+		}
+		if err := b.actorBody.check(); err != nil {
+			return domain.ErrTestEmbedBody
+		}
+		return nil
+	}
 	if b.Reindex {
 		if b.Route != "" || b.CredentialRef != "" || b.UserID != "" || b.Source != domain.SourceSystem {
 			return domain.ErrReindexEmbedBody
@@ -754,16 +768,36 @@ func (h Handler) embed(w http.ResponseWriter, r *http.Request) {
 	var model string
 	var vectors [][]float32
 	var err error
-	if body.Reindex {
+	if body.Test != nil {
+		model, vectors, err = h.Dispatch.TestEmbedCall(r.Context(), body.principal(), body.Test.AccountID, body.Test.Model)
+	} else if body.Reindex {
 		model, vectors, err = h.Dispatch.ReindexEmbedCall(r.Context(), body.principal(), body.Inputs)
 	} else {
 		model, vectors, err = h.Dispatch.EmbedCall(r.Context(), body.Route, body.CredentialRef, body.principal(), body.Inputs)
 	}
 	if err != nil {
+		if body.Test != nil && errors.Is(err, domain.ErrTestEmbedding) {
+			if h.Log != nil {
+				h.Log.Warn("gateway embedding test failed", "status", http.StatusUnprocessableEntity)
+			}
+			httpserver.Fail(w, nil, err.Error(), http.StatusUnprocessableEntity, err)
+			return
+		}
+		if body.Test != nil && h.Log != nil {
+			h.Log.Warn("gateway embedding test failed", "status", dispatchStatus(err))
+		}
 		h.failDispatch(w, body.principal(), err)
 		return
 	}
 	httpserver.WriteJSON(w, http.StatusOK, map[string]any{"model": model, "vectors": vectors})
+}
+
+func dispatchStatus(err error) int {
+	var limitErr domain.LimitReached
+	if errors.As(err, &limitErr) {
+		return http.StatusTooManyRequests
+	}
+	return http.StatusBadRequest
 }
 
 func (h Handler) models(w http.ResponseWriter, r *http.Request) {
