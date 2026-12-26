@@ -213,6 +213,36 @@ func TestExtractDropsGeneralBeforeEmbed(t *testing.T) {
 	}
 }
 
+func TestExtractDropsRedactedKey(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		body string
+	}{
+		{
+			name: "subject",
+			body: `[{"claim":"Ada prefers tea","changes_behavior":true,"subject":"api_key=abcDEF123456","mention":"Ada","attribute":"drink","many":false}]`,
+		},
+		{
+			name: "attribute",
+			body: `[{"claim":"Ada prefers tea","changes_behavior":true,"subject":"me","mention":"Ada","attribute":"api_key=abcDEF123456","many":false}]`,
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			store := &memStore{}
+			prop := &scriptPropose{bodies: []string{tc.body}}
+			emb := &scriptEmbed{}
+
+			rep, err := Extract(context.Background(), store, prop, emb, testSource("Ada prefers tea every morning"))
+			if err != nil {
+				t.Fatal(err)
+			}
+			if rep.Dropped != 1 || emb.calls != 0 || len(store.added) != 0 {
+				t.Fatalf("report=%+v embeds=%d added=%d", rep, emb.calls, len(store.added))
+			}
+		})
+	}
+}
+
 func TestExtractRejectsASixthFactWithoutEmbed(t *testing.T) {
 	six := `[` + strings.TrimRight(strings.Repeat(`{"claim":"Ada prefers tea","changes_behavior":true,"subject":"me","mention":"Ada","attribute":"drink","many":false},`, 6), ",") + `]`
 	store := &memStore{}

@@ -5,21 +5,30 @@ import "testing"
 func TestResolveSubject(t *testing.T) {
 	me := Subject{ID: "me", Name: "Ada", IdentityID: "ada"}
 	rana := Subject{ID: "rana", Name: "Rana Ahmed", Aliases: []string{"Rana A."}, IdentityID: "rana"}
+	aziz := Subject{ID: "aziz", Name: "Rana Aziz", IdentityID: "aziz"}
+	sameNameMember := Subject{ID: "same-name-member", Name: "Rana Ahmed", IdentityID: "same-name-member"}
+	storedRana := Subject{ID: "stored-rana", Name: "Rana Ahmed"}
+	otherStoredRana := Subject{ID: "other-stored-rana", Name: "Rana Ahmed"}
 	for _, tc := range []struct {
-		name string
-		input string
+		name     string
+		input    string
 		subjects []Subject
-		listed []Subject
-		wantID string
+		listed   []Subject
+		wantID   string
 		wantName string
 	}{
 		{"me", "me", []Subject{me}, nil, "me", "Ada"},
 		{"stored name", "Ada", []Subject{me}, nil, "me", "Ada"},
 		{"alias", "Rana A.", []Subject{rana}, nil, "rana", "Rana Ahmed"},
+		{"stored name ignores case and spacing", "  rAnA   aHmEd  ", []Subject{rana}, nil, "rana", "Rana Ahmed"},
 		{"member prefix", "Rana", nil, []Subject{rana}, "rana", "Rana Ahmed"},
 		{"member initials", "Rana A.", nil, []Subject{rana}, "rana", "Rana Ahmed"},
 		{"member mention", "@rana", nil, []Subject{rana}, "rana", "Rana Ahmed"},
-		{"ambiguous member", "Rana", nil, []Subject{rana, Subject{ID: "aziz", Name: "Rana Aziz", IdentityID: "aziz"}}, "", "Rana"},
+		{"own listed member", "Ada", nil, []Subject{me}, "me", "Ada"},
+		{"ambiguous listed members", "Rana", nil, []Subject{rana, aziz}, "", "Rana"},
+		{"identical listed members", "Rana Ahmed", nil, []Subject{rana, sameNameMember}, "", "Rana Ahmed"},
+		{"identical stored subjects", "Rana Ahmed", []Subject{storedRana, otherStoredRana}, nil, "", "Rana Ahmed"},
+		{"not a member suffix", "Ahmed", nil, []Subject{rana}, "", "Ahmed"},
 		{"unknown", "Acme Ltd", nil, nil, "", "Acme Ltd"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {

@@ -141,8 +141,14 @@ func TestManyValuesStay(t *testing.T) {
 		owner := up(t)
 		seedUser(t, owner, adaID, "Ada")
 		store := postgres.Facts{Pool: pgtest.App(t, owner)}
-		for _, claim := range []string{"Speaks Norwegian", "Speaks Swedish"} {
-			if _, err := app.Extract(context.Background(), store, proposal(claim, "me", "I", "languages spoken", true), &scriptEmbed{model: "model-a", vecs: [][]float32{axisVec(0)}}, canned(52+len(claim), "I "+strings.ToLower(claim))); err != nil {
+		for _, item := range []struct {
+			claim  string
+			vector []float32
+		}{
+			{"Speaks Norwegian", axisVec(0)},
+			{"Speaks Swedish", cosineVec(0.96)},
+		} {
+			if _, err := app.Extract(context.Background(), store, proposal(item.claim, "me", "I", "languages spoken", true), &scriptEmbed{model: "model-a", vecs: [][]float32{item.vector}}, canned(52+len(item.claim), "I "+strings.ToLower(item.claim))); err != nil {
 				t.Fatal(err)
 			}
 		}
@@ -152,9 +158,9 @@ func TestManyValuesStay(t *testing.T) {
 
 func TestKeyKeepsItsFlag(t *testing.T) {
 	for _, tc := range []struct {
-		name string
+		name                  string
 		firstMany, secondMany bool
-		want string
+		want                  string
 	}{
 		{"many stays many", true, false, "Speaks Swedish"},
 		{"single stays single", false, true, "Lives in Berlin"},
@@ -168,7 +174,14 @@ func TestKeyKeepsItsFlag(t *testing.T) {
 			if !tc.firstMany {
 				attribute, first, second = "home city", "Lives in Oslo", "Lives in Berlin"
 			}
-			for _, item := range []struct { claim string; many bool; seq int }{{first, tc.firstMany, 60}, {second, tc.secondMany, 61}} {
+			for _, item := range []struct {
+				claim string
+				many  bool
+				seq   int
+			}{
+				{first, tc.firstMany, 60},
+				{second, tc.secondMany, 61},
+			} {
 				if _, err := app.Extract(context.Background(), store, proposal(item.claim, "me", "I", attribute, item.many), &scriptEmbed{model: "model-a"}, canned(item.seq, "I "+strings.ToLower(item.claim))); err != nil {
 					t.Fatal(err)
 				}
@@ -185,6 +198,7 @@ func TestKeyKeepsItsFlag(t *testing.T) {
 				t.Fatalf("active rows with many=%t: %d, want %d", tc.firstMany, rows, wantRows)
 			}
 			assertCurrent(t, owner, adaID, tc.want, 1)
+			assertCurrent(t, owner, adaID, "", wantRows)
 		})
 	}
 }
@@ -214,17 +228,34 @@ func TestCloseValueStillReplaces(t *testing.T) {
 		subject := insertSubject(t, owner, adaID, "Ada", adaID)
 		ctx := context.Background()
 		at := time.Date(2026, 10, 29, 10, 0, 0, 0, time.UTC)
-		if _, err := owner.Exec(ctx, `INSERT INTO memory.facts (user_id, trust, claim, claim_hash, valid_from, last_confirmed_at, embedding, embedding_model, source_kind, source_id, source_seq, created_at) VALUES ($1, 'user', 'Lives in Oslo', $2, $3, $3, $4::halfvec(1024), 'model-a', 'person', $5, 0, $3)`, adaID, hashBytes("Lives in Oslo"), at, axis(0), sourceID); err != nil {
+		var typedOsloID, berlinID string
+		if err := owner.QueryRow(ctx, `INSERT INTO memory.facts (user_id, trust, claim, claim_hash, valid_from, last_confirmed_at, embedding, embedding_model, source_kind, source_id, source_seq, created_at) VALUES ($1, 'user', 'Lives in Oslo', $2, $3, $3, $4::halfvec(1024), 'model-a', 'person', $5, 0, $3) RETURNING id::text`, adaID, hashBytes("Lives in Oslo"), at, axis(0), sourceID).Scan(&typedOsloID); err != nil {
 			t.Fatal(err)
 		}
-		if _, err := owner.Exec(ctx, keyedFactSQL, adaID, subject, "home city", false, "Lives in Berlin", hashBytes("Lives in Berlin"), at.Add(time.Hour), axis(1), "model-a", sourceID, 72); err != nil {
+		if err := owner.QueryRow(ctx, keyedFactSQL+` RETURNING id::text`, adaID, subject, "home city", false, "Lives in Berlin", hashBytes("Lives in Berlin"), at.Add(time.Hour), axis(1), "model-a", sourceID, 72).Scan(&berlinID); err != nil {
 			t.Fatal(err)
 		}
 		if _, err := app.Extract(ctx, postgres.Facts{Pool: pgtest.App(t, owner)}, proposal("Lives in Bergen", "me", "I", "home city", false), &scriptEmbed{model: "model-a", vecs: [][]float32{cosineVec(0.97)}}, canned(73, "I live in Bergen")); err != nil {
 			t.Fatal(err)
 		}
 		assertCurrent(t, owner, adaID, "Lives in Bergen", 1)
-		assertCurrent(t, owner, adaID, "", 1)
+		assertCurrent(t, owner, adaID, "Lives in Oslo", 1)
+		assertCurrent(t, owner, adaID, "", 2)
+		var typedOsloActive bool
+		var bergenID string
+		if err := owner.QueryRow(ctx, `SELECT invalid_at IS NULL FROM memory.facts WHERE id = $1::uuid`, typedOsloID).Scan(&typedOsloActive); err != nil {
+			t.Fatal(err)
+		}
+		if err := owner.QueryRow(ctx, `SELECT id::text FROM memory.facts WHERE user_id = $1 AND claim = 'Lives in Bergen' AND invalid_at IS NULL`, adaID).Scan(&bergenID); err != nil {
+			t.Fatal(err)
+		}
+		var berlinSuccessor string
+		if err := owner.QueryRow(ctx, `SELECT superseded_by::text FROM memory.facts WHERE id = $1::uuid`, berlinID).Scan(&berlinSuccessor); err != nil {
+			t.Fatal(err)
+		}
+		if !typedOsloActive || berlinSuccessor != bergenID {
+			t.Fatalf("typed Oslo active=%t Berlin successor=%q, want true and %q", typedOsloActive, berlinSuccessor, bergenID)
+		}
 	})
 }
 
@@ -232,7 +263,13 @@ func TestFactKeyIsWhole(t *testing.T) {
 	owner := up(t)
 	seedUser(t, owner, adaID, "Ada")
 	subject := insertSubject(t, owner, adaID, "Ada", adaID)
-	for _, tc := range []struct { subject, attribute any }{{subject, ""}, {nil, "x"}} {
+	for _, tc := range []struct {
+		subject   any
+		attribute any
+	}{
+		{subject, ""},
+		{nil, "x"},
+	} {
 		_, err := owner.Exec(context.Background(), `INSERT INTO memory.facts (user_id, trust, claim, claim_hash, valid_from, last_confirmed_at, source_kind, source_id, source_seq, created_at, subject_id, attribute, many) VALUES ($1, 'tool', 'x', $2, now(), now(), 'chat', $3, 1, now(), $4, $5, false)`, adaID, hashBytes("x"), sourceID, tc.subject, tc.attribute)
 		assertCode(t, err, "23514")
 	}
@@ -274,8 +311,8 @@ func TestSubjectAccessIsOwn(t *testing.T) {
 
 func TestMemberIsOneSubject(t *testing.T) {
 	for _, tc := range []struct {
-		name string
-		items []struct{ text, claim, subject, mention, attribute string }
+		name       string
+		items      []struct{ text, claim, subject, mention, attribute string }
 		wantActive int
 	}{
 		{"me", []struct{ text, claim, subject, mention, attribute string }{{"I live in Oslo", "Lives in Oslo", "me", "I", "home city"}, {"Ada moved to Berlin", "Lives in Berlin", "Ada", "Ada", "home city"}}, 1},
@@ -323,8 +360,13 @@ func TestLateMessageDoesNotReplace(t *testing.T) {
 	berlin.At = time.Date(2026, 1, 1, 10, 0, 0, 0, time.UTC)
 	oslo := canned(91, "I live in Oslo")
 	oslo.At = berlin.At.Add(-time.Hour)
-	for _, item := range []struct { src app.Source; claim string }{{berlin, "Lives in Berlin"}, {oslo, "Lives in Oslo"}} {
-		if _, err := app.Extract(context.Background(), store, proposal(item.claim, "me", "I", "home city", false), &scriptEmbed{model: "model-a"}, item.src); err != nil { t.Fatal(err) }
+	for _, item := range []struct {
+		src   app.Source
+		claim string
+	}{{berlin, "Lives in Berlin"}, {oslo, "Lives in Oslo"}} {
+		if _, err := app.Extract(context.Background(), store, proposal(item.claim, "me", "I", "home city", false), &scriptEmbed{model: "model-a"}, item.src); err != nil {
+			t.Fatal(err)
+		}
 	}
 	assertCurrent(t, owner, adaID, "Lives in Berlin", 1)
 	assertCurrent(t, owner, adaID, "", 1)
@@ -465,7 +507,14 @@ func TestReplacedValueCanReturn(t *testing.T) {
 	seedUser(t, owner, adaID, "Ada")
 	store := postgres.Facts{Pool: pgtest.App(t, owner)}
 	var firstOslo string
-	for i, item := range []struct{ claim, text string }{{"Lives in Oslo", "I live in Oslo"}, {"Lives in Berlin", "I moved to Berlin"}, {"Lives in Oslo", "I moved back to Oslo"}} {
+	for i, item := range []struct {
+		claim string
+		text  string
+	}{
+		{"Lives in Oslo", "I live in Oslo"},
+		{"Lives in Berlin", "I moved to Berlin"},
+		{"Lives in Oslo", "I moved back to Oslo"},
+	} {
 		if _, err := app.Extract(context.Background(), store, proposal(item.claim, "me", "I", "home city", false), &scriptEmbed{model: "model-a"}, canned(100+i, item.text)); err != nil {
 			t.Fatal(err)
 		}
@@ -492,12 +541,20 @@ func TestForgottenStaysForgotten(t *testing.T) {
 	seedUser(t, owner, adaID, "Ada")
 	store := postgres.Facts{Pool: pgtest.App(t, owner)}
 	src := canned(110, "I live in Oslo")
-	if _, err := app.Extract(context.Background(), store, proposal("Lives in Oslo", "me", "I", "home city", false), &scriptEmbed{model: "model-a"}, src); err != nil { t.Fatal(err) }
+	if _, err := app.Extract(context.Background(), store, proposal("Lives in Oslo", "me", "I", "home city", false), &scriptEmbed{model: "model-a"}, src); err != nil {
+		t.Fatal(err)
+	}
 	var id string
-	if err := owner.QueryRow(context.Background(), `SELECT id::text FROM memory.facts WHERE user_id = $1`, adaID).Scan(&id); err != nil { t.Fatal(err) }
-	if err := app.Forget(context.Background(), store, adaID, id, src.At.Add(time.Hour)); err != nil { t.Fatal(err) }
+	if err := owner.QueryRow(context.Background(), `SELECT id::text FROM memory.facts WHERE user_id = $1`, adaID).Scan(&id); err != nil {
+		t.Fatal(err)
+	}
+	if err := app.Forget(context.Background(), store, adaID, id, src.At.Add(time.Hour)); err != nil {
+		t.Fatal(err)
+	}
 	src.Seq++
-	if _, err := app.Extract(context.Background(), store, proposal("Lives in Oslo", "me", "I", "home city", false), &scriptEmbed{model: "model-a"}, src); err != nil { t.Fatal(err) }
+	if _, err := app.Extract(context.Background(), store, proposal("Lives in Oslo", "me", "I", "home city", false), &scriptEmbed{model: "model-a"}, src); err != nil {
+		t.Fatal(err)
+	}
 	assertCurrent(t, owner, adaID, "", 0)
 }
 
@@ -505,8 +562,16 @@ func TestAliasIsLearned(t *testing.T) {
 	owner := up(t)
 	seedUser(t, owner, adaID, "Ada")
 	store := postgres.Facts{Pool: pgtest.App(t, owner)}
-	for i, item := range []struct { claim, subject, mention, text string }{{"Acme pays late", "Acme", "Acme", "Acme pays late"}, {"Acme pays late", "Acme", "Acme Ltd", "Acme Ltd pays late"}, {"Acme pays late", "Acme Ltd", "Acme Ltd", "Acme Ltd pays late"}} {
-		if _, err := app.Extract(context.Background(), store, proposal(item.claim, item.subject, item.mention, "payment behavior", false), &scriptEmbed{model: "model-a"}, canned(120+i, item.text)); err != nil { t.Fatal(err) }
+	for i, item := range []struct {
+		claim, subject, mention, text string
+	}{
+		{"Acme pays late", "Acme", "Acme", "Acme pays late"},
+		{"Acme pays late", "Acme", "Acme Ltd", "Acme Ltd pays late"},
+		{"Acme pays late", "Acme Ltd", "Acme Ltd", "Acme Ltd pays late"},
+	} {
+		if _, err := app.Extract(context.Background(), store, proposal(item.claim, item.subject, item.mention, "payment behavior", false), &scriptEmbed{model: "model-a"}, canned(120+i, item.text)); err != nil {
+			t.Fatal(err)
+		}
 	}
 	var aliases []string
 	var subjects int
@@ -548,19 +613,31 @@ func TestPromptNamesOnlyMentioned(t *testing.T) {
 	seedUser(t, owner, bobID, "Lee Park")
 	disabled := "018f3b2c-7a10-7c4a-8e11-777777777777"
 	seedUser(t, owner, disabled, "Rana Old")
-	if _, err := owner.Exec(context.Background(), `UPDATE identity.users SET disabled_at = now() WHERE id = $1`, disabled); err != nil { t.Fatal(err) }
+	if _, err := owner.Exec(context.Background(), `UPDATE identity.users SET disabled_at = now() WHERE id = $1`, disabled); err != nil {
+		t.Fatal(err)
+	}
 	store := postgres.Facts{Pool: pgtest.App(t, owner)}
 	prop := &scriptPropose{bodies: []string{"[]"}}
-	if _, err := app.Extract(context.Background(), store, prop, &scriptEmbed{model: "model-a"}, canned(130, "Rana said hello")); err != nil { t.Fatal(err) }
-	if !strings.Contains(prop.prompt, "Rana Ahmed") || strings.Contains(prop.prompt, "Lee Park") || strings.Contains(prop.prompt, "Rana Old") { t.Fatalf("prompt=%q", prop.prompt) }
+	if _, err := app.Extract(context.Background(), store, prop, &scriptEmbed{model: "model-a"}, canned(130, "Rana said hello")); err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(prop.prompt, "Rana Ahmed") || strings.Contains(prop.prompt, "Lee Park") || strings.Contains(prop.prompt, "Rana Old") {
+		t.Fatalf("prompt=%q", prop.prompt)
+	}
 
 	t.Run("first twenty by name", func(t *testing.T) {
 		owner := up(t)
 		seedUser(t, owner, adaID, "Ada")
-		for i := 0; i < 21; i++ { seedUser(t, owner, "018f3b2c-7a10-7c4a-8e11-"+fmt.Sprintf("%012x", i+1), "Rana "+string(rune('A'+i))) }
+		for i := 0; i < 21; i++ {
+			seedUser(t, owner, "018f3b2c-7a10-7c4a-8e11-"+fmt.Sprintf("%012x", i+1), "Rana "+string(rune('A'+i)))
+		}
 		prop := &scriptPropose{bodies: []string{"[]"}}
-		if _, err := app.Extract(context.Background(), postgres.Facts{Pool: pgtest.App(t, owner)}, prop, &scriptEmbed{model: "model-a"}, canned(131, "Rana said hello")); err != nil { t.Fatal(err) }
-		if strings.Count(prop.prompt, "Rana ") != 21 || strings.Contains(prop.prompt, "Rana U") { t.Fatalf("prompt=%q", prop.prompt) }
+		if _, err := app.Extract(context.Background(), postgres.Facts{Pool: pgtest.App(t, owner)}, prop, &scriptEmbed{model: "model-a"}, canned(131, "Rana said hello")); err != nil {
+			t.Fatal(err)
+		}
+		if strings.Count(prop.prompt, "Rana ") != 21 || strings.Contains(prop.prompt, "Rana U") {
+			t.Fatalf("prompt=%q", prop.prompt)
+		}
 	})
 }
 
@@ -581,7 +658,7 @@ func TestSameNameIsNotGuessed(t *testing.T) {
 	}
 	store := postgres.Facts{Pool: pgtest.App(t, owner)}
 	for i := 0; i < 2; i++ {
-		if _, err := app.Extract(ctx, store, proposal("Alex lives in Oslo", "Alex Kim", "Alex Kim", "home city", false), &scriptEmbed{model: "model-a", vecs: [][]float32{axisVec(2)}}, canned(140+i, "Alex Kim lives in Oslo")); err != nil {
+		if _, err := app.Extract(ctx, store, proposal("Alex lives in Oslo", "Alex Kim", "Alex Kim", "home city", false), &scriptEmbed{model: "model-a", vecs: [][]float32{axisVec(2)}}, canned(142+i, "Alex Kim lives in Oslo")); err != nil {
 			t.Fatal(err)
 		}
 	}
@@ -592,7 +669,8 @@ func TestSameNameIsNotGuessed(t *testing.T) {
 	if linked != 2 || unlinked != 1 {
 		t.Fatalf("linked=%d unlinked=%d, want 2 1", linked, unlinked)
 	}
-	var activeLinked, unlinkedID, factSubject string
+	var activeLinked int
+	var unlinkedID, factSubject string
 	if err := owner.QueryRow(ctx, `SELECT count(*) FROM memory.facts WHERE user_id = $1 AND invalid_at IS NULL AND subject_id IN (SELECT id FROM memory.subjects WHERE user_id = $1 AND identity_id IS NOT NULL)`, adaID).Scan(&activeLinked); err != nil {
 		t.Fatal(err)
 	}
@@ -620,48 +698,84 @@ func hashBytes(claim string) []byte {
 	return hash[:]
 }
 
-func cosineVec(cosine float64) []float32 {
+func cosineVec(cosine float32) []float32 {
 	v := axisVec(0)
-	v[0] = float32(cosine)
-	v[1] = float32(math.Sqrt(1 - cosine*cosine))
+	v[0] = cosine
+	v[1] = float32(math.Sqrt(1 - float64(cosine)*float64(cosine)))
 	return v
+}
+
+func TestCosineVec(t *testing.T) {
+	for _, cosine := range []float32{0.96, 0.97} {
+		v := cosineVec(cosine)
+		axis := axisVec(0)
+		var dot, squaredLength float64
+		for i := range v {
+			dot += float64(v[i]) * float64(axis[i])
+			squaredLength += float64(v[i]) * float64(v[i])
+		}
+		norm := math.Sqrt(squaredLength)
+		if float32(dot) != cosine || math.Abs(norm-1) > 1e-6 {
+			t.Fatalf("vector dot=%f norm=%f, want cosine=%f and unit length", dot, norm, cosine)
+		}
+	}
 }
 
 func seedUser(t *testing.T, owner *pgxpool.Pool, id, name string) {
 	t.Helper()
-	if _, err := owner.Exec(context.Background(), `INSERT INTO identity.users (id, email, email_hash, email_hash_key_id, name, role_id, joined_at) SELECT $1, replace($1::text, '-', '') || '@example.com', decode(md5($1::text) || md5($1::text), 'hex'), 'test', $2, id, now() FROM identity.roles WHERE key = 'owner'`, id, name); err != nil { t.Fatal(err) }
+	if _, err := owner.Exec(context.Background(), `INSERT INTO identity.users (id, email, email_hash, email_hash_key_id, name, role_id, joined_at) SELECT $1, replace($1::text, '-', '') || '@example.com', decode(md5($1::text) || md5($1::text), 'hex'), 'test', $2, id, now() FROM identity.roles WHERE key = 'owner'`, id, name); err != nil {
+		t.Fatal(err)
+	}
 }
 
 func insertSubject(t *testing.T, owner *pgxpool.Pool, user, name, identityID string) string {
 	t.Helper()
 	var id string
-	if err := owner.QueryRow(context.Background(), `INSERT INTO memory.subjects (user_id, name, aliases, identity_kind, identity_id, created_at) VALUES ($1, $2, '{}', CASE WHEN $3 = '' THEN NULL ELSE 'person' END, NULLIF($3, '')::uuid, now()) RETURNING id::text`, user, name, identityID).Scan(&id); err != nil { t.Fatal(err) }
+	if err := owner.QueryRow(context.Background(), `INSERT INTO memory.subjects (user_id, name, aliases, identity_kind, identity_id, created_at) VALUES ($1, $2, '{}', CASE WHEN $3 = '' THEN NULL ELSE 'person' END, NULLIF($3, '')::uuid, now()) RETURNING id::text`, user, name, identityID).Scan(&id); err != nil {
+		t.Fatal(err)
+	}
 	return id
 }
 
 func appTx(t *testing.T, owner *pgxpool.Pool, user string) pgx.Tx {
 	t.Helper()
 	tx, err := pgtest.App(t, owner).Begin(context.Background())
-	if err != nil { t.Fatal(err) }
-	t.Cleanup(func() { _ = tx.Rollback(context.Background()) })
-	if _, err := tx.Exec(context.Background(), `SELECT set_config('upmo.user_id', $1, true)`, user); err != nil { t.Fatal(err) }
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() {
+		_ = tx.Rollback(context.Background())
+	})
+	if _, err := tx.Exec(context.Background(), `SELECT set_config('upmo.user_id', $1, true)`, user); err != nil {
+		t.Fatal(err)
+	}
 	return tx
 }
 
 func assertCurrent(t *testing.T, owner *pgxpool.Pool, user, claim string, want int) {
 	t.Helper()
 	var rows int
-	if err := owner.QueryRow(context.Background(), `SELECT count(*) FROM memory.facts WHERE user_id = $1 AND invalid_at IS NULL AND ($2 = '' OR claim = $2)`, user, claim).Scan(&rows); err != nil { t.Fatal(err) }
-	if rows != want { t.Fatalf("active %q=%d, want %d", claim, rows, want) }
+	if err := owner.QueryRow(context.Background(), `SELECT count(*) FROM memory.facts WHERE user_id = $1 AND invalid_at IS NULL AND ($2 = '' OR claim = $2)`, user, claim).Scan(&rows); err != nil {
+		t.Fatal(err)
+	}
+	if rows != want {
+		t.Fatalf("active %q=%d, want %d", claim, rows, want)
+	}
 }
 
 func assertCode(t *testing.T, err error, want string) {
 	t.Helper()
 	var pgErr *pgconn.PgError
-	if !errors.As(err, &pgErr) || pgErr.Code != want { t.Fatalf("error=%v code=%v, want %s", err, pgErr, want) }
+	if !errors.As(err, &pgErr) || pgErr.Code != want {
+		t.Fatalf("error=%v code=%v, want %s", err, pgErr, want)
+	}
 }
 
 func contains(items []string, want string) bool {
-	for _, item := range items { if item == want { return true } }
+	for _, item := range items {
+		if item == want {
+			return true
+		}
+	}
 	return false
 }
