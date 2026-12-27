@@ -166,6 +166,8 @@ type ChatResult struct {
 	CostUSD       *float64   `json:"cost_usd,omitempty"`
 	CostMicroUSD  *int64     `json:"cost_micro_usd,omitempty"`
 	ContextWindow int        `json:"context_window,omitempty"`
+	PriceSource   string     `json:"price_source,omitempty"`
+	Estimated     bool       `json:"estimated,omitempty"`
 }
 
 // Breakpoint is a cache mark on the prefix. Providers cache up to the last

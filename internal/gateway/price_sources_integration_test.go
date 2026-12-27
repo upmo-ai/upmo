@@ -27,6 +27,7 @@ import (
 	"github.com/riverqueue/river"
 
 	"github.com/upmo-ai/upmo/internal/gateway/adapters/anthropic"
+	httpapi "github.com/upmo-ai/upmo/internal/gateway/adapters/http"
 	"github.com/upmo-ai/upmo/internal/gateway/adapters/openai"
 	"github.com/upmo-ai/upmo/internal/gateway/adapters/postgres"
 	"github.com/upmo-ai/upmo/internal/gateway/app"
@@ -4494,5 +4495,124 @@ func TestFeature_UPM509_CustomPriceStaysUnknownAndMapsToCustom(t *testing.T) {
 	}
 	if got := storedMap(mine.ID); got != "" {
 		t.Fatalf("member account pricing_provider = %q after a refused map, want empty", got)
+	}
+}
+
+// fixedUsageChatter answers every chat, streamed or not, with "ok" and usage.
+type fixedUsageChatter struct{ usage domain.Usage }
+
+func (c fixedUsageChatter) Chat(_ context.Context, attempt app.Attempt, _ domain.Request) (domain.ChatResult, domain.FailureClass, error) {
+	return domain.ChatResult{Text: "ok", Model: attempt.Model, Usage: c.usage}, domain.ClassOK, nil
+}
+
+func (c fixedUsageChatter) ChatStream(_ context.Context, _ app.Attempt, _ domain.Request, emit func(string) error) (domain.Usage, domain.FailureClass, error) {
+	if err := emit("ok"); err != nil {
+		return domain.Usage{}, domain.ClassInternal, err
+	}
+	return c.usage, domain.ClassOK, nil
+}
+
+// UPM-316 3.a: the context window prefers the account's seen context length
+// over the catalog, then the cross-provider row, and the chat result and the
+// chat stream done frame carry price_source and estimated.
+func TestGatewayDispatchUsesSeenContextLengthAndEmitsPriceSource(t *testing.T) {
+	ctx := context.Background()
+	r := newRig(t, masterKeys(t, 'a'))
+	store := postgres.Store{Pool: r.owner}
+
+	seenAcct := insertProviderAndRoute(t, r, "r-316-seen", "openrouter", "OR 316 seen", "ref_316_seen", "vendor/seen-model", true)
+	listAcct := insertProviderAndRoute(t, r, "r-316-list", "openrouter", "OR 316 list", "ref_316_list", "vendor/list-model", true)
+	insertProviderAndRoute(t, r, "r-316-cross", "openrouter", "OR 316 cross", "ref_316_cross", "vendor/cross-model", true)
+	rates := func(in, out int64) domain.Price {
+		return domain.Price{
+			Version:                   "upm316-v1",
+			InputMicroUSDPerMTok:      ptrInt64(in),
+			OutputMicroUSDPerMTok:     ptrInt64(out),
+			CacheReadMicroUSDPerMTok:  ptrInt64(0),
+			CacheWriteMicroUSDPerMTok: ptrInt64(0),
+		}
+	}
+	if err := store.ReplaceCatalog(ctx, "upm316-v1", []domain.CatalogRow{
+		{Vendor: "openrouter", Model: "vendor/seen-model", Version: "upm316-v1", ContextWindow: 128_000, Price: rates(2_000_000, 10_000_000)},
+		{Vendor: "openrouter", Model: "vendor/list-model", Version: "upm316-v1", ContextWindow: 128_000, Price: rates(2_000_000, 10_000_000)},
+		{Vendor: "", Model: "vendor/cross-model", Version: "upm316-v1", ContextWindow: 64_000, Price: rates(1_000_000, 2_000_000)},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	// A seen context length with no seen pricing still sets the window.
+	if _, err := r.owner.Exec(ctx, `
+		INSERT INTO gateway.account_models_seen (account_id, model_id, position, context_length)
+		VALUES ($1::uuid, 'vendor/seen-model', 1, 262144)`, seenAcct); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := r.owner.Exec(ctx, `
+		INSERT INTO gateway.account_models_seen (account_id, model_id, position, context_length, pricing)
+		VALUES ($1::uuid, 'vendor/list-model', 1, 200000, '{"prompt":"0.000004","completion":"0.000012"}'::jsonb)`, listAcct); err != nil {
+		t.Fatal(err)
+	}
+
+	chatter := fixedUsageChatter{usage: domain.Usage{Arrived: true, Input: 1_000_000, Output: 500_000}}
+	disp := app.Dispatch{
+		Routes:  store,
+		Teams:   store,
+		Prices:  store,
+		Ledger:  store,
+		Secrets: staticSecrets{"ref_316_seen": "k", "ref_316_list": "k", "ref_316_cross": "k"},
+		Chat:    map[string]app.Chatter{domain.AdapterOpenAI: chatter, domain.AdapterAnthropic: chatter, domain.AdapterFake: chatter},
+		Stream:  map[string]app.StreamChatter{domain.AdapterOpenAI: chatter, domain.AdapterAnthropic: chatter, domain.AdapterFake: chatter},
+	}
+	mux := http.NewServeMux()
+	httpapi.Handler{Dispatch: disp}.Mount(mux)
+	post := func(path, route string) *httptest.ResponseRecorder {
+		body := fmt.Sprintf(`{"route":%q,"prompt":"hi","user_id":%q,"source":"chat"}`, route, ada)
+		rec := httptest.NewRecorder()
+		mux.ServeHTTP(rec, httptest.NewRequest(http.MethodPost, path, strings.NewReader(body)))
+		return rec
+	}
+
+	for _, tc := range []struct {
+		route     string
+		window    float64
+		source    string
+		estimated bool
+		cost      float64
+	}{
+		{"r-316-seen", 262144, "models_dev", false, 7_000_000},
+		{"r-316-list", 200000, "provider_list", false, 10_000_000},
+		{"r-316-cross", 64000, "estimate", true, 2_000_000},
+	} {
+		check := func(label string, got map[string]any) {
+			t.Helper()
+			if got["context_window"] != tc.window || got["price_source"] != tc.source || got["estimated"] != tc.estimated || got["cost_micro_usd"] != tc.cost {
+				t.Fatalf("%s %s = context_window:%v price_source:%v estimated:%v cost_micro_usd:%v, want %v/%q/%t/%v",
+					tc.route, label, got["context_window"], got["price_source"], got["estimated"], got["cost_micro_usd"], tc.window, tc.source, tc.estimated, tc.cost)
+			}
+		}
+
+		rec := post(httpapi.PathChat, tc.route)
+		if rec.Code != http.StatusOK {
+			t.Fatalf("%s chat = %d %s", tc.route, rec.Code, rec.Body.String())
+		}
+		var res map[string]any
+		if err := json.Unmarshal(rec.Body.Bytes(), &res); err != nil {
+			t.Fatal(err)
+		}
+		check("chat result", res)
+
+		rec = post(httpapi.PathChatStream, tc.route)
+		if rec.Code != http.StatusOK {
+			t.Fatalf("%s chat stream = %d %s", tc.route, rec.Code, rec.Body.String())
+		}
+		var done map[string]any
+		for _, line := range strings.Split(strings.TrimSpace(rec.Body.String()), "\n") {
+			var frame map[string]map[string]any
+			if err := json.Unmarshal([]byte(line), &frame); err == nil && frame["done"] != nil {
+				done = frame["done"]
+			}
+		}
+		if done == nil {
+			t.Fatalf("%s chat stream has no done frame: %s", tc.route, rec.Body.String())
+		}
+		check("stream done", done)
 	}
 }

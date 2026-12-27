@@ -76,7 +76,8 @@ type Prices interface {
 // CallPricing is the full per-call pricing inputs for an account and model:
 // optional override, optional provider-list pricing, optional exact vendor
 // models.dev catalog row, optional cross-provider (”) row, vendor highest
-// rate, and whether zero reported cost is allowed.
+// rate, whether zero reported cost is allowed, and the account's seen context
+// length for the model (0 when unknown).
 type CallPricing struct {
 	Override          *domain.PriceOverride
 	ProviderList      *domain.Price
@@ -86,6 +87,7 @@ type CallPricing struct {
 	EstimateRate      int64
 	EstimateRateKnown bool
 	ZeroCostAllowed   bool
+	SeenContextWindow int
 }
 
 // CallPricer is an optional extension of Prices that loads override, provider
@@ -451,22 +453,22 @@ func (d Dispatch) withReservation(ctx context.Context, link domain.Link, who dom
 	return err
 }
 
-func (d Dispatch) recordAttempt(ctx context.Context, route string, link domain.Link, ownerTeam string, who domain.Principal, class domain.FailureClass, usage domain.Usage, inputBytes, outputBytes int, started time.Time, reached, producedOutput bool, res Reservation, observe bool) (*float64, *int64, int, error) {
+func (d Dispatch) recordAttempt(ctx context.Context, route string, link domain.Link, ownerTeam string, who domain.Principal, class domain.FailureClass, usage domain.Usage, inputBytes, outputBytes int, started time.Time, reached, producedOutput bool, res Reservation, observe bool) (*float64, pricedCost, error) {
 	baseCtx := context.WithoutCancel(ctx)
 	var latencyMS *int
 	if reached {
 		ms := int(time.Since(started).Milliseconds())
 		latencyMS = &ms
 	}
-	cost, micro, ctxWindow, err := d.writeCost(baseCtx, route, link, ownerTeam, who, class, usage, inputBytes, outputBytes, latencyMS, reached, producedOutput, res)
+	cost, priced, err := d.writeCost(baseCtx, route, link, ownerTeam, who, class, usage, inputBytes, outputBytes, latencyMS, reached, producedOutput, res)
 	if err != nil {
-		return nil, nil, 0, err
+		return nil, pricedCost{}, err
 	}
 	if observe {
 		d.seen(link.Account.CredentialRef, class, started)
 	}
-	d.recordMetrics(link, class, usage, micro, started)
-	return cost, micro, ctxWindow, nil
+	d.recordMetrics(link, class, usage, priced.micro, started)
+	return cost, priced, nil
 }
 
 func (d Dispatch) recordMetrics(link domain.Link, class domain.FailureClass, usage domain.Usage, costMicroUSD *int64, started time.Time) {
@@ -503,16 +505,16 @@ func (d Dispatch) recordMetrics(link domain.Link, class domain.FailureClass, usa
 }
 
 // writeCost prices one attempt, records its ledger row and returns the cost
-// it priced and the model's context window, so a caller can report the same
-// numbers the row holds. The row keeps ownerTeam, the team that authorized
+// it priced, with its source and the model's context window, so a caller can
+// report the same numbers the row holds. The row keeps ownerTeam, the team that authorized
 // the request when its key was read.
-func (d Dispatch) writeCost(baseCtx context.Context, route string, link domain.Link, ownerTeam string, who domain.Principal, class domain.FailureClass, usage domain.Usage, inputBytes, outputBytes int, latencyMS *int, reached, producedOutput bool, res Reservation) (*float64, *int64, int, error) {
+func (d Dispatch) writeCost(baseCtx context.Context, route string, link domain.Link, ownerTeam string, who domain.Principal, class domain.FailureClass, usage domain.Usage, inputBytes, outputBytes int, latencyMS *int, reached, producedOutput bool, res Reservation) (*float64, pricedCost, error) {
 	knownZero := class != domain.ClassOK && !usage.Arrived && !producedOutput
 	pctx, pcancel := context.WithTimeout(baseCtx, priceLookupTimeout)
 	priced, err := d.priceCost(pctx, link, usage, inputBytes, outputBytes, knownZero, res)
 	pcancel()
 	if err != nil {
-		return nil, nil, 0, err
+		return nil, pricedCost{}, err
 	}
 	cost := domain.USDFromMicro(priced.micro)
 	at := res.At
@@ -578,14 +580,14 @@ func (d Dispatch) writeCost(baseCtx context.Context, route string, link domain.L
 				"reasoning", usage.Reasoning,
 				"err", err,
 			)
-			return cost, priced.micro, priced.ctxWindow, err
+			return cost, priced, err
 		}
 	} else if d.Ledger != nil {
 		sctx, scancel := context.WithTimeout(baseCtx, settleTimeout)
 		err = d.Ledger.Record(sctx, entry)
 		scancel()
 		if err != nil {
-			return cost, priced.micro, priced.ctxWindow, err
+			return cost, priced, err
 		}
 	}
 	if priced.notifyUnknownPrice && d.EstimateNotice != nil {
@@ -603,7 +605,7 @@ func (d Dispatch) writeCost(baseCtx context.Context, route string, link domain.L
 		}
 		ncancel()
 	}
-	return cost, priced.micro, priced.ctxWindow, nil
+	return cost, priced, nil
 }
 
 type pricedCost struct {
@@ -714,8 +716,11 @@ func (d Dispatch) priceCost(ctx context.Context, link domain.Link, usage domain.
 			}
 		}
 	}
+	// Same order as MergeModel: seen context length, catalog, cross-provider, default.
 	ctxWindow := domain.DefaultContextWindow
-	if cp.Catalog.ContextWindow > 0 {
+	if cp.SeenContextWindow > 0 {
+		ctxWindow = cp.SeenContextWindow
+	} else if cp.Catalog.ContextWindow > 0 {
 		ctxWindow = cp.Catalog.ContextWindow
 	} else if cp.CrossProvider != nil && cp.CrossProvider.ContextWindow > 0 {
 		ctxWindow = cp.CrossProvider.ContextWindow
@@ -849,7 +854,7 @@ func (d Dispatch) DecideCall(ctx context.Context, routeName, credentialRef strin
 				break
 			}
 			if kerr != nil {
-				if _, _, _, werr := d.recordAttempt(ctx, routeName, link, link.ViaTeam, who, domain.ClassCredential, domain.Usage{}, inputBytes, 0, started, false, false, Reservation{}, true); werr != nil {
+				if _, _, werr := d.recordAttempt(ctx, routeName, link, link.ViaTeam, who, domain.ClassCredential, domain.Usage{}, inputBytes, 0, started, false, false, Reservation{}, true); werr != nil {
 					return domain.DecideResult{}, werr
 				}
 				if domain.NextAction(domain.ClassCredential, 0) == domain.ActionNext {
@@ -861,21 +866,20 @@ func (d Dispatch) DecideCall(ctx context.Context, routeName, credentialRef strin
 			attempt.Secret = key.Secret
 			billed := key.billed(link)
 			var (
-				stale     bool
-				result    domain.DecideResult
-				usage     domain.Usage
-				class     domain.FailureClass
-				cost      *float64
-				micro     *int64
-				ctxWindow int
-				err       error
+				stale  bool
+				result domain.DecideResult
+				usage  domain.Usage
+				class  domain.FailureClass
+				cost   *float64
+				priced pricedCost
+				err    error
 			)
 			if werr := d.withReservation(ctx, billed, who, inputBytes, 0, func(res Reservation) (bool, error) {
 				started := time.Now()
 				result, usage, class, err = decider.Decide(ctx, attempt, req)
 				stale = staleToken(class, err)
 				var rerr error
-				cost, micro, ctxWindow, rerr = d.recordAttempt(ctx, routeName, billed, key.ViaTeam, who, class, usage, inputBytes, 0, started, true, usage.Output > 0, res, !stale)
+				cost, priced, rerr = d.recordAttempt(ctx, routeName, billed, key.ViaTeam, who, class, usage, inputBytes, 0, started, true, usage.Output > 0, res, !stale)
 				return rerr == nil, rerr
 			}); werr != nil {
 				return domain.DecideResult{}, werr
@@ -884,8 +888,8 @@ func (d Dispatch) DecideCall(ctx context.Context, routeName, credentialRef strin
 				result.Model = link.Model
 				result.Usage = usage
 				result.CostUSD = cost
-				result.CostMicroUSD = micro
-				result.ContextWindow = ctxWindow
+				result.CostMicroUSD = priced.micro
+				result.ContextWindow = priced.ctxWindow
 				return result, nil
 			}
 			last = err
@@ -1000,7 +1004,7 @@ func (d Dispatch) ChatCall(ctx context.Context, routeName, credentialRef string,
 				break
 			}
 			if kerr != nil {
-				if _, _, _, werr := d.recordAttempt(ctx, routeName, link, link.ViaTeam, who, domain.ClassCredential, domain.Usage{}, inputBytes, 0, started, false, false, Reservation{}, true); werr != nil {
+				if _, _, werr := d.recordAttempt(ctx, routeName, link, link.ViaTeam, who, domain.ClassCredential, domain.Usage{}, inputBytes, 0, started, false, false, Reservation{}, true); werr != nil {
 					return domain.ChatResult{}, werr
 				}
 				last = kerr
@@ -1009,20 +1013,19 @@ func (d Dispatch) ChatCall(ctx context.Context, routeName, credentialRef string,
 			attempt.Secret = key.Secret
 			billed := key.billed(link)
 			var (
-				stale     bool
-				res       domain.ChatResult
-				class     domain.FailureClass
-				cost      *float64
-				micro     *int64
-				ctxWindow int
-				err       error
+				stale  bool
+				res    domain.ChatResult
+				class  domain.FailureClass
+				cost   *float64
+				priced pricedCost
+				err    error
 			)
 			if werr := d.withReservation(ctx, billed, who, inputBytes, built.MaxOutputTokens, func(reservation Reservation) (bool, error) {
 				started := time.Now()
 				res, class, err = chatter.Chat(ctx, attempt, built)
 				stale = staleToken(class, err)
 				var rerr error
-				cost, micro, ctxWindow, rerr = d.recordAttempt(ctx, routeName, billed, key.ViaTeam, who, class, res.Usage, inputBytes, 0, started, true, res.Usage.Output > 0, reservation, !stale)
+				cost, priced, rerr = d.recordAttempt(ctx, routeName, billed, key.ViaTeam, who, class, res.Usage, inputBytes, 0, started, true, res.Usage.Output > 0, reservation, !stale)
 				return rerr == nil, rerr
 			}); werr != nil {
 				return domain.ChatResult{}, werr
@@ -1030,8 +1033,10 @@ func (d Dispatch) ChatCall(ctx context.Context, routeName, credentialRef string,
 			if class == domain.ClassOK && err == nil {
 				res.Model = link.Model
 				res.CostUSD = cost
-				res.CostMicroUSD = micro
-				res.ContextWindow = ctxWindow
+				res.CostMicroUSD = priced.micro
+				res.ContextWindow = priced.ctxWindow
+				res.PriceSource = priced.priceSource
+				res.Estimated = priced.estimated
 				return res, nil
 			}
 			last = err
@@ -1069,13 +1074,16 @@ type StreamNotice struct {
 	NextModel   string
 }
 
-// StreamDone is the successful end of a streamed reply.
+// StreamDone is the successful end of a streamed reply. PriceSource and
+// Estimated are the ledger row's price source and estimate flag.
 type StreamDone struct {
 	Model         string
 	Usage         domain.Usage
 	CostUSD       *float64
 	CostMicroUSD  *int64
 	ContextWindow int
+	PriceSource   string
+	Estimated     bool
 	ToolCalls     []domain.ToolCall
 	StopReason    string
 }
@@ -1508,7 +1516,7 @@ links:
 				break
 			}
 			if kerr != nil {
-				if _, _, _, werr := d.recordAttempt(ctx, routeName, link, link.ViaTeam, who, domain.ClassCredential, domain.Usage{}, inputBytes, 0, started, false, false, Reservation{}, true); werr != nil {
+				if _, _, werr := d.recordAttempt(ctx, routeName, link, link.ViaTeam, who, domain.ClassCredential, domain.Usage{}, inputBytes, 0, started, false, false, Reservation{}, true); werr != nil {
 					return werr
 				}
 				last, lastModel, lastClass = kerr, link.Model, domain.ClassCredential
@@ -1521,14 +1529,13 @@ links:
 			billed := key.billed(link)
 			requests++
 			var (
-				stale     bool
-				emitted   bool
-				res       domain.ChatResult
-				class     domain.FailureClass
-				cost      *float64
-				micro     *int64
-				ctxWindow int
-				err       error
+				stale   bool
+				emitted bool
+				res     domain.ChatResult
+				class   domain.FailureClass
+				cost    *float64
+				priced  pricedCost
+				err     error
 			)
 			if werr := d.withReservation(ctx, billed, who, inputBytes, built.MaxOutputTokens, func(reservation Reservation) (bool, error) {
 				started := time.Now()
@@ -1557,7 +1564,7 @@ links:
 				})
 				stale = staleToken(class, err)
 				var rerr error
-				cost, micro, ctxWindow, rerr = d.recordAttempt(ctx, routeName, billed, key.ViaTeam, who, class, res.Usage, inputBytes, outputBytes, started, true, emitted || res.Usage.Output > 0, reservation, !stale)
+				cost, priced, rerr = d.recordAttempt(ctx, routeName, billed, key.ViaTeam, who, class, res.Usage, inputBytes, outputBytes, started, true, emitted || res.Usage.Output > 0, reservation, !stale)
 				return rerr == nil, rerr
 			}); werr != nil {
 				return werr
@@ -1567,8 +1574,10 @@ links:
 					Model:         link.Model,
 					Usage:         res.Usage,
 					CostUSD:       cost,
-					CostMicroUSD:  micro,
-					ContextWindow: ctxWindow,
+					CostMicroUSD:  priced.micro,
+					ContextWindow: priced.ctxWindow,
+					PriceSource:   priced.priceSource,
+					Estimated:     priced.estimated,
 					ToolCalls:     res.ToolCalls,
 					StopReason:    res.StopReason,
 				})
@@ -1798,7 +1807,7 @@ func (d Dispatch) embedLinks(ctx context.Context, routeName string, links []doma
 				break
 			}
 			if kerr != nil {
-				if _, _, _, werr := d.recordAttempt(ctx, routeName, link, link.ViaTeam, who, domain.ClassCredential, domain.Usage{}, inputBytes, 0, started, false, false, Reservation{}, true); werr != nil {
+				if _, _, werr := d.recordAttempt(ctx, routeName, link, link.ViaTeam, who, domain.ClassCredential, domain.Usage{}, inputBytes, 0, started, false, false, Reservation{}, true); werr != nil {
 					return "", nil, werr
 				}
 				last = kerr
@@ -1822,7 +1831,7 @@ func (d Dispatch) embedLinks(ctx context.Context, routeName string, links []doma
 						vectors = nil
 					}
 				}
-				_, _, _, rerr := d.recordAttempt(ctx, routeName, billed, key.ViaTeam, who, class, usage, inputBytes, 0, started, true, usage.Output > 0, res, true)
+				_, _, rerr := d.recordAttempt(ctx, routeName, billed, key.ViaTeam, who, class, usage, inputBytes, 0, started, true, usage.Output > 0, res, true)
 				return rerr == nil, rerr
 			}); werr != nil {
 				return "", nil, werr
@@ -1965,7 +1974,7 @@ func staleToken(class domain.FailureClass, err error) bool {
 // latency, usage, hold or team. It does not call seen, so the account is
 // neither cooled nor marked for one person's lost access.
 func (d Dispatch) refused(ctx context.Context, route string, link domain.Link, who domain.Principal, inputBytes int) error {
-	_, _, _, err := d.writeCost(context.WithoutCancel(ctx), route, link, "", who, domain.ClassModelAccess, domain.Usage{}, inputBytes, 0, nil, false, false, Reservation{})
+	_, _, err := d.writeCost(context.WithoutCancel(ctx), route, link, "", who, domain.ClassModelAccess, domain.Usage{}, inputBytes, 0, nil, false, false, Reservation{})
 	return err
 }
 

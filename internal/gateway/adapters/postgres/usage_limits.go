@@ -51,9 +51,9 @@ func (u UsageLimits) beginRead(ctx context.Context, who app.Caller) (pgx.Tx, err
 	return tx, nil
 }
 
-// GetUsageLimits returns the caller's effective personal and workspace limits
-// and their own current-period spend, plus the workspace's spend and every
-// limit and spend row when includeAll is true.
+// GetUsageLimits returns the caller's effective personal and workspace limits,
+// their own current-period spend and the workspace spend band, plus the
+// workspace's spend and every limit and spend row when includeAll is true.
 func (u UsageLimits) GetUsageLimits(ctx context.Context, who app.Caller, periodStart time.Time, includeAll bool) (app.UsageLimitsView, error) {
 	tx, err := u.beginRead(ctx, who)
 	if err != nil {
@@ -109,6 +109,12 @@ func (u UsageLimits) GetUsageLimits(ctx context.Context, who app.Caller, periodS
 		return app.UsageLimitsView{}, err
 	}
 
+	// The definer function gives every caller the band, never the workspace figures.
+	var band string
+	if err := tx.QueryRow(ctx, `SELECT gateway.workspace_spend_band($1::date)`, period).Scan(&band); err != nil {
+		return app.UsageLimitsView{}, err
+	}
+
 	out := app.UsageLimitsView{
 		PeriodStart: period,
 		Own: app.OwnUsageLimits{
@@ -116,6 +122,7 @@ func (u UsageLimits) GetUsageLimits(ctx context.Context, who app.Caller, periodS
 			WorkspaceLimitMicroUSD: domain.EffectiveWorkspaceLimit(wsRaw, ceilingRaw),
 			SpentMicroUSD:          spent,
 			HeldMicroUSD:           held,
+			WorkspaceBand:          band,
 		},
 	}
 

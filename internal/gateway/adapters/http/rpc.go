@@ -347,6 +347,8 @@ type chatResponse struct {
 	CostUSD       *float64          `json:"cost_usd"`
 	CostMicroUSD  *int64            `json:"cost_micro_usd"`
 	ContextWindow int               `json:"context_window"`
+	PriceSource   string            `json:"price_source,omitempty"`
+	Estimated     bool              `json:"estimated"`
 }
 
 func (h Handler) decide(w http.ResponseWriter, r *http.Request) {
@@ -407,6 +409,8 @@ func (h Handler) chat(w http.ResponseWriter, r *http.Request) {
 		CostUSD:       res.CostUSD,
 		CostMicroUSD:  res.CostMicroUSD,
 		ContextWindow: res.ContextWindow,
+		PriceSource:   res.PriceSource,
+		Estimated:     res.Estimated,
 	})
 }
 
@@ -536,6 +540,8 @@ type (
 		CostUSD       *float64          `json:"cost_usd"`
 		CostMicroUSD  *int64            `json:"cost_micro_usd"`
 		ContextWindow int               `json:"context_window"`
+		PriceSource   string            `json:"price_source,omitempty"`
+		Estimated     bool              `json:"estimated"`
 		ToolCalls     []domain.ToolCall `json:"tool_calls,omitempty"`
 		StopReason    string            `json:"stop_reason,omitempty"`
 	}
@@ -613,6 +619,8 @@ func (s *chatStreamOut) Done(done app.StreamDone) {
 		CostUSD:       done.CostUSD,
 		CostMicroUSD:  done.CostMicroUSD,
 		ContextWindow: done.ContextWindow,
+		PriceSource:   done.PriceSource,
+		Estimated:     done.Estimated,
 		ToolCalls:     done.ToolCalls,
 		StopReason:    done.StopReason,
 	}})
