@@ -21,6 +21,8 @@ export type ModelChoice = {
   account: string;
   visibility: ProviderAccount["visibility"];
   team_names: string[];
+  inputs: string[];
+  reasoning: boolean;
 };
 
 export function modelDescription(item: ModelChoice): string {
@@ -35,7 +37,10 @@ export function modelDescription(item: ModelChoice): string {
 export function modelChoices(accounts: readonly ProviderAccount[]): ModelChoice[] {
   return accounts.flatMap((account) => {
     if (!account.can_use) return [];
-    return account.usable_models.map((model) => ({
+    return account.usable_models.flatMap((model) => {
+      const details = account.enabled_models?.find((item) => item.id === model);
+      if (details?.kind !== undefined && details.kind !== "chat") return [];
+      return [{
       value: `${account.id}/${model}`,
       account_id: account.id,
       model,
@@ -43,7 +48,10 @@ export function modelChoices(accounts: readonly ProviderAccount[]): ModelChoice[
       account: account.name,
       visibility: account.visibility,
       team_names: account.team_names,
-    }));
+      inputs: details?.inputs ?? ["text"],
+      reasoning: details?.reasoning === true,
+    }];
+    });
   });
 }
 

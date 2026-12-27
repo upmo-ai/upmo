@@ -789,6 +789,10 @@ describe("provider catalog and prices", () => {
       output_usd_per_mtok: null,
       cache_read_usd_per_mtok: null,
       cache_write_usd_per_mtok: null,
+      inputs: [],
+      tools: false,
+      structured: false,
+      reasoning: false,
     });
   });
 
@@ -1239,6 +1243,70 @@ describe("createBrainApi models", () => {
     const { model: _model, ...noModel } = roles[1]!;
     expect(() => toModelRole(noModel)).toThrow("no route or model");
     expect(() => toModelRole({ ...roles[0], state: "maybe" })).toThrow("unknown role state");
+  });
+
+  it("UPM-370 preserves catalog capabilities and reads effective pricing for mapped models", async () => {
+    const calls: string[] = [];
+    vi.stubGlobal(
+      "fetch",
+      vi.fn<typeof fetch>(async (input: RequestInfo | URL) => {
+        const path = String(input);
+        calls.push(path);
+        if (path === "/api/providers/catalog?vendor=openai") {
+          return Response.json([
+            {
+              model: "text-embedding-3-small",
+              kind: "embedding",
+              inputs: ["text"],
+              tools: false,
+              structured: false,
+              reasoning: false,
+              context_window: 8192,
+              lifecycle: "active",
+              input_usd_per_mtok: null,
+              output_usd_per_mtok: null,
+            },
+          ]);
+        }
+        if (path === "/api/providers/account-1/pricing?model=text-embedding-3-small") {
+          return Response.json({
+            merged: {
+              model: "text-embedding-3-small",
+              input_usd_per_mtok: null,
+              output_usd_per_mtok: null,
+              cache_read_usd_per_mtok: null,
+              cache_write_usd_per_mtok: null,
+              sources: { input_usd_per_mtok: "none", output_usd_per_mtok: "none", cache_read_usd_per_mtok: "none", cache_write_usd_per_mtok: "none" },
+            },
+            warnings: [],
+          });
+        }
+        return Response.json({ error: "not found" }, { status: 404 });
+      }),
+    );
+
+    const api = createBrainApi();
+    await expect(api.providers.catalog("openai")).resolves.toEqual([
+      expect.objectContaining({
+        model: "text-embedding-3-small",
+        kind: "embedding",
+        inputs: ["text"],
+        tools: false,
+        structured: false,
+        reasoning: false,
+        context_window: 8192,
+        lifecycle: "active",
+        input_usd_per_mtok: null,
+      }),
+    ]);
+    await expect(api.providers.pricing("account-1", "text-embedding-3-small")).resolves.toMatchObject({
+      rates: { input: null },
+      sources: { input: "none" },
+    });
+    expect(calls).toEqual([
+      "/api/providers/catalog?vendor=openai",
+      "/api/providers/account-1/pricing?model=text-embedding-3-small",
+    ]);
   });
 });
 

@@ -78,6 +78,23 @@ describe("UPM-265 picker filters", () => {
     expect(modelChoices(accounts)[0]).toMatchObject({ account_id: "a1", provider: "openai" });
   });
 
+  it("UPM-370 excludes embedding models and retains chat input and reasoning labels", () => {
+    const choices = modelChoices([
+      account("a1", "openai", {
+        models: ["gpt-vision", "text-embedding-3-small"],
+        usable_models: ["gpt-vision", "text-embedding-3-small"],
+        enabled_models: [
+          { id: "gpt-vision", listed: true, retired: false, kind: "chat", inputs: ["text", "image"], reasoning: true },
+          { id: "text-embedding-3-small", listed: true, retired: false, kind: "embedding", inputs: ["text"], reasoning: false },
+        ] as ProviderAccount["enabled_models"],
+      }),
+    ]);
+
+    expect(choices).toEqual([
+      expect.objectContaining({ model: "gpt-vision", inputs: ["text", "image"], reasoning: true }),
+    ]);
+  });
+
   it("offers chat and stream routes that are usable, and marks the rest inactive", () => {
     const routes = [
       route("chat"),

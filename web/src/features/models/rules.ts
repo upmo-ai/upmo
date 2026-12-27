@@ -10,6 +10,9 @@ export interface ModelRow {
   provider: string;
   usable: boolean;
   reason: string;
+  kind: string;
+  inputs: string[];
+  reasoning: boolean;
 }
 
 /** Why a model of an account cannot carry a chat now, in words, or "" when it can. */
@@ -20,6 +23,7 @@ export function unavailableReason(account: ProviderAccount, model: string): stri
   if (account.status !== "Connected") return account.status;
   if (account.enabled_models?.some((entry) => entry.id === model && entry.retired)) return "Retired by the provider";
   if (!account.usable_models.includes(model)) return "Not a chat model";
+  if (account.enabled_models?.some((entry) => entry.id === model && entry.kind !== undefined && entry.kind !== "chat")) return "Not a chat model";
   return "";
 }
 
@@ -31,6 +35,7 @@ export function modelRows(accounts: readonly ProviderAccount[]): ModelRow[] {
   const rows = accounts.flatMap((account) =>
     account.models.map((model): ModelRow => {
       const reason = unavailableReason(account, model);
+      const details = account.enabled_models?.find((entry) => entry.id === model);
       return {
         key: `${account.id}/${model}`,
         account_id: account.id,
@@ -39,6 +44,9 @@ export function modelRows(accounts: readonly ProviderAccount[]): ModelRow[] {
         provider: account.provider,
         usable: reason === "",
         reason,
+        kind: details?.kind ?? "chat",
+        inputs: details?.inputs ?? ["text"],
+        reasoning: details?.reasoning === true,
       };
     }),
   );

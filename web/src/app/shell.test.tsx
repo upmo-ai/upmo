@@ -808,6 +808,7 @@ describe("app shell", () => {
         },
       },
       ...identityStub(),
+      embedding: createStubApi().embedding,
       chats: createStubApi().chats,
       artifacts: createStubApi().artifacts,
       async usage(range) {
@@ -1092,6 +1093,7 @@ describe("app shell", () => {
         },
       },
       ...identityStub(),
+      embedding: createStubApi().embedding,
       chats: createStubApi().chats,
       artifacts: createStubApi().artifacts,
       async usage(range) {
