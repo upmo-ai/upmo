@@ -191,8 +191,13 @@ func (s Sessions) Refresh(ctx context.Context, id, method string, at time.Time) 
 			return app.ErrUsePasskey
 		}
 	}
-	if _, err := tx.Exec(ctx, `UPDATE identity.sessions SET sign_in_method = $2, signed_in_at = $3 WHERE id = $1`, id, method, at); err != nil {
+	tag, err := tx.Exec(ctx, `UPDATE identity.sessions SET sign_in_method = $2, signed_in_at = $3 WHERE id = $1`, id, method, at)
+	if err != nil {
 		return err
+	}
+	// The session may have ended while this waited on the person's row.
+	if tag.RowsAffected() == 0 {
+		return app.ErrNotSignedIn
 	}
 	if err := audit.Record(ctx, tx, audit.Event{
 		Action:   audit.AuthStepUp,

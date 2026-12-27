@@ -55,7 +55,7 @@ func TestRoutePermissionRefusal_UPM243_KeepsSession(t *testing.T) {
 		t.Fatal(err)
 	}
 	cfg := config.Config{SessionIdle: identity.IdleTimeout, SessionMaxAge: identity.MaxAge, PublicURL: "http://localhost:5173", WebAuthnRPID: "localhost"}
-	sessions := identity.Sessions(pool, cfg.SessionIdle, cfg.SessionMaxAge)
+	sessions := identity.Sessions(owner, cfg.SessionIdle, cfg.SessionMaxAge)
 	token, _, err := sessions.Start(ctx, uid, "passkey", "")
 	if err != nil {
 		t.Fatal(err)

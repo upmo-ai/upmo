@@ -4,14 +4,17 @@ package identity_test
 
 import (
 	"encoding/json"
+	"errors"
 	"io"
 	"log/slog"
 	"net/http"
+	"net/http/httptest"
 	"testing"
 	"time"
 
 	"github.com/upmo-ai/upmo/internal/identity"
 	httpapi "github.com/upmo-ai/upmo/internal/identity/adapters/http"
+	"github.com/upmo-ai/upmo/internal/identity/app"
 	"github.com/upmo-ai/upmo/internal/identity/domain"
 	"github.com/upmo-ai/upmo/internal/testutil/sealer"
 )
@@ -29,6 +32,7 @@ func (r *stepUpRig) mountAdmin(t *testing.T) {
 	roles.Now = now
 	members := identity.Members(r.pool, sealer.NewEmail(t), "https://upmo.test", nil, log)
 	members.Now = now
+	members.Worker = r.passkeys.Worker
 	tokens := identity.APITokens(r.pool, log)
 	tokens.Now = now
 	identity.MountTeams(r.mux, teams, r.passkeys.Sessions)
@@ -52,7 +56,7 @@ func (r *stepUpRig) passwordSession(t *testing.T, role, email, name string) stri
 	if err != nil {
 		t.Fatal(err)
 	}
-	cookie, session, err := r.passkeys.Sessions.Start(r.ctx, user, "password", "")
+	cookie, session, err := ownerSessions(r.passkeys.Sessions, r.owner).Start(r.ctx, user, "password", "")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -144,5 +148,43 @@ func TestPasswordOnlyStepUpKeepsViewerOutOfTeams(t *testing.T) {
 	}
 	if rec := call(r.mux, http.MethodPost, "/api/teams", val, team); rec.Code != http.StatusForbidden || rec.Body.String() != "{\"error\":\"you cannot manage teams\"}\n" {
 		t.Fatalf("team after verify = %d %q, want 403 you cannot manage teams", rec.Code, rec.Body.String())
+	}
+}
+
+// Invariant 4: a password step-up freshens only a session whose person has
+// no passkey, checked by the worker, which also refuses one brain did not.
+func TestStepUpPassword(t *testing.T) {
+	r := newAuthRig(t)
+	verify := func(session string) *httptest.ResponseRecorder {
+		return postPassword(t, r.mux, http.MethodPost, "/api/session/verify/password", session, map[string]string{"password": stepUpPassword})
+	}
+	old := r.clock.Add(-time.Hour)
+
+	bea := r.person(t, "bea@example.com", "owner", stepUpPassword)
+	beaCookie, beaHash := r.session(t, bea, "password", old)
+	if rec := verify(beaCookie); rec.Code != http.StatusNoContent {
+		t.Fatalf("step-up without a passkey = %d %s, want 204", rec.Code, rec.Body.String())
+	}
+	if method, at := r.signedIn(t, beaHash); method != "password" || !at.Equal(r.clock) {
+		t.Fatalf("step-up left (%s, %s), want (password, %s)", method, at, r.clock)
+	}
+
+	ada := r.person(t, "ada@example.com", "owner", stepUpPassword)
+	r.passkey(t, ada)
+	adaCookie, adaHash := r.session(t, ada, "password", old)
+	if rec := verify(adaCookie); rec.Code != http.StatusForbidden || rec.Body.String() != usePasskeyBody {
+		t.Fatalf("step-up with a passkey = %d %q, want 403 %q", rec.Code, rec.Body.String(), usePasskeyBody)
+	}
+	if method, at := r.signedIn(t, adaHash); method != "password" || !at.Equal(old) {
+		t.Fatalf("refused step-up left (%s, %s), want (password, %s)", method, at, old)
+	}
+	if _, err := r.worker.Auth(t).PasswordStepUp(r.ctx, adaHash, "ada@example.com", stepUpPassword, "198.51.100.20"); !errors.Is(err, app.ErrUsePasskey) {
+		t.Fatalf("worker step-up with a passkey = %v, want %v", err, app.ErrUsePasskey)
+	}
+	if method, at := r.signedIn(t, adaHash); method != "password" || !at.Equal(old) {
+		t.Fatalf("worker-refused step-up left (%s, %s), want (password, %s)", method, at, old)
+	}
+	if n := r.count(t, `SELECT count(*) FROM audit.pending WHERE action = 'auth.step_up' AND target_id = (SELECT id::text FROM identity.sessions WHERE token_hash = $1)`, adaHash); n != 0 {
+		t.Fatalf("step-up events for a refused session = %d, want 0", n)
 	}
 }

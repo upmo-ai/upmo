@@ -105,7 +105,7 @@ func TestBrainAutoRunOpenPlanApproveVerifying(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	sessions := identity.Sessions(brain.deps.App, cfg.SessionIdle, cfg.SessionMaxAge)
+	sessions := identity.Sessions(owner, cfg.SessionIdle, cfg.SessionMaxAge)
 	uid, err := identity.ParseUserID(userID)
 	if err != nil {
 		t.Fatal(err)
@@ -308,7 +308,7 @@ func TestAutoRunAgentUsabilityAtOpen(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	sessions := identity.Sessions(brain.deps.App, cfg.SessionIdle, cfg.SessionMaxAge)
+	sessions := identity.Sessions(owner, cfg.SessionIdle, cfg.SessionMaxAge)
 	cookieFor := func(userID string) *http.Cookie {
 		t.Helper()
 		uid, err := identity.ParseUserID(userID)
@@ -438,7 +438,7 @@ func TestAutoRunPinsPlanApproval(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	token, _, err := identity.Sessions(brain.deps.App, cfg.SessionIdle, cfg.SessionMaxAge).Start(ctx, uid, "passkey", "")
+	token, _, err := identity.Sessions(owner, cfg.SessionIdle, cfg.SessionMaxAge).Start(ctx, uid, "passkey", "")
 	if err != nil {
 		t.Fatal(err)
 	}

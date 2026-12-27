@@ -487,7 +487,6 @@ func TestFeature_UPM365_UsesIncludesTeamSharedAgentsThroughBrain(t *testing.T) {
 	if err := brainops.MigrateAll(ctx, owner); err != nil {
 		t.Fatal(err)
 	}
-	appPool := pgtest.App(t, owner)
 
 	cfg := Config{
 		Env:             "development",
@@ -552,7 +551,7 @@ func TestFeature_UPM365_UsesIncludesTeamSharedAgentsThroughBrain(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	sessions := identity.Sessions(appPool, cfg.SessionIdle, cfg.SessionMaxAge)
+	sessions := identity.Sessions(owner, cfg.SessionIdle, cfg.SessionMaxAge)
 	token, _, err := sessions.Start(ctx, uid, "passkey", "")
 	if err != nil {
 		t.Fatal(err)
@@ -648,7 +647,6 @@ func TestFeature_UPM357_BrainUsageLimitsRoute(t *testing.T) {
 	if err := brainops.MigrateAll(ctx, owner); err != nil {
 		t.Fatal(err)
 	}
-	appPool := pgtest.App(t, owner)
 
 	cfg := Config{
 		Env:             "development",
@@ -696,7 +694,7 @@ func TestFeature_UPM357_BrainUsageLimitsRoute(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	sessions := identity.Sessions(appPool, cfg.SessionIdle, cfg.SessionMaxAge)
+	sessions := identity.Sessions(owner, cfg.SessionIdle, cfg.SessionMaxAge)
 	startCookie := func(userID string) *http.Cookie {
 		uid, err := identity.ParseUserID(userID)
 		if err != nil {

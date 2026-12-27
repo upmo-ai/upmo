@@ -400,16 +400,21 @@ GRANT SELECT ON identity.connector_grants TO upmo_app;
 -- upmo_app only reads shares and team members. It writes them only through
 -- a definer that checks the actor's session.
 GRANT SELECT ON identity.team_members, identity.shares TO upmo_app;
+-- Brain reads, touches and ends sessions. Only the worker, on the owner pool,
+-- mints a session or freshens its step-up, after checking the proof itself:
+-- a forged row or signed_in_at would pass every session-bound definer.
 GRANT SELECT (id, user_id, created_at, last_seen_at, expires_at, sign_in_method, signed_in_at, user_agent) ON identity.sessions TO upmo_app;
-GRANT INSERT, DELETE ON identity.sessions TO upmo_app;
-GRANT UPDATE (last_seen_at, sign_in_method, signed_in_at) ON identity.sessions TO upmo_app;
+GRANT DELETE ON identity.sessions TO upmo_app;
+GRANT UPDATE (last_seen_at) ON identity.sessions TO upmo_app;
 GRANT SELECT (id, user_id, name, scope, created_at, expires_at, last_used_at) ON identity.api_tokens TO upmo_app;
 GRANT DELETE ON identity.api_tokens TO upmo_app;
 GRANT UPDATE (last_used_at) ON identity.api_tokens TO upmo_app;
+-- Links and challenges are the worker's to write, likewise; brain spends
+-- them only through link_spend, passkey_redeem and challenge_take.
 GRANT SELECT (id, user_id, purpose, expires_at, used_at) ON identity.sign_in_links TO upmo_app;
-GRANT INSERT, UPDATE, DELETE ON identity.sign_in_links TO upmo_app;
+GRANT DELETE ON identity.sign_in_links TO upmo_app;
 GRANT SELECT (purpose, user_id, expires_at) ON identity.webauthn_challenges TO upmo_app;
-GRANT INSERT (token_hash, session, purpose, user_id, expires_at), DELETE ON identity.webauthn_challenges TO upmo_app;
+GRANT DELETE ON identity.webauthn_challenges TO upmo_app;
 GRANT SELECT ON identity.workspace TO upmo_app;
 -- Keep spend_ceiling_micro_usd writable only by the schema owner / provisioning
 -- control plane, never by upmo_app (so settings:manage cannot raise or clear it).

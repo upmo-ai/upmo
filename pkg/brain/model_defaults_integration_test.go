@@ -317,7 +317,7 @@ func newDefaultsEnvOn(t *testing.T, chatRoute string) *defaultsEnv {
 		if err != nil {
 			t.Fatal(err)
 		}
-		token, _, err := identity.Sessions(brain.deps.App, cfg.SessionIdle, cfg.SessionMaxAge).Start(ctx, uid, "passkey", "")
+		token, _, err := identity.Sessions(owner, cfg.SessionIdle, cfg.SessionMaxAge).Start(ctx, uid, "passkey", "")
 		if err != nil {
 			t.Fatal(err)
 		}

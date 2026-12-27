@@ -24,7 +24,6 @@ func TestBrainMemberRoutesOff(t *testing.T) {
 	if err := brainops.MigrateAll(ctx, owner); err != nil {
 		t.Fatal(err)
 	}
-	appPool := pgtest.App(t, owner)
 	cfg := Config{
 		Env:             "development",
 		SessionIdle:     identity.IdleTimeout,
@@ -67,7 +66,7 @@ func TestBrainMemberRoutesOff(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	token, _, err := identity.Sessions(appPool, cfg.SessionIdle, cfg.SessionMaxAge).Start(ctx, uid, "passkey", "")
+	token, _, err := identity.Sessions(owner, cfg.SessionIdle, cfg.SessionMaxAge).Start(ctx, uid, "passkey", "")
 	if err != nil {
 		t.Fatal(err)
 	}

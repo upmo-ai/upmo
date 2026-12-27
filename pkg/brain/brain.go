@@ -590,6 +590,10 @@ func New(ctx context.Context, cfg Config, opts ...Option) (*App, error) {
 	}
 	members := identity.WithAvatars(identity.Members(pool, emails, cfg.PublicURL, brainops.LinkMail(env, internal.SMTP), log), cfg.AvatarsDir)
 	members = identity.WithSweepEnqueuer(members, tasks.EnqueueSweepTx)
+	// The app role mints no session, challenge or link: the worker does,
+	// once it has checked the proof itself.
+	auth := brainops.WorkerAuth{Keys: workerKeys}
+	passkeys.Worker, passwords.Worker, members.Worker = auth, auth, auth
 	roles := identity.WithRoleSweepEnqueuer(identity.Roles(pool, log), tasks.EnqueueSweepTx)
 	teams := identity.Teams(pool, log)
 	workspace := identity.Workspace(pool)

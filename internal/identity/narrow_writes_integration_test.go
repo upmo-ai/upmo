@@ -25,7 +25,7 @@ import (
 
 var allowedWriteColumns = map[string][]string{
 	"users":      {"password_hash", "webauthn_handle", "joined_at", "passkey_offered_at"},
-	"sessions":   {"last_seen_at", "sign_in_method", "signed_in_at"},
+	"sessions":   {"last_seen_at"},
 	"api_tokens": {"last_used_at"},
 }
 
@@ -65,6 +65,8 @@ func TestAppCannotUpdateProtectedColumns(t *testing.T) {
 		{"users.email", `UPDATE identity.users SET email = 'evil@example.com' WHERE id = $1`, []any{person}},
 		{"users.role_id", `UPDATE identity.users SET role_id = $2 WHERE id = $1`, []any{person, memberRoleID}},
 		{"users.disabled_at", `UPDATE identity.users SET disabled_at = now() WHERE id = $1`, []any{person}},
+		{"sessions.sign_in_method", `UPDATE identity.sessions SET sign_in_method = 'passkey', signed_in_at = now() WHERE id = $1`, []any{sessionID}},
+		{"sign_in_links.used_at", `UPDATE identity.sign_in_links SET used_at = now() WHERE user_id = $1`, []any{person}},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
@@ -96,6 +98,43 @@ func TestAppCannotInsertUsersOrTokensDirectly(t *testing.T) {
 		INSERT INTO identity.api_tokens (user_id, name, token_hash, scope, created_at, expires_at)
 		VALUES ($1, 'rogue', $2, ARRAY['task:view'], now(), now() + interval '1 day')`, person, []byte{7, 7, 7, 7})
 	assertDenied(t, "insert api_tokens", err)
+}
+
+// Invariant 1: brain's role inserts no session, sign-in link or WebAuthn
+// challenge; only the worker, on the owner pool, mints them. No other
+// serving role holds any grant on the three tables.
+func TestAppCannotInsertSessionsLinksOrChallenges(t *testing.T) {
+	owner, ctx := upOwner(t)
+	appPool := pgtest.AppLogin(t, owner)
+	person := seedOwner(t, owner, ctx, "ada@example.com")
+	for _, tc := range []struct {
+		name string
+		sql  string
+	}{
+		{"sessions", `INSERT INTO identity.sessions (user_id, token_hash, created_at, last_seen_at, expires_at)
+			VALUES ($1, '\x0a0b0c0d', now(), now(), now() + interval '1 hour')`},
+		{"sign_in_links", `INSERT INTO identity.sign_in_links (token_hash, user_id, purpose, expires_at)
+			VALUES ('\x0a0b0c0e', $1, 'recover', now() + interval '1 hour')`},
+		{"webauthn_challenges", `INSERT INTO identity.webauthn_challenges (token_hash, session, purpose, user_id, expires_at)
+			VALUES ('\x0a0b0c0f', '{}', 'step-up', $1, now() + interval '1 minute')`},
+	} {
+		_, err := appPool.Exec(ctx, tc.sql, person)
+		assertDenied(t, "insert "+tc.name, err)
+	}
+	var granted []string
+	if err := owner.QueryRow(ctx, `
+		SELECT coalesce(array_agg(r.rolname || ' ' || t.name || ' ' || p.priv ORDER BY 1), '{}')
+		FROM unnest(ARRAY['upmo_app', 'upmo_gateway', 'upmo_runner', 'upmo_sandbox']) AS r(rolname)
+		CROSS JOIN unnest(ARRAY['identity.sessions', 'identity.sign_in_links', 'identity.webauthn_challenges']) AS t(name)
+		CROSS JOIN unnest(ARRAY['INSERT', 'UPDATE']) AS p(priv)
+		WHERE has_table_privilege(r.rolname, t.name, p.priv)
+		   OR (p.priv = 'UPDATE' AND has_any_column_privilege(r.rolname, t.name, 'UPDATE')
+		       AND NOT (r.rolname = 'upmo_app' AND t.name = 'identity.sessions'))`).Scan(&granted); err != nil {
+		t.Fatal(err)
+	}
+	if len(granted) != 0 {
+		t.Fatalf("grants left = %v, want none", granted)
+	}
 }
 
 func TestAppCannotDeleteUsers(t *testing.T) {
@@ -149,7 +188,8 @@ func TestAppUpdatesAllowedColumns(t *testing.T) {
 		args []any
 	}{
 		{`UPDATE identity.users SET password_hash = 'sealed', webauthn_handle = $2, joined_at = now(), passkey_offered_at = now() WHERE id = $1`, []any{person, []byte{9, 8, 7}}},
-		{`UPDATE identity.sessions SET last_seen_at = now(), sign_in_method = 'password', signed_in_at = now() WHERE id = $1`, []any{sessionID}},
+		{`UPDATE identity.sessions SET last_seen_at = now() WHERE id = $1`, []any{sessionID}},
+		{`DELETE FROM identity.sessions WHERE id = $1`, []any{sessionID}},
 		{`UPDATE identity.api_tokens SET last_used_at = now() WHERE id = $1`, []any{tokenID}},
 	} {
 		if _, err := appPool.Exec(ctx, stmt.sql, stmt.args...); err != nil {
@@ -644,7 +684,7 @@ func TestTeamCreateUsesTeamsManagePermission(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		token, _, err := sessions.Start(w.ctx, userID, "passkey", "test")
+		token, _, err := ownerSessions(sessions, w.owner).Start(w.ctx, userID, "passkey", "test")
 		if err != nil {
 			t.Fatal(err)
 		}

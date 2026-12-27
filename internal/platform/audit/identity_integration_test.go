@@ -24,10 +24,12 @@ import (
 
 	"github.com/upmo-ai/upmo/internal/identity"
 	httpapi "github.com/upmo-ai/upmo/internal/identity/adapters/http"
+	"github.com/upmo-ai/upmo/internal/identity/adapters/postgres"
 	"github.com/upmo-ai/upmo/internal/identity/adapters/webauthn"
 	"github.com/upmo-ai/upmo/internal/identity/app"
 	"github.com/upmo-ai/upmo/internal/platform/audit"
 	"github.com/upmo-ai/upmo/internal/testutil/sealer"
+	"github.com/upmo-ai/upmo/internal/testutil/workerkeys"
 )
 
 // kit is the identity area on one mux, wrapped by the audit middleware.
@@ -36,6 +38,9 @@ type kit struct {
 	app      *pgxpool.Pool
 	served   http.Handler
 	passkeys app.Passkeys
+	// links is passkeys on the owner pool with no worker, to seed the
+	// links brain's role cannot write.
+	links app.Passkeys
 }
 
 func newKit(t *testing.T) *kit {
@@ -43,15 +48,22 @@ func newKit(t *testing.T) *kit {
 	owner, appPool := setup(t)
 	log := slog.New(slog.NewTextHandler(io.Discard, nil))
 	sessions := identity.Sessions(appPool, identity.IdleTimeout, identity.MaxAge)
-	emails := sealer.WorkerEmail(t, owner)
+	worker := workerkeys.Start(t, owner, sealer.Ring(t))
+	auth := worker.Auth(t)
+	emails := sealer.WorkerEmailOn(t, worker)
 	members := identity.Members(appPool, emails, "http://localhost:5173", nil, log)
+	members.Worker = auth
 	tokens := identity.APITokens(appPool, log)
 	passkeys, err := identity.Passkeys(appPool, emails, sessions, "http://localhost:5173", "localhost", log)
 	if err != nil {
 		t.Fatal(err)
 	}
+	passkeys.Worker = auth
+	links := passkeys
+	links.Store, links.Worker = postgres.Passkeys{Pool: owner}, nil
 	passwords := identity.Passwords(appPool, emails, sessions)
-	passwords.Keys = sealer.Passwords(t, owner)
+	passwords.Keys = sealer.PasswordsOn(t, worker)
+	passwords.Worker = auth
 	mux := http.NewServeMux()
 	// MountAPITokens registers the session routes and accepts a bearer on
 	// GET /api/session, as brain does; there is no separate MountSessions.
@@ -63,7 +75,7 @@ func newKit(t *testing.T) *kit {
 	identity.MountConnectorGrants(mux, identity.ConnectorGrants(appPool), passkeys)
 	identity.MountWorkspace(mux, identity.Workspace(appPool), passkeys)
 	(&audit.ReadHandler{Pool: appPool}).Mount(mux, audit.Guard(auditCallers{sessions: sessions, tokens: tokens, members: members}))
-	return &kit{owner: owner, app: appPool, served: mount(t, mux, appPool), passkeys: passkeys}
+	return &kit{owner: owner, app: appPool, served: mount(t, mux, appPool), passkeys: passkeys, links: links}
 }
 
 // call runs one request against the mounted area. cookies maps cookie names to
@@ -847,7 +859,7 @@ func TestStepUpUnknownCredentialAudited(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	token, err := k.passkeys.IssueLink(context.Background(), bobID, "recover")
+	token, err := k.links.IssueLink(context.Background(), bobID, "recover")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -1546,7 +1558,7 @@ func TestWorkspaceUpdateAndSSOSignInAudit(t *testing.T) {
 		t.Fatal(err)
 	}
 	memberID := seedJoinedMember(t, k.owner, "lee@example.com", "Lee")
-	sessions := identity.Sessions(k.app, identity.IdleTimeout, identity.MaxAge)
+	sessions := identity.Sessions(k.owner, identity.IdleTimeout, identity.MaxAge)
 	memberUID, err := identity.ParseUserID(memberID)
 	if err != nil {
 		t.Fatal(err)
@@ -1710,7 +1722,7 @@ func TestWorkspaceUpdateAndSSOSignInAudit(t *testing.T) {
 	}
 
 	// Member non-SSO link sign-in is refused with reason sso_required.
-	memberTok, err := k.passkeys.IssueLink(ctx, memberUID, "recover")
+	memberTok, err := k.links.IssueLink(ctx, memberUID, "recover")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -1734,7 +1746,7 @@ func TestWorkspaceUpdateAndSSOSignInAudit(t *testing.T) {
 	}
 
 	// Owner break-glass link sign-in succeeds with reason sso_break_glass.
-	ownerTok, err := k.passkeys.IssueLink(ctx, ownerUID, "recover")
+	ownerTok, err := k.links.IssueLink(ctx, ownerUID, "recover")
 	if err != nil {
 		t.Fatal(err)
 	}

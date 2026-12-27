@@ -337,6 +337,15 @@ type (
 	KeysEmailRow = keyservice.EmailRow
 )
 
+// KeysPasswordAttempts is how many checks one address may take per window,
+// and KeysPasswordRate how many password checks brain may make per
+// KeysWindow. The worker's auth routes hold to both, as password-verify does.
+const (
+	KeysPasswordAttempts = keyservice.PasswordAttempts
+	KeysPasswordRate     = keyservice.PasswordRate
+	KeysWindow           = keyservice.Window
+)
+
 var (
 	// ErrKeysHashBusy is a password check with every hash slot in use.
 	ErrKeysHashBusy = keyservice.ErrHashBusy

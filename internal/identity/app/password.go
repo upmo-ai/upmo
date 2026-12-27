@@ -71,6 +71,9 @@ type Passwords struct {
 	Store    PasswordStore
 	Keys     PasswordKeys
 	Now      func() time.Time
+	// Worker, when set, runs the sign-in and the step-up, which open or
+	// freshen a session; brain sets it and the worker does not.
+	Worker AuthWorker
 }
 
 func (p Passwords) now() time.Time {
@@ -82,6 +85,9 @@ func (p Passwords) now() time.Time {
 
 // SignIn starts a session when the password matches. offer is true when a passkey should be offered.
 func (p Passwords) SignIn(ctx context.Context, email, password, ip, agent string) (token string, offer bool, retry time.Duration, err error) {
+	if p.Worker != nil {
+		return p.Worker.PasswordSignIn(ctx, email, password, ip, agent)
+	}
 	now := p.now()
 	retry, err = p.limit(ctx, email, ip, now)
 	if err != nil {
@@ -173,6 +179,9 @@ func (p Passwords) Clear(ctx context.Context, user domain.UserID, keep string) e
 // The worker checks the person behind tokenHash, never one named by email,
 // which only keys the throttle. It counts as a guess.
 func (p Passwords) Verify(ctx context.Context, user domain.UserID, sessionID string, tokenHash []byte, email, password, ip string) (time.Duration, error) {
+	if p.Worker != nil {
+		return p.Worker.PasswordStepUp(ctx, tokenHash, email, password, ip)
+	}
 	now := p.now()
 	retry, err := p.limit(ctx, email, ip, now)
 	if err != nil {

@@ -107,6 +107,8 @@ func routesWith(
 		passwords.Sessions = sessions
 	}
 	members := identity.WithAvatars(identity.Members(pool, emails, cfg.PublicURL, brainops.LinkMail(cfg.Env, cfg.SMTP), log), cfg.AvatarsDir)
+	auth := brainops.WorkerAuth{Keys: workerKeys}
+	passkeys.Worker, passwords.Worker, members.Worker = auth, auth, auth
 	providers := gateway.NewProviders(pool, gateway.WorkerSealer{Keys: workerKeys}, log)
 	providers.LocalPlan = func(ctx context.Context, user string) bool {
 		id, err := identity.ParseUserID(user)

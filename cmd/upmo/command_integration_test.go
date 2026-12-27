@@ -470,20 +470,17 @@ func TestMigrateCommandAppliesAllSchemasAndAgents(t *testing.T) {
 			Select: []string{"id", "key", "name", "permissions"},
 		},
 		"identity.sessions": {
-			Table:  []string{"DELETE", "INSERT"},
+			Table:  []string{"DELETE"},
 			Select: []string{"created_at", "expires_at", "id", "last_seen_at", "sign_in_method", "signed_in_at", "user_agent", "user_id"},
-			Insert: []string{"created_at", "expires_at", "id", "last_seen_at", "sign_in_method", "signed_in_at", "token_hash", "user_agent", "user_id"},
-			Update: []string{"last_seen_at", "sign_in_method", "signed_in_at"},
+			Update: []string{"last_seen_at"},
 		},
 		"identity.shares": {
 			Table:  []string{"SELECT"},
 			Select: []string{"granted_by", "grantee_role_id", "id", "level", "object_id", "object_type", "team_id", "user_id"},
 		},
 		"identity.sign_in_links": {
-			Table:  []string{"DELETE", "INSERT", "UPDATE"},
+			Table:  []string{"DELETE"},
 			Select: []string{"expires_at", "id", "purpose", "used_at", "user_id"},
-			Insert: []string{"expires_at", "id", "purpose", "token_hash", "used_at", "user_id"},
-			Update: []string{"expires_at", "id", "purpose", "token_hash", "used_at", "user_id"},
 		},
 		"identity.team_members": {
 			Table:  []string{"SELECT"},
@@ -501,7 +498,6 @@ func TestMigrateCommandAppliesAllSchemasAndAgents(t *testing.T) {
 		"identity.webauthn_challenges": {
 			Table:  []string{"DELETE"},
 			Select: []string{"expires_at", "purpose", "user_id"},
-			Insert: []string{"expires_at", "purpose", "session", "token_hash", "user_id"},
 		},
 		"identity.workspace": {
 			Table:  []string{"SELECT"},

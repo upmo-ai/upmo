@@ -220,7 +220,7 @@ func TestOpenFromProposalOwn(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	token, _, err := identity.Sessions(e.brain.deps.App, identity.IdleTimeout, identity.MaxAge).Start(e.ctx, uid, "passkey", "")
+	token, _, err := identity.Sessions(e.owner, identity.IdleTimeout, identity.MaxAge).Start(e.ctx, uid, "passkey", "")
 	if err != nil {
 		t.Fatal(err)
 	}

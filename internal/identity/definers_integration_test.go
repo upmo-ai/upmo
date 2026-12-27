@@ -300,7 +300,7 @@ func TestTeamCreateEndedSessionReturns401(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	token, _, err := sessions.Start(w.ctx, userID, "passkey", "test")
+	token, _, err := ownerSessions(sessions, w.owner).Start(w.ctx, userID, "passkey", "test")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -736,7 +736,7 @@ func TestAddTeamMemberDefiner(t *testing.T) {
 	// answers 401, not 500.
 	sessions := identity.Sessions(w.app, domain.IdleTimeout, domain.MaxAge)
 	sessions.Store = endingSessions{Store: sessions.Store, owner: w.owner}
-	text, _, err := sessions.Start(w.ctx, user(admin), "passkey", "test")
+	text, _, err := ownerSessions(sessions, w.owner).Start(w.ctx, user(admin), "passkey", "test")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -907,7 +907,7 @@ func TestRemoveTeamMemberDefiner(t *testing.T) {
 	}
 	sessions := identity.Sessions(w.app, domain.IdleTimeout, domain.MaxAge)
 	sessions.Store = endingSessions{Store: sessions.Store, owner: w.owner}
-	text, _, err := sessions.Start(w.ctx, user(ann), "passkey", "test")
+	text, _, err := ownerSessions(sessions, w.owner).Start(w.ctx, user(ann), "passkey", "test")
 	if err != nil {
 		t.Fatal(err)
 	}

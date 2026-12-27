@@ -6,6 +6,7 @@ import (
 	"bytes"
 	"encoding/base64"
 	"encoding/json"
+	"errors"
 	"net/http"
 	"net/http/httptest"
 	"slices"
@@ -13,6 +14,7 @@ import (
 
 	httpapi "github.com/upmo-ai/upmo/internal/identity/adapters/http"
 	"github.com/upmo-ai/upmo/internal/identity/adapters/webauthn"
+	"github.com/upmo-ai/upmo/internal/identity/app"
 	"github.com/upmo-ai/upmo/internal/identity/domain"
 	"github.com/upmo-ai/upmo/internal/testutil/sealer"
 )
@@ -40,7 +42,7 @@ func (r *stepUpRig) seedPerson(t *testing.T, email, name string) domain.UserID {
 func (r *stepUpRig) seedBob(t *testing.T) (domain.UserID, *webauthn.Soft, string) {
 	t.Helper()
 	bob := r.seedPerson(t, "bob@example.com", "Bob")
-	token, err := r.passkeys.IssueLink(r.ctx, bob, "recover")
+	token, err := asOwner(r.passkeys, r.owner).IssueLink(r.ctx, bob, "recover")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -261,7 +263,7 @@ func TestStepUpRefusesSignInChallenge(t *testing.T) {
 func TestStepUpOptionsRefuseWithoutPasskeys(t *testing.T) {
 	r := newStepUpRig(t)
 	bob := r.seedPerson(t, "bob@example.com", "Bob")
-	bobCookie, bobSession, err := r.passkeys.Sessions.Start(r.ctx, bob, "password", "")
+	bobCookie, bobSession, err := ownerSessions(r.passkeys.Sessions, r.owner).Start(r.ctx, bob, "password", "")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -321,4 +323,60 @@ func TestStepUpRefusesAnotherPersonsChallenge(t *testing.T) {
 		t.Fatal(err)
 	}
 	r.refusedKept(t, "bob's challenge", finishStepUp(r.mux, r.cookie, cookie(t, bobOptions, httpapi.ChallengeCookie), assertion))
+}
+
+// hashOf is the token hash of a session cookie, the proof brain sends the
+// worker.
+func hashOf(t *testing.T, cookie string) []byte {
+	t.Helper()
+	token, err := domain.ParseToken(cookie)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return domain.Hash(token)
+}
+
+// Invariant 5: a passkey step-up freshens the live session that asked. With
+// no session brain refuses, and the worker itself refuses a session that
+// ended after its options were issued, leaving no step-up event.
+func TestStepUpPasskey(t *testing.T) {
+	r := newStepUpRig(t)
+	r.at(t, r.ada, "passkey", r.when(-1, 0))
+	if rec := call(r.mux, http.MethodPost, "/api/passkeys/step-up/options", "", nil); rec.Code != http.StatusUnauthorized || rec.Body.String() != unauthorizedBody {
+		t.Fatalf("options without a session = %d %q, want 401", rec.Code, rec.Body.String())
+	}
+	r.stepUp(t)
+	if method, at := r.signedIn(t, r.ada); method != "passkey" || !at.Equal(*r.clock) {
+		t.Fatalf("step-up left (%s, %s), want (passkey, %s)", method, at, *r.clock)
+	}
+
+	options := call(r.mux, http.MethodPost, "/api/passkeys/step-up/options", r.cookie, nil)
+	if options.Code != http.StatusOK {
+		t.Fatalf("options = %d %s", options.Code, options.Body.String())
+	}
+	assertion, err := r.soft.Login("localhost", "http://localhost:5173", publicChallenge(t, options.Body.Bytes()), r.handle(t, r.ada))
+	if err != nil {
+		t.Fatal(err)
+	}
+	challenge := cookie(t, options, httpapi.ChallengeCookie)
+	var stepUps int
+	if err := r.owner.QueryRow(r.ctx, `SELECT count(*) FROM audit.pending WHERE action = 'auth.step_up'`).Scan(&stepUps); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := r.owner.Exec(r.ctx, `DELETE FROM identity.sessions WHERE user_id = $1`, r.ada); err != nil {
+		t.Fatal(err)
+	}
+	if err := r.worker.Auth(t).FinishStepUp(r.ctx, hashOf(t, r.cookie), challenge, assertion); !errors.Is(err, app.ErrNotSignedIn) {
+		t.Fatalf("worker step-up of an ended session = %v, want %v", err, app.ErrNotSignedIn)
+	}
+	if rec := finishStepUp(r.mux, r.cookie, challenge, assertion); rec.Code != http.StatusUnauthorized {
+		t.Fatalf("brain step-up of an ended session = %d %s, want 401", rec.Code, rec.Body.String())
+	}
+	var after int
+	if err := r.owner.QueryRow(r.ctx, `SELECT count(*) FROM audit.pending WHERE action = 'auth.step_up'`).Scan(&after); err != nil {
+		t.Fatal(err)
+	}
+	if after != stepUps {
+		t.Fatalf("step-up events = %d after the refusals, want %d", after, stepUps)
+	}
 }

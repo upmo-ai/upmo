@@ -546,7 +546,7 @@ func TestPasswordChangeDoesNotFireTheOwnerGuard(t *testing.T) {
 		t.Fatal("an empty name was accepted")
 	}
 	var id string
-	if err := pool.QueryRow(ctx, `
+	if err := ownerPool.QueryRow(ctx, `
 		INSERT INTO identity.sign_in_links (token_hash, user_id, purpose, expires_at)
 		VALUES ($2, $1, 'recover', now() + interval '1 minute')
 		RETURNING id::text`, owner, []byte{1, 2, 3}).Scan(&id); err != nil {

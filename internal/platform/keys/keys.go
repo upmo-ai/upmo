@@ -83,6 +83,14 @@ const ProviderTestTimeout = 12 * time.Second
 // list a provider returned (up to 2,000 models).
 const MaxProviderTestBody = 8 << 20
 
+// AuthTimeout bounds one call to the worker's auth routes: the worker checks
+// a password or a passkey and writes the session in one transaction.
+const AuthTimeout = 10 * time.Second
+
+// MaxAuthBody caps every auth request and answer: a WebAuthn response or
+// options, and a session, challenge or link token.
+const MaxAuthBody = 1 << 17
+
 // ErrUnavailable is every failed call: a dial error, a timeout and any
 // status other than 200. It carries no bytes from the worker.
 var ErrUnavailable = errors.New("keys: worker unavailable")
@@ -216,6 +224,8 @@ type Client struct {
 	http *http.Client
 	// slow is http with the longer provider-test timeout.
 	slow *http.Client
+	// auth is http with the auth routes' timeout.
+	auth *http.Client
 }
 
 // Open builds a client. A bad URL, key or CA file is an error, so a process
@@ -246,7 +256,14 @@ func Open(o Options) (Client, error) {
 		base: u.Scheme + "://" + u.Host,
 		http: &http.Client{Transport: transport, Timeout: Timeout, CheckRedirect: noRedirect},
 		slow: &http.Client{Transport: transport, Timeout: ProviderTestTimeout, CheckRedirect: noRedirect},
+		auth: &http.Client{Transport: transport, Timeout: AuthTimeout, CheckRedirect: noRedirect},
 	}, nil
+}
+
+// Auth posts raw to one of the worker's /internal/auth/ routes, signed, and
+// returns the body of a 200. Any other answer is ErrUnavailable.
+func (c Client) Auth(ctx context.Context, path string, raw []byte) ([]byte, error) {
+	return c.call(ctx, c.auth, http.MethodPost, path, raw, MaxAuthBody)
 }
 
 // Ready reports whether the worker's ring is ready and accepts this key.

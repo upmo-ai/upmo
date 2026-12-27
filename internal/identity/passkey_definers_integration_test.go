@@ -72,7 +72,7 @@ func (r *passkeyRig) person(t *testing.T, email, role string, disabled bool) dom
 
 func (r *passkeyRig) session(t *testing.T, user domain.UserID) (string, []byte) {
 	t.Helper()
-	text, session, err := r.pass.Sessions.Start(r.ctx, user, "passkey", "")
+	text, session, err := ownerSessions(r.pass.Sessions, r.owner).Start(r.ctx, user, "passkey", "")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -422,11 +422,11 @@ func TestPasskeyRedeemSpendsTheLink(t *testing.T) {
 // Bob's link stays live and Bob gets no passkey.
 func TestFinishLinkWrongCeremony(t *testing.T) {
 	r := newPasskeyRig(t)
-	adaLink, err := r.pass.IssueLink(r.ctx, r.ada, "recover")
+	adaLink, err := asOwner(r.pass, r.owner).IssueLink(r.ctx, r.ada, "recover")
 	if err != nil {
 		t.Fatal(err)
 	}
-	bobLink, err := r.pass.IssueLink(r.ctx, r.bob, "recover")
+	bobLink, err := asOwner(r.pass, r.owner).IssueLink(r.ctx, r.bob, "recover")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -551,7 +551,8 @@ func TestSpentChallengeOutlivesTheSweepBriefly(t *testing.T) {
 	r := newPasskeyRig(t)
 	credential := []byte("ada-late")
 	r.passkey(t, r.ada, credential)
-	store := postgres.Passkeys{Pool: r.app}
+	// The worker saves and sweeps challenges, on the owner pool.
+	store := postgres.Passkeys{Pool: r.owner}
 	expires := r.now.Add(domain.ChallengeLifetime)
 	touched, swept := randomHash(t), randomHash(t)
 	for _, hash := range [][]byte{touched, swept} {
@@ -563,7 +564,7 @@ func TestSpentChallengeOutlivesTheSweepBriefly(t *testing.T) {
 		}
 	}
 
-	pass := r.pass
+	pass := asOwner(r.pass, r.owner)
 	late := expires.Add(time.Second)
 	pass.Now = func() time.Time { return late }
 	if _, _, err := pass.BeginSignIn(r.ctx); err != nil {

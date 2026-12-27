@@ -16,6 +16,7 @@ import (
 
 	"github.com/upmo-ai/upmo/internal/identity"
 	httpapi "github.com/upmo-ai/upmo/internal/identity/adapters/http"
+	"github.com/upmo-ai/upmo/internal/identity/adapters/webauthn"
 	"github.com/upmo-ai/upmo/internal/platform/audit"
 )
 
@@ -116,7 +117,7 @@ func TestClientDetailsOffCoversDeniedEvents(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	cookie, _, err := identity.Sessions(k.app, identity.IdleTimeout, identity.MaxAge).Start(context.Background(), member, "passkey", "")
+	cookie, _, err := identity.Sessions(k.owner, identity.IdleTimeout, identity.MaxAge).Start(context.Background(), member, "passkey", "")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -179,7 +180,7 @@ func TestClientDetailsRefusedForAMember(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	cookie, _, err := identity.Sessions(k.app, identity.IdleTimeout, identity.MaxAge).Start(context.Background(), member, "passkey", "")
+	cookie, _, err := identity.Sessions(k.owner, identity.IdleTimeout, identity.MaxAge).Start(context.Background(), member, "passkey", "")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -311,6 +312,75 @@ func TestClientDetailsFunctionGrants(t *testing.T) {
 		}
 		if got != role.want {
 			t.Fatalf("%s EXECUTE audit_client_details_allowed = %v, want %v", role.name, got, role.want)
+		}
+	}
+}
+
+// Invariant 8: a sign-in the worker records for brain keeps brain's request
+// id, address and user agent when the workspace stores client details, and
+// neither when it does not, on the pending row and the sealed event.
+func TestAuthAuditClientDetails(t *testing.T) {
+	for _, allowed := range []bool{true, false} {
+		k := newKit(t)
+		setClientDetails(t, k, allowed)
+		token, err := k.passkeys.Bootstrap(context.Background(), "ada@example.com", "Ada")
+		if err != nil {
+			t.Fatal(err)
+		}
+		soft, err := webauthn.NewSoft()
+		if err != nil {
+			t.Fatal(err)
+		}
+		options := clientDetailsRequest(t, k, http.MethodPost, "/api/passkeys/link/options", "", map[string]string{"token": token})
+		if options.Code != http.StatusOK {
+			t.Fatalf("link options = %d %s", options.Code, options.Body.String())
+		}
+		registered, err := soft.Register("localhost", "http://localhost:5173", challengeOf(t, options.Body.Bytes()), userHandleOf(t, options.Body.Bytes()))
+		if err != nil {
+			t.Fatal(err)
+		}
+		raw, err := json.Marshal(map[string]any{"token": token, "response": json.RawMessage(registered)})
+		if err != nil {
+			t.Fatal(err)
+		}
+		req := httptest.NewRequest(http.MethodPost, "/api/passkeys/link/finish", bytes.NewReader(raw))
+		req.RemoteAddr = "192.0.2.1:1000"
+		req.Header.Set("User-Agent", clientDetailsAgent)
+		req.AddCookie(&http.Cookie{Name: httpapi.ChallengeCookie, Value: cookieValue(t, options, httpapi.ChallengeCookie)})
+		finish := httptest.NewRecorder()
+		k.served.ServeHTTP(finish, req)
+		if finish.Code != http.StatusNoContent {
+			t.Fatalf("link finish = %d %s", finish.Code, finish.Body.String())
+		}
+		var sourceIP *string
+		var userAgent, requestID, actorID, credentialID string
+		if err := k.owner.QueryRow(context.Background(), `
+			SELECT host(source_ip), user_agent, request_id::text, actor_id::text, credential_id::text
+			FROM audit.pending WHERE action = 'auth.sign_in' AND outcome = 'success'`,
+		).Scan(&sourceIP, &userAgent, &requestID, &actorID, &credentialID); err != nil {
+			t.Fatal(err)
+		}
+		var sessionID, userID string
+		if err := k.owner.QueryRow(context.Background(), `SELECT id::text, user_id::text FROM identity.sessions`).Scan(&sessionID, &userID); err != nil {
+			t.Fatal(err)
+		}
+		if requestID != finish.Header().Get("X-Request-Id") || actorID != userID || credentialID != sessionID {
+			t.Fatalf("sign-in row = (request %s actor %s credential %s), want (%s %s %s)", requestID, actorID, credentialID, finish.Header().Get("X-Request-Id"), userID, sessionID)
+		}
+		wantIP, wantAgent := "192.0.2.1", clientDetailsAgent
+		if !allowed {
+			wantIP, wantAgent = "", ""
+		}
+		gotIP := ""
+		if sourceIP != nil {
+			gotIP = *sourceIP
+		}
+		if gotIP != wantIP || (sourceIP == nil) == allowed || userAgent != wantAgent {
+			t.Fatalf("allowed %t pending row = (ip %v agent %q), want (%q %q)", allowed, sourceIP, userAgent, wantIP, wantAgent)
+		}
+		row, _ := lastEvent(t, k.owner)
+		if row.Action != audit.AuthSignIn || row.SourceIP != wantIP || row.UserAgent != wantAgent {
+			t.Fatalf("allowed %t sealed row = (%s ip %q agent %q), want (auth.sign_in %q %q)", allowed, row.Action, row.SourceIP, row.UserAgent, wantIP, wantAgent)
 		}
 	}
 }

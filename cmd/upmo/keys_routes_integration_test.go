@@ -22,6 +22,7 @@ import (
 
 	"github.com/upmo-ai/upmo/internal/gateway"
 	"github.com/upmo-ai/upmo/internal/gateway/domain"
+	"github.com/upmo-ai/upmo/internal/identity"
 	"github.com/upmo-ai/upmo/internal/platform/config"
 	"github.com/upmo-ai/upmo/internal/platform/keys"
 	"github.com/upmo-ai/upmo/internal/platform/svcsig"
@@ -46,6 +47,9 @@ func workerKeyConfig(t *testing.T) (config.Config, map[string]string) {
 		WorkerBrainKey:    keys[svcsig.AudienceWorkerBrain],
 		WorkerGatewayKey:  keys[svcsig.AudienceWorkerGateway],
 		WorkerSandboxdKey: keys[svcsig.AudienceWorkerSandboxd],
+		WebAuthnRPID:      "localhost",
+		SessionIdle:       identity.IdleTimeout,
+		SessionMaxAge:     identity.MaxAge,
 	}, keys
 }
 

@@ -115,7 +115,7 @@ func accountRigOn(t *testing.T, cfg stream.Config, owner *pgxpool.Pool, opts ...
 		if err != nil {
 			t.Fatal(err)
 		}
-		token, session, err := sessions.Start(ctx, uid, "passkey", "")
+		token, session, err := identity.Sessions(owner, conf.SessionIdle, conf.SessionMaxAge).Start(ctx, uid, "passkey", "")
 		if err != nil {
 			t.Fatal(err)
 		}

@@ -644,7 +644,9 @@ func checkSealedKeys(ctx context.Context, owner *pgxpool.Pool, ring gateway.Keyr
 
 // workerHandler is the worker's one HTTP surface: provisioning, with its own
 // key check, the key service under /internal/keys/, signed per caller
-// audience, both on the owner pool, and the health routes compose waits on.
+// audience, brain's sign-in, step-up and member link writes under
+// /internal/auth/, signed by brain alone, all on the owner pool, and the
+// health routes compose waits on.
 func workerHandler(owner *pgxpool.Pool, cfg config.Config, ring gateway.Keyring, keys []provision.Key, log *slog.Logger) (http.Handler, error) {
 	verify, err := workerVerifyKeys(cfg)
 	if err != nil {
@@ -654,9 +656,16 @@ func workerHandler(owner *pgxpool.Pool, cfg config.Config, ring gateway.Keyring,
 	if err != nil {
 		return nil, err
 	}
+	authRoutes, err := brainops.AuthHandler(owner, ring, verify[svcsig.AudienceWorkerBrain], identity.AuthConfig{
+		PublicURL: cfg.PublicURL, RPID: cfg.WebAuthnRPID, Idle: cfg.SessionIdle, MaxAge: cfg.SessionMaxAge, Log: log,
+	})
+	if err != nil {
+		return nil, err
+	}
 	mux := http.NewServeMux()
 	httpserver.Health(mux, owner.Ping)
 	mux.Handle("/internal/keys/", keyRoutes)
+	mux.Handle("/internal/auth/", authRoutes)
 	provision.Handler{
 		Owner:      owner,
 		Identity:   identity.WithProvisionSweepEnqueuer(identity.WithProvisionAvatars(identity.Provision(owner, brainops.NewEmailSealer(ring), cfg.PublicURL), cfg.AvatarsDir), tasks.EnqueueSweepTx),
