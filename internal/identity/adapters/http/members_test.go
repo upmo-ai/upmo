@@ -208,6 +208,12 @@ func (f *memberFake) ReplaceChatGrants(context.Context, []byte, string, []app.Gr
 func (f *memberFake) ReplaceChatGrantsTx(context.Context, []byte, pgx.Tx, string, []app.GrantWrite) error {
 	return nil
 }
+func (f *memberFake) FolderGrants(context.Context, []byte, string) ([]app.TaskGrant, error) {
+	return nil, nil
+}
+func (f *memberFake) ReplaceFolderGrantsTx(context.Context, []byte, pgx.Tx, string, string, string, []app.GrantWrite) error {
+	return nil
+}
 func (f *memberFake) NamesOf(context.Context, []byte, []string, []string) (map[string]string, map[string]string, error) {
 	return nil, nil, nil
 }

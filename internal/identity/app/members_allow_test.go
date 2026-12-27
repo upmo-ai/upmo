@@ -116,6 +116,12 @@ func (f allowFake) ReplaceChatGrants(context.Context, []byte, string, []GrantWri
 func (f allowFake) ReplaceChatGrantsTx(context.Context, []byte, pgx.Tx, string, []GrantWrite) error {
 	return nil
 }
+func (f allowFake) FolderGrants(context.Context, []byte, string) ([]TaskGrant, error) {
+	return nil, nil
+}
+func (f allowFake) ReplaceFolderGrantsTx(context.Context, []byte, pgx.Tx, string, string, string, []GrantWrite) error {
+	return nil
+}
 func (f allowFake) NamesOf(context.Context, []byte, []string, []string) (map[string]string, map[string]string, error) {
 	return nil, nil, nil
 }

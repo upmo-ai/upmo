@@ -23,6 +23,13 @@ func (p Passkeys) ChatGrants(ctx context.Context, actorTokenHash []byte, chatID 
 	return p.objectGrants(ctx, actorTokenHash, "chat", chatID)
 }
 
+// FolderGrants returns the person and team grants of one folder with the
+// names of their subjects, in the order they were made, through
+// identity.object_grants for the actor behind actorTokenHash.
+func (p Passkeys) FolderGrants(ctx context.Context, actorTokenHash []byte, folderID string) ([]app.TaskGrant, error) {
+	return p.objectGrants(ctx, actorTokenHash, "folder", folderID)
+}
+
 func (p Passkeys) objectGrants(ctx context.Context, actorTokenHash []byte, objectType, objectID string) ([]app.TaskGrant, error) {
 	rows, err := p.Pool.Query(ctx, `SELECT * FROM identity.object_grants($1, $2, $3::uuid)`, actorTokenHash, objectType, objectID)
 	if err != nil {
@@ -84,6 +91,21 @@ func (p Passkeys) replaceObjectGrantsInTx(ctx context.Context, actorTokenHash []
 	return tx.Commit(ctx)
 }
 
+// ReplaceFolderGrantsTx runs identity.share_set on tx: it locks the folder
+// row, refuses anyone but the owner (42501), and replaces the grants and the
+// visibility together. tx must carry the row security settings.
+func (p Passkeys) ReplaceFolderGrantsTx(ctx context.Context, actorTokenHash []byte, tx pgx.Tx, folderID, visibility, teamID string, grants []app.GrantWrite) error {
+	body, err := grantsBody(grants)
+	if err != nil {
+		return err
+	}
+	if _, err := tx.Exec(ctx, `SELECT identity.share_set($1, 'folder', $2::uuid, $3, NULLIF($4, '')::uuid, $5::jsonb)`,
+		actorTokenHash, folderID, visibility, teamID, body); err != nil {
+		return mapActorDefinerError(err)
+	}
+	return nil
+}
+
 // grantJSON is one grant in the shape identity.replace_object_grants reads.
 type grantJSON struct {
 	SubjectType string `json:"subject_type"`
@@ -94,19 +116,25 @@ type grantJSON struct {
 // replaceObjectGrants runs identity.replace_object_grants on tx, which takes
 // the per-object lock and stores the actor as grantor.
 func (p Passkeys) replaceObjectGrants(ctx context.Context, tx pgx.Tx, actorTokenHash []byte, objectType, objectID string, grants []app.GrantWrite) error {
+	body, err := grantsBody(grants)
+	if err != nil {
+		return err
+	}
+	if _, err := tx.Exec(ctx, `SELECT * FROM identity.replace_object_grants($1, $2, $3::uuid, $4::jsonb)`,
+		actorTokenHash, objectType, objectID, body); err != nil {
+		return mapActorDefinerError(err)
+	}
+	return nil
+}
+
+// grantsBody is grants as the JSON array the grant definers read.
+func grantsBody(grants []app.GrantWrite) (string, error) {
 	list := make([]grantJSON, 0, len(grants))
 	for _, grant := range grants {
 		list = append(list, grantJSON(grant))
 	}
 	body, err := json.Marshal(list)
-	if err != nil {
-		return err
-	}
-	if _, err := tx.Exec(ctx, `SELECT * FROM identity.replace_object_grants($1, $2, $3::uuid, $4::jsonb)`,
-		actorTokenHash, objectType, objectID, string(body)); err != nil {
-		return mapActorDefinerError(err)
-	}
-	return nil
+	return string(body), err
 }
 
 // NamesOf returns the display names of the enabled people in persons and the

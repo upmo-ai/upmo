@@ -1344,7 +1344,7 @@ $$;
 REVOKE ALL ON FUNCTION identity.role_directory(bytea) FROM PUBLIC;
 GRANT EXECUTE ON FUNCTION identity.role_directory(bytea) TO upmo_app;
 
--- object_grants lists the person and team grants of one task or chat with
+-- object_grants lists the person and team grants of one task, chat or folder with
 -- the names of their subjects, in the order they were made, for the actor
 -- behind actor_token_hash. Role grants are not listed.
 -- +goose StatementBegin
@@ -1380,7 +1380,7 @@ BEGIN
     RAISE EXCEPTION 'identity: invalid actor session' USING ERRCODE = '42501';
   END IF;
 
-  IF object_grants.object_type IS NULL OR object_grants.object_type NOT IN ('task', 'chat') THEN
+  IF object_grants.object_type IS NULL OR object_grants.object_type NOT IN ('task', 'chat', 'folder') THEN
     RAISE EXCEPTION 'identity: unknown object type' USING ERRCODE = '22023';
   END IF;
 
@@ -1423,11 +1423,6 @@ SET search_path = pg_catalog
 AS $$
 DECLARE
   v_actor_id uuid;
-  v_grant jsonb;
-  v_type text;
-  v_id text;
-  v_keys text[] := '{}';
-  v_stored record;
 BEGIN
   IF actor_token_hash IS NULL THEN
     RAISE EXCEPTION 'identity: invalid actor session' USING ERRCODE = '42501';
@@ -1451,6 +1446,38 @@ BEGIN
     RAISE EXCEPTION 'identity: unknown object type' USING ERRCODE = '22023';
   END IF;
 
+  PERFORM identity.write_object_grants(v_actor_id, replace_object_grants.object_type, replace_object_grants.object_id, grants);
+END;
+$$;
+-- +goose StatementEnd
+
+REVOKE ALL ON FUNCTION identity.replace_object_grants(bytea, text, uuid, jsonb) FROM PUBLIC;
+GRANT EXECUTE ON FUNCTION identity.replace_object_grants(bytea, text, uuid, jsonb) TO upmo_app;
+
+-- write_object_grants is the grant write the share definers share, for an
+-- actor they already checked: grants not listed are deleted, new ones are
+-- inserted with the actor as grantor, and a changed level is updated. Role
+-- grants are untouched. It runs as its caller, so upmo_app, which may not
+-- write identity.shares, cannot call it past a definer's checks.
+-- +goose StatementBegin
+CREATE FUNCTION identity.write_object_grants(
+  actor_id uuid,
+  object_type text,
+  object_id uuid,
+  grants jsonb
+)
+RETURNS void
+LANGUAGE plpgsql
+VOLATILE
+SET search_path = pg_catalog
+AS $$
+DECLARE
+  v_grant jsonb;
+  v_type text;
+  v_id text;
+  v_keys text[] := '{}';
+  v_stored record;
+BEGIN
   IF grants IS NULL OR pg_catalog.jsonb_typeof(grants) <> 'array' THEN
     RAISE EXCEPTION 'identity: grants must be an array' USING ERRCODE = '22023';
   END IF;
@@ -1485,7 +1512,7 @@ BEGIN
   -- An object with no grants has no rows to lock, so two replacements would
   -- both insert and the loser would fail the unique index: one advisory lock
   -- per object makes the second wait and then converge.
-  PERFORM pg_catalog.pg_advisory_xact_lock(pg_catalog.hashtextextended(replace_object_grants.object_id::text, 0::bigint));
+  PERFORM pg_catalog.pg_advisory_xact_lock(pg_catalog.hashtextextended(write_object_grants.object_id::text, 0::bigint));
 
   FOR v_stored IN
     SELECT share.id,
@@ -1493,8 +1520,8 @@ BEGIN
                 ELSE 'team:' || share.team_id::text END AS subject_key,
            share.level
     FROM identity.shares AS share
-    WHERE share.object_type = replace_object_grants.object_type
-      AND share.object_id = replace_object_grants.object_id
+    WHERE share.object_type = write_object_grants.object_type
+      AND share.object_id = write_object_grants.object_id
       AND share.grantee_role_id IS NULL
     ORDER BY share.id
     FOR UPDATE
@@ -1509,33 +1536,33 @@ BEGIN
     v_id := (v_grant ->> 'subject_id')::uuid::text;
     IF v_type = 'person' THEN
       UPDATE identity.shares AS share SET level = v_grant ->> 'level'
-      WHERE share.object_type = replace_object_grants.object_type
-        AND share.object_id = replace_object_grants.object_id
+      WHERE share.object_type = write_object_grants.object_type
+        AND share.object_id = write_object_grants.object_id
         AND share.user_id = v_id::uuid
         AND share.level IS DISTINCT FROM v_grant ->> 'level';
       IF NOT EXISTS (
         SELECT 1 FROM identity.shares AS share
-        WHERE share.object_type = replace_object_grants.object_type
-          AND share.object_id = replace_object_grants.object_id
+        WHERE share.object_type = write_object_grants.object_type
+          AND share.object_id = write_object_grants.object_id
           AND share.user_id = v_id::uuid
       ) THEN
         INSERT INTO identity.shares (object_type, object_id, user_id, level, granted_by)
-        VALUES (replace_object_grants.object_type, replace_object_grants.object_id, v_id::uuid, v_grant ->> 'level', v_actor_id);
+        VALUES (write_object_grants.object_type, write_object_grants.object_id, v_id::uuid, v_grant ->> 'level', write_object_grants.actor_id);
       END IF;
     ELSE
       UPDATE identity.shares AS share SET level = v_grant ->> 'level'
-      WHERE share.object_type = replace_object_grants.object_type
-        AND share.object_id = replace_object_grants.object_id
+      WHERE share.object_type = write_object_grants.object_type
+        AND share.object_id = write_object_grants.object_id
         AND share.team_id = v_id::uuid
         AND share.level IS DISTINCT FROM v_grant ->> 'level';
       IF NOT EXISTS (
         SELECT 1 FROM identity.shares AS share
-        WHERE share.object_type = replace_object_grants.object_type
-          AND share.object_id = replace_object_grants.object_id
+        WHERE share.object_type = write_object_grants.object_type
+          AND share.object_id = write_object_grants.object_id
           AND share.team_id = v_id::uuid
       ) THEN
         INSERT INTO identity.shares (object_type, object_id, team_id, level, granted_by)
-        VALUES (replace_object_grants.object_type, replace_object_grants.object_id, v_id::uuid, v_grant ->> 'level', v_actor_id);
+        VALUES (write_object_grants.object_type, write_object_grants.object_id, v_id::uuid, v_grant ->> 'level', write_object_grants.actor_id);
       END IF;
     END IF;
   END LOOP;
@@ -1543,8 +1570,86 @@ END;
 $$;
 -- +goose StatementEnd
 
-REVOKE ALL ON FUNCTION identity.replace_object_grants(bytea, text, uuid, jsonb) FROM PUBLIC;
-GRANT EXECUTE ON FUNCTION identity.replace_object_grants(bytea, text, uuid, jsonb) TO upmo_app;
+REVOKE ALL ON FUNCTION identity.write_object_grants(uuid, text, uuid, jsonb) FROM PUBLIC, upmo_app;
+
+-- share_set replaces the share of one folder in the caller's transaction,
+-- for the folder's owner only: it locks the folder row, refuses anyone else
+-- with 42501, then replaces the person and team grants and stores the
+-- visibility together. The caller's transaction carries the row security
+-- settings, so a folder the actor cannot see is refused the same way.
+-- +goose StatementBegin
+CREATE FUNCTION identity.share_set(
+  actor_token_hash bytea,
+  object_type text,
+  object_id uuid,
+  new_visibility text,
+  new_team_id uuid,
+  grants jsonb
+)
+RETURNS void
+LANGUAGE plpgsql
+VOLATILE
+SECURITY DEFINER
+SET search_path = pg_catalog
+AS $$
+DECLARE
+  v_actor_id uuid;
+  v_owner_id uuid;
+BEGIN
+  IF actor_token_hash IS NULL THEN
+    RAISE EXCEPTION 'identity: invalid actor session' USING ERRCODE = '42501';
+  END IF;
+
+  SELECT person.id
+  INTO v_actor_id
+  FROM identity.sessions AS session
+  JOIN identity.users AS person ON person.id = session.user_id
+  JOIN identity.roles AS role ON role.id = person.role_id
+  WHERE session.token_hash = actor_token_hash
+    AND session.expires_at > pg_catalog.now()
+    AND person.disabled_at IS NULL
+    AND person.joined_at IS NOT NULL;
+
+  IF NOT FOUND THEN
+    RAISE EXCEPTION 'identity: invalid actor session' USING ERRCODE = '42501';
+  END IF;
+
+  IF share_set.object_type IS NULL OR share_set.object_type <> 'folder' THEN
+    RAISE EXCEPTION 'identity: unknown object type' USING ERRCODE = '22023';
+  END IF;
+
+  IF new_visibility IS NULL OR new_visibility NOT IN ('private', 'team', 'everyone')
+     OR (new_visibility = 'team') <> (new_team_id IS NOT NULL) THEN
+    RAISE EXCEPTION 'identity: invalid visibility' USING ERRCODE = '22023';
+  END IF;
+
+  IF new_team_id IS NOT NULL AND NOT EXISTS (
+    SELECT 1 FROM identity.teams AS team WHERE team.id = new_team_id
+  ) THEN
+    RAISE EXCEPTION 'identity: no such team' USING ERRCODE = 'P0002';
+  END IF;
+
+  SELECT folder.owner_user_id
+  INTO v_owner_id
+  FROM knowledge.folders AS folder
+  WHERE folder.id = share_set.object_id
+  FOR NO KEY UPDATE;
+
+  IF NOT FOUND OR v_owner_id IS DISTINCT FROM v_actor_id THEN
+    RAISE EXCEPTION 'identity: only the owner shares this' USING ERRCODE = '42501';
+  END IF;
+
+  PERFORM identity.write_object_grants(v_actor_id, 'folder', share_set.object_id, grants);
+
+  UPDATE knowledge.folders AS folder
+  SET visibility = new_visibility, visibility_team_id = new_team_id
+  WHERE folder.id = share_set.object_id;
+END;
+$$;
+-- +goose StatementEnd
+
+REVOKE ALL ON FUNCTION identity.share_set(bytea, text, uuid, text, uuid, jsonb) FROM PUBLIC;
+GRANT EXECUTE ON FUNCTION identity.share_set(bytea, text, uuid, text, uuid, jsonb) TO upmo_app;
 
 -- add_team_member puts a joined, enabled person on a team for an actor who
 -- may manage teams. It answers true when the person was added and false when
@@ -2925,6 +3030,8 @@ DROP FUNCTION IF EXISTS identity.names_of(bytea, uuid[], uuid[]);
 DROP FUNCTION IF EXISTS identity.role_directory(bytea);
 DROP FUNCTION IF EXISTS identity.object_grants(bytea, text, uuid);
 DROP FUNCTION IF EXISTS identity.replace_object_grants(bytea, text, uuid, jsonb);
+DROP FUNCTION IF EXISTS identity.share_set(bytea, text, uuid, text, uuid, jsonb);
+DROP FUNCTION IF EXISTS identity.write_object_grants(uuid, text, uuid, jsonb);
 DROP FUNCTION IF EXISTS identity.add_team_member(bytea, uuid, uuid);
 DROP FUNCTION IF EXISTS identity.remove_team_member(bytea, uuid, uuid);
 DROP FUNCTION IF EXISTS identity.team_create(bytea, text);

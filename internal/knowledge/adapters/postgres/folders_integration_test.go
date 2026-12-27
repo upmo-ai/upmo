@@ -12,9 +12,15 @@ import (
 	"testing"
 	"time"
 
+	"github.com/jackc/pgx/v5"
+	"github.com/jackc/pgx/v5/pgconn"
+	"github.com/jackc/pgx/v5/pgxpool"
+
+	"github.com/upmo-ai/upmo/internal/identity"
 	"github.com/upmo-ai/upmo/internal/knowledge"
 	"github.com/upmo-ai/upmo/internal/knowledge/adapters/postgres"
 	"github.com/upmo-ai/upmo/internal/knowledge/app"
+	"github.com/upmo-ai/upmo/internal/knowledge/domain"
 	"github.com/upmo-ai/upmo/internal/testutil/httprole"
 	"github.com/upmo-ai/upmo/internal/testutil/pgtest"
 )
@@ -279,5 +285,361 @@ func TestEditorReingestUnchangedIsSkipped(t *testing.T) {
 	redo, err := app.Reingest(ctx, store, shared(beta, true), nil, nil, nil, nil, nil, beta, notes.ID, nil)
 	if err != nil || redo != (app.ReingestResult{ID: notes.ID, Status: "ready", Revision: 1}) {
 		t.Fatalf("reingest = %+v, %v, want a no-op at revision 1", redo, err)
+	}
+}
+
+// callerKey carries the X-Role of a share world request into the identity
+// port, which picks that person's session hash the way brain reads it from
+// the request principal.
+type callerKey struct{}
+
+// shareWorld is the cast of the folder share tests: joined people with live
+// sessions on real roles, one team holding the owner and the member, and the
+// knowledge routes wired to identity the way brain wires them.
+type shareWorld struct {
+	owner   *pgxpool.Pool
+	store   postgres.Store
+	handler http.Handler
+	team    string
+	ids     map[string]string
+	hashes  map[string][]byte
+}
+
+// The share world's callers. "owner" owns the folders; "member" shares a
+// team with the owner; the rest are given grants by each test.
+var shareCast = map[string]struct{ id, role string }{
+	"owner":    {ownerUser, "Member"},
+	"member":   {otherUser, "Member"},
+	"stranger": {"018f3b2c-7a10-7c4a-8e11-333333333333", "Member"},
+	"viewer":   {"018f3b2c-7a10-7c4a-8e11-444444444444", "Viewer"},
+	"editor":   {"018f3b2c-7a10-7c4a-8e11-555555555555", "Member"},
+	"manager":  {"018f3b2c-7a10-7c4a-8e11-666666666666", "Manager"},
+	"admin":    {"018f3b2c-7a10-7c4a-8e11-777777777777", "Admin"},
+}
+
+func newShareWorld(t *testing.T) *shareWorld {
+	t.Helper()
+	owner := up(t)
+	pool := pgtest.App(t, owner)
+	ctx := context.Background()
+	// There is no system manager role, so Manager is a test-only custom role.
+	if _, err := owner.Exec(ctx, `
+		INSERT INTO identity.roles (name, permissions)
+		VALUES ('Manager', ARRAY['members:manage', 'folder:view', 'folder:edit'])`); err != nil {
+		t.Fatal(err)
+	}
+	// An install keeps one joined workspace owner; it is not in the cast.
+	if _, err := owner.Exec(ctx, `
+		INSERT INTO identity.users (email, email_hash, email_hash_key_id, name, role_id, joined_at)
+		SELECT 'boss@example.com', sha256(convert_to('boss@example.com', 'UTF8')), 'k1', 'Boss', role.id, now()
+		FROM identity.roles AS role WHERE role.key = 'owner'`); err != nil {
+		t.Fatal(err)
+	}
+	w := &shareWorld{owner: owner, ids: map[string]string{}, hashes: map[string][]byte{}}
+	for name, person := range shareCast {
+		if _, err := owner.Exec(ctx, `
+			INSERT INTO identity.users (id, email, email_hash, email_hash_key_id, name, role_id, joined_at)
+			SELECT $1::uuid, $2, sha256(convert_to($2, 'UTF8')), 'k1', $3, role.id, now()
+			FROM identity.roles AS role WHERE role.name = $4`,
+			person.id, name+"@example.com", strings.ToUpper(name[:1])+name[1:], person.role); err != nil {
+			t.Fatalf("%s: %v", name, err)
+		}
+		var hash []byte
+		if err := owner.QueryRow(ctx, `
+			INSERT INTO identity.sessions (user_id, token_hash, created_at, last_seen_at, expires_at)
+			VALUES ($1::uuid, decode(md5(random()::text) || md5(random()::text), 'hex'), now(), now(), now() + interval '1 day')
+			RETURNING token_hash`, person.id).Scan(&hash); err != nil {
+			t.Fatal(err)
+		}
+		w.ids[name], w.hashes[name] = person.id, hash
+	}
+	if err := owner.QueryRow(ctx, `INSERT INTO identity.teams (name) VALUES ('Tea') RETURNING id::text`).Scan(&w.team); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := owner.Exec(ctx, `
+		INSERT INTO identity.team_members (team_id, user_id) VALUES ($1::uuid, $2::uuid), ($1::uuid, $3::uuid)`,
+		w.team, ownerUser, otherUser); err != nil {
+		t.Fatal(err)
+	}
+
+	members := identity.Members(pool, nil, "", nil, nil)
+	hash := func(ctx context.Context) []byte {
+		name, _ := ctx.Value(callerKey{}).(string)
+		return w.hashes[name]
+	}
+	w.store = postgres.Store{Pool: pool}
+	w.store.ReplaceFolderGrants = func(ctx context.Context, tx pgx.Tx, folderID, visibility, teamID string, grants []domain.ShareGrant, _ string) error {
+		writes := make([]identity.GrantWrite, 0, len(grants))
+		for _, grant := range grants {
+			writes = append(writes, identity.GrantWrite{SubjectType: grant.SubjectType, SubjectID: grant.SubjectID, Level: grant.Role})
+		}
+		return members.ReplaceFolderGrantsTx(ctx, hash(ctx), tx, folderID, visibility, teamID, writes)
+	}
+	mux := http.NewServeMux()
+	knowledge.Handler{
+		Store:   w.store,
+		Finder:  w.store,
+		Sources: w.store,
+		Shares:  w.store,
+		Grants:  worldGrants{members: members, hash: hash},
+		StepUp:  func(*http.Request) bool { return true },
+		Access: func(r *http.Request) (app.Access, bool) {
+			access, err := w.access(r.Context(), r.Header.Get("X-Role"))
+			return access, err == nil
+		},
+	}.Mount(mux, nil)
+	w.handler = http.HandlerFunc(func(rw http.ResponseWriter, r *http.Request) {
+		mux.ServeHTTP(rw, r.WithContext(context.WithValue(r.Context(), callerKey{}, r.Header.Get("X-Role"))))
+	})
+	return w
+}
+
+// access is the caller's knowledge access the way brain builds it: the
+// folder permissions of the role, the teams, and the folder shares.
+func (w *shareWorld) access(ctx context.Context, name string) (app.Access, error) {
+	members := identity.Members(w.store.Pool, nil, "", nil, nil)
+	id, err := identity.ParseUserID(w.ids[name])
+	if err != nil {
+		return app.Access{}, err
+	}
+	allow, err := members.FolderAllow(ctx, id)
+	if err != nil {
+		return app.Access{}, err
+	}
+	shares, err := members.ShareAccess(ctx, id, identity.TypeFolder)
+	if err != nil {
+		return app.Access{}, err
+	}
+	return app.Access{UserID: w.ids[name], Allow: allow, Teams: shares.Teams, SharedView: shares.SharedView, SharedEdit: shares.SharedEdit}, nil
+}
+
+func (w *shareWorld) request(caller, method, path, body string) *http.Request {
+	var r *http.Request
+	if body == "" {
+		r = httptest.NewRequest(method, path, nil)
+	} else {
+		r = httptest.NewRequest(method, path, strings.NewReader(body))
+	}
+	r.Header.Set("X-Role", caller)
+	return r
+}
+
+func (w *shareWorld) serve(caller, method, path, body string) *httptest.ResponseRecorder {
+	rec := httptest.NewRecorder()
+	w.handler.ServeHTTP(rec, w.request(caller, method, path, body))
+	return rec
+}
+
+// folder creates a folder as the owner with one Markdown source in it.
+func (w *shareWorld) folder(t *testing.T, name string) string {
+	t.Helper()
+	ctx := context.Background()
+	owner, err := w.access(ctx, "owner")
+	if err != nil {
+		t.Fatal(err)
+	}
+	id, err := app.CreateFolder(ctx, w.store, owner, name)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := app.Ingest(ctx, w.store, owner, nil, nil, app.Draft{
+		FolderID: id, Title: "Tea notes", Body: "Ada prefers oolong tea in the afternoon.",
+	}); err != nil {
+		t.Fatal(err)
+	}
+	return id
+}
+
+// stored reads a folder's visibility and its person and team grants, in the
+// order they were made, from the owner pool.
+func (w *shareWorld) stored(t *testing.T, folder string) (string, string, []string) {
+	t.Helper()
+	ctx := context.Background()
+	var visibility, team string
+	if err := w.owner.QueryRow(ctx, `
+		SELECT visibility, COALESCE(visibility_team_id::text, '') FROM knowledge.folders WHERE id = $1::uuid`, folder).Scan(&visibility, &team); err != nil {
+		t.Fatal(err)
+	}
+	rows, err := w.owner.Query(ctx, `
+		SELECT COALESCE(user_id::text, team_id::text) || ':' || level
+		FROM identity.shares WHERE object_type = 'folder' AND object_id = $1::uuid ORDER BY id`, folder)
+	if err != nil {
+		t.Fatal(err)
+	}
+	grants, err := pgx.CollectRows(rows, pgx.RowTo[string])
+	if err != nil {
+		t.Fatal(err)
+	}
+	return visibility, team, grants
+}
+
+// worldGrants is the identity port of a share world, on the caller's session.
+type worldGrants struct {
+	members identity.MemberService
+	hash    func(context.Context) []byte
+}
+
+func (g worldGrants) FolderGrants(ctx context.Context, folderID string) ([]app.ShareMember, error) {
+	rows, err := g.members.FolderGrants(ctx, g.hash(ctx), folderID)
+	if err != nil {
+		return nil, err
+	}
+	out := make([]app.ShareMember, 0, len(rows))
+	for _, row := range rows {
+		out = append(out, app.ShareMember{SubjectType: row.SubjectType, SubjectID: row.SubjectID, Name: row.Name, Role: row.Level})
+	}
+	return out, nil
+}
+
+func (g worldGrants) Names(ctx context.Context, persons, teams []string) (map[string]string, map[string]string, error) {
+	return g.members.NamesOf(ctx, g.hash(ctx), persons, teams)
+}
+
+func (g worldGrants) TeamsOf(ctx context.Context, person string) ([]string, error) {
+	id, err := identity.ParseUserID(person)
+	if err != nil {
+		return nil, err
+	}
+	return g.members.TeamsOf(ctx, id)
+}
+
+// TestFolderShareAndTeamSearch pins example 1.a end to end: the owner shares
+// a folder with their team, the team member reads the share and finds the
+// existing source, a stranger does not, and unsharing takes it away again.
+func TestFolderShareAndTeamSearch(t *testing.T) {
+	w := newShareWorld(t)
+	folder := w.folder(t, "Tea")
+	base := "/api/knowledge/folders/" + folder
+	search := base + "/search?q=oolong"
+
+	// Before the share the member is a stranger to the folder.
+	if rec := w.serve("member", http.MethodGet, base+"/share", ""); rec.Code != http.StatusNotFound {
+		t.Fatalf("member GET share before = %d %s, want 404", rec.Code, rec.Body.String())
+	}
+
+	put := `{"visibility":"team","team_id":"` + w.team + `","members":[{"subject_type":"person","subject_id":"` + ownerUser + `","role":"owner"}]}`
+	want := `{"visibility":"team","team_id":"` + w.team + `","members":[{"subject_type":"person","subject_id":"` + ownerUser + `","name":"Owner","role":"owner"}]}` + "\n"
+	rec := w.serve("owner", http.MethodPut, base+"/share", put)
+	if rec.Code != http.StatusOK || rec.Body.String() != want {
+		t.Fatalf("owner PUT share = %d %s, want 200 %s", rec.Code, rec.Body.String(), want)
+	}
+	if visibility, team, grants := w.stored(t, folder); visibility != "team" || team != w.team || len(grants) != 0 {
+		t.Fatalf("stored = %s %s %v, want team %s and no grants", visibility, team, grants, w.team)
+	}
+
+	// The team member reads the share and finds the source that was there
+	// before the share.
+	if rec := w.serve("member", http.MethodGet, base+"/share", ""); rec.Code != http.StatusOK || rec.Body.String() != want {
+		t.Fatalf("member GET share = %d %s, want 200 %s", rec.Code, rec.Body.String(), want)
+	}
+	rec = w.serve("member", http.MethodGet, search, "")
+	if rec.Code != http.StatusOK || !strings.Contains(rec.Body.String(), `"body":"Ada prefers oolong tea in the afternoon."`) {
+		t.Fatalf("member search = %d %s, want 200 with the tea note", rec.Code, rec.Body.String())
+	}
+
+	// A stranger is on no team of the folder: no share, no sources, no hit.
+	if rec := w.serve("stranger", http.MethodGet, base+"/share", ""); rec.Code != http.StatusNotFound {
+		t.Fatalf("stranger GET share = %d %s, want 404", rec.Code, rec.Body.String())
+	}
+	if rec := w.serve("stranger", http.MethodGet, base+"/sources", ""); rec.Code != http.StatusNotFound {
+		t.Fatalf("stranger GET sources = %d %s, want 404", rec.Code, rec.Body.String())
+	}
+	if rec := w.serve("stranger", http.MethodGet, search, ""); rec.Code != http.StatusOK || rec.Body.String() != "[]\n" {
+		t.Fatalf("stranger search = %d %s, want 200 and no hit", rec.Code, rec.Body.String())
+	}
+
+	// Unsharing takes the folder back from the member.
+	private := `{"visibility":"private","members":[{"subject_type":"person","subject_id":"` + ownerUser + `","role":"owner"}]}`
+	if rec := w.serve("owner", http.MethodPut, base+"/share", private); rec.Code != http.StatusOK {
+		t.Fatalf("owner PUT private = %d %s, want 200", rec.Code, rec.Body.String())
+	}
+	if rec := w.serve("member", http.MethodGet, base+"/sources", ""); rec.Code != http.StatusNotFound {
+		t.Fatalf("member GET sources after unshare = %d %s, want 404", rec.Code, rec.Body.String())
+	}
+	if rec := w.serve("member", http.MethodGet, search, ""); rec.Code != http.StatusOK || rec.Body.String() != "[]\n" {
+		t.Fatalf("member search after unshare = %d %s, want 200 and no hit", rec.Code, rec.Body.String())
+	}
+}
+
+// TestFolderShareEditorRefused pins example 2.a: only the owner may change a
+// folder's share. Every other caller holds folder:view and folder:edit (the
+// viewer only view) and a grant on the folder, and is refused 403 with
+// nothing written; the editor's refusal comes from identity.share_set itself.
+func TestFolderShareEditorRefused(t *testing.T) {
+	w := newShareWorld(t)
+	ctx := context.Background()
+	folder := w.folder(t, "Tea")
+	base := "/api/knowledge/folders/" + folder
+
+	member := func(name, role string) string {
+		return `{"subject_type":"person","subject_id":"` + w.ids[name] + `","role":"` + role + `"}`
+	}
+	grants := member("viewer", "viewer") + "," + member("editor", "editor") + "," + member("manager", "editor") + "," + member("admin", "editor")
+	shared := `{"visibility":"private","members":[` + member("owner", "owner") + "," + grants + `]}`
+	if rec := w.serve("owner", http.MethodPut, base+"/share", shared); rec.Code != http.StatusOK {
+		t.Fatalf("owner PUT share = %d %s, want 200", rec.Code, rec.Body.String())
+	}
+	_, _, before := w.stored(t, folder)
+	if len(before) != 4 {
+		t.Fatalf("grants = %v, want the four grants", before)
+	}
+
+	// Widen to everyone and add the stranger: what a non-owner must not do.
+	widen := `{"visibility":"everyone","members":[` + member("owner", "owner") + "," + grants + "," + member("stranger", "editor") + `]}`
+	build := func(role string) *http.Request {
+		caller := role
+		if role == "member" {
+			caller = "owner"
+		}
+		return w.request(caller, http.MethodPut, base+"/share", widen)
+	}
+	for _, role := range []string{"viewer", "manager", "admin"} {
+		httprole.RefusedWrite(t, w.handler, build(role), "unauthorized")
+	}
+	httprole.RefusedWrite(t, w.handler, w.request("editor", http.MethodPut, base+"/share", widen), "unauthorized")
+	if visibility, _, after := w.stored(t, folder); visibility != "private" || !reflect.DeepEqual(after, before) {
+		t.Fatalf("after refusals = %s %v, want private %v", visibility, after, before)
+	}
+
+	// The definer refuses the editor even when the store is called directly,
+	// past every check in app.WriteShare.
+	editor, err := w.access(ctx, "editor")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(editor.Allow, "folder:edit") || editor.SharedEdit != "{"+folder+"}" {
+		t.Fatalf("editor access = %+v, want folder:edit and an edit share", editor)
+	}
+	direct := []domain.ShareGrant{{SubjectType: domain.SharePerson, SubjectID: w.ids["editor"], Role: domain.ShareEditor}}
+	callerCtx := context.WithValue(ctx, callerKey{}, "editor")
+	if err := w.store.SaveShare(callerCtx, editor, folder, domain.VisibilityEveryone, "", direct, w.ids["editor"]); !errors.Is(err, app.ErrAccess) {
+		t.Fatalf("editor SaveShare = %v, want ErrAccess", err)
+	}
+	tx, err := w.store.Pool.Begin(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = tx.Rollback(ctx) }()
+	if _, err := tx.Exec(ctx, `
+		SELECT set_config('upmo.user_id', $1, true), set_config('upmo.allow', $2, true),
+		       set_config('upmo.teams', '{}', true), set_config('upmo.shared_view', $3, true),
+		       set_config('upmo.shared_edit', $3, true)`, editor.UserID, editor.Allow, editor.SharedEdit); err != nil {
+		t.Fatal(err)
+	}
+	var pgErr *pgconn.PgError
+	_, err = tx.Exec(ctx, `SELECT identity.share_set($1, 'folder', $2::uuid, 'everyone', NULL, '[]'::jsonb)`, w.hashes["editor"], folder)
+	if !errors.As(err, &pgErr) || pgErr.Code != "42501" {
+		t.Fatalf("editor share_set = %v, want SQLSTATE 42501", err)
+	}
+	_ = tx.Rollback(ctx)
+
+	httprole.AccessMatrix(t, w.handler, build, []httprole.RoleCase{
+		{Name: "viewer", Status: http.StatusForbidden},
+		{Name: "member", Status: http.StatusOK},
+		{Name: "manager", Status: http.StatusForbidden},
+		{Name: "admin", Status: http.StatusForbidden},
+	})
+	if visibility, _, after := w.stored(t, folder); visibility != "everyone" || len(after) != 5 {
+		t.Fatalf("after the owner = %s %v, want everyone and five grants", visibility, after)
 	}
 }
