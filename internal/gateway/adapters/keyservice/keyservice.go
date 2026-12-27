@@ -142,8 +142,11 @@ const (
 var (
 	refPattern     = regexp.MustCompile(`^[A-Za-z0-9_]{1,64}$`)
 	sandboxPattern = regexp.MustCompile(`^[A-Za-z0-9._-]{1,64}$`)
-	// personPattern is a password ref: a person's uuid in lower case.
+	// personPattern is a uuid in lower case: a password ref, and the
+	// account, person and team gateway names to unwrap.
 	personPattern = regexp.MustCompile(`^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$`)
+	// dispatchModes are the key modes gateway reads a credential in.
+	dispatchModes = map[string]bool{"person": true, "byo": true, "house": true, "workspace": true, "reindex": true}
 	// macPattern is an email ref: the address's index MAC in lowercase hex.
 	macPattern = regexp.MustCompile(`^[0-9a-f]{64}$`)
 	// service is the audit service each worker audience acts for.
@@ -315,6 +318,13 @@ func (s *server) unwrap(w http.ResponseWriter, r *http.Request, audience string)
 		return
 	}
 	s.describe(changes, in.Kind, in.Ref, in.SandboxID)
+	// Only a well-formed account id and a known mode reach the row.
+	if personPattern.MatchString(in.AccountID) {
+		changes["account_id"] = in.AccountID
+	}
+	if dispatchModes[in.Mode] {
+		changes["mode"] = in.Mode
+	}
 	if !s.mayUnwrap(ctx, audience, in) {
 		s.deny(w, ctx, http.StatusForbidden, actionUnwrap, audience, changes)
 		return
@@ -360,17 +370,45 @@ func mayWrap(kind, ref string) bool {
 }
 
 // mayUnwrap is the unwrap rule. Gateway unwraps a credential with no
-// sandbox and no proxy secret. Sandboxd unwraps one only for a sandbox whose
-// task is live, whose bound refs hold ref and whose stored proxy secret hash
-// is the SHA-256 of the secret it sends. Brain never unwraps.
+// sandbox and no proxy secret, only while gateway.dispatch_may_open holds for
+// the account, endpoint, mode, person and team it names; a person and a team
+// only in person mode. Sandboxd names none of those, and unwraps one only for
+// a sandbox whose task is live, whose bound refs hold ref and whose stored
+// proxy secret hash is the SHA-256 of the secret it sends. Brain never
+// unwraps.
 func (s *server) mayUnwrap(ctx context.Context, audience string, in keys.UnwrapRequest) bool {
 	if in.Kind != domain.KindCredential || !refPattern.MatchString(in.Ref) {
 		return false
 	}
 	switch audience {
 	case svcsig.AudienceWorkerGateway:
-		return in.SandboxID == "" && len(in.ProxySecret) == 0
+		if in.SandboxID != "" || len(in.ProxySecret) != 0 || !personPattern.MatchString(in.AccountID) || !dispatchModes[in.Mode] {
+			return false
+		}
+		var person, team any
+		if in.Mode == "person" {
+			if !personPattern.MatchString(in.Person) || (in.Team != "" && !personPattern.MatchString(in.Team)) {
+				return false
+			}
+			person = in.Person
+			if in.Team != "" {
+				team = in.Team
+			}
+		} else if in.Person != "" || in.Team != "" {
+			return false
+		}
+		var open bool
+		err := s.owner.QueryRow(ctx, `SELECT gateway.dispatch_may_open($1::uuid, $2, $3, $4, $5, $6, $7::uuid, $8::uuid)`,
+			in.AccountID, in.Ref, in.Adapter, in.BaseURL, in.PlanKind, in.Mode, person, team).Scan(&open)
+		if err != nil {
+			s.log.Warn("keys: check a dispatch", "err", err)
+			return false
+		}
+		return open
 	case svcsig.AudienceWorkerSandboxd:
+		if in.AccountID != "" || in.Adapter != "" || in.BaseURL != "" || in.PlanKind != "" || in.Mode != "" || in.Person != "" || in.Team != "" {
+			return false
+		}
 		if !sandboxPattern.MatchString(in.SandboxID) || len(in.ProxySecret) != proxySecretLen {
 			return false
 		}

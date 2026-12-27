@@ -94,11 +94,27 @@ func TestKeysSandboxSecretAndLiveness(t *testing.T) {
 
 	setTask("Working", false)
 	served("live Working with the 0x61 secret", unwrapForSandbox("sb-1", 0x61))
+	// The same live body with one gateway field added is refused: sandboxd
+	// names no account, endpoint, mode, person or team.
+	house := w.houseAccount("GITHUB")
+	for name, edit := range map[string]func(*keys.UnwrapRequest){
+		"account_id": func(r *keys.UnwrapRequest) { r.AccountID = house.AccountID },
+		"adapter":    func(r *keys.UnwrapRequest) { r.Adapter = house.Adapter },
+		"base_url":   func(r *keys.UnwrapRequest) { r.BaseURL = "https://api.example.test" },
+		"plan_kind":  func(r *keys.UnwrapRequest) { r.PlanKind = house.PlanKind },
+		"mode":       func(r *keys.UnwrapRequest) { r.Mode = "house" },
+		"person":     func(r *keys.UnwrapRequest) { r.Person = sandboxOwner },
+		"team":       func(r *keys.UnwrapRequest) { r.Team = sandboxTask },
+	} {
+		req := keys.UnwrapRequest{Kind: keys.KindCredential, Ref: "GITHUB", SandboxID: "sb-1", ProxySecret: bytes.Repeat([]byte{0x61}, 32)}
+		edit(&req)
+		refused("live Working with "+name, jsonBody(t, req))
+	}
 	// The client sandboxd will use gets the same key gateway does.
 	sbx := w.client(svcsig.AudienceWorkerSandboxd)
 	viaClient, err := sbx.UnwrapForSandbox(ctx, "sb-1", "GITHUB", bytes.Repeat([]byte{0x61}, 32))
 	gw := w.client(svcsig.AudienceWorkerGateway)
-	viaGateway, gerr := gw.UnwrapCredential(ctx, "GITHUB")
+	viaGateway, gerr := gw.UnwrapCredential(ctx, house)
 	if err != nil || gerr != nil || len(viaClient) != 32 || !bytes.Equal(viaClient, viaGateway) {
 		t.Fatalf("UnwrapForSandbox = %d bytes %v, gateway %v", len(viaClient), err, gerr)
 	}

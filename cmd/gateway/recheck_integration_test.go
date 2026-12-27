@@ -932,25 +932,35 @@ func TestGatewayImplicitTurnSendsAtMostTwelveCompletions(t *testing.T) {
 	}
 }
 
-// rotatingKeys runs before ahead of the first unwrap, so a rotation commits
-// between the SQL read and the unwrap.
+// rotatingKeys runs before ahead of each unwrap, with the unwrap's number,
+// so a change commits between the SQL read and that unwrap.
 type rotatingKeys struct {
 	gateway.DataKeys
-	before func()
+	before func(call int)
 	calls  int
 }
 
-func (k *rotatingKeys) UnwrapCredential(ctx context.Context, ref string) ([]byte, error) {
+func (k *rotatingKeys) UnwrapCredential(ctx context.Context, req keys.GatewayUnwrap) ([]byte, error) {
 	k.calls++
-	if k.calls == 1 {
-		k.before()
+	k.before(k.calls)
+	return k.DataKeys.UnwrapCredential(ctx, req)
+}
+
+// fixedVault is a Vault backend that holds a value for each ref it names.
+type fixedVault map[string]string
+
+func (v fixedVault) Get(ref string) (string, error) {
+	if s, ok := v[ref]; ok {
+		return s, nil
 	}
-	return k.DataKeys.UnwrapCredential(ctx, ref)
+	return "", gateway.ErrMissing
 }
 
 // A payload that does not open with its data key is read again once, with
 // access checked again: a rotation in between serves the new key, a
-// revocation in between is a refusal.
+// revocation in between is a refusal. The worker checks access again
+// itself, so a revocation just before either unwrap is a refusal too, with
+// no fall back to Vault.
 func TestGatewayRereadsAKeyRotatedBeforeItsUnwrap(t *testing.T) {
 	r := newRecheckRig(t)
 	chatAccountsPerson(t, r.owner, "founder", "owner") // an install needs a joined owner
@@ -958,22 +968,62 @@ func TestGatewayRereadsAKeyRotatedBeforeItsUnwrap(t *testing.T) {
 	url := r.provider(t)
 	a := r.account(t, person, "private", nil, "own_a", "sk-old", url)
 	b := r.account(t, person, "private", nil, "own_b", "sk-b", url)
+	c := r.account(t, person, "private", nil, "own_c", "sk-c", url)
+	d := r.account(t, person, "private", nil, "own_d", "sk-d", url)
 	reader := r.dispatchKeys(t)
+	reader.Vault = fixedVault{"own_c": "sk-c-vault", "own_d": "sk-d-vault"}
 	worker := reader.Unwrap
+	disable := func(id string) {
+		r.exec(t, `UPDATE gateway.provider_accounts SET enabled = false WHERE id = $1::uuid`, id)
+	}
+	read := func(id, ref string) (gatewayapp.Key, error) {
+		return reader.Read(t.Context(), gatewayapp.KeyRequest{Mode: gatewayapp.KeyPerson, Link: keyLink(id, ref, url, ""), Person: person})
+	}
 
-	rotate := &rotatingKeys{DataKeys: worker, before: func() { r.reseal(t, "own_a", "sk-new") }}
+	rotate := &rotatingKeys{DataKeys: worker, before: func(call int) {
+		if call == 1 {
+			r.reseal(t, "own_a", "sk-new")
+		}
+	}}
 	reader.Unwrap = rotate
-	got, err := reader.Read(t.Context(), gatewayapp.KeyRequest{Mode: gatewayapp.KeyPerson, Link: keyLink(a, "own_a", url, ""), Person: person})
+	got, err := read(a, "own_a")
 	if err != nil || got.Secret != "sk-new" || got.Visibility != "private" || rotate.calls != 2 {
 		t.Fatalf("Read across a rotation = %+v %v, unwraps %d, want sk-new, private and 2", got, err, rotate.calls)
 	}
 
-	revoke := &rotatingKeys{DataKeys: worker, before: func() {
-		r.reseal(t, "own_b", "sk-b2")
-		r.exec(t, `UPDATE gateway.provider_accounts SET enabled = false WHERE id = $1::uuid`, b)
+	revoke := &rotatingKeys{DataKeys: worker, before: func(call int) {
+		if call == 1 {
+			r.reseal(t, "own_b", "sk-b2")
+			disable(b)
+		}
 	}}
 	reader.Unwrap = revoke
-	if _, err := reader.Read(t.Context(), gatewayapp.KeyRequest{Mode: gatewayapp.KeyPerson, Link: keyLink(b, "own_b", url, ""), Person: person}); !errors.Is(err, gatewayapp.ErrKeyRefused) || revoke.calls != 1 {
+	if _, err := read(b, "own_b"); !errors.Is(err, gatewayapp.ErrKeyRefused) || revoke.calls != 1 {
 		t.Fatalf("Read across a revocation = %v, unwraps %d, want ErrKeyRefused and 1", err, revoke.calls)
+	}
+
+	// Disabled before the first unwrap, with the payload unchanged.
+	first := &rotatingKeys{DataKeys: worker, before: func(call int) {
+		if call == 1 {
+			disable(c)
+		}
+	}}
+	reader.Unwrap = first
+	if got, err := read(c, "own_c"); !errors.Is(err, gatewayapp.ErrKeyRefused) || got.Secret != "" || first.calls != 1 {
+		t.Errorf("Read disabled before the unwrap = %+v %v, unwraps %d, want ErrKeyRefused and 1", got, err, first.calls)
+	}
+
+	// Rotated before the first unwrap, disabled before the second.
+	second := &rotatingKeys{DataKeys: worker, before: func(call int) {
+		switch call {
+		case 1:
+			r.reseal(t, "own_d", "sk-d2")
+		case 2:
+			disable(d)
+		}
+	}}
+	reader.Unwrap = second
+	if got, err := read(d, "own_d"); !errors.Is(err, gatewayapp.ErrKeyRefused) || got.Secret != "" || second.calls != 2 {
+		t.Fatalf("Read disabled before the second unwrap = %+v %v, unwraps %d, want ErrKeyRefused and 2", got, err, second.calls)
 	}
 }
