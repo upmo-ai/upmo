@@ -549,7 +549,7 @@ export function TaskPage() {
                     failed={phase === "Failed"}
                   />
 
-                  {canAccept && false ? <PlanSection task={task} canAccept={canAccept} /> : null}
+                  <PlanSection task={task} canAccept={canAccept} />
 
                   {agentText !== undefined ? (
                     <Stack gap="xs" mt="md">
