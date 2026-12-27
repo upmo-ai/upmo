@@ -5,12 +5,12 @@ import { color as tokenValues } from "@upmo-ai/tokens";
 
 import { App } from "../../App";
 import {
-  createStubApi,
   type ApiClient,
   type ArtifactDiff,
   type ArtifactDiffFile,
   type ArtifactRecord,
 } from "../../app/api";
+import { createStubApi } from "../../test/stub-api";
 import { AppProviders } from "../../theme";
 import { CodeView, DiffView } from "./code-view";
 import { changedFiles, changeOf, fileLabel } from "./diff";
@@ -29,7 +29,7 @@ const surfaceSource = Object.values(
 // module that holds it. The real editor is covered by e2e/artifacts.mjs.
 vi.mock("./monaco-surface", () => import("./fake-surface"));
 
-function renderAt(path: string, client?: ApiClient) {
+function renderAt(path: string, client: ApiClient = createStubApi()) {
   const history = createMemoryHistory({ initialEntries: [path] });
   render(
     <AppProviders>

@@ -3,7 +3,8 @@ import { act, cleanup, render, screen, waitFor, within } from "@testing-library/
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
 import { App } from "../../App";
-import { createStubApi, type ApiClient } from "../../app/api";
+import { type ApiClient } from "../../app/api";
+import { createStubApi } from "../../test/stub-api";
 import { createBrainApi } from "../../app/brain-api";
 import { AppProviders } from "../../theme";
 

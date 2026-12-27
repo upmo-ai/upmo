@@ -5,13 +5,14 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { App } from "../../App";
 import { createBrainApi } from "../../app/brain-api";
 import { AppProviders } from "../../theme";
+import { createStubApi } from "../../test/stub-api";
 
-/** The sample app: no client, so the test default builds the stub. */
+/** The sample app on the test stub. */
 function renderAgents(path = "/agents") {
   const history = createMemoryHistory({ initialEntries: [path] });
   render(
     <AppProviders>
-      <App history={history} />
+      <App history={history} client={createStubApi()} />
     </AppProviders>,
   );
   return history;

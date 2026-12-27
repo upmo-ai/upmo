@@ -4,7 +4,8 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
 import { App } from "../App";
 import { AppProviders } from "../theme";
-import { createStubApi, type ApiClient } from "./api";
+import { type ApiClient } from "./api";
+import { createStubApi } from "../test/stub-api";
 import { createBrainApi } from "./brain-api";
 
 function row(roleName: string, system: string) {

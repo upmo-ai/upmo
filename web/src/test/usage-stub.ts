@@ -13,7 +13,7 @@ import type {
   UsageTask,
   UsageTaskModel,
   WorkspaceUsage,
-} from "../../app/api";
+} from "../app/api";
 
 // Deterministic usage for the stub. Everything is built bottom-up from one cell
 // per bucket and model, so provider, model, bucket and task figures always add up.

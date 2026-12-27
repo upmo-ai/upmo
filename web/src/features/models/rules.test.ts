@@ -2,7 +2,7 @@ import { describe, expect, it } from "vitest";
 
 import type { ProviderAccount } from "../../app/api";
 import { chatValue, defaultRoutes, modelRows, roleLine } from "./rules";
-import { sampleRoutes } from "./sample";
+import { sampleRoutes } from "../../test/models-sample";
 
 function account(over: Partial<ProviderAccount>): ProviderAccount {
   return {

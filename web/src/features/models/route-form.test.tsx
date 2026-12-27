@@ -5,7 +5,6 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { App } from "../../App";
 import {
   BrainError,
-  createStubApi,
   type ApiClient,
   type GatewayRoute,
   type ProviderAccount,
@@ -14,6 +13,7 @@ import {
   type RouteShare,
   type RouteUpdate,
 } from "../../app/api";
+import { createStubApi } from "../../test/stub-api";
 import { StepUpRefused } from "../../app/passkeys";
 import { AppProviders } from "../../theme";
 import { buildRouteHops, type StepRow } from "./route-form";

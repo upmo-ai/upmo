@@ -1,6 +1,7 @@
 import { describe, expect, it } from "vitest";
 
-import { createStubApi, type UsageBucket, type UsageTask } from "../../app/api";
+import { type UsageBucket, type UsageTask } from "../../app/api";
+import { createStubApi } from "../../test/stub-api";
 import {
   cacheHitRate,
   costliestTasks,
