@@ -98,13 +98,23 @@ type Line struct {
 	Tokens       int
 	InputTokens  *int
 	OutputTokens *int
+	// CacheRead, CacheWrite and Reasoning are null with the other token
+	// counts when the usage never arrived. Reasoning is part of the output.
+	CacheRead    *int
+	CacheWrite   *int
+	Reasoning    *int
 	DurationMS   *int64
 	CostMicroUSD *int64
-	At           time.Time
-	Status       string
-	ReplyTo      *string
-	Attempts     []domain.Attempt
-	Attachments  []domain.Attachment
+	// PriceSource names where a known cost came from; Estimated says the
+	// gateway estimated it. ContextWindow is the reply model's window.
+	PriceSource   *string
+	Estimated     bool
+	ContextWindow *int
+	At            time.Time
+	Status        string
+	ReplyTo       *string
+	Attempts      []domain.Attempt
+	Attachments   []domain.Attachment
 	// Picks are set on a user line, each only when the person made it.
 	Route      *string
 	PinAccount *string

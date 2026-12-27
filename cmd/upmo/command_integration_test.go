@@ -342,14 +342,14 @@ func TestMigrateCommandAppliesAllSchemasAndAgents(t *testing.T) {
 		},
 		"chat.lines": {
 			Table:  []string{"INSERT", "SELECT"},
-			Select: []string{"agent_id", "at", "attachments", "attempts", "author_id", "body", "body_tsv", "chat_id", "cost_micro_usd", "duration_ms", "feed_id", "id", "input_tokens", "model", "output_tokens", "pin_account_id", "pin_model", "reply_to", "role", "route", "seq", "status", "tokens"},
-			Insert: []string{"agent_id", "at", "attachments", "attempts", "author_id", "body", "body_tsv", "chat_id", "cost_micro_usd", "duration_ms", "feed_id", "id", "input_tokens", "model", "output_tokens", "pin_account_id", "pin_model", "reply_to", "role", "route", "seq", "status", "tokens"},
+			Select: []string{"agent_id", "at", "attachments", "attempts", "author_id", "body", "body_tsv", "cache_read", "cache_write", "chat_id", "context_window", "cost_micro_usd", "duration_ms", "estimated", "feed_id", "id", "input_tokens", "model", "output_tokens", "pin_account_id", "pin_model", "price_source", "reasoning", "reply_to", "role", "route", "seq", "status", "tokens"},
+			Insert: []string{"agent_id", "at", "attachments", "attempts", "author_id", "body", "body_tsv", "cache_read", "cache_write", "chat_id", "context_window", "cost_micro_usd", "duration_ms", "estimated", "feed_id", "id", "input_tokens", "model", "output_tokens", "pin_account_id", "pin_model", "price_source", "reasoning", "reply_to", "role", "route", "seq", "status", "tokens"},
 		},
 		"chat.runs": {
 			Table:  []string{"INSERT", "SELECT"},
-			Select: []string{"agent_id", "author_id", "chat_id", "claim", "claim_round", "cost_known", "cost_micro_usd", "created_at", "finished_at", "history", "id", "input_tokens", "line_id", "model", "output_tokens", "round", "round_seq", "state", "tokens"},
-			Insert: []string{"agent_id", "author_id", "chat_id", "claim", "claim_round", "cost_known", "cost_micro_usd", "created_at", "finished_at", "history", "id", "input_tokens", "line_id", "model", "output_tokens", "round", "round_seq", "state", "tokens"},
-			Update: []string{"claim", "claim_round", "cost_known", "cost_micro_usd", "created_at", "finished_at", "history", "input_tokens", "model", "output_tokens", "round", "round_seq", "state", "tokens"},
+			Select: []string{"agent_id", "author_id", "cache_read", "cache_write", "chat_id", "claim", "claim_round", "context_window", "cost_known", "cost_micro_usd", "created_at", "estimated", "finished_at", "history", "id", "input_tokens", "line_id", "model", "output_tokens", "price_source", "reasoning", "round", "round_seq", "state", "tokens", "usage_arrived"},
+			Insert: []string{"agent_id", "author_id", "cache_read", "cache_write", "chat_id", "claim", "claim_round", "context_window", "cost_known", "cost_micro_usd", "created_at", "estimated", "finished_at", "history", "id", "input_tokens", "line_id", "model", "output_tokens", "price_source", "reasoning", "round", "round_seq", "state", "tokens", "usage_arrived"},
+			Update: []string{"cache_read", "cache_write", "claim", "claim_round", "context_window", "cost_known", "cost_micro_usd", "created_at", "estimated", "finished_at", "history", "input_tokens", "model", "output_tokens", "price_source", "reasoning", "round", "round_seq", "state", "tokens", "usage_arrived"},
 		},
 		"chat.tool_allowances": {
 			Table:  []string{"DELETE", "INSERT", "SELECT"},
@@ -358,8 +358,8 @@ func TestMigrateCommandAppliesAllSchemasAndAgents(t *testing.T) {
 		},
 		"chat.turns": {
 			Table:  []string{"INSERT", "SELECT"},
-			Select: []string{"author_id", "body", "chat_id", "cost_micro_usd", "created_at", "id", "input_tokens", "is_error", "line_id", "model", "offloaded", "output_tokens", "private_read", "role", "seq", "tainted", "tool_calls", "tool_id", "tool_name"},
-			Insert: []string{"author_id", "body", "chat_id", "cost_micro_usd", "created_at", "id", "input_tokens", "is_error", "line_id", "model", "offloaded", "output_tokens", "private_read", "role", "seq", "tainted", "tool_calls", "tool_id", "tool_name"},
+			Select: []string{"author_id", "body", "cache_read", "cache_write", "chat_id", "context_window", "cost_micro_usd", "created_at", "estimated", "id", "input_tokens", "is_error", "line_id", "model", "offloaded", "output_tokens", "price_source", "private_read", "reasoning", "role", "seq", "tainted", "tool_calls", "tool_id", "tool_name", "usage_arrived"},
+			Insert: []string{"author_id", "body", "cache_read", "cache_write", "chat_id", "context_window", "cost_micro_usd", "created_at", "estimated", "id", "input_tokens", "is_error", "line_id", "model", "offloaded", "output_tokens", "price_source", "private_read", "reasoning", "role", "seq", "tainted", "tool_calls", "tool_id", "tool_name", "usage_arrived"},
 		},
 		"decisions.gates": {
 			Table:  []string{"INSERT", "SELECT", "UPDATE"},

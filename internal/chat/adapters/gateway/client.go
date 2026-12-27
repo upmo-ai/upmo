@@ -125,7 +125,10 @@ type Done struct {
 	CacheRead     int        `json:"cache_read"`
 	CacheWrite    int        `json:"cache_write"`
 	Reasoning     int        `json:"reasoning"`
+	Arrived       bool       `json:"arrived"`
 	CostMicroUSD  *int64     `json:"cost_micro_usd"`
+	PriceSource   string     `json:"price_source"`
+	Estimated     bool       `json:"estimated"`
 	ContextWindow int        `json:"context_window"`
 	ToolCalls     []ToolCall `json:"tool_calls"`
 	StopReason    string     `json:"stop_reason"`

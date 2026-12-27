@@ -176,6 +176,11 @@ type PromptResponse struct {
 	CostMicroUSD  *int64
 	Price         *kernel.TokenPrice
 	ContextWindow int
+	// UsageArrived says the provider reported Usage. PriceSource and
+	// Estimated are the gateway's price facts for CostMicroUSD.
+	UsageArrived bool
+	PriceSource  string
+	Estimated    bool
 }
 
 // ModelClient executes one turn completion against the gateway.

@@ -1877,3 +1877,74 @@ func TestSharedChatEditorReplyLoadsFirstMembersAttachmentAndRespectsPrivateReadA
 		t.Fatalf("private_read finding visible to editor = %d err %v", privateVisible, err)
 	}
 }
+
+// UPM-316 2.b, 2.c: a reply's line sums the breakdown and the cost of every
+// round and of the summary call; any unknown cost makes the whole cost
+// unknown, any estimate makes it estimated, and the window is the reply
+// round's.
+func TestChatMultiRoundTokenAndCostRollup(t *testing.T) {
+	find := stubTool{ID: "c1", Name: "find_tool", Args: `{"query":"x"}`}
+	for _, tc := range []struct {
+		name   string
+		second usage
+		want   string
+	}{
+		{"estimated second round",
+			usage{Model: "m1", In: 20, Out: 6, CacheRead: 3, Reason: 2, Arrived: true, Cost: i64(7), PriceSource: "estimate", Estimated: true, Window: 200000},
+			`tokens=44 input_tokens=30 output_tokens=11 cache_read=3 cache_write=0 reasoning=2 cost_micro_usd=17 cost_usd=0.000017 price_source="estimate" estimated=true context_window=200000`},
+		{"unknown second round",
+			usage{Model: "m1", In: 20, Out: 6, CacheRead: 3, Reason: 2, Arrived: true, PriceSource: "unknown", Window: 200000},
+			`tokens=44 input_tokens=30 output_tokens=11 cache_read=3 cache_write=0 reasoning=2 cost_micro_usd=null cost_usd=null price_source=null estimated=false context_window=200000`},
+		// A not billed round adds nothing and names no source over a paid one.
+		{"not billed second round",
+			usage{Model: "m1", In: 20, Out: 6, CacheRead: 3, Reason: 2, Arrived: true, Cost: i64(0), PriceSource: "not_billed", Window: 200000},
+			`tokens=44 input_tokens=30 output_tokens=11 cache_read=3 cache_write=0 reasoning=2 cost_micro_usd=10 cost_usd=0.00001 price_source="models_dev" estimated=false context_window=200000`},
+	} {
+		r := newRig(t, app.ReplyConfig{})
+		chatID := r.open()
+		r.say(chatID, "q", "")
+		job := r.lastJob()
+		r.stub.reply(func(call int, s *frames) {
+			if call == 1 {
+				s.doneUsage(usage{Model: "m1", In: 10, Out: 5, Arrived: true, Cost: i64(10), PriceSource: "models_dev", Window: 128000, Calls: []stubTool{find}})
+				return
+			}
+			s.delta("ok")
+			s.doneUsage(tc.second)
+		})
+		if err := r.run(job, 1); err != nil {
+			t.Fatal(err)
+		}
+		if err := r.run(r.jobs()[1], 1); err != nil {
+			t.Fatal(err)
+		}
+		if got := detailOf(t, readLine(t, r.httpMux(ownerAccess), chatID, job.Args.ReplyID)); got != tc.want {
+			t.Errorf("2.b %s line =\n%s\nwant\n%s", tc.name, got, tc.want)
+		}
+	}
+
+	// 2.c: the summary call's usage and cost go on the reply, the reply
+	// round's price source and window win.
+	r, chatID := summarizeRig(t, app.ReplyConfig{ContextWindow: 1000}, "")
+	r.say(chatID, "current question", "")
+	job := r.lastJob()
+	r.stub.reply(func(call int, s *frames) {
+		if call == 1 {
+			s.delta("Summary")
+			s.doneUsage(usage{Model: "s1", In: 40, Out: 10, CacheRead: 5, Arrived: true, Cost: i64(4), PriceSource: "models_dev", Window: 500000})
+			return
+		}
+		s.delta("Final answer")
+		s.doneUsage(usage{Model: "m1", In: 100, Out: 50, CacheRead: 20, CacheWrite: 10, Reason: 5, Arrived: true, Cost: i64(13), PriceSource: "provider", Window: 1000})
+	})
+	if err := r.run(job, 1); err != nil {
+		t.Fatal(err)
+	}
+	if calls := r.stub.seen(); len(calls) != 2 {
+		t.Fatalf("calls = %d, want the summary and the reply", len(calls))
+	}
+	want := `tokens=235 input_tokens=140 output_tokens=60 cache_read=25 cache_write=10 reasoning=5 cost_micro_usd=17 cost_usd=0.000017 price_source="provider" estimated=false context_window=1000`
+	if got := detailOf(t, readLine(t, r.httpMux(ownerAccess), chatID, job.Args.ReplyID)); got != want {
+		t.Errorf("2.c line =\n%s\nwant\n%s", got, want)
+	}
+}

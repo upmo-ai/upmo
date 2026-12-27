@@ -566,13 +566,48 @@ func (s *frames) attempt(failed, class, next string) {
 	s.line(map[string]any{"attempt": map[string]string{"failed_model": failed, "failure_class": class, "next_model": next}})
 }
 
+// done writes a done frame. Usage arrived when the model reported any token,
+// as the gateway says it.
 func (s *frames) done(model string, in, out int, cost *int64) {
-	s.line(map[string]any{"done": map[string]any{"model": model, "input_tokens": in, "output_tokens": out, "cost_micro_usd": cost}})
+	s.line(map[string]any{"done": map[string]any{"model": model, "input_tokens": in, "output_tokens": out, "arrived": in > 0 || out > 0, "cost_micro_usd": cost}})
 }
 
 // doneWindow writes a done frame that also reports the model's context window.
 func (s *frames) doneWindow(model string, in, out int, cost *int64, window int) {
-	s.line(map[string]any{"done": map[string]any{"model": model, "input_tokens": in, "output_tokens": out, "cost_micro_usd": cost, "context_window": window}})
+	s.line(map[string]any{"done": map[string]any{"model": model, "input_tokens": in, "output_tokens": out, "arrived": in > 0 || out > 0, "cost_micro_usd": cost, "context_window": window}})
+}
+
+// usage is a done frame in full: the token breakdown, whether the usage
+// arrived, the price facts, the window and any tool calls.
+type usage struct {
+	Model                                  string
+	In, Out, CacheRead, CacheWrite, Reason int
+	Arrived                                bool
+	Cost                                   *int64
+	PriceSource                            string
+	Estimated                              bool
+	Window                                 int
+	Calls                                  []stubTool
+}
+
+// doneUsage writes the done frame u describes.
+func (s *frames) doneUsage(u usage) {
+	done := map[string]any{
+		"model": u.Model, "input_tokens": u.In, "output_tokens": u.Out, "cache_read": u.CacheRead,
+		"cache_write": u.CacheWrite, "reasoning": u.Reason, "arrived": u.Arrived, "cost_micro_usd": u.Cost,
+		"estimated": u.Estimated, "context_window": u.Window,
+	}
+	if u.PriceSource != "" {
+		done["price_source"] = u.PriceSource
+	}
+	if len(u.Calls) > 0 {
+		calls := make([]map[string]any, 0, len(u.Calls))
+		for _, c := range u.Calls {
+			calls = append(calls, map[string]any{"id": c.ID, "name": c.Name, "arguments": json.RawMessage(c.Args)})
+		}
+		done["tool_calls"] = calls
+	}
+	s.line(map[string]any{"done": done})
 }
 
 // stubTool is one tool call the model asks for in a done frame.
@@ -589,7 +624,7 @@ func (s *frames) doneCalls(model string, in, out int, cost *int64, calls ...stub
 	for _, c := range calls {
 		callsJSON = append(callsJSON, map[string]any{"id": c.ID, "name": c.Name, "arguments": json.RawMessage(c.Args)})
 	}
-	s.line(map[string]any{"done": map[string]any{"model": model, "input_tokens": in, "output_tokens": out, "cost_micro_usd": cost, "tool_calls": callsJSON}})
+	s.line(map[string]any{"done": map[string]any{"model": model, "input_tokens": in, "output_tokens": out, "arrived": in > 0 || out > 0, "cost_micro_usd": cost, "tool_calls": callsJSON}})
 }
 
 func (s *frames) fail(class, model string) {
