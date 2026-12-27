@@ -409,7 +409,7 @@ export function ChatPage() {
       value: item.value,
       label: item.model,
       group: item.provider,
-      description: modelDescription(item),
+      description: `${modelDescription(item)}${item.inputs.length > 1 ? ` · ${item.inputs.join(", ")}` : ""}${item.reasoning ? " · reasoning" : ""}`,
     })),
     ...routes.map((item) => ({
       value: ROUTE_PREFIX + item.name,

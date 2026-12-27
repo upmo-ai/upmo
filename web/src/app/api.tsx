@@ -218,7 +218,7 @@ export type ProviderAccount = {
   enabled_models?: EnabledModel[];
 };
 
-export type EnabledModel = { id: string; listed: boolean; retired: boolean };
+export type EnabledModel = { id: string; listed: boolean; retired: boolean; kind?: string; inputs?: string[]; reasoning?: boolean };
 
 /** One vendor the picker offers, as GET /api/providers/vendors sends it. */
 export type ProviderVendor = {
@@ -249,7 +249,16 @@ export type CatalogModel = {
   output_usd_per_mtok: number | null;
   cache_read_usd_per_mtok: number | null;
   cache_write_usd_per_mtok: number | null;
+  inputs?: string[];
+  tools?: boolean;
+  structured?: boolean;
+  reasoning?: boolean;
 };
+
+export type EmbeddingAccount = { id: string; label: string; house: boolean };
+export type EmbeddingReindex = { state: string; account_id: string; model: string; total: number; done: number; error: string };
+export type EmbeddingSetting = { account: EmbeddingAccount | null; model: string; can_change: boolean; reindex: EmbeddingReindex | null };
+export type EmbeddingEstimate = { chunks: number; facts: number; tokens: number; cost_micro_usd: number | null; cost_source: string; account: EmbeddingAccount };
 
 /** Where a price came from. other_provider is another provider's price for the same model, an estimate. */
 export type PriceSource = "override" | "provider" | "models_dev" | "other_provider" | "none";
@@ -873,6 +882,11 @@ export interface ApiClient {
     /** PUT /api/providers/{id}/pricing-map. 403 without settings:manage. */
     setPricingMap(id: string, pricing_provider: string | undefined, models: Record<string, string | null>): Promise<void>;
   };
+  embedding: {
+    get(): Promise<EmbeddingSetting>;
+    estimate(input: { account_id: string; model: string }): Promise<EmbeddingEstimate>;
+    update(input: { account_id: string; model: string }): Promise<void>;
+  };
   agents: {
     /** GET /api/agents: the person's own agents first, then the workspace's, each by name. */
     list(): Promise<AgentProfile[]>;
@@ -1048,6 +1062,12 @@ export function providerModelsQueryKey(id: string) {
 
 export function providerPricingQueryKey(id: string, model: string) {
   return [...PROVIDERS_KEY, id, "pricing", model] as const;
+}
+
+export const EMBEDDING_SETTING_KEY = ["settings", "embedding"] as const;
+
+export function embeddingSettingQueryKey() {
+  return EMBEDDING_SETTING_KEY;
 }
 
 export function agentsQueryKey() {
@@ -1722,7 +1742,12 @@ export function createStubApi(options: StubOptions = {}): ApiClient {
       plan_kind: "metered",
       base_url: "https://api.anthropic.com",
       status: "Connected",
-      models: ["claude-3-7-sonnet", "claude-3-5-haiku"],
+      models: ["claude-3-7-sonnet", "claude-3-5-haiku", "text-embedding-3-small"],
+      enabled_models: [
+        { id: "claude-3-7-sonnet", listed: true, retired: false, kind: "chat", inputs: ["text"], reasoning: true },
+        { id: "claude-3-5-haiku", listed: true, retired: false, kind: "chat", inputs: ["text"], reasoning: false },
+        { id: "text-embedding-3-small", listed: true, retired: false, kind: "embedding", inputs: ["text"], reasoning: false },
+      ],
       visibility: "private",
       team_ids: [],
       team_names: [],
@@ -1747,6 +1772,12 @@ export function createStubApi(options: StubOptions = {}): ApiClient {
       is_owner: true,
     }),
   ];
+  let embeddingSetting: EmbeddingSetting = {
+    account: { id: "provider-anthropic", label: "Anthropic Claude", house: true },
+    model: "text-embedding-3-small",
+    can_change: true,
+    reindex: null,
+  };
   // The same rule for agents: enabled, and its model — or its route, else
   // the install's chat route — resolves to something usable.
   const agentUsable = (agent: Pick<AgentProfile, "enabled" | "route" | "model_provider" | "model_id">): boolean => {
@@ -2525,7 +2556,10 @@ export function createStubApi(options: StubOptions = {}): ApiClient {
         return copy(providerVendors);
       },
       async catalog() {
-        return [];
+        return [
+          { model: "claude-3-7-sonnet", kind: "chat", inputs: ["text"], tools: true, structured: true, reasoning: true, context_window: 200000, lifecycle: "active", input_usd_per_mtok: 3, output_usd_per_mtok: 15, cache_read_usd_per_mtok: null, cache_write_usd_per_mtok: null },
+          { model: "text-embedding-3-small", kind: "embedding", inputs: ["text"], tools: false, structured: false, reasoning: false, context_window: 8192, lifecycle: "active", input_usd_per_mtok: null, output_usd_per_mtok: null, cache_read_usd_per_mtok: null, cache_write_usd_per_mtok: null },
+        ];
       },
       async models(id) {
         return ownedAccount(id).models.map((model) => ({ id: model }));
@@ -2563,6 +2597,22 @@ export function createStubApi(options: StubOptions = {}): ApiClient {
           if (mapped === null || mapped === "") delete account.pricing_models[model];
           else account.pricing_models[model] = mapped;
         }
+      },
+    },
+    embedding: {
+      async get() {
+        return copy({ ...embeddingSetting, can_change: canManageMembers(actor().role) });
+      },
+      async estimate(input) {
+        if (!canManageMembers(actor().role)) throw new BrainError(403, "forbidden", "forbidden");
+        const account = ownedAccount(input.account_id);
+        return { chunks: 12, facts: 4, tokens: 4000, cost_micro_usd: 12_000, cost_source: "catalog", account: { id: account.id, label: account.name, house: true } };
+      },
+      async update(input) {
+        if (!canManageMembers(actor().role)) throw new BrainError(403, "forbidden", "forbidden");
+        if (embeddingSetting.reindex?.state === "running") throw new BrainError(409, "conflict", "A reindex is already running.");
+        const account = ownedAccount(input.account_id);
+        embeddingSetting = { account: { id: account.id, label: account.name, house: true }, model: input.model, can_change: true, reindex: { state: "running", account_id: account.id, model: input.model, total: 16, done: 1, error: "" } };
       },
     },
     agents: {

@@ -52,7 +52,33 @@ async function dropShareAccounts() {
   await db.query("DELETE FROM gateway.provider_accounts WHERE name = ANY($1)", [shareNames]);
 }
 
+async function seedEmbeddingCatalog() {
+  await db.query(
+    `UPDATE gateway.provider_accounts SET pricing_provider = 'openai' WHERE id = $1`,
+    [accountId],
+  );
+  await db.query(
+    `INSERT INTO gateway.prices (vendor, model, version, kind, inputs, outputs, context_window, lifecycle)
+     VALUES ('openai', 'text-embedding-3-small', '2026-12-27', 'embedding', '{text}', '{text}', 8192, 'active')
+     ON CONFLICT (vendor, model) DO UPDATE SET kind = 'embedding', lifecycle = 'active', context_window = 8192`,
+  );
+  await db.query(
+    `INSERT INTO gateway.provider_models (account_id, model, position)
+     VALUES ($1, 'text-embedding-3-small', 8)
+     ON CONFLICT (account_id, model) DO NOTHING`,
+    [accountId],
+  );
+}
+
+async function dropEmbeddingCatalog() {
+  await db.query("DELETE FROM gateway.embedding_reindex WHERE account_id = $1", [accountId]).catch(() => {});
+  await db.query("DELETE FROM gateway.provider_models WHERE account_id = $1 AND model = 'text-embedding-3-small'", [accountId]);
+  await db.query("DELETE FROM gateway.prices WHERE vendor = 'openai' AND model = 'text-embedding-3-small'");
+  await db.query("UPDATE gateway.provider_accounts SET pricing_provider = '' WHERE id = $1", [accountId]);
+}
+
 try {
+  await seedEmbeddingCatalog();
   context = await browser.newContext({
     storageState: storagePath,
     viewport: { width: 1280, height: 800 },
@@ -155,6 +181,32 @@ try {
 
   // 1. A model saved from its row goes first on a reply with empty picks.
   const models = page.getByRole("table", { name: "Models", exact: true });
+
+  // UPM-370: catalog rows show the effective price rather than treating a NULL rate as zero.
+  const catalogModels = page.getByRole("table", { name: "Catalog models", exact: true });
+  await catalogModels.waitFor();
+  await catalogModels.getByText("fake-ok", { exact: true }).waitFor();
+  await catalogModels.getByText("Unknown", { exact: true }).first().waitFor();
+  if ((await catalogModels.getByText("$0.00", { exact: true }).count()) !== 0) {
+    throw new Error("a catalog model with no price rendered as $0.00");
+  }
+  const catalogSearch = page.getByRole("textbox", { name: "Search models", exact: true });
+  await catalogSearch.fill("fake-ok");
+  await catalogModels.getByText("fake-ok", { exact: true }).waitFor();
+  await catalogSearch.fill("");
+
+  // An administrator estimates and confirms an embedding change; the page reports an active reindex.
+  const embeddings = page.getByRole("region", { name: "Embeddings", exact: true });
+  await embeddings.waitFor();
+  await embeddings.getByRole("combobox", { name: "Embedding model", exact: true }).click();
+  await page.getByRole("option", { name: /text-embedding/i }).first().click();
+  await embeddings.getByText(/Estimated cost/).waitFor();
+  await embeddings.getByText(/Receiving provider/).waitFor();
+  await embeddings.getByRole("button", { name: "Change embedding model", exact: true }).click();
+  const embeddingConfirm = page.getByRole("dialog", { name: /Change embedding model/ });
+  await embeddingConfirm.getByText(/Document size/).waitFor();
+  await embeddingConfirm.getByRole("button", { name: "Confirm", exact: true }).click();
+  await embeddings.getByText(/Reindexing/).waitFor();
   await models.getByRole("button", { name: "Set fake-ok on e2e-house as default", exact: true }).click();
   await chatLine.getByText("Chat: fake-ok on e2e-house", { exact: true }).waitFor();
   await openModels();
@@ -436,6 +488,7 @@ try {
     }
   }
   if (shareIds.length > 0) await dropShareAccounts().catch((cause) => console.error(cause));
+  await dropEmbeddingCatalog().catch((cause) => console.error(cause));
   if (context) {
     const cleared = await context.request.delete(new URL("/api/chat/default", url).href);
     if (cleared.status() !== 204) {

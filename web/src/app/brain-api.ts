@@ -6,6 +6,10 @@ import {
   type AgentProfile,
   type ApiClient,
   type CatalogModel,
+  type EmbeddingAccount,
+  type EmbeddingEstimate,
+  type EmbeddingReindex,
+  type EmbeddingSetting,
   type EnabledModel,
   type MicroRates,
   type ModelPricing,
@@ -771,7 +775,7 @@ export function toProvider(value: unknown): ListedProvider {
     is_owner: source.is_owner,
   };
   if (typeof source.base_url === "string" && source.base_url !== "") account.base_url = source.base_url;
-  if (typeof source.pricing_provider === "string") account.pricing_provider = source.pricing_provider;
+  if (typeof source.pricing_provider === "string" && source.pricing_provider !== "") account.pricing_provider = source.pricing_provider;
   if (isRecord(source.pricing_models)) {
     account.pricing_models = Object.fromEntries(Object.entries(source.pricing_models).filter((entry): entry is [string, string] => typeof entry[1] === "string"));
   }
@@ -789,7 +793,11 @@ export function toProvider(value: unknown): ListedProvider {
 
 function toEnabledModel(value: unknown): EnabledModel {
   const source = record(value, "enabled model");
-  return { id: text(source, "id"), listed: source.listed === true, retired: source.retired === true };
+  const model: EnabledModel = { id: text(source, "id"), listed: source.listed === true, retired: source.retired === true };
+  if (typeof source.kind === "string") model.kind = source.kind;
+  if (Array.isArray(source.inputs)) model.inputs = source.inputs.filter((input): input is string => typeof input === "string");
+  if (typeof source.reasoning === "boolean") model.reasoning = source.reasoning;
+  return model;
 }
 
 /** A whole number, or undefined when the brain left it out. */
@@ -852,10 +860,35 @@ export function toCatalogModel(value: unknown): CatalogModel {
     output_usd_per_mtok: usdRate(source, "output_usd_per_mtok"),
     cache_read_usd_per_mtok: usdRate(source, "cache_read_usd_per_mtok"),
     cache_write_usd_per_mtok: usdRate(source, "cache_write_usd_per_mtok"),
+    inputs: Array.isArray(source.inputs) ? source.inputs.filter((input): input is string => typeof input === "string") : [],
+    tools: source.tools === true,
+    structured: source.structured === true,
+    reasoning: source.reasoning === true,
   };
   if (typeof source.lifecycle === "string" && source.lifecycle !== "") row.lifecycle = source.lifecycle;
   if (typeof source.retires_at === "string" && source.retires_at !== "") row.retires_at = source.retires_at;
   return row;
+}
+
+function toEmbeddingAccount(value: unknown): EmbeddingAccount {
+  const source = record(value, "embedding account");
+  return { id: text(source, "id"), label: text(source, "label"), house: source.house === true };
+}
+
+function toEmbeddingReindex(value: unknown): EmbeddingReindex | null {
+  if (value === null || value === undefined) return null;
+  const source = record(value, "embedding reindex");
+  return { state: text(source, "state"), account_id: text(source, "account_id"), model: text(source, "model"), total: whole(source, "total"), done: whole(source, "done"), error: text(source, "error") };
+}
+
+function toEmbeddingSetting(value: unknown): EmbeddingSetting {
+  const source = record(value, "embedding setting");
+  return { account: source.account === null ? null : toEmbeddingAccount(source.account), model: text(source, "model"), can_change: source.can_change === true, reindex: toEmbeddingReindex(source.reindex) };
+}
+
+function toEmbeddingEstimate(value: unknown): EmbeddingEstimate {
+  const source = record(value, "embedding estimate");
+  return { chunks: whole(source, "chunks"), facts: whole(source, "facts"), tokens: whole(source, "tokens"), cost_micro_usd: microRate(source, "cost_micro_usd"), cost_source: text(source, "cost_source"), account: toEmbeddingAccount(source.account) };
 }
 
 const priceRates: readonly PriceRate[] = ["input", "output", "cache_read", "cache_write"];
@@ -1853,6 +1886,17 @@ export function createBrainApi(): ApiClient {
       },
       async setPricingMap(id, pricing_provider, models) {
         await call(`${providerPath(id)}/pricing-map`, { method: "PUT", body: { ...(pricing_provider === undefined ? {} : { pricing_provider }), models } });
+      },
+    },
+    embedding: {
+      async get() {
+        return toEmbeddingSetting(await call("/api/settings/embedding"));
+      },
+      async estimate(input) {
+        return toEmbeddingEstimate(await call("/api/settings/embedding/estimate", { method: "POST", body: input }));
+      },
+      async update(input) {
+        await call("/api/settings/embedding", { method: "PUT", body: input });
       },
     },
     agents: {
