@@ -1206,3 +1206,103 @@ describe("UPM-540 empty connectors", () => {
     ).toHaveLength(1);
   });
 });
+
+const memberConnectorsOff = "Your workspace has turned off member connectors.";
+
+// A live brain whose workspace has the member connectors switch as given and
+// whose sharing answer says whether the person manages settings.
+function stubSwitchFetch(memberConnectors: boolean, canShare: boolean, grants: unknown[]) {
+  const calls: string[] = [];
+  vi.stubGlobal(
+    "fetch",
+    vi.fn(async (input: RequestInfo | URL) => {
+      const url = String(input);
+      calls.push(url);
+      if (url === "/api/session") return Response.json({ user_id: "ada", sign_in_method: "passkey", passkey_count: 1 });
+      if (url === "/api/connector-grants") return Response.json(grants);
+      if (url === "/api/providers/sharing") return Response.json({ can_share: canShare });
+      if (url === "/api/workspace") {
+        return Response.json({
+          name: "Northwind",
+          logo_url: "",
+          time_zone: "UTC",
+          locale: "en-US",
+          default_route: "",
+          default_agent_id: null,
+          allow_member_providers: true,
+          allow_member_routes: true,
+          allow_member_connectors: memberConnectors,
+          allow_member_agents: true,
+          audit_client_details: true,
+          sso_required: false,
+          updated_at: "2026-12-01T00:00:00Z",
+        });
+      }
+      return shellRead(url) ?? new Response(null, { status: 404 });
+    }),
+  );
+  return calls;
+}
+
+const githubGrant = { connector: "github", resource_scope: "all", resource_ids: [], changes: "ask" };
+
+describe("UPM-560 member connectors switch", () => {
+  beforeEach(() => localStorage.clear());
+  afterEach(() => {
+    cleanup();
+    vi.unstubAllGlobals();
+  });
+
+  it("UPM-560 5.a says member connectors are off and offers no add, edit or disconnect", async () => {
+    stubSwitchFetch(false, false, [githubGrant]);
+    renderAt("/connectors", createBrainApi());
+
+    expect(await screen.findByText(memberConnectorsOff)).toBeTruthy();
+    const card = await screen.findByTestId("connector-card-github");
+    expect(screen.queryByRole("link", { name: "Add connector" })).toBeNull();
+    expect(within(card).queryByRole("button", { name: "Edit permissions" })).toBeNull();
+    expect(within(card).queryByRole("button", { name: "Disconnect" })).toBeNull();
+  });
+
+  it("UPM-560 5.a offers no Add connector on the empty page while off", async () => {
+    stubSwitchFetch(false, false, []);
+    renderAt("/connectors", createBrainApi());
+
+    expect(await screen.findByText(memberConnectorsOff)).toBeTruthy();
+    expect(await screen.findByRole("heading", { level: 3, name: "Connect your tools" })).toBeTruthy();
+    expect(screen.queryByRole("link", { name: "Add connector" })).toBeNull();
+  });
+
+  it.each([
+    ["/connectors/new", "Connect a tool"],
+    ["/connectors/github/edit", "Edit connector"],
+  ])("UPM-560 5.a shows the notice and no wizard on %s while off", async (path, heading) => {
+    stubSwitchFetch(false, false, [githubGrant]);
+    renderAt(path, createBrainApi());
+
+    expect(await screen.findByText(memberConnectorsOff)).toBeTruthy();
+    expect(screen.getByRole("heading", { level: 1, name: heading })).toBeTruthy();
+    expect(screen.queryByRole("button", { name: "Continue" })).toBeNull();
+    expect(screen.queryByRole("button", { name: "Save permissions" })).toBeNull();
+    expect(screen.queryByRole("radio", { name: /Only these specific resources/ })).toBeNull();
+  });
+
+  it.each([
+    ["off and may manage settings", false, true],
+    ["on and may not manage settings", true, false],
+  ])("UPM-560 offers add, edit and disconnect with the switch %s", async (_, memberConnectors, canShare) => {
+    const calls = stubSwitchFetch(memberConnectors, canShare, [githubGrant]);
+    renderAt("/connectors", createBrainApi());
+
+    const card = await screen.findByTestId("connector-card-github");
+    await waitFor(() => {
+      expect(calls).toContain("/api/providers/sharing");
+      expect(calls).toContain("/api/workspace");
+    });
+    await new Promise((resolve) => setTimeout(resolve, 50));
+    expect(screen.getByRole("link", { name: "Add connector" })).toBeTruthy();
+    expect(within(card).getByRole("button", { name: "Edit permissions" })).toBeTruthy();
+    expect(within(card).getByRole("button", { name: "Disconnect" })).toBeTruthy();
+    expect(screen.queryByText(memberConnectorsOff)).toBeNull();
+  });
+});

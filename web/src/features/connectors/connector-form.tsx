@@ -24,6 +24,7 @@ import {
   type TestResult,
 } from "../../app/api";
 import { withStepUp } from "../../app/passkeys";
+import { memberConnectorsOffCopy, useMemberSwitchOff } from "../models/member-routes";
 import { EnforcementNotice, grantError, KNOWN_CONNECTORS, liveGrants } from "./connectors";
 
 interface ConnectorFormPageProps {
@@ -823,6 +824,7 @@ export function ConnectorFormPage({ mode }: ConnectorFormPageProps) {
 
   const grants = grantsQuery.data ?? [];
   const existing = mode === "edit" ? grants.find((g) => g.connector === connectorId) : undefined;
+  const connectorsOff = useMemberSwitchOff("allow_member_connectors");
 
   // Wait for the grants in both modes, so a live brain never paints the stub wizard first.
   if (grantsQuery.isPending) {
@@ -845,6 +847,20 @@ export function ConnectorFormPage({ mode }: ConnectorFormPageProps) {
             Retry
           </Button>
         </Group>
+      </Stack>
+    );
+  }
+
+  if (connectorsOff) {
+    return (
+      <Stack gap="md" className="identity-page">
+        <Title order={1}>{mode === "edit" ? "Edit connector" : "Connect a tool"}</Title>
+        <StatusAlert tone="attention">{memberConnectorsOffCopy}</StatusAlert>
+        <div>
+          <Button component={Link} to="/connectors" variant="default">
+            Back to Connectors
+          </Button>
+        </div>
       </Stack>
     );
   }

@@ -21,6 +21,7 @@ import {
 } from "../../app/api";
 import { chatRoutes } from "../chat/picks";
 import { KNOWN_CONNECTORS, liveGrants } from "../connectors/connectors";
+import { memberAgentsOffCopy, useMemberSwitchOff } from "../models/member-routes";
 import { fetchCanShare, sharedNote } from "../providers/sharing";
 import {
   agentProblem,
@@ -62,6 +63,8 @@ export function AgentsPage() {
   // snapshot, as the providers page does.
   const agentsQuery = useQuery({ queryKey: agentsQueryKey(), queryFn: () => api.agents.list() });
   const agents = agentsQuery.data ?? [];
+  // Own agents stay listed while the switch is off; the brain answers can_manage false on them.
+  const agentsOff = useMemberSwitchOff("allow_member_agents");
 
   const [search, setSearch] = useState("");
   // null: no dialog; "new": the create dialog; an agent: its edit dialog.
@@ -90,6 +93,7 @@ export function AgentsPage() {
           <Text c="dimmed" size="sm">
             An agent is a saved profile you pick for chat and tasks: instructions, route, model, tools, and checks.
           </Text>
+          {agentsOff ? <StatusAlert tone="attention">{memberAgentsOffCopy}</StatusAlert> : null}
         </Stack>
         <Group gap="sm" wrap="wrap">
           {agents.length > 0 && (
@@ -103,9 +107,11 @@ export function AgentsPage() {
               style={{ width: 220 }}
             />
           )}
-          <Button leftSection={<IconPlus size={16} aria-hidden="true" />} onClick={() => setEditing("new")}>
-            New agent
-          </Button>
+          {agentsOff ? null : (
+            <Button leftSection={<IconPlus size={16} aria-hidden="true" />} onClick={() => setEditing("new")}>
+              New agent
+            </Button>
+          )}
         </Group>
       </Group>
 
@@ -127,9 +133,11 @@ export function AgentsPage() {
             <Text c="dimmed" size="sm" maw={360} ta="center">
               Give a way of working a name, then pick it when you start a chat or a task.
             </Text>
-            <Button mt="xs" leftSection={<IconPlus size={16} aria-hidden="true" />} onClick={() => setEditing("new")}>
-              New agent
-            </Button>
+            {agentsOff ? null : (
+              <Button mt="xs" leftSection={<IconPlus size={16} aria-hidden="true" />} onClick={() => setEditing("new")}>
+                New agent
+              </Button>
+            )}
           </Stack>
         </Card>
       ) : shown.length === 0 ? (

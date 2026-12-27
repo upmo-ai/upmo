@@ -258,6 +258,69 @@ describe("workspace settings on a live brain", () => {
     expect(sent.allow_member_routes).toBe(true);
   });
 
+  it("UPM-560 4.a turns member connectors off and member agents on and saves both with the fresh read", async () => {
+    const state = brain();
+    renderAt("/admin/workspace");
+    await loaded();
+    const connectors = screen.getByRole("switch", { name: "Members can have their own connectors" }) as HTMLInputElement;
+    const agents = screen.getByRole("switch", { name: "Members can have their own agents" }) as HTMLInputElement;
+    expect(connectors.checked).toBe(true);
+    expect(agents.checked).toBe(false);
+
+    state.workspace = { ...state.workspace, time_zone: "Asia/Dhaka", updated_at: "2026-12-22T00:00:00Z" };
+    fireEvent.click(connectors);
+    fireEvent.click(agents);
+    expect(connectors.checked).toBe(false);
+    expect(agents.checked).toBe(true);
+    await waitFor(() => {
+      expect((screen.getByRole("button", { name: "Save workspace" }) as HTMLButtonElement).disabled).toBe(false);
+    });
+    fireEvent.click(screen.getByRole("button", { name: "Save workspace" }));
+
+    expect(await screen.findByText("Workspace saved.")).toBeTruthy();
+    expect(state.bodies["PUT /api/workspace"]).toEqual([
+      {
+        name: "Northwind",
+        logo_url: "https://northwind.example/logo.png",
+        time_zone: "Asia/Dhaka",
+        locale: "en-US",
+        default_route: "auto",
+        default_agent_id: null,
+        allow_member_providers: true,
+        allow_member_routes: false,
+        allow_member_connectors: false,
+        allow_member_agents: true,
+        audit_client_details: true,
+        sso_required: false,
+      },
+    ]);
+  });
+
+  it("UPM-560 a save that leaves both member switches alone sends their fresh values and shows them after", async () => {
+    const state = brain();
+    renderAt("/admin/workspace");
+    await loaded();
+    expect((screen.getByRole("switch", { name: "Members can have their own connectors" }) as HTMLInputElement).checked).toBe(true);
+    expect((screen.getByRole("switch", { name: "Members can have their own agents" }) as HTMLInputElement).checked).toBe(false);
+
+    // Someone else flips both after the page loaded.
+    state.workspace = { ...state.workspace, allow_member_connectors: false, allow_member_agents: true, updated_at: "2026-12-22T00:00:00Z" };
+    type("Name", "Acme Labs");
+    await waitFor(() => {
+      expect((screen.getByRole("button", { name: "Save workspace" }) as HTMLButtonElement).disabled).toBe(false);
+    });
+    fireEvent.click(screen.getByRole("button", { name: "Save workspace" }));
+
+    expect(await screen.findByText("Workspace saved.")).toBeTruthy();
+    const sent = state.bodies["PUT /api/workspace"]![0] as { allow_member_connectors: boolean; allow_member_agents: boolean };
+    expect([sent.allow_member_connectors, sent.allow_member_agents]).toEqual([false, true]);
+    // The refetched settings, not a value frozen at mount, drive both switches.
+    await waitFor(() => {
+      expect((screen.getByRole("switch", { name: "Members can have their own connectors" }) as HTMLInputElement).checked).toBe(false);
+      expect((screen.getByRole("switch", { name: "Members can have their own agents" }) as HTMLInputElement).checked).toBe(true);
+    });
+  });
+
   it("records client details only when the saved workspace setting is on", async () => {
     const state = brain();
     renderAt("/admin/workspace");

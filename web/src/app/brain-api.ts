@@ -1439,9 +1439,14 @@ export function toWorkspaceSettings(value: unknown): WorkspaceSettings {
   };
 }
 
+/** The switches the Workspace page edits. One left out keeps its fresh value. */
+export type WorkspaceSwitches = Partial<
+  Pick<WorkspaceSettingsUpdate, "allow_member_routes" | "allow_member_connectors" | "allow_member_agents" | "audit_client_details">
+>;
+
 /**
  * The PUT /api/workspace body: the fresh settings with only the name, the
- * default agent and, when given, either switch changed. It names each field,
+ * default agent and the given switches changed. It names each field,
  * so updated_at is never sent (the brain refuses unknown fields).
  * An empty agent clears to null.
  */
@@ -1449,8 +1454,7 @@ export function workspaceUpdate(
   fresh: WorkspaceSettingsUpdate,
   name: string,
   agentId: string,
-  allowMemberRoutes?: boolean,
-  auditClientDetails?: boolean,
+  switches: WorkspaceSwitches = {},
 ): WorkspaceSettingsUpdate {
   return {
     name,
@@ -1460,10 +1464,10 @@ export function workspaceUpdate(
     default_route: fresh.default_route,
     default_agent_id: agentId === "" ? null : agentId,
     allow_member_providers: fresh.allow_member_providers,
-    allow_member_routes: allowMemberRoutes ?? fresh.allow_member_routes,
-    allow_member_connectors: fresh.allow_member_connectors,
-    allow_member_agents: fresh.allow_member_agents,
-    audit_client_details: auditClientDetails ?? fresh.audit_client_details,
+    allow_member_routes: switches.allow_member_routes ?? fresh.allow_member_routes,
+    allow_member_connectors: switches.allow_member_connectors ?? fresh.allow_member_connectors,
+    allow_member_agents: switches.allow_member_agents ?? fresh.allow_member_agents,
+    audit_client_details: switches.audit_client_details ?? fresh.audit_client_details,
     sso_required: fresh.sso_required,
   };
 }

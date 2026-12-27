@@ -7,6 +7,7 @@ import { Button, ConfirmDialog, ConnectorCard, Input, StatusAlert } from "@upmo-
 
 import { BrainError, CONNECTORS_KEY, connectorsQueryKey, useApi, type ConnectorGrant } from "../../app/api";
 import { withStepUp } from "../../app/passkeys";
+import { memberConnectorsOffCopy, useMemberSwitchOff } from "../models/member-routes";
 import { ConnectorRulesRow } from "./connector-rules";
 
 export interface KnownConnector {
@@ -77,6 +78,8 @@ function ConnectorsView({ live }: { live: boolean }) {
   });
 
   const grants = grantsQuery.data ?? [];
+  // Saved grants stay listed while the switch is off; the brain refuses changes to them.
+  const connectorsOff = useMemberSwitchOff("allow_member_connectors");
   const [disconnectTarget, setDisconnectTarget] = useState<ConnectorGrant | null>(null);
   const [search, setSearch] = useState("");
 
@@ -129,6 +132,7 @@ function ConnectorsView({ live }: { live: boolean }) {
             GitHub, email, calendar and any MCP server. Choose what agents may do with each connector.
           </Text>
           {live ? <EnforcementNotice /> : null}
+          {connectorsOff ? <StatusAlert tone="attention">{memberConnectorsOffCopy}</StatusAlert> : null}
         </Stack>
         <Group gap="sm" wrap="wrap">
           {grants.length > 0 && (
@@ -142,7 +146,7 @@ function ConnectorsView({ live }: { live: boolean }) {
             />
           )}
           {/* The empty card carries the one Add connector while nothing is connected. */}
-          {grantsQuery.isSuccess && grants.length === 0 ? null : (
+          {connectorsOff || (grantsQuery.isSuccess && grants.length === 0) ? null : (
             <Button
               component={Link}
               to="/connectors/new"
@@ -177,14 +181,16 @@ function ConnectorsView({ live }: { live: boolean }) {
             <Text c="dimmed" size="sm" maw={360} ta="center">
               Nothing is connected yet. Add your first connector to choose what agents may do with it.
             </Text>
-            <Button
-              mt="xs"
-              component={Link}
-              to="/connectors/new"
-              leftSection={<IconPlus size={16} aria-hidden="true" />}
-            >
-              Add connector
-            </Button>
+            {connectorsOff ? null : (
+              <Button
+                mt="xs"
+                component={Link}
+                to="/connectors/new"
+                leftSection={<IconPlus size={16} aria-hidden="true" />}
+              >
+                Add connector
+              </Button>
+            )}
           </Stack>
         </Card>
       ) : filteredGrants.length === 0 ? (
@@ -198,6 +204,7 @@ function ConnectorsView({ live }: { live: boolean }) {
           {filteredGrants.map((grant) => {
             const tool = toolMeta(grant.connector);
             const global = grant.scope === "global";
+            const locked = global || connectorsOff;
             return (
               <Stack key={grant.connector} gap="xs">
                 <ConnectorCard
@@ -209,7 +216,7 @@ function ConnectorsView({ live }: { live: boolean }) {
                   resourceIds={grant.resource_ids}
                   changes={grant.changes}
                   onEdit={
-                    global
+                    locked
                       ? undefined
                       : () =>
                           void navigate({
@@ -217,7 +224,7 @@ function ConnectorsView({ live }: { live: boolean }) {
                             params: { connectorId: grant.connector },
                           })
                   }
-                  onDisconnect={global ? undefined : () => setDisconnectTarget(grant)}
+                  onDisconnect={locked ? undefined : () => setDisconnectTarget(grant)}
                 />
                 {live ? (
                   // Rules are not served by the live API yet, so none are shown.
