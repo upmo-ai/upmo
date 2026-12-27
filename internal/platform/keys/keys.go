@@ -99,8 +99,9 @@ var ErrUnavailable = errors.New("keys: worker unavailable")
 // 429: too many for that address, or for brain, in the current window.
 var ErrLimited = errors.New("keys: slow down")
 
-// ErrRefused is an email op the worker refused with 403: a proof that does
-// not hold, or a body it does not take. It says nothing about which.
+// ErrRefused is an email op or a gateway unwrap the worker refused with
+// 403: a proof or an access check that does not hold, or a body it does not
+// take. It says nothing about which.
 var ErrRefused = errors.New("keys: refused")
 
 // WrapRequest is the body of POST /internal/keys/wrap.
@@ -118,12 +119,36 @@ type WrapResponse struct {
 }
 
 // UnwrapRequest is the body of POST /internal/keys/unwrap. Gateway sends an
-// empty SandboxID and no ProxySecret; sandboxd sends both.
+// empty SandboxID, no ProxySecret and the dispatch fields the worker checks
+// again in gateway.dispatch_may_open; sandboxd sends both and no dispatch
+// field.
 type UnwrapRequest struct {
 	Kind        string `json:"kind"`
 	Ref         string `json:"ref"`
 	SandboxID   string `json:"sandbox_id"`
 	ProxySecret []byte `json:"proxy_secret,omitempty"`
+	AccountID   string `json:"account_id,omitempty"`
+	Adapter     string `json:"adapter,omitempty"`
+	BaseURL     string `json:"base_url,omitempty"`
+	PlanKind    string `json:"plan_kind,omitempty"`
+	Mode        string `json:"mode,omitempty"`
+	Person      string `json:"person,omitempty"`
+	Team        string `json:"team,omitempty"`
+}
+
+// GatewayUnwrap is what gateway names when it asks for a credential's data
+// key: the same account, endpoint, mode, person and team it passed to
+// gateway.credential_for_dispatch. Person and Team are empty outside person
+// mode, and Team is empty for no team.
+type GatewayUnwrap struct {
+	AccountID string
+	Ref       string
+	Adapter   string
+	BaseURL   string
+	PlanKind  string
+	Mode      string
+	Person    string
+	Team      string
 }
 
 // UnwrapResponse is the data key of one stored row.
@@ -288,12 +313,27 @@ func (c Client) Wrap(ctx context.Context, kind, ref string) (WrapResponse, error
 	return out, nil
 }
 
-// UnwrapCredential asks for the data key of the credential row ref, as
-// gateway. The caller opens the payload and then wipes the key.
-func (c Client) UnwrapCredential(ctx context.Context, ref string) ([]byte, error) {
-	var out UnwrapResponse
-	if err := c.post(ctx, PathUnwrap, UnwrapRequest{Kind: KindCredential, Ref: ref}, &out); err != nil {
+// UnwrapCredential asks for the data key of the credential row in.Ref, as
+// gateway. The worker answers only while gateway.dispatch_may_open holds for
+// in. A 403 is ErrRefused; any other failure is ErrUnavailable. The caller
+// opens the payload and then wipes the key.
+func (c Client) UnwrapCredential(ctx context.Context, in GatewayUnwrap) ([]byte, error) {
+	raw, err := json.Marshal(UnwrapRequest{Kind: KindCredential, Ref: in.Ref, AccountID: in.AccountID, Adapter: in.Adapter,
+		BaseURL: in.BaseURL, PlanKind: in.PlanKind, Mode: in.Mode, Person: in.Person, Team: in.Team})
+	if err != nil {
+		return nil, ErrUnavailable
+	}
+	body, status, err := c.do(ctx, c.http, http.MethodPost, PathUnwrap, raw, MaxBody)
+	if status == http.StatusForbidden {
+		return nil, ErrRefused
+	}
+	if err != nil {
 		return nil, err
+	}
+	defer clear(body)
+	var out UnwrapResponse
+	if err := json.Unmarshal(body, &out); err != nil {
+		return nil, ErrUnavailable
 	}
 	return out.DataKey, nil
 }

@@ -105,7 +105,7 @@ func decodeMasterKey(v string) ([]byte, error) {
 // DataKeys gets the data key of one stored credential from the worker's
 // key service, as gateway. keys.Client is the one implementation.
 type DataKeys interface {
-	UnwrapCredential(ctx context.Context, ref string) ([]byte, error)
+	UnwrapCredential(ctx context.Context, req workerkeys.GatewayUnwrap) ([]byte, error)
 }
 
 // DBSecrets reads the keys people add from gateway.credentials for the
@@ -163,18 +163,21 @@ func (d DispatchKeys) Read(ctx context.Context, req app.KeyRequest) (app.Key, er
 		return app.Key{}, app.ErrKeyRefused
 	}
 	var person, team any
+	var personStr, teamStr string
 	switch req.Mode {
 	case app.KeyPerson:
 		p, err := uuid.Parse(req.Person)
 		if err != nil {
 			return app.Key{}, app.ErrKeyRefused
 		}
-		person = p.String()
+		personStr = p.String()
+		person = personStr
 		if req.TeamID != "" {
-			team = nilUUID
+			teamStr = nilUUID
 			if t, err := uuid.Parse(req.TeamID); err == nil {
-				team = t.String()
+				teamStr = t.String()
 			}
+			team = teamStr
 		}
 	case app.KeyBYO, app.KeyHouse, app.KeyWorkspace, app.KeyReindex:
 	default:
@@ -189,6 +192,8 @@ func (d DispatchKeys) Read(ctx context.Context, req app.KeyRequest) (app.Key, er
 	defer cancel()
 	acct := req.Link.Account
 	args := []any{account.String(), ref, acct.Adapter, acct.BaseURL, acct.PlanKind, string(req.Mode), person, team}
+	unwrapReq := workerkeys.GatewayUnwrap{AccountID: account.String(), Ref: ref, Adapter: acct.Adapter, BaseURL: acct.BaseURL,
+		PlanKind: acct.PlanKind, Mode: string(req.Mode), Person: personStr, Team: teamStr}
 	key, ciphertext, nonce, err := d.authorize(qctx, args)
 	if err != nil {
 		return app.Key{}, err
@@ -200,7 +205,12 @@ func (d DispatchKeys) Read(ctx context.Context, req app.KeyRequest) (app.Key, er
 		}
 	}
 	if ciphertext != nil && d.Unwrap != nil {
-		plain, mismatch := d.open(qctx, ref, ciphertext, nonce)
+		var plain string
+		var mismatch bool
+		// A refusal by the worker is final: no retry and no Vault.
+		if plain, mismatch, err = d.open(qctx, unwrapReq, ciphertext, nonce); err != nil {
+			return app.Key{}, err
+		}
 		if mismatch {
 			// A rotation committed between the SQL read and the unwrap gives
 			// a data key newer than the ciphertext: read both again, once.
@@ -211,7 +221,9 @@ func (d DispatchKeys) Read(ctx context.Context, req app.KeyRequest) (app.Key, er
 			if ciphertext == nil {
 				return app.Key{}, ErrMissing
 			}
-			plain, _ = d.open(qctx, ref, ciphertext, nonce)
+			if plain, _, err = d.open(qctx, unwrapReq, ciphertext, nonce); err != nil {
+				return app.Key{}, err
+			}
 		}
 		if plain == "" {
 			return app.Key{}, ErrMissing
@@ -250,20 +262,24 @@ func (d DispatchKeys) authorize(ctx context.Context, args []any) (key app.Key, c
 	return key, ciphertext, nonce, nil
 }
 
-// open unwraps ref's data key through the worker and opens the payload with
-// it. mismatch is a payload the data key does not open; "" with no
-// mismatch is any other failure.
-func (d DispatchKeys) open(ctx context.Context, ref string, ciphertext, nonce []byte) (plain string, mismatch bool) {
-	dataKey, err := d.Unwrap.UnwrapCredential(ctx, ref)
+// open unwraps req.Ref's data key through the worker and opens the payload
+// with it. mismatch is a payload the data key does not open. An unwrap the
+// worker refused is app.ErrKeyRefused; any other unwrap failure is
+// ErrMissing.
+func (d DispatchKeys) open(ctx context.Context, req workerkeys.GatewayUnwrap, ciphertext, nonce []byte) (plain string, mismatch bool, err error) {
+	dataKey, err := d.Unwrap.UnwrapCredential(ctx, req)
+	if errors.Is(err, workerkeys.ErrRefused) {
+		return "", false, app.ErrKeyRefused
+	}
 	if err != nil {
-		return "", false
+		return "", false, ErrMissing
 	}
 	defer clear(dataKey)
-	plain, err = domain.OpenData(dataKey, ref, ciphertext, nonce)
+	plain, err = domain.OpenData(dataKey, req.Ref, ciphertext, nonce)
 	if err != nil {
-		return "", true
+		return "", true, nil
 	}
-	return plain, false
+	return plain, false, nil
 }
 
 // WorkerSealer seals the keys a person adds for brain: the worker wraps a

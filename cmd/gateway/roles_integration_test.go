@@ -774,3 +774,71 @@ func TestWorkspaceKeyMode(t *testing.T) {
 	exec(`UPDATE gateway.provider_models SET retired = false WHERE account_id = $1::uuid`, house)
 	refused("no setting", house)
 }
+
+// UPM-485 4.a: gateway.dispatch_may_open is the owner's alone. No service
+// role may call it, gateway's included; the owner gets its answer.
+func TestGatewayRoleCannotCallDispatchMayOpen(t *testing.T) {
+	owner := pgtest.New(t)
+	ctx := t.Context()
+	if err := migrate.Up(ctx, owner, gateway.Schema, gateway.Migrations()); err != nil {
+		t.Fatal(err)
+	}
+	var id string
+	if err := owner.QueryRow(ctx, `
+		INSERT INTO gateway.provider_accounts (name, adapter, credential_ref, plan_kind, house, visibility)
+		VALUES ('may', 'fake', 'may_house', 'local', true, 'everyone') RETURNING id::text`).Scan(&id); err != nil {
+		t.Fatal(err)
+	}
+	const call = `SELECT gateway.dispatch_may_open($1::uuid, 'may_house', 'fake', '', 'local', 'house', NULL, NULL)`
+	var open bool
+	if err := owner.QueryRow(ctx, call, id).Scan(&open); err != nil || !open {
+		t.Fatalf("owner call = %t %v, want true", open, err)
+	}
+	for _, role := range []string{"upmo_gateway", "upmo_app", "upmo_sandbox", "upmo_runner"} {
+		if _, err := pgtest.Login(t, owner, role).Exec(ctx, call, id); sqlState(err) != "42501" {
+			t.Errorf("%s call = %v, want 42501", role, err)
+		}
+		var may bool
+		if err := owner.QueryRow(ctx, `
+			SELECT has_function_privilege($1, 'gateway.dispatch_may_open(uuid, text, text, text, text, text, uuid, uuid)', 'EXECUTE')`, role).Scan(&may); err != nil || may {
+			t.Errorf("%s may execute gateway.dispatch_may_open = %t %v", role, may, err)
+		}
+	}
+}
+
+// UPM-485 4.b: the gateway migration's Down drops gateway.dispatch_may_open.
+func TestGatewayMigrationDownDropsDispatchMayOpen(t *testing.T) {
+	owner := pgtest.New(t)
+	ctx := t.Context()
+	if err := migrate.Up(ctx, owner, gateway.Schema, gateway.Migrations()); err != nil {
+		t.Fatal(err)
+	}
+	count := func() int {
+		t.Helper()
+		var n int
+		if err := owner.QueryRow(ctx, `
+			SELECT count(*) FROM pg_proc AS p JOIN pg_namespace AS n ON n.oid = p.pronamespace
+			WHERE n.nspname = 'gateway' AND p.proname = 'dispatch_may_open'`).Scan(&n); err != nil {
+			t.Fatal(err)
+		}
+		return n
+	}
+	if n := count(); n != 1 {
+		t.Fatalf("gateway.dispatch_may_open after Up = %d, want 1", n)
+	}
+	raw, err := fs.ReadFile(gateway.Migrations(), "00001_gateway.sql")
+	if err != nil {
+		t.Fatal(err)
+	}
+	const marker = "-- +goose Down"
+	_, down, ok := strings.Cut(string(raw), marker)
+	if !ok {
+		t.Fatalf("missing %q in 00001_gateway.sql", marker)
+	}
+	if _, err := owner.Exec(ctx, down); err != nil {
+		t.Fatalf("exec goose Down SQL: %v", err)
+	}
+	if n := count(); n != 0 {
+		t.Fatalf("gateway.dispatch_may_open after Down = %d, want 0", n)
+	}
+}

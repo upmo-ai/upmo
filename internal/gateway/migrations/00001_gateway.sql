@@ -1490,13 +1490,86 @@ $$;
 REVOKE ALL ON FUNCTION gateway.start_embedding_reindex(uuid, text) FROM PUBLIC;
 GRANT EXECUTE ON FUNCTION gateway.start_embedding_reindex(uuid, text) TO upmo_app;
 
+-- The one access rule of a dispatch key read: true only while the caller may
+-- still use the account in mode and the account still holds the ref and the
+-- endpoint the attempt will use. Person and team are NULL outside person
+-- mode. gateway.credential_for_dispatch checks it before it returns the
+-- sealed row, and the worker checks it again before it unwraps that row's
+-- data key for gateway. Only the owner calls it.
+-- +goose StatementBegin
+CREATE FUNCTION gateway.dispatch_may_open(
+  account uuid, ref text, adapter text, base_url text, plan_kind text,
+  mode text, person uuid, team uuid)
+RETURNS boolean
+LANGUAGE plpgsql
+STABLE
+SECURITY DEFINER
+SET search_path = pg_catalog, pg_temp
+AS $$
+BEGIN
+  IF dispatch_may_open.account IS NULL
+     OR dispatch_may_open.adapter IS NULL
+     OR dispatch_may_open.base_url IS NULL
+     OR dispatch_may_open.plan_kind IS NULL
+     OR dispatch_may_open.mode IS NULL
+     OR dispatch_may_open.ref IS NULL
+     OR dispatch_may_open.ref !~ '^[A-Za-z0-9_]+$'
+     OR dispatch_may_open.mode NOT IN ('person', 'byo', 'house', 'workspace', 'reindex')
+     OR (dispatch_may_open.mode = 'person' AND dispatch_may_open.person IS NULL)
+     OR (dispatch_may_open.mode <> 'person' AND (dispatch_may_open.person IS NOT NULL OR dispatch_may_open.team IS NOT NULL)) THEN
+    RETURN false;
+  END IF;
+  RETURN EXISTS (
+    WITH t AS (
+      SELECT CASE
+        WHEN dispatch_may_open.mode <> 'person' THEN '{}'::uuid[]
+        WHEN dispatch_may_open.team IS NULL THEN identity.teams_of(dispatch_may_open.person)
+        WHEN dispatch_may_open.team = ANY (identity.teams_of(dispatch_may_open.person)) THEN ARRAY[dispatch_may_open.team]
+        ELSE '{}'::uuid[]
+      END AS teams
+    )
+    SELECT 1
+    FROM t, gateway.provider_accounts AS a
+    WHERE a.id = dispatch_may_open.account
+      AND a.credential_ref = dispatch_may_open.ref
+      AND a.enabled
+      AND a.adapter = dispatch_may_open.adapter
+      AND a.base_url = dispatch_may_open.base_url
+      AND a.plan_kind = dispatch_may_open.plan_kind
+      AND CASE dispatch_may_open.mode
+        WHEN 'house' THEN a.house
+        WHEN 'byo' THEN NOT a.house
+        WHEN 'workspace' THEN a.id = (SELECT account_id FROM identity.embedding_model())
+          AND (a.house OR a.visibility = 'everyone')
+          AND NOT EXISTS (
+            SELECT 1 FROM gateway.provider_models AS pm
+            WHERE pm.account_id = a.id AND pm.model = (SELECT model FROM identity.embedding_model()) AND pm.retired
+          )
+        WHEN 'reindex' THEN a.id = (SELECT account_id FROM gateway.embedding_reindex WHERE id AND state = 'running')
+          AND (a.house OR a.visibility = 'everyone')
+          AND NOT EXISTS (
+            SELECT 1 FROM gateway.provider_models AS pm
+            WHERE pm.account_id = a.id
+              AND pm.model = (SELECT model FROM gateway.embedding_reindex WHERE id AND state = 'running')
+              AND pm.retired
+          )
+        ELSE identity.can_use(dispatch_may_open.person, t.teams, a.owner_user_id, a.visibility, a.team_ids)
+          AND (a.visibility <> 'private' OR identity.member_providers_allowed_for(dispatch_may_open.person))
+      END
+  );
+END;
+$$;
+-- +goose StatementEnd
+
+REVOKE ALL ON FUNCTION gateway.dispatch_may_open(uuid, text, text, text, text, text, uuid, uuid) FROM PUBLIC;
+
 -- The one credential read the gateway has: before every completion request,
--- one statement checks that the caller may still use the account, that the
--- account still holds the ref and the endpoint the attempt will use, and
--- returns the account's visibility, which the attempt is billed by, with the
--- sealed payload (NULL when the key lives in env or Vault). That snapshot is
--- the authorization point. Every refusal is the same marked
--- 42501, so the gateway tells it apart from a missing grant.
+-- one statement checks gateway.dispatch_may_open, so the caller may still use
+-- the account and the account still holds the ref and the endpoint the
+-- attempt will use, and returns the account's visibility, which the attempt
+-- is billed by, with the sealed payload (NULL when the key lives in env or
+-- Vault). That snapshot is the authorization point. Every refusal is the
+-- same marked 42501, so the gateway tells it apart from a missing grant.
 -- Inside a definer current_user is the owner, so the caller is checked by
 -- its login: the gateway logs in as upmo_gateway.
 -- +goose StatementBegin
@@ -1511,15 +1584,10 @@ SET search_path = pg_catalog, pg_temp
 AS $$
 BEGIN
   IF session_user <> 'upmo_gateway'
-     OR credential_for_dispatch.account IS NULL
-     OR credential_for_dispatch.adapter IS NULL
-     OR credential_for_dispatch.base_url IS NULL
-     OR credential_for_dispatch.plan_kind IS NULL
-     OR credential_for_dispatch.mode IS NULL
-     OR credential_for_dispatch.ref IS NULL
-     OR credential_for_dispatch.ref !~ '^[A-Za-z0-9_]+$'
-     OR credential_for_dispatch.mode NOT IN ('person', 'byo', 'house', 'workspace', 'reindex')
-     OR (credential_for_dispatch.mode = 'person' AND credential_for_dispatch.person IS NULL) THEN
+     OR gateway.dispatch_may_open(
+       credential_for_dispatch.account, credential_for_dispatch.ref, credential_for_dispatch.adapter,
+       credential_for_dispatch.base_url, credential_for_dispatch.plan_kind, credential_for_dispatch.mode,
+       credential_for_dispatch.person, credential_for_dispatch.team) IS NOT TRUE THEN
     RAISE EXCEPTION 'gateway: dispatch credential refused' USING ERRCODE = '42501', CONSTRAINT = 'credential_for_dispatch';
   END IF;
   RETURN QUERY
@@ -1541,31 +1609,7 @@ BEGIN
     FROM t, gateway.provider_accounts AS a
     LEFT JOIN gateway.credentials AS c ON c.ref = a.credential_ref
     WHERE a.id = credential_for_dispatch.account
-      AND a.credential_ref = credential_for_dispatch.ref
-      AND a.enabled
-      AND a.adapter = credential_for_dispatch.adapter
-      AND a.base_url = credential_for_dispatch.base_url
-      AND a.plan_kind = credential_for_dispatch.plan_kind
-      AND CASE credential_for_dispatch.mode
-        WHEN 'house' THEN a.house
-        WHEN 'byo' THEN NOT a.house
-        WHEN 'workspace' THEN a.id = (SELECT account_id FROM identity.embedding_model())
-          AND (a.house OR a.visibility = 'everyone')
-          AND NOT EXISTS (
-            SELECT 1 FROM gateway.provider_models AS pm
-            WHERE pm.account_id = a.id AND pm.model = (SELECT model FROM identity.embedding_model()) AND pm.retired
-          )
-        WHEN 'reindex' THEN a.id = (SELECT account_id FROM gateway.embedding_reindex WHERE id AND state = 'running')
-          AND (a.house OR a.visibility = 'everyone')
-          AND NOT EXISTS (
-            SELECT 1 FROM gateway.provider_models AS pm
-            WHERE pm.account_id = a.id
-              AND pm.model = (SELECT model FROM gateway.embedding_reindex WHERE id AND state = 'running')
-              AND pm.retired
-          )
-        ELSE identity.can_use(credential_for_dispatch.person, t.teams, a.owner_user_id, a.visibility, a.team_ids)
-          AND (a.visibility <> 'private' OR identity.member_providers_allowed_for(credential_for_dispatch.person))
-      END;
+      AND a.credential_ref = credential_for_dispatch.ref;
   IF NOT FOUND THEN
     RAISE EXCEPTION 'gateway: dispatch credential refused' USING ERRCODE = '42501', CONSTRAINT = 'credential_for_dispatch';
   END IF;
@@ -1579,6 +1623,7 @@ GRANT EXECUTE ON FUNCTION gateway.credential_for_dispatch(uuid, text, text, text
 -- +goose Down
 
 DROP FUNCTION IF EXISTS gateway.credential_for_dispatch(uuid, text, text, text, text, text, uuid, uuid);
+DROP FUNCTION IF EXISTS gateway.dispatch_may_open(uuid, text, text, text, text, text, uuid, uuid);
 DROP FUNCTION IF EXISTS gateway.embedding_reindex_size();
 DROP FUNCTION IF EXISTS gateway.start_embedding_reindex(uuid, text);
 DROP TABLE IF EXISTS gateway.embedding_reindex;
