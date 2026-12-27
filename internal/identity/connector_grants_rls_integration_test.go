@@ -6,6 +6,7 @@ import (
 	"context"
 	"encoding/json"
 	"net/http"
+	"net/http/httptest"
 	"strings"
 	"testing"
 
@@ -349,6 +350,10 @@ func TestConnectorGrantsDownUp(t *testing.T) {
 	for _, fn := range []string{
 		"identity.connector_grant_save(bytea, text, text, text[], text, boolean)",
 		"identity.connector_grant_delete(bytea, text)",
+		"identity.member_connectors_allowed_for(uuid)",
+		"identity.member_connectors_allowed()",
+		"identity.member_agents_allowed()",
+		"identity.may_manage_agent(uuid, text)",
 	} {
 		var proc *string
 		if err := owner.QueryRow(ctx, `SELECT to_regprocedure($1)::text`, fn).Scan(&proc); err != nil || proc != nil {
@@ -465,6 +470,7 @@ func grantOwnerHeldToForce(t *testing.T, r *passkeyRig) {
 		`GRANT USAGE ON SCHEMA identity TO ` + role,
 		`GRANT SELECT ON identity.sessions TO ` + role,
 		`GRANT SELECT, UPDATE ON identity.users TO ` + role,
+		`GRANT EXECUTE ON FUNCTION identity.member_connectors_allowed_for(uuid) TO ` + role,
 	} {
 		if _, err := r.owner.Exec(r.ctx, stmt); err != nil {
 			t.Fatalf("%s: %v", stmt, err)
@@ -679,4 +685,159 @@ func TestConnectorGrantConcurrentEditAudit(t *testing.T) {
 	if got := storedGrant(t, r.ctx, r.owner, r.ada, "github"); got != "these upmo-ai/upmo allow" {
 		t.Fatalf("github = %q, want these upmo-ai/upmo allow", got)
 	}
+}
+
+// UPM-560 1.a and 2.a: with allow_member_connectors off, only a person who
+// manages settings may save or remove their own grant. The refused member
+// holds connectors:manage, so only the switch refuses them. Reads stay open.
+func TestMemberConnectorsSwitch(t *testing.T) {
+	t.Run("http", func(t *testing.T) {
+		r := newStepUpRig(t)
+		if _, err := r.owner.Exec(r.ctx, `INSERT INTO identity.roles (name, permissions) VALUES
+			('Connector desk', ARRAY['connectors:manage']), ('Manager', ARRAY['members:manage', 'settings:manage'])`); err != nil {
+			t.Fatal(err)
+		}
+		r.stepUp(t)
+		type person struct {
+			role    string
+			allowed bool
+			user    domain.UserID
+			cookie  string
+		}
+		people := []*person{
+			{role: "Viewer"}, {role: "Connector desk"},
+			{role: "Manager", allowed: true}, {role: "Admin", allowed: true},
+		}
+		for i, p := range people {
+			p.user, p.cookie = r.grantPerson(t, p.role, "p"+string(rune('a'+i))+"@example.com", p.role)
+			if _, err := r.owner.Exec(r.ctx, adaGithubGrant, p.user); err != nil {
+				t.Fatal(err)
+			}
+		}
+		setSwitch := func(on bool) {
+			t.Helper()
+			if _, err := r.owner.Exec(r.ctx, `UPDATE identity.workspace SET allow_member_connectors = $1 WHERE id`, on); err != nil {
+				t.Fatal(err)
+			}
+		}
+		const edit = `{"resource_scope":"all","resource_ids":[],"changes":"block"}`
+		setSwitch(false)
+		for _, p := range people {
+			listed := call(r.mux, http.MethodGet, "/api/connector-grants", p.cookie, nil)
+			if body := `[{"changes":"ask","connector":"github","resource_ids":[],"resource_scope":"all"}]` + "\n"; listed.Code != http.StatusOK || listed.Body.String() != body {
+				t.Fatalf("off, %s list = %d %q, want 200 %q", p.role, listed.Code, listed.Body.String(), body)
+			}
+			created := call(r.mux, http.MethodPut, "/api/connector-grants/slack", p.cookie, []byte(grantBody))
+			edited := grantCall(r.mux, http.MethodPut, "/api/connector-grants/github", p.cookie, []byte(edit), "*")
+			if !p.allowed {
+				removed := call(r.mux, http.MethodDelete, "/api/connector-grants/github", p.cookie, nil)
+				for step, rec := range map[string]*httptest.ResponseRecorder{"create": created, "edit": edited, "delete": removed} {
+					if rec.Code != http.StatusForbidden || rec.Body.String() != grantRefused {
+						t.Errorf("off, %s %s = %d %q, want 403 %q", p.role, step, rec.Code, rec.Body.String(), grantRefused)
+					}
+				}
+				if got := storedGrant(t, r.ctx, r.owner, p.user, "github"); got != "all  ask" {
+					t.Errorf("off, %s github = %q, want all  ask", p.role, got)
+				}
+				if got := storedGrant(t, r.ctx, r.owner, p.user, "slack"); got != "" {
+					t.Errorf("off, %s slack = %q, want none", p.role, got)
+				}
+				continue
+			}
+			if created.Code != http.StatusOK || edited.Code != http.StatusOK {
+				t.Errorf("off, %s create = %d %s, edit = %d %s, want 200 200", p.role, created.Code, created.Body.String(), edited.Code, edited.Body.String())
+			}
+			if removed := call(r.mux, http.MethodDelete, "/api/connector-grants/github", p.cookie, nil); removed.Code != http.StatusNoContent {
+				t.Errorf("off, %s delete = %d %s, want 204", p.role, removed.Code, removed.Body.String())
+			}
+			if got := storedGrant(t, r.ctx, r.owner, p.user, "github"); got != "" {
+				t.Errorf("off, %s github after delete = %q, want none", p.role, got)
+			}
+		}
+		setSwitch(true)
+		desk := people[1]
+		if edited := grantCall(r.mux, http.MethodPut, "/api/connector-grants/github", desk.cookie, []byte(edit), "*"); edited.Code != http.StatusOK {
+			t.Fatalf("on again, Connector desk edit = %d %s, want 200", edited.Code, edited.Body.String())
+		}
+	})
+
+	t.Run("definers", func(t *testing.T) {
+		r := newPasskeyRig(t)
+		admin := r.person(t, "admin@example.com", "admin", false)
+		gone := r.person(t, "gone@example.com", "admin", true)
+		if _, err := r.owner.Exec(r.ctx, adaGithubGrant, r.bob); err != nil {
+			t.Fatal(err)
+		}
+		allowedFor := func(step string, want map[string]bool) {
+			t.Helper()
+			for name, user := range map[string]*domain.UserID{"ada": &r.ada, "bob": &r.bob, "admin": &admin, "disabled admin": &gone, "nobody": nil} {
+				var arg any
+				if user != nil {
+					arg = user.String()
+				}
+				var got bool
+				if err := r.owner.QueryRow(r.ctx, `SELECT identity.member_connectors_allowed_for($1::uuid)`, arg).Scan(&got); err != nil {
+					t.Fatalf("%s: member_connectors_allowed_for(%s): %v", step, name, err)
+				}
+				if got != want[name] {
+					t.Errorf("%s: member_connectors_allowed_for(%s) = %v, want %v", step, name, got, want[name])
+				}
+				var session bool
+				tx, err := r.app.Begin(r.ctx)
+				if err != nil {
+					t.Fatal(err)
+				}
+				if arg != nil {
+					if _, err := tx.Exec(r.ctx, `SELECT set_config('upmo.user_id', $1, true)`, arg); err != nil {
+						t.Fatal(err)
+					}
+				}
+				err = tx.QueryRow(r.ctx, `SELECT identity.member_connectors_allowed()`).Scan(&session)
+				_ = tx.Rollback(r.ctx)
+				if err != nil || session != want[name] {
+					t.Errorf("%s: member_connectors_allowed() as %s = %v %v, want %v", step, name, session, err, want[name])
+				}
+			}
+		}
+		allowedFor("on", map[string]bool{"ada": true, "bob": true, "admin": true, "disabled admin": true, "nobody": true})
+		if _, err := r.owner.Exec(r.ctx, `UPDATE identity.workspace SET allow_member_connectors = false WHERE id`); err != nil {
+			t.Fatal(err)
+		}
+		off := map[string]bool{"ada": true, "admin": true}
+		allowedFor("off", off)
+
+		if _, _, err := r.saveGrant(t, nil, r.bobSess, "slack", "all", []string{}, "ask", false); pgCode(err) != "42501" {
+			t.Errorf("off, Bob's create = %v, want 42501", err)
+		}
+		if _, _, err := r.saveGrant(t, nil, r.bobSess, "github", "all", []string{}, "block", true); pgCode(err) != "42501" {
+			t.Errorf("off, Bob's edit = %v, want 42501", err)
+		}
+		if _, _, err := r.deleteGrant(t, nil, r.bobSess, "github"); pgCode(err) != "42501" {
+			t.Errorf("off, Bob's delete = %v, want 42501", err)
+		}
+		if got := storedGrant(t, r.ctx, r.owner, r.bob, "github"); got != "all  ask" {
+			t.Errorf("off, Bob's github = %q, want all  ask", got)
+		}
+		if got := storedGrant(t, r.ctx, r.owner, r.bob, "slack"); got != "" {
+			t.Errorf("off, Bob's slack = %q, want none", got)
+		}
+		if got, _, err := r.saveGrant(t, nil, r.adaSess, "slack", "all", []string{}, "ask", false); err != nil || !got.written {
+			t.Errorf("off, Ada's create = %+v %v, want written", got, err)
+		}
+		if gone, _, err := r.deleteGrant(t, nil, r.adaSess, "slack"); err != nil || !gone {
+			t.Errorf("off, Ada's delete = %v %v, want removed", gone, err)
+		}
+
+		// No workspace row reads as off: only settings managers pass.
+		if _, err := r.owner.Exec(r.ctx, `UPDATE identity.workspace SET allow_member_connectors = true WHERE id`); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := r.owner.Exec(r.ctx, `DELETE FROM identity.workspace WHERE id`); err != nil {
+			t.Fatal(err)
+		}
+		allowedFor("no workspace row", off)
+		if _, _, err := r.saveGrant(t, nil, r.bobSess, "slack", "all", []string{}, "ask", false); pgCode(err) != "42501" {
+			t.Errorf("no workspace row, Bob's create = %v, want 42501", err)
+		}
+	})
 }

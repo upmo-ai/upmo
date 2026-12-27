@@ -11,17 +11,25 @@ import { readCanShare } from "../providers/sharing";
 export const WORKSPACE_SETTINGS_KEY = [...WORKSPACE_KEY, "settings"] as const;
 
 export const memberRoutesOffCopy = "Your workspace has turned off member routes.";
+export const memberConnectorsOffCopy = "Your workspace has turned off member connectors.";
+export const memberAgentsOffCopy = "Your workspace has turned off member agents.";
+
+type MemberSwitch = "allow_member_routes" | "allow_member_connectors" | "allow_member_agents";
 
 /**
- * Whether the workspace has turned off this person's own routes: a read says
- * the switch is off and a read says they may not share. A read that is still
- * pending or failed counts as on, since the server decides.
+ * Whether the workspace has turned off this person's own items of one kind: a
+ * read says the switch is off and a read says they may not share (they lack
+ * settings:manage). A read that is still pending or failed counts as on,
+ * since the server decides.
  */
-export function useMemberRoutesOff(): boolean {
+export function useMemberSwitchOff(field: MemberSwitch): boolean {
   const api = useApi();
   const workspace = useQuery({ queryKey: WORKSPACE_SETTINGS_KEY, queryFn: () => api.workspace() });
   const canShare = useQuery({ queryKey: [...PROVIDERS_KEY, "sharing", "strict"], queryFn: readCanShare });
-  return (
-    workspace.isSuccess && workspace.data.allow_member_routes === false && canShare.isSuccess && canShare.data === false
-  );
+  return workspace.isSuccess && workspace.data[field] === false && canShare.isSuccess && canShare.data === false;
+}
+
+/** Whether the workspace has turned off this person's own routes. */
+export function useMemberRoutesOff(): boolean {
+  return useMemberSwitchOff("allow_member_routes");
 }
