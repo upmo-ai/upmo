@@ -28,6 +28,6 @@ func init() {
 	// The worker writes these through audit.record_keys, never through Record,
 	// in the same {fields, values} shape, so the sealer keeps the values.
 	for _, a := range []Action{KeysWrap, KeysUnwrap, KeysProviderTest, KeysPasswordVerify, KeysIndexMAC, KeysEmail} {
-		register(a, "data_key", classAPIActivity, activityUnknown, "account_id", "audience", "kind", "op", "ref", "ref_digest", "sandbox_id")
+		register(a, "data_key", classAPIActivity, activityUnknown, "account_id", "audience", "kind", "mode", "op", "ref", "ref_digest", "sandbox_id")
 	}
 }
