@@ -130,6 +130,20 @@ func (s Service) Lookup(ctx context.Context, text string) (Session, error) {
 	return Session{ID: row.ID, UserID: row.UserID, Expires: row.Expires, Method: row.Method, SignedIn: row.SignedIn, RoleID: row.RoleID, TokenHash: hash, AvatarKey: row.AvatarKey}, nil
 }
 
+// Live is the unexpired session behind a token hash, for the worker, which
+// gets the hash and never the cookie. It neither touches nor ends the row.
+// Any session that is not live is ErrNotSignedIn.
+func (s Service) Live(ctx context.Context, hash []byte) (Session, error) {
+	row, found, err := s.Store.Find(ctx, hash)
+	if err != nil {
+		return Session{}, err
+	}
+	if !found || domain.Ended(row.LastSeen, row.Expires, s.now(), s.Idle) {
+		return Session{}, ErrNotSignedIn
+	}
+	return Session{ID: row.ID, UserID: row.UserID, Expires: row.Expires, Method: row.Method, SignedIn: row.SignedIn, RoleID: row.RoleID, TokenHash: hash, AvatarKey: row.AvatarKey}, nil
+}
+
 // EndOthers ends every session for user except keep.
 func (s Service) EndOthers(ctx context.Context, user domain.UserID, keep string) error {
 	return s.Store.DeleteOthers(ctx, user, keep)

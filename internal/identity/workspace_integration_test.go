@@ -28,6 +28,7 @@ import (
 	"github.com/upmo-ai/upmo/internal/identity/domain"
 	"github.com/upmo-ai/upmo/internal/testutil/pgtest"
 	"github.com/upmo-ai/upmo/internal/testutil/sealer"
+	"github.com/upmo-ai/upmo/internal/testutil/workerkeys"
 )
 
 func TestWorkspaceMigrationAndRLS(t *testing.T) {
@@ -270,11 +271,11 @@ func TestWorkspaceHTTP(t *testing.T) {
 	adminID := seedUserWithRole(t, ownerPool, ctx, "bob@example.com", "Bob", "admin")
 	memberID := seedUserWithRole(t, ownerPool, ctx, "lee@example.com", "Lee", "member")
 
-	adminToken, _, err := sessions.Start(ctx, adminID, "passkey", "")
+	adminToken, _, err := ownerSessions(sessions, ownerPool).Start(ctx, adminID, "passkey", "")
 	if err != nil {
 		t.Fatal(err)
 	}
-	memberToken, _, err := sessions.Start(ctx, memberID, "passkey", "")
+	memberToken, _, err := ownerSessions(sessions, ownerPool).Start(ctx, memberID, "passkey", "")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -423,14 +424,19 @@ func TestSSOEnforcement(t *testing.T) {
 	nowFn := func() time.Time { return clock }
 	sessions := identity.Sessions(pool, domain.IdleTimeout, domain.MaxAge)
 	sessions.Now = nowFn
+	worker := workerkeys.StartAt(t, ownerPool, sealer.Ring(t), nowFn)
 	passwords := identity.Passwords(pool, sealer.NewEmail(t), sessions)
-	passwords.Keys = sealer.Passwords(t, ownerPool)
+	passwords.Keys = sealer.PasswordsOn(t, worker)
 	passwords.Now = nowFn
-	passkeys, err := identity.Passkeys(pool, sealer.WorkerEmail(t, ownerPool), sessions, "http://localhost:5173", "localhost", log)
+	passkeys, err := identity.Passkeys(pool, sealer.WorkerEmailOn(t, worker), sessions, "http://localhost:5173", "localhost", log)
 	if err != nil {
 		t.Fatal(err)
 	}
 	passkeys.Now = nowFn
+	passkeys.Worker = worker.Auth(t)
+	passwords.Worker = passkeys.Worker
+	// Links and sessions are seeded as the worker writes them.
+	links, seeded := asOwner(passkeys, ownerPool), ownerSessions(sessions, ownerPool)
 	mux := http.NewServeMux()
 	identity.MountSessions(mux, sessions, log, passwords.HasPassword)
 	identity.MountPasskeys(mux, passkeys, passwords, nil)
@@ -464,19 +470,19 @@ func TestSSOEnforcement(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	ownerLink, err := passkeys.IssueLink(ctx, ownerID, "recover")
+	ownerLink, err := links.IssueLink(ctx, ownerID, "recover")
 	if err != nil {
 		t.Fatal(err)
 	}
 	finishLink(t, mux, ownerSoft, ownerLink)
-	memberLink, err := passkeys.IssueLink(ctx, memberID, "recover")
+	memberLink, err := links.IssueLink(ctx, memberID, "recover")
 	if err != nil {
 		t.Fatal(err)
 	}
 	finishLink(t, mux, memberSoft, memberLink)
 
 	// Enable sso_required via owner session.
-	ownerSess, _, err := sessions.Start(ctx, ownerID, "passkey", "")
+	ownerSess, _, err := seeded.Start(ctx, ownerID, "passkey", "")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -526,7 +532,7 @@ func TestSSOEnforcement(t *testing.T) {
 	// 4. Non-owner non-SSO link sign-in refused with 403 and link remains unspent.
 	for _, purpose := range []string{"recover", "invite", "sign_in"} {
 		clock = clock.Add(2 * time.Minute)
-		tok, err := passkeys.IssueLink(ctx, memberID, purpose)
+		tok, err := links.IssueLink(ctx, memberID, purpose)
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -555,7 +561,7 @@ func TestSSOEnforcement(t *testing.T) {
 
 	// 5. Non-owner 'sso' link sign-in succeeds and records sign_in_method='sso'.
 	clock = clock.Add(2 * time.Minute)
-	ssoTok, err := passkeys.IssueLink(ctx, memberID, "sso")
+	ssoTok, err := links.IssueLink(ctx, memberID, "sso")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -570,10 +576,10 @@ func TestSSOEnforcement(t *testing.T) {
 	}
 
 	// 6. Direct sessions.Start with non-'sso' method for non-owner is also refused at store boundary.
-	if _, _, err := sessions.Start(ctx, adminID, "password", ""); !errors.Is(err, identity.ErrSSORequired) {
+	if _, _, err := seeded.Start(ctx, adminID, "password", ""); !errors.Is(err, identity.ErrSSORequired) {
 		t.Fatalf("direct admin sessions.Start(password) = %v, want ErrSSORequired", err)
 	}
-	if _, _, err := sessions.Start(ctx, memberID, "sso", ""); err != nil {
+	if _, _, err := seeded.Start(ctx, memberID, "sso", ""); err != nil {
 		t.Fatalf("direct member sessions.Start(sso) = %v", err)
 	}
 
@@ -599,7 +605,7 @@ func TestSSOEnforcement(t *testing.T) {
 		t.Fatalf("owner break-glass passkey = %d %s", ownerPasskeyRes.Code, ownerPasskeyRes.Body.String())
 	}
 
-	ownerRecoverTok, err := passkeys.IssueLink(ctx, ownerID, "recover")
+	ownerRecoverTok, err := links.IssueLink(ctx, ownerID, "recover")
 	if err != nil {
 		t.Fatal(err)
 	}

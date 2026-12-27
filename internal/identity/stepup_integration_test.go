@@ -26,6 +26,7 @@ import (
 	"github.com/upmo-ai/upmo/internal/identity/domain"
 	"github.com/upmo-ai/upmo/internal/testutil/pgtest"
 	"github.com/upmo-ai/upmo/internal/testutil/sealer"
+	"github.com/upmo-ai/upmo/internal/testutil/workerkeys"
 )
 
 const (
@@ -47,6 +48,7 @@ type stepUpRig struct {
 	day       time.Time
 	passkeys  app.Passkeys
 	passwords app.Passwords
+	worker    *workerkeys.Worker
 	soft      *webauthn.Soft
 	ada       domain.UserID
 	cookie    string
@@ -58,7 +60,8 @@ func newStepUpRig(t *testing.T) *stepUpRig {
 	day := dbNow(t, ctx, owner).Truncate(time.Minute).Add(-11 * time.Minute)
 	clock := day.Add(11 * time.Minute)
 	now := func() time.Time { return clock }
-	emails := sealer.WorkerEmail(t, owner)
+	worker := workerkeys.StartAt(t, owner, sealer.Ring(t), now)
+	emails := sealer.WorkerEmailOn(t, worker)
 	log := slog.New(slog.NewTextHandler(io.Discard, nil))
 	sessions := identity.Sessions(pool, domain.IdleTimeout, domain.MaxAge)
 	sessions.Now = now
@@ -67,9 +70,11 @@ func newStepUpRig(t *testing.T) *stepUpRig {
 		t.Fatal(err)
 	}
 	passkeys.Now = now
+	passkeys.Worker = worker.Auth(t)
 	passwords := identity.Passwords(pool, emails, sessions)
-	passwords.Keys = sealer.Passwords(t, owner)
+	passwords.Keys = sealer.PasswordsOn(t, worker)
 	passwords.Now = now
+	passwords.Worker = passkeys.Worker
 	mux := http.NewServeMux()
 	identity.MountSessions(mux, sessions, log, passwords.HasPassword)
 	identity.MountPasskeys(mux, passkeys, passwords, nil)
@@ -84,7 +89,7 @@ func newStepUpRig(t *testing.T) *stepUpRig {
 	if err != nil {
 		t.Fatal(err)
 	}
-	r := &stepUpRig{owner: owner, pool: pool, ctx: ctx, mux: mux, clock: &clock, day: day, passkeys: passkeys, passwords: passwords, soft: soft}
+	r := &stepUpRig{owner: owner, pool: pool, ctx: ctx, mux: mux, clock: &clock, day: day, passkeys: passkeys, passwords: passwords, worker: worker, soft: soft}
 	r.cookie = finishLink(t, mux, soft, token)
 	r.ada = adaID(t, ctx, pool)
 	return r
@@ -254,7 +259,7 @@ func TestStepUpPasswordVerify(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	bobCookie, bobSession, err := r.passkeys.Sessions.Start(r.ctx, bob, "password", "")
+	bobCookie, bobSession, err := ownerSessions(r.passkeys.Sessions, r.owner).Start(r.ctx, bob, "password", "")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -277,7 +282,8 @@ func TestStepUpPasswordVerify(t *testing.T) {
 // A password never refreshes the session of an account that has a passkey.
 func TestRefreshRefusesPasswordOnPasskeyAccount(t *testing.T) {
 	r := newStepUpRig(t)
-	sessions := r.passkeys.Sessions.Store.(postgres.Sessions)
+	// Refresh runs in the worker, on the owner pool.
+	sessions := postgres.Sessions{Pool: r.owner}
 	stale := r.when(-24, 11)
 	r.at(t, r.ada, "passkey", stale)
 
@@ -301,7 +307,7 @@ func TestRefreshRefusesPasswordOnPasskeyAccount(t *testing.T) {
 func TestRefreshPasswordRacesPasskeyAdd(t *testing.T) {
 	r := newStepUpRig(t)
 	bob := r.seedPerson(t, "bob@example.com", "Bob")
-	_, bobSession, err := r.passkeys.Sessions.Start(r.ctx, bob, "password", "")
+	_, bobSession, err := ownerSessions(r.passkeys.Sessions, r.owner).Start(r.ctx, bob, "password", "")
 	if err != nil {
 		t.Fatal(err)
 	}

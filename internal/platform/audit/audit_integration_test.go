@@ -94,7 +94,8 @@ func signOutServer(t *testing.T, owner, app *pgxpool.Pool) (http.Handler, string
 	if err != nil {
 		t.Fatal(err)
 	}
-	text, session, err := sessions.Start(ctx, uid, "passkey", "")
+	// The worker starts sessions, on the owner pool.
+	text, session, err := identity.Sessions(owner, identity.IdleTimeout, identity.MaxAge).Start(ctx, uid, "passkey", "")
 	if err != nil {
 		t.Fatal(err)
 	}

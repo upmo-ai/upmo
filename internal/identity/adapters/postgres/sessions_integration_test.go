@@ -4,12 +4,14 @@ package postgres_test
 
 import (
 	"context"
+	"errors"
 	"testing"
 	"time"
 
 	"github.com/jackc/pgx/v5/pgxpool"
 
 	"github.com/upmo-ai/upmo/internal/identity"
+	"github.com/upmo-ai/upmo/internal/identity/adapters/postgres"
 	"github.com/upmo-ai/upmo/internal/identity/app"
 	"github.com/upmo-ai/upmo/internal/identity/domain"
 	"github.com/upmo-ai/upmo/internal/platform/audit"
@@ -32,12 +34,15 @@ func TestSessions(t *testing.T) {
 	now := time.Date(2026, 8, 5, 12, 0, 0, 0, time.UTC)
 	svc := identity.Sessions(pool, domain.IdleTimeout, domain.MaxAge)
 	svc.Now = func() time.Time { return now }
+	// The worker starts sessions, on the owner pool.
+	minted := svc
+	minted.Store = postgres.Sessions{Pool: owner}
 
-	adaText, adaSession, err := svc.Start(ctx, ada, "passkey", "")
+	adaText, adaSession, err := minted.Start(ctx, ada, "passkey", "")
 	if err != nil {
 		t.Fatal(err)
 	}
-	leeText, _, err := svc.Start(ctx, lee, "passkey", "")
+	leeText, _, err := minted.Start(ctx, lee, "passkey", "")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -78,7 +83,7 @@ func TestSessions(t *testing.T) {
 		t.Fatalf("EndSessions left a session: %v", err)
 	}
 
-	text, _, err := svc.Start(ctx, ada, "passkey", "")
+	text, _, err := minted.Start(ctx, ada, "passkey", "")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -99,14 +104,14 @@ func TestSessions(t *testing.T) {
 	if _, err := owner.Exec(ctx, `UPDATE identity.users SET disabled_at = NULL WHERE id = $1`, ada); err != nil {
 		t.Fatal(err)
 	}
-	if _, _, err := svc.Start(ctx, ada, "passkey", ""); err != nil {
+	if _, _, err := minted.Start(ctx, ada, "passkey", ""); err != nil {
 		t.Fatal(err)
 	}
 	if _, err := owner.Exec(ctx, `UPDATE identity.users SET disabled_at = now() WHERE id = $1`, ada); err != nil {
 		t.Fatal(err)
 	}
 	token := mustToken(t)
-	if _, err := pool.Exec(ctx, `
+	if _, err := owner.Exec(ctx, `
 		INSERT INTO identity.sessions (user_id, token_hash, created_at, last_seen_at, expires_at)
 		VALUES ($1, $2, $3, $3, $4)`, ada, domain.Hash(token), now, now.Add(time.Hour)); err != nil {
 		t.Fatal(err)
@@ -119,16 +124,79 @@ func TestSessions(t *testing.T) {
 		t.Fatal(err)
 	}
 	old := mustToken(t)
-	if _, err := pool.Exec(ctx, `
+	if _, err := owner.Exec(ctx, `
 		INSERT INTO identity.sessions (user_id, token_hash, created_at, last_seen_at, expires_at)
 		VALUES ($1, $2, $3, $3, $4)`, ada, domain.Hash(old), now.Add(-48*time.Hour), now.Add(-24*time.Hour)); err != nil {
 		t.Fatal(err)
 	}
-	if _, _, err := svc.Start(ctx, ada, "passkey", ""); err != nil {
+	if _, _, err := minted.Start(ctx, ada, "passkey", ""); err != nil {
 		t.Fatal(err)
 	}
 	if _, err := svc.Lookup(ctx, domain.EncodeToken(old)); err != app.ErrNotFound {
 		t.Fatalf("ended session survived a new start: %v", err)
+	}
+}
+
+// Invariant 8: a password step-up that waits on the person's row lock while
+// the session is deleted refreshes nothing, says not signed in, and records
+// no step-up.
+func TestRefreshFailsWhenSessionDeletedDuringLock(t *testing.T) {
+	owner := pgtest.New(t)
+	ctx := context.Background()
+	if err := audit.Up(ctx, owner); err != nil {
+		t.Fatal(err)
+	}
+	if err := migrate.Up(ctx, owner, identity.Schema, identity.Migrations()); err != nil {
+		t.Fatal(err)
+	}
+	ada := user(t, ctx, owner, "ada@example.com")
+	_, session, err := identity.Sessions(owner, domain.IdleTimeout, domain.MaxAge).Start(ctx, ada, "password", "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	lock, err := owner.Begin(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = lock.Rollback(ctx) }()
+	if _, err := lock.Exec(ctx, `SELECT 1 FROM identity.users WHERE id = $1 FOR UPDATE`, ada); err != nil {
+		t.Fatal(err)
+	}
+	done := make(chan error, 1)
+	go func() {
+		done <- postgres.Sessions{Pool: owner}.Refresh(ctx, session.ID, "password", time.Now())
+	}()
+	deadline := time.Now().Add(10 * time.Second)
+	for {
+		var waiting int
+		if err := owner.QueryRow(ctx, `
+			SELECT count(*) FROM pg_stat_activity
+			WHERE datname = current_database() AND wait_event_type = 'Lock' AND query LIKE '%FOR NO KEY UPDATE%'`).Scan(&waiting); err != nil {
+			t.Fatal(err)
+		}
+		if waiting == 1 {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatal("the refresh never waited on the person's row")
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	if _, err := lock.Exec(ctx, `DELETE FROM identity.sessions WHERE id = $1`, session.ID); err != nil {
+		t.Fatal(err)
+	}
+	if err := lock.Commit(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if err := <-done; !errors.Is(err, app.ErrNotSignedIn) {
+		t.Fatalf("refresh of a deleted session = %v, want %v", err, app.ErrNotSignedIn)
+	}
+	var stepUps int
+	if err := owner.QueryRow(ctx, `SELECT count(*) FROM audit.pending WHERE action = 'auth.step_up'`).Scan(&stepUps); err != nil {
+		t.Fatal(err)
+	}
+	if stepUps != 0 {
+		t.Fatalf("auth.step_up rows = %d, want 0", stepUps)
 	}
 }
 

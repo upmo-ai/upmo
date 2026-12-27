@@ -18,10 +18,177 @@ import (
 	"github.com/upmo-ai/upmo/internal/identity"
 	httpapi "github.com/upmo-ai/upmo/internal/identity/adapters/http"
 	"github.com/upmo-ai/upmo/internal/identity/adapters/webauthn"
+	"github.com/upmo-ai/upmo/internal/identity/app"
 	"github.com/upmo-ai/upmo/internal/identity/domain"
+	"github.com/upmo-ai/upmo/internal/platform/audit"
 	"github.com/upmo-ai/upmo/internal/testutil/sealer"
 	"github.com/upmo-ai/upmo/internal/testutil/workerkeys"
 )
+
+// authRig is brain's identity routes on the app pool behind the audit
+// middleware, and the real worker on the owner pool, on one clock that
+// starts at the database's now.
+type authRig struct {
+	owner, app *pgxpool.Pool
+	ctx        context.Context
+	clock      time.Time
+	worker     *workerkeys.Worker
+	passkeys   app.Passkeys
+	mux        http.Handler
+}
+
+func newAuthRig(t *testing.T) *authRig {
+	t.Helper()
+	owner, pool, ctx := upBoth(t)
+	r := &authRig{owner: owner, app: pool, ctx: ctx, clock: dbNow(t, ctx, owner)}
+	now := func() time.Time { return r.clock }
+	log := slog.New(slog.NewTextHandler(io.Discard, nil))
+	r.worker = workerkeys.StartAt(t, owner, sealer.Ring(t), now)
+	emails := sealer.WorkerEmailOn(t, r.worker)
+	sessions := identity.Sessions(pool, domain.IdleTimeout, domain.MaxAge)
+	sessions.Now = now
+	passkeys, err := identity.Passkeys(pool, emails, sessions, "http://localhost:5173", "localhost", log)
+	if err != nil {
+		t.Fatal(err)
+	}
+	passkeys.Now = now
+	passwords := identity.Passwords(pool, emails, sessions)
+	passwords.Keys = sealer.PasswordsOn(t, r.worker)
+	passwords.Now = now
+	members := identity.Members(pool, emails, "http://localhost:5173", nil, log)
+	members.Now = now
+	auth := r.worker.Auth(t)
+	passkeys.Worker, passwords.Worker, members.Worker = auth, auth, auth
+	mux := http.NewServeMux()
+	identity.MountSessions(mux, sessions, log, passwords.HasPassword)
+	identity.MountPasskeys(mux, passkeys, passwords, nil)
+	identity.MountMembers(mux, members, sessions)
+	r.passkeys = passkeys
+	r.mux = audit.Middleware(audit.Routes(), mux, pool, "brain", nil, log)(mux)
+	return r
+}
+
+// person seeds a joined, enabled person with role, and password when it is
+// not empty, sealed as the worker stores it.
+func (r *authRig) person(t *testing.T, email, role, password string) domain.UserID {
+	t.Helper()
+	roleID := ""
+	if err := r.owner.QueryRow(r.ctx, `SELECT id::text FROM identity.roles WHERE key = $1`, role).Scan(&roleID); err != nil {
+		t.Fatal(err)
+	}
+	id, err := domain.ParseUserID(seedPerson(t, r.owner, r.ctx, email, roleID, true, false))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if password != "" {
+		hash, err := domain.HashPassword(password)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, err := r.owner.Exec(r.ctx, `UPDATE identity.users SET password_hash = $2 WHERE id = $1`, id, sealer.Seal(t, id, hash)); err != nil {
+			t.Fatal(err)
+		}
+	}
+	return id
+}
+
+// session opens a session for user as the worker would, with method and
+// signedIn as its last sign-in, and returns the cookie and the token hash.
+func (r *authRig) session(t *testing.T, user domain.UserID, method string, signedIn time.Time) (string, []byte) {
+	t.Helper()
+	sessions := identity.Sessions(r.owner, domain.IdleTimeout, domain.MaxAge)
+	sessions.Now = func() time.Time { return r.clock }
+	text, session, err := sessions.Start(r.ctx, user, method, "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := r.owner.Exec(r.ctx, `UPDATE identity.sessions SET signed_in_at = $2 WHERE id = $1`, session.ID, signedIn); err != nil {
+		t.Fatal(err)
+	}
+	return text, session.TokenHash
+}
+
+// passkey seeds a passkey for user as the owner.
+func (r *authRig) passkey(t *testing.T, user domain.UserID) {
+	t.Helper()
+	if _, err := r.owner.Exec(r.ctx, `
+		INSERT INTO identity.passkeys (
+		  user_id, credential_id, public_key, sign_count, aaguid, transports,
+		  backup_eligible, backup_state, attestation, name, created_at)
+		VALUES ($1, $2, $2, 0, '00000000-0000-0000-0000-000000000000', '{}', false, false, 'none', 'Passkey', now())`, user, randomHash(t)); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func (r *authRig) count(t *testing.T, query string, args ...any) int {
+	t.Helper()
+	var n int
+	if err := r.owner.QueryRow(r.ctx, query, args...).Scan(&n); err != nil {
+		t.Fatalf("%s: %v", query, err)
+	}
+	return n
+}
+
+// signedIn is the stored method and sign-in time of the session hash.
+func (r *authRig) signedIn(t *testing.T, hash []byte) (string, time.Time) {
+	t.Helper()
+	var method string
+	var at time.Time
+	if err := r.owner.QueryRow(r.ctx, `SELECT sign_in_method, signed_in_at FROM identity.sessions WHERE token_hash = $1`, hash).Scan(&method, &at); err != nil {
+		t.Fatal(err)
+	}
+	return method, at.UTC()
+}
+
+// Invariants 4 and 8: brain's password sign-in reaches the worker, which
+// checks the password and opens the session with its sign-in event, named
+// for the person and the session. A wrong password opens none, and the
+// denied event still names whom it was for.
+func TestPasswordFlows(t *testing.T) {
+	r := newAuthRig(t)
+	ada := r.person(t, "ada@example.com", "owner", "correct horse battery")
+	signIn := func(password string) *httptest.ResponseRecorder {
+		return postPassword(t, r.mux, http.MethodPost, "/api/sign-in/password", "", map[string]string{"email": "ada@example.com", "password": password})
+	}
+
+	ok := signIn("correct horse battery")
+	if ok.Code != http.StatusOK || ok.Body.String() != `{"offer_passkey":true}`+"\n" {
+		t.Fatalf("sign-in = %d %q, want 200 and the passkey offer", ok.Code, ok.Body.String())
+	}
+	cookieText := cookie(t, ok, httpapi.CookieName)
+	if got := call(r.mux, http.MethodGet, "/api/session", cookieText, nil); got.Code != http.StatusOK || !strings.Contains(got.Body.String(), `"sign_in_method":"password"`) {
+		t.Fatalf("session = %d %s", got.Code, got.Body.String())
+	}
+	var sessionID string
+	if err := r.owner.QueryRow(r.ctx, `SELECT id::text FROM identity.sessions WHERE user_id = $1`, ada).Scan(&sessionID); err != nil {
+		t.Fatal(err)
+	}
+	var actor, credential, target, service, method, requestID string
+	if err := r.owner.QueryRow(r.ctx, `
+		SELECT actor_id::text, credential_id::text, target_id, service, changes->'values'->'method'->>'to', request_id::text
+		FROM audit.pending WHERE action = 'auth.sign_in' AND outcome = 'success'`).Scan(&actor, &credential, &target, &service, &method, &requestID); err != nil {
+		t.Fatal(err)
+	}
+	if actor != ada.String() || credential != sessionID || target != sessionID || service != "brain" || method != "password" || requestID != ok.Header().Get("X-Request-Id") {
+		t.Fatalf("sign-in event = (%s %s %s %s %s %s), want (%s %s %s brain password %s)", actor, credential, target, service, method, requestID, ada, sessionID, sessionID, ok.Header().Get("X-Request-Id"))
+	}
+
+	wrong := signIn("wrong horse battery")
+	if wrong.Code != http.StatusUnauthorized || wrong.Body.String() != wrongPasswordBody {
+		t.Fatalf("wrong password = %d %q, want 401 %q", wrong.Code, wrong.Body.String(), wrongPasswordBody)
+	}
+	if n := r.count(t, `SELECT count(*) FROM identity.sessions WHERE user_id = $1`, ada); n != 1 {
+		t.Fatalf("sessions after a wrong password = %d, want 1", n)
+	}
+	var reason, denied string
+	if err := r.owner.QueryRow(r.ctx, `
+		SELECT reason, target_id FROM audit.pending WHERE action = 'auth.sign_in' AND outcome = 'denied'`).Scan(&reason, &denied); err != nil {
+		t.Fatal(err)
+	}
+	if reason != "bad_credential" || denied != ada.String() {
+		t.Fatalf("denied event = (%q %q), want (bad_credential %s)", reason, denied, ada)
+	}
+}
 
 const (
 	tryAgain          = `{"error":"try again"}` + "\n"
@@ -60,7 +227,7 @@ func TestPasswordFlowsThroughTheWorker(t *testing.T) {
 	clock := dbNow(t, ctx, owner)
 	now := func() time.Time { return clock }
 	log := slog.New(slog.NewTextHandler(io.Discard, nil))
-	worker := workerkeys.Start(t, owner, sealer.Ring(t))
+	worker := workerkeys.StartAt(t, owner, sealer.Ring(t), now)
 	emails := sealer.WorkerEmailOn(t, worker)
 	sessions := identity.Sessions(pool, domain.IdleTimeout, domain.MaxAge)
 	sessions.Now = now
@@ -74,6 +241,8 @@ func TestPasswordFlowsThroughTheWorker(t *testing.T) {
 	passwords.Now = now
 	members := identity.Members(pool, emails, "https://upmo.test", nil, log)
 	members.Now = now
+	auth := worker.Auth(t)
+	passkeys.Worker, passwords.Worker, members.Worker = auth, auth, auth
 	mux := http.NewServeMux()
 	identity.MountSessions(mux, sessions, log, passwords.HasPassword)
 	identity.MountPasskeys(mux, passkeys, passwords, nil)
@@ -144,7 +313,7 @@ func TestPasswordFlowsThroughTheWorker(t *testing.T) {
 	}
 
 	// A recover link, then a new password.
-	token, err := members.Recover(ctx, "ada@example.com")
+	token, err := ownerMembers(members, owner).Recover(ctx, "ada@example.com")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -262,7 +431,7 @@ func TestStepUpPasswordVerifyIsLimited(t *testing.T) {
 	clock := dbNow(t, ctx, owner)
 	now := func() time.Time { return clock }
 	log := slog.New(slog.NewTextHandler(io.Discard, nil))
-	worker := workerkeys.Start(t, owner, sealer.Ring(t))
+	worker := workerkeys.StartAt(t, owner, sealer.Ring(t), now)
 	sessions := identity.Sessions(pool, domain.IdleTimeout, domain.MaxAge)
 	sessions.Now = now
 	emails := sealer.WorkerEmailOn(t, worker)
@@ -274,6 +443,8 @@ func TestStepUpPasswordVerifyIsLimited(t *testing.T) {
 	passwords := identity.Passwords(pool, emails, sessions)
 	passwords.Keys = sealer.PasswordsOn(t, worker)
 	passwords.Now = now
+	passkeys.Worker = worker.Auth(t)
+	passwords.Worker = passkeys.Worker
 	mux := http.NewServeMux()
 	identity.MountPasskeys(mux, passkeys, passwords, nil)
 
@@ -300,7 +471,7 @@ func TestStepUpPasswordVerifyIsLimited(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	cyCookie, cySession, err := sessions.Start(ctx, cy, "password", "")
+	cyCookie, cySession, err := ownerSessions(sessions, owner).Start(ctx, cy, "password", "")
 	if err != nil {
 		t.Fatal(err)
 	}

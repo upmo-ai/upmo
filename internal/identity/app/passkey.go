@@ -81,6 +81,9 @@ type Passkeys struct {
 	Now       func() time.Time
 	Log       *slog.Logger
 	PublicURL string
+	// Worker, when set, runs every ceremony that saves a challenge, opens a
+	// session or freshens one; brain sets it and the worker does not.
+	Worker AuthWorker
 }
 
 func (p Passkeys) now() time.Time {
@@ -92,11 +95,17 @@ func (p Passkeys) now() time.Time {
 
 // BeginSignIn starts a discoverable passkey sign-in. The cookie text is new.
 func (p Passkeys) BeginSignIn(ctx context.Context) (cookie string, options []byte, err error) {
+	if p.Worker != nil {
+		return p.Worker.BeginSignIn(ctx)
+	}
 	return p.begin(ctx, "sign-in", nil, "")
 }
 
 // FinishSignIn opens a session when the passkey checks out.
 func (p Passkeys) FinishSignIn(ctx context.Context, cookie string, body []byte, agent string) (text string, err error) {
+	if p.Worker != nil {
+		return p.Worker.FinishSignIn(ctx, cookie, body, agent)
+	}
 	challengeHash, session, _, _, err := p.take(ctx, cookie, "sign-in")
 	if err != nil {
 		audit.Annotate(ctx, audit.Event{Reason: "bad_credential"})
@@ -122,6 +131,9 @@ func (p Passkeys) FinishSignIn(ctx context.Context, cookie string, body []byte, 
 
 // BeginLink starts passkey registration for a one-time link.
 func (p Passkeys) BeginLink(ctx context.Context, token string) (cookie string, options []byte, err error) {
+	if p.Worker != nil {
+		return p.Worker.BeginLink(ctx, token)
+	}
 	raw, err := domain.ParseLinkToken(token)
 	if err != nil {
 		return "", nil, ErrInvalidLink
@@ -143,6 +155,9 @@ func (p Passkeys) BeginLink(ctx context.Context, token string) (cookie string, o
 
 // FinishLink spends the link, keeps the passkey and opens a session.
 func (p Passkeys) FinishLink(ctx context.Context, cookie, token string, body []byte, agent string) (text string, err error) {
+	if p.Worker != nil {
+		return p.Worker.FinishLink(ctx, cookie, token, body, agent)
+	}
 	raw, err := domain.ParseLinkToken(token)
 	if err != nil {
 		return "", ErrInvalidLink
@@ -192,6 +207,9 @@ func (p Passkeys) FinishLink(ctx context.Context, cookie, token string, body []b
 // account with no passkey.
 // Otherwise a new 'sso' session is created and its cookie token is returned.
 func (p Passkeys) RedeemSSOLink(ctx context.Context, token, activeCookie, agent string) (newCookie string, refreshed bool, err error) {
+	if p.Worker != nil {
+		return p.Worker.RedeemSSOLink(ctx, token, activeCookie, agent)
+	}
 	raw, err := domain.ParseLinkToken(token)
 	if err != nil {
 		return "", false, ErrInvalidLink
@@ -275,6 +293,9 @@ func checkSSOSignIn(ctx context.Context, store interface {
 // BeginAdd starts another passkey for the person behind the session
 // tokenHash. The caller has already checked step-up.
 func (p Passkeys) BeginAdd(ctx context.Context, user domain.UserID, tokenHash []byte) (cookie string, options []byte, err error) {
+	if p.Worker != nil {
+		return p.Worker.BeginAdd(ctx, tokenHash)
+	}
 	account, err := p.account(ctx, user)
 	if err != nil {
 		return "", nil, err
@@ -292,6 +313,9 @@ func (p Passkeys) BeginAdd(ctx context.Context, user domain.UserID, tokenHash []
 
 // FinishAdd stores the passkey and ends the person's other sessions.
 func (p Passkeys) FinishAdd(ctx context.Context, user domain.UserID, keep string, actorTokenHash []byte, cookie string, body []byte) error {
+	if p.Worker != nil {
+		return p.Worker.FinishAdd(ctx, actorTokenHash, cookie, body)
+	}
 	_, session, _, owner, err := p.take(ctx, cookie, "add")
 	if err != nil {
 		return err
@@ -318,7 +342,10 @@ func (p Passkeys) RemovePasskey(ctx context.Context, user domain.UserID, keep st
 
 // BeginStepUp asks for one of the person's own passkeys again. The challenge
 // is bound to the person and lists only their passkeys.
-func (p Passkeys) BeginStepUp(ctx context.Context, user domain.UserID) (cookie string, options []byte, err error) {
+func (p Passkeys) BeginStepUp(ctx context.Context, user domain.UserID, tokenHash []byte) (cookie string, options []byte, err error) {
+	if p.Worker != nil {
+		return p.Worker.BeginStepUp(ctx, tokenHash)
+	}
 	if _, err := p.Store.Account(ctx, user); err != nil {
 		return "", nil, err
 	}
@@ -344,7 +371,10 @@ func (p Passkeys) BeginStepUp(ctx context.Context, user domain.UserID) (cookie s
 
 // FinishStepUp refreshes the session that asked. Only a missing or disabled
 // person signs out: a passkey the server does not know is a wrong passkey.
-func (p Passkeys) FinishStepUp(ctx context.Context, user domain.UserID, sessionID, cookie string, body []byte) error {
+func (p Passkeys) FinishStepUp(ctx context.Context, user domain.UserID, sessionID string, tokenHash []byte, cookie string, body []byte) error {
+	if p.Worker != nil {
+		return p.Worker.FinishStepUp(ctx, tokenHash, cookie, body)
+	}
 	if _, err := p.Store.Account(ctx, user); err != nil {
 		return err
 	}

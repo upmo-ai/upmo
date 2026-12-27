@@ -39,7 +39,7 @@ func TestRecheckFollowsTheSessionWhileARequestStaysOpen(t *testing.T) {
 		t.Fatal(err)
 	}
 	sessions := identity.Sessions(pool, domain.IdleTimeout, domain.MaxAge)
-	text, session, err := sessions.Start(ctx, uid, "passkey", "")
+	text, session, err := ownerSessions(sessions, owner).Start(ctx, uid, "passkey", "")
 	if err != nil {
 		t.Fatal(err)
 	}

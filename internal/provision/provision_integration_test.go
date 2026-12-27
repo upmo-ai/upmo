@@ -328,7 +328,9 @@ func TestProvisionMembersTeamsRevocationAndAudit(t *testing.T) {
 		t.Fatal(err)
 	}
 	sessions := identity.Sessions(env.app, identity.IdleTimeout, identity.MaxAge)
-	sessCookie, _, err := sessions.Start(ctx, opUID, "sso", "agent")
+	// The worker starts sessions, on the owner pool.
+	minted := identity.Sessions(env.owner, identity.IdleTimeout, identity.MaxAge)
+	sessCookie, _, err := minted.Start(ctx, opUID, "sso", "agent")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -367,7 +369,7 @@ func TestProvisionMembersTeamsRevocationAndAudit(t *testing.T) {
 	}); re.Code != http.StatusOK {
 		t.Fatalf("re-enable member = %d %s", re.Code, re.Body.String())
 	}
-	sessCookie2, _, err := sessions.Start(ctx, opUID, "sso", "agent")
+	sessCookie2, _, err := minted.Start(ctx, opUID, "sso", "agent")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -641,7 +643,7 @@ func TestProvisionProvidersQuotasAndBypassResistance(t *testing.T) {
 		t.Fatal(err)
 	}
 	ownerUID, _ := identity.ParseUserID(ownerMember.ID)
-	sessCookie, _, err := identity.Sessions(env.app, identity.IdleTimeout, identity.MaxAge).Start(ctx, ownerUID, "sso", "agent")
+	sessCookie, _, err := identity.Sessions(env.owner, identity.IdleTimeout, identity.MaxAge).Start(ctx, ownerUID, "sso", "agent")
 	if err != nil {
 		t.Fatal(err)
 	}

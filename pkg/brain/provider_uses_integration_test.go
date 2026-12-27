@@ -38,7 +38,6 @@ func newUsesRig(t *testing.T) usesRig {
 	if err := brainops.MigrateAll(ctx, owner); err != nil {
 		t.Fatal(err)
 	}
-	appPool := pgtest.App(t, owner)
 	cfg := Config{
 		Env:             "development",
 		SessionIdle:     identity.IdleTimeout,
@@ -94,7 +93,7 @@ func newUsesRig(t *testing.T) usesRig {
 		if err != nil {
 			t.Fatal(err)
 		}
-		token, _, err := identity.Sessions(appPool, identity.IdleTimeout, identity.MaxAge).Start(ctx, uid, "passkey", "")
+		token, _, err := identity.Sessions(owner, identity.IdleTimeout, identity.MaxAge).Start(ctx, uid, "passkey", "")
 		if err != nil {
 			t.Fatal(err)
 		}

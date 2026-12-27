@@ -215,7 +215,7 @@ func TestRolesIntegration(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	_, secondOwnerSess, err := passkeys.Sessions.Start(ctx, secondOwnerID, "passkey", "")
+	_, secondOwnerSess, err := ownerSessions(passkeys.Sessions, ownerPool).Start(ctx, secondOwnerID, "passkey", "")
 	if err != nil {
 		t.Fatal(err)
 	}

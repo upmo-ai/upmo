@@ -24,16 +24,19 @@ import (
 	"github.com/upmo-ai/upmo/internal/identity/domain"
 	"github.com/upmo-ai/upmo/internal/platform/runjwt"
 	"github.com/upmo-ai/upmo/internal/testutil/sealer"
+	"github.com/upmo-ai/upmo/internal/testutil/workerkeys"
 )
 
 func TestConnectorGrants(t *testing.T) {
 	owner, pool, ctx := upBoth(t)
 	log := slog.New(slog.NewTextHandler(io.Discard, nil))
 	sessions := identity.Sessions(pool, time.Hour, 24*time.Hour)
-	passkeys, err := identity.Passkeys(pool, sealer.WorkerEmail(t, owner), sessions, "http://localhost:5173", "localhost", log)
+	worker := workerkeys.Start(t, owner, sealer.Ring(t))
+	passkeys, err := identity.Passkeys(pool, sealer.WorkerEmailOn(t, worker), sessions, "http://localhost:5173", "localhost", log)
 	if err != nil {
 		t.Fatal(err)
 	}
+	passkeys.Worker = worker.Auth(t)
 	mux := http.NewServeMux()
 	identity.MountAPITokens(mux, sessions, identity.APITokens(pool, log), log, nil, pool, nil)
 	identity.MountConnectorGrants(mux, identity.ConnectorGrants(pool), passkeys)

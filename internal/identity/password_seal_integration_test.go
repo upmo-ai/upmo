@@ -44,6 +44,7 @@ func newSealKit(t *testing.T) *sealKit {
 	worker := workerkeys.Start(t, owner, sealer.Ring(t))
 	passwords := identity.Passwords(pool, emails, identity.Sessions(pool, domain.IdleTimeout, domain.MaxAge))
 	passwords.Keys = sealer.PasswordsOn(t, worker)
+	passwords.Worker = worker.Auth(t)
 	return &sealKit{owner: owner, pool: pool, passwords: passwords, worker: worker, emails: emails, ctx: ctx}
 }
 
@@ -130,7 +131,8 @@ func TestPlainStoredHashIsRefusedAtSignIn(t *testing.T) {
 func TestPasswordSetWithoutAKeyService(t *testing.T) {
 	k := newSealKit(t)
 	user := k.seed(t, "ada@example.com")
-	k.passwords.Keys = nil
+	// Brain with neither a key service nor an auth worker.
+	k.passwords.Keys, k.passwords.Worker = nil, nil
 	if err := k.passwords.Set(k.ctx, user, "", "ada@example.com", "Ada", "correct horse battery"); !errors.Is(err, identity.ErrNoSealer) {
 		t.Fatalf("set = %v, want ErrNoSealer", err)
 	}

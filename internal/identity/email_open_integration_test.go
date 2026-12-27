@@ -42,22 +42,27 @@ func webAuthnName(t *testing.T, options []byte) string {
 // mails comes from the worker's email ops: the members list, the profile
 // behind a password set and a step-up check, invite and reset mail to the
 // person managed, recover mail to the address typed, and the WebAuthn user
-// name at link and add-passkey start. With that worker stopped, each fails
-// closed with its existing answer and shows or mails no address, and a
-// passkey sign-in still works.
+// name at link and add-passkey start, which the auth worker opens itself.
+// With brain's email worker stopped, each of brain's own reads fails closed
+// with its existing answer and shows or mails no address, and link start,
+// add-passkey start and a passkey sign-in still work.
 func TestBrainOpensNoEmail(t *testing.T) {
 	k := newEmailKit(t)
 	ring := sealer.Ring(t)
-	// One worker checks passwords and stays up; the other opens addresses
-	// and is stopped.
+	// One worker checks passwords, runs the auth routes and stays up; the
+	// other opens addresses for brain and is stopped.
 	checks := workerkeys.Start(t, k.owner, ring)
 	opens := workerkeys.Start(t, k.owner, ring)
 	emails := sealer.WorkerEmailOn(t, opens)
 	mail := &sentMail{}
+	auth := checks.Auth(t)
 	members := identity.Members(k.pool, emails, "https://upmo.test", mail, nil)
+	members.Worker = auth
 	passkeys := k.passkeys(t, emails)
+	passkeys.Worker = auth
 	passwords := identity.Passwords(k.pool, emails, k.sessions)
 	passwords.Keys = sealer.PasswordsOn(t, checks)
+	passwords.Worker = auth
 	mux := http.NewServeMux()
 	log := slog.New(slog.NewTextHandler(io.Discard, nil))
 	identity.MountSessions(mux, k.sessions, log, passwords.HasPassword)
@@ -76,7 +81,7 @@ func TestBrainOpensNoEmail(t *testing.T) {
 	carol := parseUser(t, carolID)
 
 	// Link start names the passkey with the link person's address.
-	adaLink, err := passkeys.IssueLink(k.ctx, ada, "recover")
+	adaLink, err := asOwner(passkeys, k.owner).IssueLink(k.ctx, ada, "recover")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -89,7 +94,7 @@ func TestBrainOpensNoEmail(t *testing.T) {
 		t.Fatal(err)
 	}
 	finishLink(t, mux, soft, adaLink)
-	adaCookie, session, err := k.sessions.Start(k.ctx, ada, "passkey", "")
+	adaCookie, session, err := ownerSessions(k.sessions, k.owner).Start(k.ctx, ada, "passkey", "")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -158,7 +163,7 @@ func TestBrainOpensNoEmail(t *testing.T) {
 		t.Fatalf("reset link mail = %q, want %q", mail.last(), want)
 	}
 	// upmo recover mails the address typed (R14).
-	recovered, err := members.Recover(k.ctx, " carol@EXAMPLE.com ")
+	recovered, err := ownerMembers(members, k.owner).Recover(k.ctx, " carol@EXAMPLE.com ")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -173,7 +178,7 @@ func TestBrainOpensNoEmail(t *testing.T) {
 	if rec := call(mux, http.MethodPost, "/api/passkeys/options", adaCookie, nil); rec.Code != http.StatusOK || webAuthnName(t, rec.Body.Bytes()) != "Ada@Example.com" {
 		t.Fatalf("add options = %d %s", rec.Code, rec.Body.String())
 	}
-	carolLink, err := passkeys.IssueLink(k.ctx, carol, "recover")
+	carolLink, err := asOwner(passkeys, k.owner).IssueLink(k.ctx, carol, "recover")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -211,17 +216,24 @@ func TestBrainOpensNoEmail(t *testing.T) {
 		}
 		noAddress(path, rec)
 	}
-	if _, err := members.Recover(k.ctx, "carol@example.com"); !errors.Is(err, keys.ErrUnavailable) {
+	if _, err := ownerMembers(members, k.owner).Recover(k.ctx, "carol@example.com"); !errors.Is(err, keys.ErrUnavailable) {
 		t.Errorf("recover with the worker stopped = %v", err)
 	}
 	if len(mail.sent) != sent {
 		t.Errorf("mail sent with the worker stopped: %v", mail.sent[sent:])
 	}
-	if rec := call(mux, http.MethodPost, "/api/passkeys/options", adaCookie, nil); rec.Code != http.StatusBadRequest || rec.Body.String() != "{\"error\":\"unauthorized\"}\n" {
-		t.Errorf("add options with the worker stopped = %d %q, want 400 unauthorized", rec.Code, rec.Body.String())
+	// Add and link start run on the auth worker, which opens the address
+	// itself, so brain's stopped email worker does not stop them.
+	if rec := call(mux, http.MethodPost, "/api/passkeys/options", adaCookie, nil); rec.Code != http.StatusOK || webAuthnName(t, rec.Body.Bytes()) != "Ada@Example.com" {
+		t.Errorf("add options with brain's email worker stopped = %d %s, want 200 Ada@Example.com", rec.Code, rec.Body.String())
 	}
-	if rec := callJSON(mux, http.MethodPost, "/api/passkeys/link/options", "", map[string]string{"token": carolLink}); rec.Code != http.StatusBadRequest || rec.Body.String() != "{\"error\":\"invalid link\"}\n" {
-		t.Errorf("link options with the worker stopped = %d %q, want 400 invalid link", rec.Code, rec.Body.String())
+	// The reset above replaced carolLink; start with a fresh one.
+	carolLink, err = asOwner(passkeys, k.owner).IssueLink(k.ctx, carol, "recover")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if rec := callJSON(mux, http.MethodPost, "/api/passkeys/link/options", "", map[string]string{"token": carolLink}); rec.Code != http.StatusOK || webAuthnName(t, rec.Body.Bytes()) != "Carol@Example.com" {
+		t.Errorf("link options with brain's email worker stopped = %d %s, want 200 Carol@Example.com", rec.Code, rec.Body.String())
 	}
 
 	// Passkey sign-in reads no address, so it still works.

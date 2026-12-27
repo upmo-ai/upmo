@@ -62,7 +62,7 @@ func openRevokeRig(t *testing.T) revokeRig {
 	if err != nil {
 		t.Fatal(err)
 	}
-	token, session, err := identity.Sessions(brain.deps.App, cfg.SessionIdle, cfg.SessionMaxAge).Start(ctx, uid, "passkey", "")
+	token, session, err := identity.Sessions(owner, cfg.SessionIdle, cfg.SessionMaxAge).Start(ctx, uid, "passkey", "")
 	if err != nil {
 		t.Fatal(err)
 	}

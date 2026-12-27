@@ -96,7 +96,7 @@ func newStepUpEnv(t *testing.T) *stepUpEnv {
 	if err != nil {
 		t.Fatal(err)
 	}
-	sessions := identity.Sessions(pool, cfg.SessionIdle, cfg.SessionMaxAge)
+	sessions := identity.Sessions(owner, cfg.SessionIdle, cfg.SessionMaxAge)
 	sessions.Now = now
 	cookie, _, err := sessions.Start(ctx, uid, "passkey", "")
 	if err != nil {

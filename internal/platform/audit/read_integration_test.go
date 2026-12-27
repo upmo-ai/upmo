@@ -130,7 +130,7 @@ func (rig *readRig) openSession(t *testing.T, email, role string) string {
 	if err != nil {
 		t.Fatal(err)
 	}
-	text, _, err := rig.sessions.Start(ctx, uid, "passkey", "")
+	text, _, err := identity.Sessions(rig.owner, identity.IdleTimeout, identity.MaxAge).Start(ctx, uid, "passkey", "")
 	if err != nil {
 		t.Fatal(err)
 	}

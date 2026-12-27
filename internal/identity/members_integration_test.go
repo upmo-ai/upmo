@@ -30,6 +30,7 @@ func TestMembersIntegration(t *testing.T) {
 	emails := sealer.WorkerEmail(t, ownerPool)
 	members := identity.Members(pool, emails, "https://upmo.test", sent, nil)
 	members.Now = func() time.Time { return now }
+	members.Worker = passkeys.Worker
 	identity.MountMembers(mux, members, passkeys.Sessions)
 	store := postgres.Passkeys{Pool: pool, Emails: emails}
 
@@ -96,7 +97,7 @@ func TestMembersIntegration(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	viewerCookie, _, err := passkeys.Sessions.Start(ctx, viewerID, "passkey", "")
+	viewerCookie, _, err := ownerSessions(passkeys.Sessions, ownerPool).Start(ctx, viewerID, "passkey", "")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -123,7 +124,7 @@ func TestMembersIntegration(t *testing.T) {
 	if want := "recover bob@example.com https://upmo.test/login/link#" + resetBody.Token; resetBody.Token == "" || sent.last() != want {
 		t.Fatalf("reset mail = %q, want %q", sent.last(), want)
 	}
-	recovered, err := members.Recover(ctx, " BOB@example.com ")
+	recovered, err := ownerMembers(members, ownerPool).Recover(ctx, " BOB@example.com ")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -233,7 +234,7 @@ func TestMembersIntegration(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	_, secondOwnerSess, err := passkeys.Sessions.Start(ctx, secondOwnerID, "passkey", "")
+	_, secondOwnerSess, err := ownerSessions(passkeys.Sessions, ownerPool).Start(ctx, secondOwnerID, "passkey", "")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -357,4 +358,63 @@ func containsJoined(t *testing.T, body []byte, id string) bool {
 		}
 	}
 	return false
+}
+
+// Invariant 7: brain's invite and reset links come from the worker, which
+// checks the caller's live session, step-up and right to manage the person
+// before it replaces the link and records the event. A member who holds
+// every other proof gets 403 and no link.
+func TestMembersInviteAndReset(t *testing.T) {
+	r := newAuthRig(t)
+	r.person(t, "olga@example.com", "owner", "")
+	admin := r.person(t, "ada@example.com", "admin", "")
+	adminCookie, _ := r.session(t, admin, "password", r.clock)
+	lee := r.person(t, "lee@example.com", "member", "")
+	leeCookie, _ := r.session(t, lee, "password", r.clock)
+	memberRole := ""
+	if err := r.owner.QueryRow(r.ctx, `SELECT id::text FROM identity.roles WHERE key = 'member'`).Scan(&memberRole); err != nil {
+		t.Fatal(err)
+	}
+	invited := seedPerson(t, r.owner, r.ctx, "ivy@example.com", memberRole, false, false)
+	joined := r.person(t, "joe@example.com", "member", "")
+	links := func(user string) int {
+		return r.count(t, `SELECT count(*) FROM identity.sign_in_links WHERE user_id = $1::uuid`, user)
+	}
+	for _, tc := range []struct {
+		path, user, purpose, action string
+	}{
+		{"/api/members/" + invited + "/invite-link", invited, "invite", "member.invite_link"},
+		{"/api/members/" + joined.String() + "/reset-link", joined.String(), "recover", "member.reset_link"},
+	} {
+		before := links(tc.user)
+		if rec := call(r.mux, http.MethodPost, tc.path, leeCookie, nil); rec.Code != http.StatusForbidden || rec.Body.String() != `{"error":"only owners and admins manage members"}`+"\n" {
+			t.Fatalf("member %s = %d %q, want 403", tc.path, rec.Code, rec.Body.String())
+		}
+		if n := links(tc.user); n != before {
+			t.Fatalf("links after a refused %s = %d, want %d", tc.purpose, n, before)
+		}
+		rec := call(r.mux, http.MethodPost, tc.path, adminCookie, nil)
+		var out struct {
+			Token string `json:"token"`
+		}
+		if rec.Code != http.StatusOK || json.Unmarshal(rec.Body.Bytes(), &out) != nil || out.Token == "" {
+			t.Fatalf("admin %s = %d %s, want 200 and a token", tc.path, rec.Code, rec.Body.String())
+		}
+		token, err := domain.ParseLinkToken(out.Token)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if n := r.count(t, `SELECT count(*) FROM identity.sign_in_links WHERE user_id = $1::uuid AND token_hash = $2 AND purpose = $3 AND used_at IS NULL`, tc.user, domain.Hash(token), tc.purpose); n != 1 {
+			t.Fatalf("%s link rows for the token = %d, want 1", tc.purpose, n)
+		}
+		var actor, target, service, requestID string
+		if err := r.owner.QueryRow(r.ctx, `
+			SELECT actor_id::text, target_id, service, request_id::text FROM audit.pending
+			WHERE action = $1 AND outcome = 'success'`, tc.action).Scan(&actor, &target, &service, &requestID); err != nil {
+			t.Fatal(err)
+		}
+		if actor != admin.String() || target != tc.user || service != "brain" || requestID != rec.Header().Get("X-Request-Id") {
+			t.Fatalf("%s event = (%s %s %s %s), want (%s %s brain %s)", tc.action, actor, target, service, requestID, admin, tc.user, rec.Header().Get("X-Request-Id"))
+		}
+	}
 }

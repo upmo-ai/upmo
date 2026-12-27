@@ -125,6 +125,9 @@ func (w *keyWorker) restart() {
 		WorkerGatewayKey:  w.keys[svcsig.AudienceWorkerGateway],
 		WorkerSandboxdKey: w.keys[svcsig.AudienceWorkerSandboxd],
 		PublicURL:         "http://localhost:5173",
+		WebAuthnRPID:      "localhost",
+		SessionIdle:       identity.IdleTimeout,
+		SessionMaxAge:     identity.MaxAge,
 		AvatarsDir:        w.t.TempDir(),
 	}
 	h, err := workerHandler(w.owner, cfg, w.ring, []provision.Key{}, slog.New(slog.NewTextHandler(io.Discard, nil)))

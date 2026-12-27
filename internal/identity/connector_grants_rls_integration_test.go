@@ -39,7 +39,7 @@ func (r *stepUpRig) grantPerson(t *testing.T, role, email, name string) (domain.
 	if err != nil {
 		t.Fatal(err)
 	}
-	cookie, session, err := r.passkeys.Sessions.Start(r.ctx, user, "password", "")
+	cookie, session, err := ownerSessions(r.passkeys.Sessions, r.owner).Start(r.ctx, user, "password", "")
 	if err != nil {
 		t.Fatal(err)
 	}
