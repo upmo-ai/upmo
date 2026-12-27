@@ -23,6 +23,9 @@ type Check struct {
 	// true when it also did the work.
 	Model     string
 	SameModel bool
+	// Stale is true when the row judged another criterion or result than the
+	// task's current ones. Only the task view sets it.
+	Stale bool
 }
 
 // Passes is true only when the batch recorded at least one check and every check exited 0.

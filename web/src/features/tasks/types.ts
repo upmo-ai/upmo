@@ -106,6 +106,60 @@ export interface Preparing {
   runtime: Runtime;
 }
 
+export const checkKinds = ["exists", "command", "citation", "rule"] as const;
+
+export type CheckKind = (typeof checkKinds)[number];
+
+export const checkVerdicts = ["pass", "fail", "unknown"] as const;
+
+export type CheckVerdict = (typeof checkVerdicts)[number];
+
+export const findingStates = ["open", "fixed", "accepted", "dismissed"] as const;
+
+export type FindingState = (typeof findingStates)[number];
+
+/** One criterion of a plan unit. target is absent when it has none. */
+export interface PlanCriterion {
+  criterion: number;
+  text: string;
+  kind: CheckKind;
+  target?: string;
+}
+
+export interface PlanUnit {
+  unit: number;
+  title: string;
+  criteria: PlanCriterion[];
+}
+
+export interface TaskPlan {
+  units: PlanUnit[];
+}
+
+/** The newest check of one criterion. stale: it judged another plan or result than the current one. */
+export interface TaskCheck {
+  unit: number;
+  criterion: number;
+  kind: CheckKind;
+  verdict: CheckVerdict;
+  excerpt: string;
+  same_model: boolean;
+  stale: boolean;
+}
+
+/** One review finding, filed on the plan of plan_digest. */
+export interface TaskFinding {
+  seq: number;
+  unit: number;
+  criterion: number;
+  title: string;
+  detail: string;
+  evidence: string;
+  blocking: boolean;
+  state: FindingState;
+  plan_digest: string;
+}
+
 export interface Task {
   id: string;
   title: string;
@@ -140,6 +194,11 @@ export interface Task {
   can_edit?: boolean;
   /** Why the task waits for its owner, sent to every viewer; null when nothing waits. */
   waiting_reason?: string | null;
+  /** The plan, its digest, the newest checks and the findings, as GET /api/tasks/{id} sends them. */
+  plan?: TaskPlan | null;
+  plan_digest?: string;
+  checks?: TaskCheck[];
+  findings?: TaskFinding[];
 }
 
 export const pendingResult = "The final result shows up here when the task is done.";

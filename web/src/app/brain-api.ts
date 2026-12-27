@@ -55,13 +55,20 @@ import {
   type NotificationKind,
 } from "../features/notifications/types";
 import {
+  checkKinds,
+  checkVerdicts,
+  findingStates,
   phases,
   taskStatuses,
   type NewTask,
   type Phase,
+  type PlanCriterion,
   type Subtask,
   type Task,
+  type TaskCheck,
   type TaskEvent,
+  type TaskFinding,
+  type TaskPlan,
   type TaskStatus,
 } from "../features/tasks/types";
 import {
@@ -260,6 +267,56 @@ function fromParent(source: Json): boolean {
   return value;
 }
 
+function toPlan(value: unknown): TaskPlan {
+  return {
+    units: list(record(value, "plan").units, "units").map((item) => {
+      const unit = record(item, "unit");
+      return {
+        unit: whole(unit, "unit"),
+        title: text(unit, "title"),
+        criteria: list(unit.criteria, "criteria").map((entry) => {
+          const source = record(entry, "criterion");
+          const criterion: PlanCriterion = {
+            criterion: whole(source, "criterion"),
+            text: text(source, "text"),
+            kind: oneOf(source, "kind", checkKinds),
+          };
+          if (typeof source.target === "string" && source.target !== "") criterion.target = source.target;
+          return criterion;
+        }),
+      };
+    }),
+  };
+}
+
+function toCheck(value: unknown): TaskCheck {
+  const source = record(value, "check");
+  return {
+    unit: whole(source, "unit"),
+    criterion: whole(source, "criterion"),
+    kind: oneOf(source, "kind", checkKinds),
+    verdict: oneOf(source, "verdict", checkVerdicts),
+    excerpt: text(source, "excerpt"),
+    same_model: flag(source, "same_model"),
+    stale: flag(source, "stale"),
+  };
+}
+
+function toFinding(value: unknown): TaskFinding {
+  const source = record(value, "finding");
+  return {
+    seq: whole(source, "seq"),
+    unit: whole(source, "unit"),
+    criterion: whole(source, "criterion"),
+    title: text(source, "title"),
+    detail: text(source, "detail"),
+    evidence: text(source, "evidence"),
+    blocking: flag(source, "blocking"),
+    state: oneOf(source, "state", findingStates),
+    plan_digest: text(source, "plan_digest"),
+  };
+}
+
 function toSubtask(value: unknown): Subtask {
   const source = record(value, "subtask");
   return { id: text(source, "id"), title: text(source, "title"), status: statusOf(source) };
@@ -313,6 +370,10 @@ export function toTask(value: unknown): Task {
   }
   if ("subtasks" in source) task.subtasks = list(source.subtasks, "subtasks").map(toSubtask);
   if ("events" in source) task.events = list(source.events, "events").map(toEvent);
+  if ("plan" in source) task.plan = source.plan === null ? null : toPlan(source.plan);
+  if ("plan_digest" in source) task.plan_digest = text(source, "plan_digest");
+  if ("checks" in source) task.checks = list(source.checks, "checks").map(toCheck);
+  if ("findings" in source) task.findings = list(source.findings, "findings").map(toFinding);
   return task;
 }
 
@@ -1627,6 +1688,9 @@ export function createBrainApi(): ApiClient {
     },
     async resumeTask(taskId) {
       return toTask(await call(`${taskPath(taskId)}/resume`, { method: "POST" }));
+    },
+    async acceptFinding(taskId, seq) {
+      await call(`${taskPath(taskId)}/findings/${seq}/accept`, { method: "POST" });
     },
     async createTask(goal, repo, auto) {
       if (auto) {

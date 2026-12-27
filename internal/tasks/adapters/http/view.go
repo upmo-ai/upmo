@@ -51,6 +51,7 @@ type checkJSON struct {
 	Excerpt   string `json:"excerpt"`
 	Model     string `json:"model"`
 	SameModel bool   `json:"same_model"`
+	Stale     bool   `json:"stale"`
 }
 
 // findingJSON is one review finding. SettledBy is null unless it was accepted.
@@ -159,6 +160,7 @@ func checkBody(check domain.Check) checkJSON {
 		Excerpt:   check.Excerpt,
 		Model:     check.Model,
 		SameModel: check.SameModel,
+		Stale:     check.Stale,
 	}
 }
 

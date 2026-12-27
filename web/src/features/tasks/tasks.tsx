@@ -45,6 +45,7 @@ import { CaretIcon, ShellIcon } from "../../ui/icons";
 import { ApprovalAnnouncer, ApprovalCard, WaitingAnnouncer, WaitingCard } from "./approval-card";
 import { taskControls } from "./controls";
 import { NewTaskDialog } from "./new-task-dialog";
+import { PlanSection } from "./plan-section";
 import { preparingPollMs, streamingPollMs, workingPollMs } from "./preparing";
 import { PreparingBlock } from "./preparing-block";
 import { budgetProblem, messageMax, messageProblem, taskBudgetMax } from "./rules";
@@ -425,6 +426,8 @@ export function TaskPage() {
   // Fail closed: approvals that could not be read may hold one, so steer as if one is pending.
   const hasPendingApproval = approvals.data === undefined || pending.length > 0;
   const controls = taskControls(task, hasPendingApproval);
+  // fund is owner and open. A verifying task refuses an accept; a review_limit hold also shows phase Verifying but takes one.
+  const canAccept = controls.fund && !(task.status === "Working" && task.phase === "Verifying");
   // A viewer who is not the owner learns only why the task waits, and never decides.
   const waitingReason = task.can_control === true ? null : (task.waiting_reason ?? null);
   const live = task.status === "Working" && !isPaused;
@@ -545,6 +548,8 @@ export function TaskPage() {
                     done={phase === "Done"}
                     failed={phase === "Failed"}
                   />
+
+                  {canAccept && false ? <PlanSection task={task} canAccept={canAccept} /> : null}
 
                   {agentText !== undefined ? (
                     <Stack gap="xs" mt="md">
