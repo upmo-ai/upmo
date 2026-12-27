@@ -39,7 +39,7 @@ const agentColumns = `a.id::text, a.name, a.slug, a.role, a.description, a.instr
 	COALESCE((SELECT array_agg(tid::text ORDER BY tid)
 	  FROM unnest(a.team_ids) AS tid), '{}'),
 	identity.may_use(a.owner_user_id, a.visibility, a.team_ids),
-	identity.may_manage(a.owner_user_id, a.visibility),
+	identity.may_manage_agent(a.owner_user_id, a.visibility),
 	a.created_at, a.updated_at`
 
 func (s Store) begin(ctx context.Context, access app.Access) (pgx.Tx, error) {

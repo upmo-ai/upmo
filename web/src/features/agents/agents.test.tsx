@@ -704,3 +704,75 @@ function shellRead(path: string): Response | undefined {
   if (path.endsWith("/api/workspace")) return Response.json({ name: "Northwind" });
   return undefined;
 }
+
+const memberAgentsOff = "Your workspace has turned off member agents.";
+
+/** Answers the workspace with the member agents switch as given and the sharing read as canShare. */
+function switchAnswers(memberAgents: boolean, canShare: boolean) {
+  return (call: Call): Response | undefined => {
+    if (call.path === "/api/providers/sharing") return Response.json({ can_share: canShare });
+    if (call.path === "/api/workspace") {
+      return Response.json({
+        name: "Northwind",
+        logo_url: "",
+        time_zone: "UTC",
+        locale: "en-US",
+        default_route: "",
+        default_agent_id: null,
+        allow_member_providers: true,
+        allow_member_routes: true,
+        allow_member_connectors: true,
+        allow_member_agents: memberAgents,
+        audit_client_details: true,
+        sso_required: false,
+        updated_at: "2026-12-01T00:00:00Z",
+      });
+    }
+    return undefined;
+  };
+}
+
+describe("UPM-560 member agents switch", () => {
+  beforeEach(() => localStorage.clear());
+  afterEach(() => {
+    cleanup();
+    vi.unstubAllGlobals();
+  });
+
+  it("UPM-560 5.a says member agents are off and offers no New agent, Edit or Delete", async () => {
+    // The brain answers can_manage false on the person's own agent while the switch is off.
+    brain([{ ...mine, can_manage: false }, house], switchAnswers(false, false));
+    renderLive();
+
+    expect(await screen.findByText(memberAgentsOff)).toBeTruthy();
+    const own = await screen.findByTestId("agent-card-a1");
+    expect(screen.queryByRole("button", { name: "New agent" })).toBeNull();
+    expect(within(own).queryByRole("button", { name: /Edit|Delete/ })).toBeNull();
+  });
+
+  it("UPM-560 5.a offers no New agent on the empty page while off", async () => {
+    brain([], switchAnswers(false, false));
+    renderLive();
+
+    expect(await screen.findByText(memberAgentsOff)).toBeTruthy();
+    expect(await screen.findByRole("heading", { name: "Add an agent" })).toBeTruthy();
+    expect(screen.queryByRole("button", { name: "New agent" })).toBeNull();
+  });
+
+  it.each([
+    ["off and may manage settings", false, true],
+    ["on and may not manage settings", true, false],
+  ])("UPM-560 offers New agent with the switch %s", async (_, memberAgents, canShare) => {
+    const calls = brain([mine], switchAnswers(memberAgents, canShare));
+    renderLive();
+
+    expect(await screen.findByTestId("agent-card-a1")).toBeTruthy();
+    await waitFor(() => {
+      expect(calls.some((call) => call.path === "/api/providers/sharing")).toBe(true);
+      expect(calls.some((call) => call.path === "/api/workspace")).toBe(true);
+    });
+    await new Promise((resolve) => setTimeout(resolve, 50));
+    expect(screen.getByRole("button", { name: "New agent" })).toBeTruthy();
+    expect(screen.queryByText(memberAgentsOff)).toBeNull();
+  });
+});

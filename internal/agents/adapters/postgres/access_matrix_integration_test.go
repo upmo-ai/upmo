@@ -352,3 +352,109 @@ func TestAppRoleCannotMarkAnAgentInstalled(t *testing.T) {
 		}
 	})
 }
+
+// agWrites runs each private-agent write the policies govern, as role on
+// agent id, each in its own savepoint, and answers which were allowed.
+func (w *agWorld) agWrites(role, id, teams string) map[string]bool {
+	w.t.Helper()
+	got := map[string]bool{}
+	w.as(w.people[role], w.allow(role), teams, func(tx pgx.Tx) {
+		for name, sql := range map[string]string{
+			"agents_update":   `UPDATE agents.agents SET description = description || 'x' WHERE id = $1::uuid`,
+			"agents_delete":   `DELETE FROM agents.agents WHERE id = $1::uuid`,
+			"versions_insert": `INSERT INTO agents.versions (agent_id, version, digest, snapshot) VALUES ($1::uuid, 99, repeat('b', 64), '{}'::jsonb)`,
+			"lessons_insert":  `INSERT INTO agents.lessons (agent_id, title, cue, body) VALUES ($1::uuid, 'Rule 2', 'Now', 'Follow rule 2')`,
+			"lessons_update":  `UPDATE agents.lessons SET cue = cue || 'x' WHERE agent_id = $1::uuid`,
+			"lessons_delete":  `DELETE FROM agents.lessons WHERE agent_id = $1::uuid`,
+		} {
+			got[name] = agAllowed(w.touched(tx, sql, id))
+		}
+		got["agents_insert"] = agAllowed(w.touched(tx, `
+			INSERT INTO agents.agents (owner_user_id, name, slug, visibility) VALUES ($1::uuid, 'Fresh', 'fresh', 'private')`, w.people[role]))
+	})
+	return got
+}
+
+// UPM-560 3.a: with allow_member_agents off, a member who holds agent:create,
+// agent:edit and agent:delete writes no private agent; a settings manager
+// still does, and team and workspace agents keep their own rule. Reads stay.
+func TestMemberAgentsSwitch(t *testing.T) {
+	w := newAgWorld(t)
+	ctx := context.Background()
+	store := postgres.Store{Pool: w.app}
+	every := func(v bool) map[string]bool {
+		out := map[string]bool{}
+		for _, name := range []string{"agents_insert", "agents_update", "agents_delete", "versions_insert", "lessons_insert", "lessons_update", "lessons_delete"} {
+			out[name] = v
+		}
+		return out
+	}
+	check := func(step, role, id string, want map[string]bool) {
+		t.Helper()
+		got := w.agWrites(role, id, "{}")
+		for name, v := range want {
+			if got[name] != v {
+				t.Errorf("%s: %s %s = %v, want %v", step, role, name, got[name], v)
+			}
+		}
+	}
+	canManage := func(step, role, id string, want bool) {
+		t.Helper()
+		got, err := store.GetAgent(ctx, app.Access{UserID: w.people[role], Allow: w.allow(role), Teams: "{}"}, id)
+		if err != nil || got.Share.CanManage != want {
+			t.Errorf("%s: %s GetAgent can_manage = %v %v, want %v", step, role, got.Share.CanManage, err, want)
+		}
+	}
+	session := func(step, role, sql string, want bool) {
+		t.Helper()
+		w.as(w.people[role], w.allow(role), "{}", func(tx pgx.Tx) {
+			var got bool
+			if err := tx.QueryRow(ctx, sql).Scan(&got); err != nil || got != want {
+				t.Errorf("%s: %s %s = %v %v, want %v", step, role, sql, got, err, want)
+			}
+		})
+	}
+	setSwitch := func(on bool) {
+		t.Helper()
+		w.exec(`UPDATE identity.workspace SET allow_member_agents = $1 WHERE id`, on)
+	}
+
+	check("on", "member", w.own["member"], every(true))
+	canManage("on", "member", w.own["member"], true)
+	session("on", "member", `SELECT identity.member_agents_allowed()`, true)
+
+	setSwitch(false)
+	for role, allowed := range map[string]bool{"member": false, "owner": true, "admin": true, "custom": true} {
+		check("off", role, w.own[role], every(allowed))
+		canManage("off", role, w.own[role], allowed)
+		session("off", role, `SELECT identity.member_agents_allowed()`, allowed)
+		session("off", role, `SELECT identity.may_manage_agent(NULLIF(current_setting('upmo.user_id', true), '')::uuid, 'private')`, allowed)
+	}
+	if !strings.Contains(w.allow("member"), "agent:create") || !strings.Contains(w.allow("member"), "agent:edit") || !strings.Contains(w.allow("member"), "agent:delete") {
+		t.Fatalf("member allow = %q, want agent:create, agent:edit and agent:delete", w.allow("member"))
+	}
+	w.as(agMember, w.allow("member"), "{}", func(tx pgx.Tx) {
+		var n int
+		if err := tx.QueryRow(ctx, `SELECT count(*) FROM agents.agents WHERE id = $1::uuid`, w.own["member"]).Scan(&n); err != nil || n != 1 {
+			t.Errorf("off: member sees own agent = %d %v, want 1", n, err)
+		}
+	})
+	// Shared agents keep may_manage: a settings manager still changes them.
+	for _, kind := range []string{"team", "everyone"} {
+		w.as(agCustom, w.allow("custom"), "{}", func(tx pgx.Tx) {
+			if n, err := w.touched(tx, `UPDATE agents.agents SET description = description || 'x' WHERE id = $1::uuid`, w.shared[kind]); !agAllowed(n, err) {
+				t.Errorf("off: custom update %s agent = %d %v, want allowed", kind, n, err)
+			}
+			if n, err := w.touched(tx, `
+				INSERT INTO agents.agents (owner_user_id, name, slug, visibility, team_ids) VALUES ($1::uuid, 'Shared new', 'shared-new', $2, $3::uuid[])`,
+				agCustom, kind, map[string]string{"team": "{" + agTeam + "}", "everyone": "{}"}[kind]); !agAllowed(n, err) {
+				t.Errorf("off: custom insert %s agent = %d %v, want allowed", kind, n, err)
+			}
+		})
+	}
+	session("off", "member", `SELECT identity.may_manage_agent('`+agAdmin+`'::uuid, 'everyone')`, false)
+	session("off", "custom", `SELECT identity.may_manage_agent('`+agAdmin+`'::uuid, 'everyone')`, true)
+
+	setSwitch(true)
+	check("on again", "member", w.own["member"], every(true))
+}

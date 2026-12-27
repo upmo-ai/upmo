@@ -133,25 +133,25 @@ CREATE POLICY agents_insert ON agents.agents
     NOT installed
     AND 'agent:create' = ANY (string_to_array(NULLIF(current_setting('upmo.allow', true), ''), ','))
     AND owner_user_id = NULLIF(current_setting('upmo.user_id', true), '')::uuid
-    AND identity.may_manage(owner_user_id, visibility)
+    AND identity.may_manage_agent(owner_user_id, visibility)
   );
 
 CREATE POLICY agents_update ON agents.agents
   FOR UPDATE
   USING (
     'agent:edit' = ANY (string_to_array(NULLIF(current_setting('upmo.allow', true), ''), ','))
-    AND identity.may_manage(owner_user_id, visibility)
+    AND identity.may_manage_agent(owner_user_id, visibility)
   )
   WITH CHECK (
     'agent:edit' = ANY (string_to_array(NULLIF(current_setting('upmo.allow', true), ''), ','))
-    AND identity.may_manage(owner_user_id, visibility)
+    AND identity.may_manage_agent(owner_user_id, visibility)
   );
 
 CREATE POLICY agents_delete ON agents.agents
   FOR DELETE
   USING (
     'agent:delete' = ANY (string_to_array(NULLIF(current_setting('upmo.allow', true), ''), ','))
-    AND identity.may_manage(owner_user_id, visibility)
+    AND identity.may_manage_agent(owner_user_id, visibility)
   );
 
 CREATE POLICY versions_select ON agents.versions
@@ -178,7 +178,7 @@ CREATE POLICY versions_insert ON agents.versions
           'agent:edit' = ANY (string_to_array(NULLIF(current_setting('upmo.allow', true), ''), ','))
           OR 'agent:create' = ANY (string_to_array(NULLIF(current_setting('upmo.allow', true), ''), ','))
         )
-        AND identity.may_manage(a.owner_user_id, a.visibility)
+        AND identity.may_manage_agent(a.owner_user_id, a.visibility)
     )
   );
 
@@ -209,7 +209,7 @@ CREATE POLICY lessons_insert ON agents.lessons
           'agent:edit' = ANY (string_to_array(NULLIF(current_setting('upmo.allow', true), ''), ','))
           OR 'agent:create' = ANY (string_to_array(NULLIF(current_setting('upmo.allow', true), ''), ','))
         )
-        AND identity.may_manage(a.owner_user_id, a.visibility)
+        AND identity.may_manage_agent(a.owner_user_id, a.visibility)
     )
   );
 
@@ -221,7 +221,7 @@ CREATE POLICY lessons_update ON agents.lessons
       SELECT 1 FROM agents.agents AS a
       WHERE a.id = agent_id
         AND 'agent:edit' = ANY (string_to_array(NULLIF(current_setting('upmo.allow', true), ''), ','))
-        AND identity.may_manage(a.owner_user_id, a.visibility)
+        AND identity.may_manage_agent(a.owner_user_id, a.visibility)
     )
   )
   WITH CHECK (
@@ -230,7 +230,7 @@ CREATE POLICY lessons_update ON agents.lessons
       SELECT 1 FROM agents.agents AS a
       WHERE a.id = agent_id
         AND 'agent:edit' = ANY (string_to_array(NULLIF(current_setting('upmo.allow', true), ''), ','))
-        AND identity.may_manage(a.owner_user_id, a.visibility)
+        AND identity.may_manage_agent(a.owner_user_id, a.visibility)
     )
   );
 
@@ -242,7 +242,7 @@ CREATE POLICY lessons_delete ON agents.lessons
       SELECT 1 FROM agents.agents AS a
       WHERE a.id = agent_id
         AND 'agent:edit' = ANY (string_to_array(NULLIF(current_setting('upmo.allow', true), ''), ','))
-        AND identity.may_manage(a.owner_user_id, a.visibility)
+        AND identity.may_manage_agent(a.owner_user_id, a.visibility)
     )
   );
 

@@ -11,7 +11,7 @@ import {
   type EditableLimitKind,
   type UsageLimits,
 } from "../../app/api";
-import { workspaceUpdate } from "../../app/brain-api";
+import { workspaceUpdate, type WorkspaceSwitches } from "../../app/brain-api";
 import { WORKSPACE_KEY } from "../../app/shell";
 import { memberWrite } from "../identity/members";
 import { WORKSPACE_SETTINGS_KEY } from "../models/member-routes";
@@ -19,6 +19,17 @@ import { microToUsdText, usdToMicro } from "../providers/models";
 import { formatMicroUsd } from "../usage/format";
 
 const unavailableAgent = "Current agent (unavailable)";
+
+const switchRows: [keyof WorkspaceSwitches, string, string | undefined][] = [
+  ["allow_member_routes", "Members can have their own routes", undefined],
+  ["allow_member_connectors", "Members can have their own connectors", undefined],
+  ["allow_member_agents", "Members can have their own agents", undefined],
+  [
+    "audit_client_details",
+    "Record IP address and user agent in audit events",
+    "When this is off, new audit events leave both empty. Events already recorded do not change.",
+  ],
+];
 const readOnlyNote = "Viewing and editing raw monthly limits requires usage:view.";
 
 function message(cause: unknown) {
@@ -45,9 +56,8 @@ export function WorkspaceSettingsPage() {
   const agents = useQuery({ queryKey: agentsQueryKey(), queryFn: () => api.agents.list() });
   const limits = useQuery({ queryKey: usageLimitsQueryKey(), queryFn: () => api.usageLimits() });
   const [typed, setTyped] = useState<{ name: string; agentId: string } | null>(null);
-  // Set only once the person moves the switch, so a save keeps a fresh value they never touched.
-  const [memberRoutes, setMemberRoutes] = useState<boolean | undefined>(undefined);
-  const [auditClientDetails, setAuditClientDetails] = useState<boolean | undefined>(undefined);
+  // A switch is set here only once the person moves it, so a save keeps a fresh value they never touched.
+  const [switches, setSwitches] = useState<WorkspaceSwitches>({});
   const [error, setError] = useState("");
   const [saved, setSaved] = useState(false);
   const [saving, setSaving] = useState(false);
@@ -77,14 +87,13 @@ export function WorkspaceSettingsPage() {
     }
   }
 
-  function save(name: string, agentId: string, allowMemberRoutes: boolean | undefined, recordClientDetails: boolean | undefined) {
+  function save(name: string, agentId: string, moved: WorkspaceSwitches) {
     return async () => {
       // A fresh read, so a change someone else made to a field this page does not edit is kept.
-      const body = workspaceUpdate(await api.workspace(), name, agentId, allowMemberRoutes, recordClientDetails);
+      const body = workspaceUpdate(await api.workspace(), name, agentId, moved);
       if (api.live) await memberWrite("/api/workspace", "PUT", body);
       else await api.updateWorkspace(body);
-      setMemberRoutes(undefined);
-      setAuditClientDetails(undefined);
+      setSwitches({});
       await queryClient.invalidateQueries({ queryKey: WORKSPACE_KEY });
       await queryClient.invalidateQueries({ queryKey: WORKSPACE_SETTINGS_KEY });
       await queryClient.invalidateQueries({ queryKey: gatewayRoutesQueryKey() });
@@ -100,7 +109,7 @@ export function WorkspaceSettingsPage() {
         <form
           onSubmit={(event) => {
             event.preventDefault();
-            void run(save(form.name, form.agentId, memberRoutes, auditClientDetails));
+            void run(save(form.name, form.agentId, switches));
           }}
         >
           <Stack gap="sm">
@@ -116,17 +125,18 @@ export function WorkspaceSettingsPage() {
               data={agentChoices}
               onChange={(next) => setTyped({ ...form, agentId: next ?? "" })}
             />
-            <Switch
-              label="Members can have their own routes"
-              checked={memberRoutes ?? settings.data?.allow_member_routes ?? true}
-              onChange={(event) => setMemberRoutes(event.currentTarget.checked)}
-            />
-            <Switch
-              label="Record IP address and user agent in audit events"
-              description="When this is off, new audit events leave both empty. Events already recorded do not change."
-              checked={auditClientDetails ?? settings.data?.audit_client_details ?? true}
-              onChange={(event) => setAuditClientDetails(event.currentTarget.checked)}
-            />
+            {switchRows.map(([field, label, description]) => (
+              <Switch
+                key={field}
+                label={label}
+                description={description}
+                checked={switches[field] ?? settings.data?.[field] ?? true}
+                onChange={(event) => {
+                  const checked = event.currentTarget.checked;
+                  setSwitches((moved) => ({ ...moved, [field]: checked }));
+                }}
+              />
+            ))}
             {error ? (
               <Text role="alert" c="red">
                 {error}
