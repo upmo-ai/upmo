@@ -103,6 +103,18 @@ func viewTaskTx(ctx context.Context, tx pgx.Tx, viewerUserID, taskID string) (ap
 	if view.Checks, err = loadLatestChecks(ctx, tx, taskID); err != nil {
 		return app.TaskView{}, err
 	}
+	// A row counts only for the current criterion and result, as the runner reads them.
+	var inputs map[int]string
+	var result domain.Result
+	if view.Plan != nil && view.Result != "" && json.Unmarshal(raw, &result) == nil {
+		if inputs, err = resultInputs(*view.Plan, result); err != nil {
+			return app.TaskView{}, fmt.Errorf("tasks: view inputs: %w", err)
+		}
+	}
+	for i, check := range view.Checks {
+		crit, ok := criterionAt(view.Plan, check.Unit, check.Criterion)
+		view.Checks[i].Stale = !ok || inputs == nil || check.Digest != domain.CheckDigest(crit, inputs[check.Unit])
+	}
 	if view.Findings, err = loadFindings(ctx, tx, taskID, true); err != nil {
 		return app.TaskView{}, err
 	}

@@ -34,9 +34,9 @@ func TestTaskViewReturnsVerificationState(t *testing.T) {
 	shared := "{" + f.task.ID + "}"
 	people := map[string]taskapp.Access{"owner": ownerAccess, "stranger": otherAccess, "viewer": {UserID: otherUser, Allow: "task:view", SharedView: shared}}
 	h := approvalServer(f.store, people)
-	const checks = `[{"unit":1,"criterion":1,"batch":3,"name":"u1c1","kind":"rule","verdict":"fail","code":1,"excerpt":"open findings: 1","model":"fake","same_model":true},` +
-		`{"unit":1,"criterion":2,"batch":2,"name":"u1c2","kind":"rule","verdict":"pass","code":0,"excerpt":"findings fixed","model":"fake","same_model":true},` +
-		`{"unit":1,"criterion":3,"batch":1,"name":"u1c3","kind":"rule","verdict":"pass","code":0,"excerpt":"checked","model":"fake","same_model":true}]`
+	const checks = `[{"unit":1,"criterion":1,"batch":3,"name":"u1c1","kind":"rule","verdict":"fail","code":1,"excerpt":"open findings: 1","model":"fake","same_model":true,"stale":false},` +
+		`{"unit":1,"criterion":2,"batch":2,"name":"u1c2","kind":"rule","verdict":"pass","code":0,"excerpt":"findings fixed","model":"fake","same_model":true,"stale":false},` +
+		`{"unit":1,"criterion":3,"batch":1,"name":"u1c3","kind":"rule","verdict":"pass","code":0,"excerpt":"checked","model":"fake","same_model":true,"stale":false}]`
 	findings := `[{"seq":1,"unit":1,"criterion":1,"title":"Source data missing","detail":"no ledger","evidence":"worker detail","blocking":true,"state":"open","round":3,"settled_by":null,"plan_digest":"` + digest + `"},` +
 		`{"seq":2,"unit":1,"criterion":2,"title":"Totals differ","detail":"","evidence":"complete","blocking":true,"state":"fixed","round":1,"settled_by":null,"plan_digest":"` + digest + `"}]`
 	// verification answers the verification state of one GET, each key as compact JSON.
@@ -106,6 +106,59 @@ func TestTaskViewReturnsVerificationState(t *testing.T) {
 	}
 	if code, plain := verification("owner", planless.ID); code != http.StatusOK || plain["plan"] != "null" || plain["checks"] != "[]" {
 		t.Fatalf("plan-less task = %d %v, want no plan and no checks", code, plain)
+	}
+}
+
+// TestTaskViewMarksStaleChecks runs examples 1.a to 1.e: a check counts only
+// for the current criterion and the current result.
+func TestTaskViewMarksStaleChecks(t *testing.T) {
+	ctx := context.Background()
+	owner, store, task, run, _ := setupRunnerTask(t, domain.DefaultBudget, domain.Planning)
+	store.Enqueuer = openRun2Enqueuer(t, owner)
+	store.RunnerReady = func() bool { return true }
+	step := scriptVerifierTurns(t, store, task, run)
+	h := approvalServer(store, map[string]taskapp.Access{"owner": ownerAccess})
+	// checks answers each latest check as unit, criterion, batch, verdict and stale.
+	checks := func() string {
+		t.Helper()
+		code, body := send(h, "owner", http.MethodGet, "/api/tasks/"+task.ID)
+		var view struct {
+			Checks []map[string]any `json:"checks"`
+		}
+		if err := json.Unmarshal(body, &view); err != nil || code != http.StatusOK {
+			t.Fatalf("get = %d %s", code, body)
+		}
+		var out []string
+		for _, check := range view.Checks {
+			out = append(out, fmt.Sprintf("u%vc%v:%v:%v:%v", check["unit"], check["criterion"], check["batch"], check["verdict"], check["stale"]))
+		}
+		return strings.Join(out, ",")
+	}
+
+	step("submit_plan", verifierTestPlan, 100)
+	step("task_done", verifierTestResult, 100)
+	step("submit_verdict", roundOneVerdict, 100)
+	// 1.a: the checks of this plan and this result.
+	if got := checks(); got != "u1c1:1:fail:false,u1c2:1:fail:false,u1c3:1:pass:false" {
+		t.Errorf("1.a checks = %s", got)
+	}
+	step("task_done", `{"summary":"complete","detail":"worker detail, second pass"}`, 100)
+	// 1.c: a new result that is not verified yet.
+	if got := checks(); got != "u1c1:1:fail:true,u1c2:1:fail:true,u1c3:1:pass:true" {
+		t.Errorf("1.c checks = %s", got)
+	}
+	step("submit_verdict", `{"verdicts":[],"resolutions":[{"seq":1,"fixed":false},{"seq":2,"fixed":true}]}`, 100)
+	// 1.e: u1c3 is carried onto the new result.
+	if got := checks(); got != "u1c1:2:fail:false,u1c2:2:pass:false,u1c3:2:pass:false" {
+		t.Errorf("1.e checks = %s", got)
+	}
+	// 1.b and 1.d: a replaced plan rewords u1c1, keeps u1c2 and drops u1c3.
+	if _, err := owner.Exec(ctx, `UPDATE tasks.tasks SET plan = $2::jsonb WHERE id = $1::uuid`, task.ID,
+		`{"flow":"light","units":[{"unit":1,"title":"Plan","criteria":[{"criterion":1,"text":"Review the ledger","kind":"rule","source":"model"},{"criterion":2,"text":"Check totals","kind":"rule","source":"model"}]}]}`); err != nil {
+		t.Fatal(err)
+	}
+	if got := checks(); got != "u1c1:2:fail:true,u1c2:2:pass:false,u1c3:2:pass:true" {
+		t.Errorf("1.b 1.d checks = %s", got)
 	}
 }
 

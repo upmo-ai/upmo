@@ -246,6 +246,13 @@ try {
     await group.waitFor({ timeout: 90_000 });
     await headerStatus("Needs approval", 30_000);
     await expectOneRow(`Unread: ${goal} Needs your approval Review`);
+    // 12.a: the plan and its checks show while the plan waits, none checked yet.
+    const plan = page.getByRole("region", { name: "Plan" });
+    await plan.getByRole("heading", { name: "Plan", exact: true }).waitFor({ timeout: 30_000 });
+    await plan.getByText("0 of 2 checks passed", { exact: true }).waitFor({ timeout: 5_000 });
+    await plan.getByText("Summary describes the completed work", { exact: true }).waitFor({ timeout: 5_000 });
+    const notChecked = await plan.getByText("Not checked yet", { exact: true }).count();
+    if (notChecked !== 2) throw new Error(`the plan shows "Not checked yet" ${notChecked} times, expected 2`);
 
     // 5.g and 5.h: approve, and the task runs to Done without a reload.
     await button(group, "Approve").click();
@@ -265,6 +272,8 @@ try {
     }
     // 11.a: the saved planning turn is an Activity entry.
     await page.getByRole("tab", { name: "Activity" }).click();
+    // 12.a: the passed checks arrived with the Done status, without a reload.
+    await plan.getByText("2 of 2 checks passed", { exact: true }).waitFor({ timeout: 30_000 });
     await page.getByText("All events", { exact: true }).click();
     await page.getByRole("region", { name: "Activity" }).getByText(`Agent: ${planText}`).waitFor({ timeout: 5_000 });
 

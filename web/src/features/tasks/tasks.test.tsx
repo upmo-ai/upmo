@@ -66,7 +66,7 @@ describe("tasks", () => {
     const alert = await approvalCard();
     expect(alert.textContent).toContain(approvalName);
     expect(alert.textContent).toContain(
-      "Approve to continue, deny to let the agent find another way.",
+      "Read the plan below, then approve it or say what should change.",
     );
     expect(alert.compareDocumentPosition(taskList()) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy();
 
