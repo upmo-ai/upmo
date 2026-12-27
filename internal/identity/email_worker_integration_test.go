@@ -35,10 +35,17 @@ func TestBrainEmailThroughTheWorker(t *testing.T) {
 	index := workerkeys.Start(t, k.owner, ring)
 	emails := brainops.WorkerEmails{Keys: index.Client(t, svcsig.AudienceWorkerBrain)}
 	mail := &sentMail{}
+	// The stopped worker also runs the auth routes, as one worker does in a
+	// deploy. upmo recover runs on the owner pool.
+	auth := index.Auth(t)
 	members := identity.Members(k.pool, emails, "https://upmo.test", mail, nil)
+	members.Worker = auth
+	recovers := ownerMembers(members, k.owner)
 	passkeys := k.passkeys(t, emails)
+	passkeys.Worker = auth
 	passwords := identity.Passwords(k.pool, emails, k.sessions)
 	passwords.Keys = sealer.PasswordsOn(t, checks)
+	passwords.Worker = auth
 	mux := http.NewServeMux()
 	log := slog.New(slog.NewTextHandler(io.Discard, nil))
 	identity.MountSessions(mux, k.sessions, log, passwords.HasPassword)
@@ -62,7 +69,7 @@ func TestBrainEmailThroughTheWorker(t *testing.T) {
 	if _, err := k.owner.Exec(k.ctx, `UPDATE identity.users SET password_hash = $2 WHERE id = $1`, ada, sealer.Seal(t, ada, hash)); err != nil {
 		t.Fatal(err)
 	}
-	cookie, session, err := k.sessions.Start(k.ctx, ada, "passkey", "")
+	cookie, session, err := ownerSessions(k.sessions, k.owner).Start(k.ctx, ada, "passkey", "")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -72,7 +79,7 @@ func TestBrainEmailThroughTheWorker(t *testing.T) {
 		t.Fatalf("invite = %v", err)
 	}
 	assertSealed(t, k.row(t, bob.ID), "Bob@Example.com")
-	if token, err := members.Recover(k.ctx, " ADA@example.com "); err != nil || token == "" {
+	if token, err := recovers.Recover(k.ctx, " ADA@example.com "); err != nil || token == "" {
 		t.Fatalf("recover = %q %v", token, err)
 	}
 	if token, _, _, err := passwords.SignIn(k.ctx, "ada@EXAMPLE.com", emailPassword, "192.0.2.1", ""); err != nil || token == "" {
@@ -107,7 +114,7 @@ func TestBrainEmailThroughTheWorker(t *testing.T) {
 			t.Errorf("%s with the worker stopped = %v, want keys: worker unavailable", name, err)
 		}
 	}
-	if _, err := members.Recover(k.ctx, "ada@example.com"); !errors.Is(err, keys.ErrUnavailable) {
+	if _, err := recovers.Recover(k.ctx, "ada@example.com"); !errors.Is(err, keys.ErrUnavailable) {
 		t.Errorf("recover with the worker stopped = %v", err)
 	}
 	if len(mail.sent) != sent {

@@ -684,7 +684,7 @@ func TestTeamCreateUsesTeamsManagePermission(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		token, _, err := sessions.Start(w.ctx, userID, "passkey", "test")
+		token, _, err := ownerSessions(sessions, w.owner).Start(w.ctx, userID, "passkey", "test")
 		if err != nil {
 			t.Fatal(err)
 		}

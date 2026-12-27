@@ -77,7 +77,7 @@ func TestBrain_UPM222_ListDownloadTextDiffAndAccess(t *testing.T) {
 		WebAuthnRPID:  "localhost",
 		ArtifactsDir:  t.TempDir(),
 	}
-	sessions := identity.Sessions(pool, cfg.SessionIdle, cfg.SessionMaxAge)
+	sessions := identity.Sessions(owner, cfg.SessionIdle, cfg.SessionMaxAge)
 	ownerToken := startSession(t, ctx, sessions, ownerID)
 	memberToken := startSession(t, ctx, sessions, memberID)
 	lockedToken := startSession(t, ctx, sessions, lockedID)

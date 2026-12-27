@@ -32,6 +32,7 @@ func (r *stepUpRig) mountAdmin(t *testing.T) {
 	roles.Now = now
 	members := identity.Members(r.pool, sealer.NewEmail(t), "https://upmo.test", nil, log)
 	members.Now = now
+	members.Worker = r.passkeys.Worker
 	tokens := identity.APITokens(r.pool, log)
 	tokens.Now = now
 	identity.MountTeams(r.mux, teams, r.passkeys.Sessions)
@@ -55,7 +56,7 @@ func (r *stepUpRig) passwordSession(t *testing.T, role, email, name string) stri
 	if err != nil {
 		t.Fatal(err)
 	}
-	cookie, session, err := r.passkeys.Sessions.Start(r.ctx, user, "password", "")
+	cookie, session, err := ownerSessions(r.passkeys.Sessions, r.owner).Start(r.ctx, user, "password", "")
 	if err != nil {
 		t.Fatal(err)
 	}

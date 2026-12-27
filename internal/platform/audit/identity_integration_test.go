@@ -1558,7 +1558,7 @@ func TestWorkspaceUpdateAndSSOSignInAudit(t *testing.T) {
 		t.Fatal(err)
 	}
 	memberID := seedJoinedMember(t, k.owner, "lee@example.com", "Lee")
-	sessions := identity.Sessions(k.app, identity.IdleTimeout, identity.MaxAge)
+	sessions := identity.Sessions(k.owner, identity.IdleTimeout, identity.MaxAge)
 	memberUID, err := identity.ParseUserID(memberID)
 	if err != nil {
 		t.Fatal(err)

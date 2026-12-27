@@ -13,6 +13,7 @@ import (
 
 	"github.com/upmo-ai/upmo/internal/identity"
 	httpapi "github.com/upmo-ai/upmo/internal/identity/adapters/http"
+	"github.com/upmo-ai/upmo/internal/identity/adapters/postgres"
 	"github.com/upmo-ai/upmo/internal/identity/domain"
 	"github.com/upmo-ai/upmo/internal/platform/audit"
 	"github.com/upmo-ai/upmo/internal/platform/httpserver"
@@ -45,7 +46,10 @@ func TestSessionHTTP(t *testing.T) {
 	now := time.Date(2026, 8, 5, 12, 0, 0, 0, time.UTC)
 	svc := identity.Sessions(pool, domain.IdleTimeout, domain.MaxAge)
 	svc.Now = func() time.Time { return now }
-	text, _, err := svc.Start(ctx, uid, "passkey", "")
+	// The worker starts sessions, on the owner pool.
+	minted := svc
+	minted.Store = postgres.Sessions{Pool: owner}
+	text, _, err := minted.Start(ctx, uid, "passkey", "")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -96,7 +100,7 @@ func TestSessionHTTP(t *testing.T) {
 		assertUnauthorized(t, rec, true)
 	})
 
-	fresh, _, err := svc.Start(ctx, uid, "passkey", "")
+	fresh, _, err := minted.Start(ctx, uid, "passkey", "")
 	if err != nil {
 		t.Fatal(err)
 	}

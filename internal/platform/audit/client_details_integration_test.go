@@ -117,7 +117,7 @@ func TestClientDetailsOffCoversDeniedEvents(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	cookie, _, err := identity.Sessions(k.app, identity.IdleTimeout, identity.MaxAge).Start(context.Background(), member, "passkey", "")
+	cookie, _, err := identity.Sessions(k.owner, identity.IdleTimeout, identity.MaxAge).Start(context.Background(), member, "passkey", "")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -180,7 +180,7 @@ func TestClientDetailsRefusedForAMember(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	cookie, _, err := identity.Sessions(k.app, identity.IdleTimeout, identity.MaxAge).Start(context.Background(), member, "passkey", "")
+	cookie, _, err := identity.Sessions(k.owner, identity.IdleTimeout, identity.MaxAge).Start(context.Background(), member, "passkey", "")
 	if err != nil {
 		t.Fatal(err)
 	}

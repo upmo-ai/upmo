@@ -148,7 +148,7 @@ func newStartTaskEnv(t *testing.T, goal string) *startTaskEnv {
 	if err != nil {
 		t.Fatal(err)
 	}
-	token, _, err := identity.Sessions(brain.deps.App, cfg.SessionIdle, cfg.SessionMaxAge).Start(ctx, uid, "passkey", "")
+	token, _, err := identity.Sessions(owner, cfg.SessionIdle, cfg.SessionMaxAge).Start(ctx, uid, "passkey", "")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -699,7 +699,7 @@ func TestStartTaskPrivateToAuthor(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	token, _, err := identity.Sessions(e.brain.deps.App, identity.IdleTimeout, identity.MaxAge).Start(e.ctx, uid, "passkey", "")
+	token, _, err := identity.Sessions(e.owner, identity.IdleTimeout, identity.MaxAge).Start(e.ctx, uid, "passkey", "")
 	if err != nil {
 		t.Fatal(err)
 	}

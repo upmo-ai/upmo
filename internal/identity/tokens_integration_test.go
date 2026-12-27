@@ -16,16 +16,19 @@ import (
 	httpapi "github.com/upmo-ai/upmo/internal/identity/adapters/http"
 	"github.com/upmo-ai/upmo/internal/identity/adapters/webauthn"
 	"github.com/upmo-ai/upmo/internal/testutil/sealer"
+	"github.com/upmo-ai/upmo/internal/testutil/workerkeys"
 )
 
 func TestPersonalTokens(t *testing.T) {
 	ownerPool, pool, ctx := upBoth(t)
 	log := slog.New(slog.NewTextHandler(io.Discard, nil))
 	sessions := identity.Sessions(pool, time.Hour, 24*time.Hour)
-	passkeys, err := identity.Passkeys(pool, sealer.WorkerEmail(t, ownerPool), sessions, "http://localhost:5173", "localhost", log)
+	worker := workerkeys.Start(t, ownerPool, sealer.Ring(t))
+	passkeys, err := identity.Passkeys(pool, sealer.WorkerEmailOn(t, worker), sessions, "http://localhost:5173", "localhost", log)
 	if err != nil {
 		t.Fatal(err)
 	}
+	passkeys.Worker = worker.Auth(t)
 	mux := http.NewServeMux()
 	identity.MountAPITokens(mux, sessions, identity.APITokens(pool, log), log, nil, pool, nil)
 	httpapi.Passkeys{Pass: passkeys}.Mount(mux)
@@ -55,14 +58,14 @@ func TestPersonalTokens(t *testing.T) {
 	if err := json.Unmarshal(created.Body.Bytes(), &body); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := pool.Exec(ctx, `UPDATE identity.sessions SET signed_in_at = now() - interval '11 minutes'`); err != nil {
+	if _, err := ownerPool.Exec(ctx, `UPDATE identity.sessions SET signed_in_at = now() - interval '11 minutes'`); err != nil {
 		t.Fatal(err)
 	}
 	stale := call(mux, http.MethodPost, "/api/tokens", cookie, []byte(`{"name":"later","scope":["task:view"],"days":7}`))
 	if stale.Code != http.StatusForbidden || !strings.Contains(stale.Body.String(), "sign in again") {
 		t.Fatalf("stale = %d %s", stale.Code, stale.Body.String())
 	}
-	if _, err := pool.Exec(ctx, `UPDATE identity.sessions SET signed_in_at = now()`); err != nil {
+	if _, err := ownerPool.Exec(ctx, `UPDATE identity.sessions SET signed_in_at = now()`); err != nil {
 		t.Fatal(err)
 	}
 	listed := call(mux, http.MethodGet, "/api/tokens", cookie, nil)

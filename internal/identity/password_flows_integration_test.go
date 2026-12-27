@@ -227,7 +227,7 @@ func TestPasswordFlowsThroughTheWorker(t *testing.T) {
 	clock := dbNow(t, ctx, owner)
 	now := func() time.Time { return clock }
 	log := slog.New(slog.NewTextHandler(io.Discard, nil))
-	worker := workerkeys.Start(t, owner, sealer.Ring(t))
+	worker := workerkeys.StartAt(t, owner, sealer.Ring(t), now)
 	emails := sealer.WorkerEmailOn(t, worker)
 	sessions := identity.Sessions(pool, domain.IdleTimeout, domain.MaxAge)
 	sessions.Now = now
@@ -241,6 +241,8 @@ func TestPasswordFlowsThroughTheWorker(t *testing.T) {
 	passwords.Now = now
 	members := identity.Members(pool, emails, "https://upmo.test", nil, log)
 	members.Now = now
+	auth := worker.Auth(t)
+	passkeys.Worker, passwords.Worker, members.Worker = auth, auth, auth
 	mux := http.NewServeMux()
 	identity.MountSessions(mux, sessions, log, passwords.HasPassword)
 	identity.MountPasskeys(mux, passkeys, passwords, nil)
@@ -311,7 +313,7 @@ func TestPasswordFlowsThroughTheWorker(t *testing.T) {
 	}
 
 	// A recover link, then a new password.
-	token, err := members.Recover(ctx, "ada@example.com")
+	token, err := ownerMembers(members, owner).Recover(ctx, "ada@example.com")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -429,7 +431,7 @@ func TestStepUpPasswordVerifyIsLimited(t *testing.T) {
 	clock := dbNow(t, ctx, owner)
 	now := func() time.Time { return clock }
 	log := slog.New(slog.NewTextHandler(io.Discard, nil))
-	worker := workerkeys.Start(t, owner, sealer.Ring(t))
+	worker := workerkeys.StartAt(t, owner, sealer.Ring(t), now)
 	sessions := identity.Sessions(pool, domain.IdleTimeout, domain.MaxAge)
 	sessions.Now = now
 	emails := sealer.WorkerEmailOn(t, worker)
@@ -441,6 +443,8 @@ func TestStepUpPasswordVerifyIsLimited(t *testing.T) {
 	passwords := identity.Passwords(pool, emails, sessions)
 	passwords.Keys = sealer.PasswordsOn(t, worker)
 	passwords.Now = now
+	passkeys.Worker = worker.Auth(t)
+	passwords.Worker = passkeys.Worker
 	mux := http.NewServeMux()
 	identity.MountPasskeys(mux, passkeys, passwords, nil)
 
@@ -467,7 +471,7 @@ func TestStepUpPasswordVerifyIsLimited(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	cyCookie, cySession, err := sessions.Start(ctx, cy, "password", "")
+	cyCookie, cySession, err := ownerSessions(sessions, owner).Start(ctx, cy, "password", "")
 	if err != nil {
 		t.Fatal(err)
 	}

@@ -259,7 +259,7 @@ func TestStepUpPasswordVerify(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	bobCookie, bobSession, err := r.passkeys.Sessions.Start(r.ctx, bob, "password", "")
+	bobCookie, bobSession, err := ownerSessions(r.passkeys.Sessions, r.owner).Start(r.ctx, bob, "password", "")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -282,7 +282,8 @@ func TestStepUpPasswordVerify(t *testing.T) {
 // A password never refreshes the session of an account that has a passkey.
 func TestRefreshRefusesPasswordOnPasskeyAccount(t *testing.T) {
 	r := newStepUpRig(t)
-	sessions := r.passkeys.Sessions.Store.(postgres.Sessions)
+	// Refresh runs in the worker, on the owner pool.
+	sessions := postgres.Sessions{Pool: r.owner}
 	stale := r.when(-24, 11)
 	r.at(t, r.ada, "passkey", stale)
 
@@ -306,7 +307,7 @@ func TestRefreshRefusesPasswordOnPasskeyAccount(t *testing.T) {
 func TestRefreshPasswordRacesPasskeyAdd(t *testing.T) {
 	r := newStepUpRig(t)
 	bob := r.seedPerson(t, "bob@example.com", "Bob")
-	_, bobSession, err := r.passkeys.Sessions.Start(r.ctx, bob, "password", "")
+	_, bobSession, err := ownerSessions(r.passkeys.Sessions, r.owner).Start(r.ctx, bob, "password", "")
 	if err != nil {
 		t.Fatal(err)
 	}

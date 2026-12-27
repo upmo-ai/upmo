@@ -42,7 +42,7 @@ func (r *stepUpRig) seedPerson(t *testing.T, email, name string) domain.UserID {
 func (r *stepUpRig) seedBob(t *testing.T) (domain.UserID, *webauthn.Soft, string) {
 	t.Helper()
 	bob := r.seedPerson(t, "bob@example.com", "Bob")
-	token, err := r.passkeys.IssueLink(r.ctx, bob, "recover")
+	token, err := asOwner(r.passkeys, r.owner).IssueLink(r.ctx, bob, "recover")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -263,7 +263,7 @@ func TestStepUpRefusesSignInChallenge(t *testing.T) {
 func TestStepUpOptionsRefuseWithoutPasskeys(t *testing.T) {
 	r := newStepUpRig(t)
 	bob := r.seedPerson(t, "bob@example.com", "Bob")
-	bobCookie, bobSession, err := r.passkeys.Sessions.Start(r.ctx, bob, "password", "")
+	bobCookie, bobSession, err := ownerSessions(r.passkeys.Sessions, r.owner).Start(r.ctx, bob, "password", "")
 	if err != nil {
 		t.Fatal(err)
 	}

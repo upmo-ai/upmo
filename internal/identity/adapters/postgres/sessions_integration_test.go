@@ -34,12 +34,15 @@ func TestSessions(t *testing.T) {
 	now := time.Date(2026, 8, 5, 12, 0, 0, 0, time.UTC)
 	svc := identity.Sessions(pool, domain.IdleTimeout, domain.MaxAge)
 	svc.Now = func() time.Time { return now }
+	// The worker starts sessions, on the owner pool.
+	minted := svc
+	minted.Store = postgres.Sessions{Pool: owner}
 
-	adaText, adaSession, err := svc.Start(ctx, ada, "passkey", "")
+	adaText, adaSession, err := minted.Start(ctx, ada, "passkey", "")
 	if err != nil {
 		t.Fatal(err)
 	}
-	leeText, _, err := svc.Start(ctx, lee, "passkey", "")
+	leeText, _, err := minted.Start(ctx, lee, "passkey", "")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -80,7 +83,7 @@ func TestSessions(t *testing.T) {
 		t.Fatalf("EndSessions left a session: %v", err)
 	}
 
-	text, _, err := svc.Start(ctx, ada, "passkey", "")
+	text, _, err := minted.Start(ctx, ada, "passkey", "")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -101,14 +104,14 @@ func TestSessions(t *testing.T) {
 	if _, err := owner.Exec(ctx, `UPDATE identity.users SET disabled_at = NULL WHERE id = $1`, ada); err != nil {
 		t.Fatal(err)
 	}
-	if _, _, err := svc.Start(ctx, ada, "passkey", ""); err != nil {
+	if _, _, err := minted.Start(ctx, ada, "passkey", ""); err != nil {
 		t.Fatal(err)
 	}
 	if _, err := owner.Exec(ctx, `UPDATE identity.users SET disabled_at = now() WHERE id = $1`, ada); err != nil {
 		t.Fatal(err)
 	}
 	token := mustToken(t)
-	if _, err := pool.Exec(ctx, `
+	if _, err := owner.Exec(ctx, `
 		INSERT INTO identity.sessions (user_id, token_hash, created_at, last_seen_at, expires_at)
 		VALUES ($1, $2, $3, $3, $4)`, ada, domain.Hash(token), now, now.Add(time.Hour)); err != nil {
 		t.Fatal(err)
@@ -121,12 +124,12 @@ func TestSessions(t *testing.T) {
 		t.Fatal(err)
 	}
 	old := mustToken(t)
-	if _, err := pool.Exec(ctx, `
+	if _, err := owner.Exec(ctx, `
 		INSERT INTO identity.sessions (user_id, token_hash, created_at, last_seen_at, expires_at)
 		VALUES ($1, $2, $3, $3, $4)`, ada, domain.Hash(old), now.Add(-48*time.Hour), now.Add(-24*time.Hour)); err != nil {
 		t.Fatal(err)
 	}
-	if _, _, err := svc.Start(ctx, ada, "passkey", ""); err != nil {
+	if _, _, err := minted.Start(ctx, ada, "passkey", ""); err != nil {
 		t.Fatal(err)
 	}
 	if _, err := svc.Lookup(ctx, domain.EncodeToken(old)); err != app.ErrNotFound {

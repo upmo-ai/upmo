@@ -96,7 +96,9 @@ func (k *emailKit) members(emails identity.EmailSealer) app.Members {
 func (k *emailKit) passwords(t *testing.T, ring gateway.Keyring) app.Passwords {
 	t.Helper()
 	passwords := identity.Passwords(k.pool, brainops.NewEmailSealer(ring), k.sessions)
-	passwords.Keys = sealer.PasswordsOn(t, workerkeys.Start(t, k.owner, ring))
+	worker := workerkeys.Start(t, k.owner, ring)
+	passwords.Keys = sealer.PasswordsOn(t, worker)
+	passwords.Worker = worker.Auth(t)
 	return passwords
 }
 
@@ -134,7 +136,7 @@ func (k *emailKit) ownerSession(t *testing.T, emails identity.EmailSealer, email
 
 func (k *emailKit) session(t *testing.T, user domain.UserID) app.Session {
 	t.Helper()
-	_, session, err := k.sessions.Start(k.ctx, user, "passkey", "")
+	_, session, err := ownerSessions(k.sessions, k.owner).Start(k.ctx, user, "passkey", "")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -306,7 +308,7 @@ func TestSealedEmailFlows(t *testing.T) {
 	if id, found, err := store.UserByEmail(k.ctx, " BOB@example.com "); err != nil || !found || id != bob.ID {
 		t.Fatalf("user by address %s %v %v, want %s", id, found, err, bob.ID)
 	}
-	if token, err := members.Recover(k.ctx, " ada@EXAMPLE.com "); err != nil || token == "" {
+	if token, err := ownerMembers(members, k.owner).Recover(k.ctx, " ada@EXAMPLE.com "); err != nil || token == "" {
 		t.Fatalf("recover %q %v", token, err)
 	}
 }

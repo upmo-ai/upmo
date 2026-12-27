@@ -125,7 +125,7 @@ func (h *avatarRig) seedUser(t *testing.T, email, name, roleKey string) (domain.
 	if err != nil {
 		t.Fatal(err)
 	}
-	cookie, sess, err := h.sessions.Start(h.ctx, uid, "passkey", "test-agent")
+	cookie, sess, err := ownerSessions(h.sessions, h.owner).Start(h.ctx, uid, "passkey", "test-agent")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -919,7 +919,7 @@ func TestAvatarRemovedOnUserErasure(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	caraCookie, _, err := h.sessions.Start(h.ctx, caraID, "sso", "")
+	caraCookie, _, err := ownerSessions(h.sessions, h.owner).Start(h.ctx, caraID, "sso", "")
 	if err != nil {
 		t.Fatal(err)
 	}

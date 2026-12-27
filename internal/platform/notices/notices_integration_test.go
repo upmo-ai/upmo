@@ -95,7 +95,8 @@ func TestHTTPNotificationsSession(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	token, _, err := sessions.Start(ctx, uid, "passkey", "")
+	// The worker starts sessions, on the owner pool.
+	token, _, err := identity.Sessions(owner, cfg.SessionIdle, cfg.SessionMaxAge).Start(ctx, uid, "passkey", "")
 	if err != nil {
 		t.Fatal(err)
 	}

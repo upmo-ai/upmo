@@ -157,7 +157,7 @@ func TestRequireSessionSeamIntegration(t *testing.T) {
 	}
 	id := identity.New(sessions, passkeys, passwords)
 
-	token, _, err := sessions.Start(ctx, uid, "passkey", "")
+	token, _, err := identity.Sessions(owner, cfg.SessionIdle, cfg.SessionMaxAge).Start(ctx, uid, "passkey", "")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -212,7 +212,7 @@ func TestProvidersThroughTheBrainRoutes(t *testing.T) {
 		PublicURL:     "http://localhost:5173",
 		WebAuthnRPID:  "localhost",
 	}
-	sessions := identity.Sessions(pool, cfg.SessionIdle, cfg.SessionMaxAge)
+	sessions := identity.Sessions(owner, cfg.SessionIdle, cfg.SessionMaxAge)
 	signIn := func(email, role string) *http.Cookie {
 		t.Helper()
 		var userID string
@@ -562,7 +562,7 @@ func newAgentsRig(t *testing.T) agentsRig {
 		PublicURL:     "http://localhost:5173",
 		WebAuthnRPID:  "localhost",
 	}
-	sessions := identity.Sessions(pool, cfg.SessionIdle, cfg.SessionMaxAge)
+	sessions := identity.Sessions(owner, cfg.SessionIdle, cfg.SessionMaxAge)
 	var userID string
 	if err := owner.QueryRow(ctx, `
 		INSERT INTO identity.users (email, email_hash, email_hash_key_id, name, role_id, joined_at)

@@ -170,7 +170,7 @@ func newEmbRig(t *testing.T) *embRig {
 		if err != nil {
 			t.Fatal(err)
 		}
-		token, _, err := identity.Sessions(r.brain.deps.App, cfg.SessionIdle, cfg.SessionMaxAge).Start(ctx, uid, "passkey", "")
+		token, _, err := identity.Sessions(r.owner, cfg.SessionIdle, cfg.SessionMaxAge).Start(ctx, uid, "passkey", "")
 		if err != nil {
 			t.Fatal(err)
 		}

@@ -27,6 +27,7 @@ import (
 	"github.com/upmo-ai/upmo/internal/identity/app"
 	"github.com/upmo-ai/upmo/internal/identity/domain"
 	"github.com/upmo-ai/upmo/internal/testutil/sealer"
+	"github.com/upmo-ai/upmo/internal/testutil/workerkeys"
 )
 
 func TestPasswordSignIn(t *testing.T) {
@@ -38,15 +39,18 @@ func TestPasswordSignIn(t *testing.T) {
 	clock = now
 	sessions := identity.Sessions(pool, domain.IdleTimeout, domain.MaxAge)
 	sessions.Now = func() time.Time { return clock }
-	emails := sealer.WorkerEmail(t, ownerPool)
+	worker := workerkeys.StartAt(t, ownerPool, sealer.Ring(t), sessions.Now)
+	emails := sealer.WorkerEmailOn(t, worker)
 	passwords := identity.Passwords(pool, emails, sessions)
-	passwords.Keys = sealer.Passwords(t, ownerPool)
+	passwords.Keys = sealer.PasswordsOn(t, worker)
 	passwords.Now = sessions.Now
+	passwords.Worker = worker.Auth(t)
 	passkeys, err := identity.Passkeys(pool, emails, sessions, "http://localhost:5173", "localhost", slog.New(slog.NewTextHandler(io.Discard, nil)))
 	if err != nil {
 		t.Fatal(err)
 	}
 	passkeys.Now = sessions.Now
+	passkeys.Worker = passwords.Worker
 	mux := http.NewServeMux()
 	identity.MountSessions(mux, sessions, slog.New(slog.NewTextHandler(io.Discard, nil)), passwords.HasPassword)
 	identity.MountPasskeys(mux, passkeys, passwords, nil)
@@ -69,11 +73,11 @@ func TestPasswordSignIn(t *testing.T) {
 		VALUES ($1, $2, $2, 0, '00000000-0000-0000-0000-000000000000', '{}', false, false, 'none', 'Passkey', now())`, user, []byte{1}); err != nil {
 		t.Fatal(err)
 	}
-	token, _, err := sessions.Start(ctx, user, "passkey", "")
+	token, _, err := ownerSessions(sessions, ownerPool).Start(ctx, user, "passkey", "")
 	if err != nil {
 		t.Fatal(err)
 	}
-	other, _, err := sessions.Start(ctx, user, "passkey", "")
+	other, _, err := ownerSessions(sessions, ownerPool).Start(ctx, user, "passkey", "")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -254,7 +258,7 @@ func TestPasswordAndPasskeyRemovalsCannotBothPass(t *testing.T) {
 		t.Fatal(err)
 	}
 	store := postgres.Passkeys{Pool: pool}
-	_, actor, err := identity.Sessions(pool, domain.IdleTimeout, domain.MaxAge).Start(ctx, user, "passkey", "")
+	_, actor, err := identity.Sessions(ownerPool, domain.IdleTimeout, domain.MaxAge).Start(ctx, user, "passkey", "")
 	if err != nil {
 		t.Fatal(err)
 	}

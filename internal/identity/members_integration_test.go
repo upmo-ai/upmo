@@ -30,6 +30,7 @@ func TestMembersIntegration(t *testing.T) {
 	emails := sealer.WorkerEmail(t, ownerPool)
 	members := identity.Members(pool, emails, "https://upmo.test", sent, nil)
 	members.Now = func() time.Time { return now }
+	members.Worker = passkeys.Worker
 	identity.MountMembers(mux, members, passkeys.Sessions)
 	store := postgres.Passkeys{Pool: pool, Emails: emails}
 
@@ -96,7 +97,7 @@ func TestMembersIntegration(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	viewerCookie, _, err := passkeys.Sessions.Start(ctx, viewerID, "passkey", "")
+	viewerCookie, _, err := ownerSessions(passkeys.Sessions, ownerPool).Start(ctx, viewerID, "passkey", "")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -123,7 +124,7 @@ func TestMembersIntegration(t *testing.T) {
 	if want := "recover bob@example.com https://upmo.test/login/link#" + resetBody.Token; resetBody.Token == "" || sent.last() != want {
 		t.Fatalf("reset mail = %q, want %q", sent.last(), want)
 	}
-	recovered, err := members.Recover(ctx, " BOB@example.com ")
+	recovered, err := ownerMembers(members, ownerPool).Recover(ctx, " BOB@example.com ")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -233,7 +234,7 @@ func TestMembersIntegration(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	_, secondOwnerSess, err := passkeys.Sessions.Start(ctx, secondOwnerID, "passkey", "")
+	_, secondOwnerSess, err := ownerSessions(passkeys.Sessions, ownerPool).Start(ctx, secondOwnerID, "passkey", "")
 	if err != nil {
 		t.Fatal(err)
 	}

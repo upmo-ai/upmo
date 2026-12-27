@@ -369,7 +369,7 @@ func TestTwoRemovalsCannotBothPass(t *testing.T) {
 		}
 	}
 	store := postgres.Passkeys{Pool: pool}
-	_, actor, err := identity.Sessions(pool, domain.IdleTimeout, domain.MaxAge).Start(ctx, uid, "passkey", "")
+	_, actor, err := identity.Sessions(ownerPool, domain.IdleTimeout, domain.MaxAge).Start(ctx, uid, "passkey", "")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -435,7 +435,7 @@ func TestRecoverLinkJoinsAnInvitedPerson(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	recover, err := passkeys.IssueLink(ctx, leeID, "recover")
+	recover, err := asOwner(passkeys, ownerPool).IssueLink(ctx, leeID, "recover")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -485,7 +485,7 @@ func TestTwoFinishesRedeemOneLink(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	token, err := passkeys.IssueLink(ctx, leeID, "recover")
+	token, err := asOwner(passkeys, ownerPool).IssueLink(ctx, leeID, "recover")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -548,13 +548,14 @@ func TestChallengeSaveSweepsExpiredLinks(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		if _, err := pool.Exec(ctx, `
+		if _, err := ownerPool.Exec(ctx, `
 			INSERT INTO identity.sign_in_links (token_hash, user_id, purpose, expires_at)
 			VALUES ($1, $2, 'recover', $3)`, domain.Hash(token), ada, at); err != nil {
 			t.Fatal(err)
 		}
 	}
-	if _, _, err := passkeys.BeginSignIn(ctx); err != nil {
+	// The worker saves challenges, on the owner pool.
+	if _, _, err := asOwner(passkeys, ownerPool).BeginSignIn(ctx); err != nil {
 		t.Fatal(err)
 	}
 	var left []time.Time
@@ -639,6 +640,22 @@ func asOwner(p app.Passkeys, owner *pgxpool.Pool) app.Passkeys {
 	p.Sessions.Store = postgres.Sessions{Pool: owner}
 	p.Worker = nil
 	return p
+}
+
+// ownerMembers is m on the owner pool with no worker, as upmo recover runs
+// it; m keeps its sealer, mail and clock.
+func ownerMembers(m app.Members, owner *pgxpool.Pool) app.Members {
+	store := m.Store.(postgres.Passkeys)
+	store.Pool = owner
+	m.Store, m.Worker = store, nil
+	return m
+}
+
+// ownerSessions is s on the owner pool, to seed sessions brain's role
+// cannot insert; s keeps its timeouts and clock.
+func ownerSessions(s app.Service, owner *pgxpool.Pool) app.Service {
+	s.Store = postgres.Sessions{Pool: owner}
+	return s
 }
 
 type finishResult struct {

@@ -42,7 +42,7 @@ func TestStepUpPasswordVerifyWithLongStoredEmail(t *testing.T) {
 	if _, err := r.owner.Exec(r.ctx, `UPDATE identity.users SET password_hash = $2 WHERE id = $1`, cy, sealer.Seal(t, cy, hash)); err != nil {
 		t.Fatal(err)
 	}
-	cookie, _, err := r.passkeys.Sessions.Start(r.ctx, cy, "password", "")
+	cookie, _, err := ownerSessions(r.passkeys.Sessions, r.owner).Start(r.ctx, cy, "password", "")
 	if err != nil {
 		t.Fatal(err)
 	}

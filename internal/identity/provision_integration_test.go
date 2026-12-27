@@ -25,6 +25,7 @@ import (
 	"github.com/upmo-ai/upmo/internal/platform/httpserver"
 	"github.com/upmo-ai/upmo/internal/testutil/pgtest"
 	"github.com/upmo-ai/upmo/internal/testutil/sealer"
+	"github.com/upmo-ai/upmo/internal/testutil/workerkeys"
 )
 
 func TestProvisionMigrationDownUp(t *testing.T) {
@@ -118,7 +119,8 @@ func TestSSOStepUpRefreshesSessionAndFreshSucceeds(t *testing.T) {
 		t.Fatal(err)
 	}
 	passkeys.Now = sessions.Now
-	idFacade := identity.New(sessions, passkeys, identity.Passwords(appPool, sealer.NewEmail(t), sessions))
+	// The worker's side of the redeem, on the owner pool, with this clock.
+	idFacade := identity.New(sessions, asOwner(passkeys, owner), identity.Passwords(appPool, sealer.NewEmail(t), sessions))
 
 	prov := identity.Provision(owner, sealer.NewEmail(t), "http://localhost:5173")
 	member, err := prov.CreateMember(ctx, identity.ProvisionMemberInput{
@@ -215,12 +217,15 @@ func TestSSORedeemHTTPAndFreshIntegration(t *testing.T) {
 	log := slog.New(slog.NewTextHandler(io.Discard, nil))
 	sessions := identity.Sessions(appPool, domain.IdleTimeout, domain.MaxAge)
 	sessions.Now = func() time.Time { return clock }
-	passkeys, err := identity.Passkeys(appPool, sealer.WorkerEmail(t, owner), sessions, "http://localhost:5173", "localhost", log)
+	worker := workerkeys.StartAt(t, owner, sealer.Ring(t), sessions.Now)
+	passkeys, err := identity.Passkeys(appPool, sealer.WorkerEmailOn(t, worker), sessions, "http://localhost:5173", "localhost", log)
 	if err != nil {
 		t.Fatal(err)
 	}
 	passkeys.Now = sessions.Now
+	passkeys.Worker = worker.Auth(t)
 	passwords := identity.Passwords(appPool, sealer.NewEmail(t), sessions)
+	passwords.Worker = passkeys.Worker
 
 	mux := http.NewServeMux()
 	identity.MountPasskeys(mux, passkeys, passwords, nil)
