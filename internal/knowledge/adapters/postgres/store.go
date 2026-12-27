@@ -13,6 +13,7 @@ import (
 	"github.com/jackc/pgx/v5/pgxpool"
 
 	"github.com/upmo-ai/upmo/internal/knowledge/app"
+	"github.com/upmo-ai/upmo/internal/knowledge/domain"
 	"github.com/upmo-ai/upmo/internal/platform/audit"
 	"github.com/upmo-ai/upmo/internal/platform/jobs"
 	"github.com/upmo-ai/upmo/internal/tasks"
@@ -22,6 +23,10 @@ import (
 type Store struct {
 	Pool     *pgxpool.Pool
 	Enqueuer jobs.Enqueuer
+	// ReplaceFolderGrants runs identity's owner-only share write inside a
+	// transaction the store already opened, so folder.share seals in the
+	// same commit. Nil refuses SaveShare.
+	ReplaceFolderGrants func(ctx context.Context, tx pgx.Tx, folderID, visibility, teamID string, grants []domain.ShareGrant, grantedBy string) error
 }
 
 type rowTx struct {

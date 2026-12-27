@@ -65,6 +65,20 @@ func (m Members) ReplaceChatGrantsTx(ctx context.Context, actorTokenHash []byte,
 	return m.Store.ReplaceChatGrantsTx(ctx, actorTokenHash, tx, chatID, grants)
 }
 
+// FolderGrants returns the person and team grants of one folder with the
+// names of their subjects. Role grants are not listed.
+func (m Members) FolderGrants(ctx context.Context, actorTokenHash []byte, folderID string) ([]TaskGrant, error) {
+	return m.Store.FolderGrants(ctx, actorTokenHash, folderID)
+}
+
+// ReplaceFolderGrantsTx replaces the person and team grants and the
+// visibility of one folder inside a transaction the caller owns, which
+// carries the row security settings. Only the folder's owner may: anyone
+// else is refused with SQLSTATE 42501.
+func (m Members) ReplaceFolderGrantsTx(ctx context.Context, actorTokenHash []byte, tx pgx.Tx, folderID, visibility, teamID string, grants []GrantWrite) error {
+	return m.Store.ReplaceFolderGrantsTx(ctx, actorTokenHash, tx, folderID, visibility, teamID, grants)
+}
+
 // NamesOf returns the display names of the enabled people in persons and the
 // names of the teams in teams. An id that is no enabled member, or no team,
 // is missing from the answer: that is how a caller refuses an unknown one.

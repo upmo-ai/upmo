@@ -1122,6 +1122,7 @@ func buildHandler(
 	})
 
 	knowledgeBook := knowledge.NewStore(pool, work)
+	knowledgeBook.ReplaceFolderGrants = folderGrants{members: members}.ReplaceFolderGrantsTx
 	var knowledgeEmbedFor func(userID string) knowledge.Embedder
 	var embeddingTest func(context.Context, string, string, string) error
 	if cfg.GatewayURL != "" && cfg.GatewayKey != "" {
@@ -1143,6 +1144,9 @@ func buildHandler(
 		Fetcher:   knowledge.NewFetcher(),
 		Converter: knowledgeConverter,
 		EmbedFor:  knowledgeEmbedFor,
+		Shares:    knowledgeBook,
+		Grants:    folderGrants{members: members},
+		StepUp:    stepUp,
 		Access: func(r *http.Request) (knowledge.Access, bool) {
 			person, ok := identity.SessionFrom(r.Context())
 			if !ok {

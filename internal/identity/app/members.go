@@ -38,6 +38,8 @@ type MemberStore interface {
 	ChatGrants(ctx context.Context, actorTokenHash []byte, chatID string) ([]TaskGrant, error)
 	ReplaceChatGrants(ctx context.Context, actorTokenHash []byte, chatID string, grants []GrantWrite) error
 	ReplaceChatGrantsTx(ctx context.Context, actorTokenHash []byte, tx pgx.Tx, chatID string, grants []GrantWrite) error
+	FolderGrants(ctx context.Context, actorTokenHash []byte, folderID string) ([]TaskGrant, error)
+	ReplaceFolderGrantsTx(ctx context.Context, actorTokenHash []byte, tx pgx.Tx, folderID, visibility, teamID string, grants []GrantWrite) error
 	NamesOf(ctx context.Context, actorTokenHash []byte, persons, teams []string) (personNames, teamNames map[string]string, err error)
 	RoleSystem(ctx context.Context, id domain.RoleID) (string, error)
 	UserByEmail(ctx context.Context, email string) (domain.UserID, bool, error)

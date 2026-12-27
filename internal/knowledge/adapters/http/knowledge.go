@@ -42,6 +42,11 @@ type Handler struct {
 	}
 	// AfterAccept runs URL processing. Nil starts a goroutine.
 	AfterAccept func(func())
+	// Shares and Grants read and write a folder share. Nil refuses the share routes.
+	Shares app.ShareBook
+	Grants app.ShareGrants
+	// StepUp reports whether the person behind r may share a folder. Nil refuses.
+	StepUp func(r *http.Request) bool
 }
 
 // Mount registers the knowledge routes. guard runs first.
@@ -65,6 +70,8 @@ func (h Handler) Mount(mux *http.ServeMux, guard func(http.Handler) http.Handler
 	mux.Handle("POST /api/knowledge/folders/{id}/sources/file", wrap(http.HandlerFunc(h.ingestFile)))
 	mux.Handle("POST /api/knowledge/folders/{id}/sources/clip", wrap(http.HandlerFunc(h.ingestClip)))
 	mux.Handle("GET /api/knowledge/folders/{id}/search", wrap(http.HandlerFunc(h.search)))
+	mux.Handle("GET /api/knowledge/folders/{id}/share", wrap(http.HandlerFunc(h.share)))
+	mux.Handle("PUT /api/knowledge/folders/{id}/share", wrap(http.HandlerFunc(h.putShare)))
 }
 
 func (h Handler) getSource(w http.ResponseWriter, r *http.Request) {
@@ -552,6 +559,11 @@ func (h Handler) person(w http.ResponseWriter, r *http.Request) (app.Access, boo
 func refuse(w http.ResponseWriter, err error) bool {
 	if err == nil {
 		return false
+	}
+	var refusal domain.ShareRefusal
+	if errors.As(err, &refusal) {
+		writeError(w, http.StatusBadRequest, refusal.Text)
+		return true
 	}
 	switch {
 	case errors.Is(err, app.ErrAccess):

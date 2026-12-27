@@ -49,6 +49,10 @@ type (
 	Folder       = app.Folder
 	Hit          = app.Hit
 	Provenance   = app.Provenance
+	// ShareGrants is the identity side of a folder share; brain joins it.
+	ShareGrants = app.ShareGrants
+	ShareMember = app.ShareMember
+	ShareGrant  = domain.ShareGrant
 )
 
 const (
