@@ -1,11 +1,13 @@
 import { useMantineColorScheme, useMantineTheme } from "@mantine/core";
 import { upmoTheme } from "@upmo-ai/theme";
 import { act, cleanup, render, screen, within } from "@testing-library/react";
-import { afterEach, beforeEach, describe, expect, it } from "vitest";
+import { createMemoryHistory } from "@tanstack/react-router";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
 import { App, shouldRetryQuery } from "./App";
 import { BrainError } from "./app/api";
 import { AppProviders, themeStorageKey } from "./theme";
+import { createStubApi } from "./test/stub-api";
 
 function SchemeValue() {
   const { colorScheme } = useMantineColorScheme();
@@ -16,7 +18,7 @@ function renderApp() {
   render(
     <AppProviders>
       <SchemeValue />
-      <App />
+      <App client={createStubApi()} />
     </AppProviders>,
   );
 }
@@ -200,5 +202,85 @@ describe("UPM-531 query retries", () => {
   it("never retries an aborted read", () => {
     expect(shouldRetryQuery(0, new DOMException("The read was stopped.", "AbortError"))).toBe(false);
     expect(shouldRetryQuery(0, Object.assign(new Error("stopped"), { name: "AbortError" }))).toBe(false);
+  });
+});
+
+/** A brain that lists one task, with the reads every shell makes: ada as Owner, and the workspace name. */
+function brain() {
+  vi.stubGlobal(
+    "fetch",
+    vi.fn<typeof fetch>(async (input) => {
+      const path = String(input);
+      if (path === "/api/session") return Response.json({ user_id: "ada", sign_in_method: "password", has_password: true });
+      if (path === "/api/tasks") {
+        return Response.json([
+          {
+            id: "01990000-0000-7000-8000-000000000001",
+            title: "Reconcile the accounts",
+            status: "Working",
+            phase: "Working",
+            spent_micro_usd: 0,
+            budget_micro_usd: 0,
+            updated_at: "2026-11-08T09:00:00Z",
+          },
+        ]);
+      }
+      if (path === "/api/approvals" || path.startsWith("/api/notifications")) return Response.json([]);
+      if (path === "/api/members") {
+        return Response.json([
+          {
+            id: "ada",
+            name: "Ada Lovelace",
+            email: "ada@example.com",
+            invited: false,
+            teams: [],
+            role: { id: "role-owner", name: "Owner", system: "owner" },
+          },
+        ]);
+      }
+      if (path === "/api/workspace") return Response.json({ name: "Northwind" });
+      return Response.json({ error: "not found" }, { status: 404 });
+    }),
+  );
+}
+
+function renderTasks() {
+  render(
+    <AppProviders>
+      <App history={createMemoryHistory({ initialEntries: ["/tasks"] })} />
+    </AppProviders>,
+  );
+}
+
+describe("UPM-390 the app without a client", () => {
+  beforeEach(() => {
+    localStorage.clear();
+  });
+
+  afterEach(() => {
+    cleanup();
+    vi.unstubAllGlobals();
+  });
+
+  it("reads the brain and shows no sample task", async () => {
+    brain();
+    renderTasks();
+
+    expect(await screen.findByText("Reconcile the accounts")).toBeTruthy();
+    expect(screen.getByTestId("task-count").textContent).toBe("1 task");
+    expect(screen.queryByText("Daily finance digest")).toBeNull();
+  });
+
+  it("shows the server error, not sample data, when no brain answers", async () => {
+    vi.stubGlobal(
+      "fetch",
+      vi.fn<typeof fetch>(async () => {
+        throw new TypeError("Failed to fetch");
+      }),
+    );
+    renderTasks();
+
+    expect((await screen.findByRole("alert")).textContent).toBe("Upmo can't reach the server.");
+    expect(screen.queryByText("Daily finance digest")).toBeNull();
   });
 });

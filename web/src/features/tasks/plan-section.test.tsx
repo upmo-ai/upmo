@@ -3,7 +3,8 @@ import { act, cleanup, fireEvent, render, screen, waitFor, within } from "@testi
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
 
 import { App } from "../../App";
-import { BrainError, createStubApi, type ApiClient, type Approval, type Task } from "../../app/api";
+import { BrainError, type ApiClient, type Approval, type Task } from "../../app/api";
+import { createStubApi } from "../../test/stub-api";
 import { AppProviders } from "../../theme";
 
 const taskId = "aster-mail";

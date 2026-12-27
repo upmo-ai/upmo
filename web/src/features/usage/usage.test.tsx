@@ -6,7 +6,6 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { App } from "../../App";
 import {
   BrainError,
-  createStubApi,
   type ApiClient,
   type Usage,
   type UsageBucket,
@@ -14,6 +13,7 @@ import {
   type UsageRange,
   type UsageTask,
 } from "../../app/api";
+import { createStubApi } from "../../test/stub-api";
 import { AppProviders } from "../../theme";
 import { chartProps, resetChartProps } from "./chart-spy";
 import { formatBucket, formatMicroUsd, formatRate, formatRatePrecise, formatTokens } from "./format";
@@ -58,7 +58,7 @@ function sortHeader(label: string): HTMLElement {
   return within(taskTable().querySelector("thead")!).getByRole("columnheader", { name: label });
 }
 
-function renderAt(path: string, client?: ApiClient): RouterHistory {
+function renderAt(path: string, client: ApiClient = createStubApi()): RouterHistory {
   const history = createMemoryHistory({ initialEntries: [path] });
   render(
     <AppProviders>

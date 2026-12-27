@@ -1,4 +1,4 @@
-import type { GatewayRoute } from "./types";
+import type { GatewayRoute } from "../features/models/types";
 
 // The workspace's installed routes: listed for everyone, changed by nobody here.
 export const sampleRoutes: GatewayRoute[] = [

@@ -3,7 +3,8 @@ import { act, cleanup, createEvent, fireEvent, render, screen, waitFor, within }
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
 
 import { App } from "../../App";
-import { createStubApi, type ApiClient } from "../../app/api";
+import { type ApiClient } from "../../app/api";
+import { createStubApi } from "../../test/stub-api";
 import { AppProviders } from "../../theme";
 import { MAX_FILE_BYTES } from "./types";
 

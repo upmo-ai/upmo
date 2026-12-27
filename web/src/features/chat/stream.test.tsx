@@ -5,7 +5,7 @@ import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it, vi } 
 import { App } from "../../App";
 import { createBrainApi } from "../../app/brain-api";
 import { AppProviders } from "../../theme";
-import { sampleRoutes } from "../models/sample";
+import { sampleRoutes } from "../../test/models-sample";
 import {
   STREAM_RETRY_MS,
   STREAM_SILENCE_MS,

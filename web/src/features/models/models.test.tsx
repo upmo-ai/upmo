@@ -3,12 +3,13 @@ import { act, cleanup, fireEvent, render, screen, waitFor, within } from "@testi
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
 import { App } from "../../App";
-import { BrainError, createStubApi, type ApiClient, type GatewayRoute, type ModelRole } from "../../app/api";
+import { BrainError, type ApiClient, type GatewayRoute, type ModelRole } from "../../app/api";
+import { createStubApi } from "../../test/stub-api";
 import { StepUpRefused } from "../../app/passkeys";
 import { AppProviders } from "../../theme";
-import { sampleRoutes } from "./sample";
+import { sampleRoutes } from "../../test/models-sample";
 
-function renderAt(path: string, client?: ApiClient) {
+function renderAt(path: string, client: ApiClient = createStubApi()) {
   const history = createMemoryHistory({ initialEntries: [path] });
   render(
     <AppProviders>

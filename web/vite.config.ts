@@ -55,9 +55,6 @@ export default defineConfig({
     setupFiles: ["./src/test-setup.ts"],
     // The 5000ms default fails random tests when the machine is busy (UPM-562).
     testTimeout: 15_000,
-    // A test that renders <App> with no client means the sample app; one that
-    // means the brain passes createBrainApi(). DEV is true under vitest.
-    env: { VITE_UPMO_STUB: "1" },
     // JUnit and lcov feed the CI run summary and Codecov. They land in
     // reports/ and web/coverage/, both ignored by git.
     reporters: ["default", "junit"],

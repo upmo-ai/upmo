@@ -3,7 +3,8 @@ import { cleanup, render, screen, waitFor, within } from "@testing-library/react
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
 
 import { App } from "../../App";
-import { createStubApi, type ApiClient, type Task } from "../../app/api";
+import { type ApiClient, type Task } from "../../app/api";
+import { createStubApi } from "../../test/stub-api";
 import { AppProviders } from "../../theme";
 import {
   PREPARING_POLL_MS,
@@ -20,7 +21,7 @@ import type { PrepareStep, PrepareStepName, PrepareStepState, Preparing } from "
 
 const SETTLE = { timeout: 5000 };
 
-function renderAt(path: string, client?: ApiClient) {
+function renderAt(path: string, client: ApiClient = createStubApi()) {
   const history = createMemoryHistory({ initialEntries: [path] });
   render(
     <AppProviders>
