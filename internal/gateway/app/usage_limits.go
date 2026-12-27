@@ -19,6 +19,7 @@ var (
 // OwnUsageLimits holds the caller's effective monthly limits and current-period
 // spend counters. The workspace spend counters are set only for a caller
 // holding usage:view, and are nil (left out of the JSON) otherwise.
+// WorkspaceBand is set for every caller: "none", "80%" or "reached".
 type OwnUsageLimits struct {
 	LimitMicroUSD          *int64 `json:"limit_micro_usd"`
 	WorkspaceLimitMicroUSD *int64 `json:"workspace_limit_micro_usd"`
@@ -26,6 +27,7 @@ type OwnUsageLimits struct {
 	HeldMicroUSD           int64  `json:"held_micro_usd"`
 	WorkspaceSpentMicroUSD *int64 `json:"workspace_spent_micro_usd,omitempty"`
 	WorkspaceHeldMicroUSD  *int64 `json:"workspace_held_micro_usd,omitempty"`
+	WorkspaceBand          string `json:"workspace_band"`
 }
 
 // UsageLimitRow describes one limit or current-period spend entry returned to

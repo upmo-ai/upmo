@@ -1371,6 +1371,61 @@ $$;
 REVOKE ALL ON FUNCTION gateway.spend_open(uuid) FROM PUBLIC;
 GRANT EXECUTE ON FUNCTION gateway.spend_open(uuid) TO upmo_runner;
 
+-- The workspace's spend band this period for any signed-in caller: 'reached'
+-- when spent plus held is at the effective workspace limit or the last refusal
+-- was at it, '80%' from limit - limit/5 (as LimitThreshold), else 'none',
+-- including when there is no limit. Only the band leaves; the figures stay
+-- behind usage_spend_select. A period with no spend row counts as 0.
+-- +goose StatementBegin
+CREATE FUNCTION gateway.workspace_spend_band(p_period_start date)
+RETURNS text
+LANGUAGE plpgsql
+STABLE
+SECURITY DEFINER
+SET search_path = pg_catalog, pg_temp
+AS $$
+DECLARE
+  v_limit bigint;
+  v_spent bigint := 0;
+  v_held bigint := 0;
+  v_refused bigint;
+  v_eighty bigint;
+BEGIN
+  IF NULLIF(current_setting('upmo.user_id', true), '')::uuid IS NULL OR p_period_start IS NULL THEN
+    RAISE EXCEPTION 'gateway: workspace spend band refused' USING ERRCODE = '42501';
+  END IF;
+  -- MIN matches EffectiveWorkspaceLimit.
+  SELECT MIN(amount_micro_usd) INTO v_limit
+  FROM gateway.usage_limits
+  WHERE kind IN ('workspace', 'ceiling') AND subject_id IS NULL;
+  IF v_limit IS NULL THEN
+    RETURN 'none';
+  END IF;
+  SELECT s.spent_micro_usd, s.held_micro_usd, s.refused_limit_micro_usd
+  INTO v_spent, v_held, v_refused
+  FROM gateway.usage_spend AS s
+  WHERE s.kind = 'workspace' AND s.subject_id IS NULL AND s.period_start = p_period_start;
+  IF NOT FOUND THEN
+    v_spent := 0;
+    v_held := 0;
+    v_refused := NULL;
+  END IF;
+  -- Compared without adding spent and held, so no sum can overflow.
+  IF v_spent >= v_limit OR v_held >= v_limit - v_spent OR v_refused = v_limit THEN
+    RETURN 'reached';
+  END IF;
+  v_eighty := v_limit - (v_limit / 5);
+  IF v_limit > 0 AND (v_spent >= v_eighty OR v_held >= v_eighty - v_spent) THEN
+    RETURN '80%';
+  END IF;
+  RETURN 'none';
+END;
+$$;
+-- +goose StatementEnd
+
+REVOKE ALL ON FUNCTION gateway.workspace_spend_band(date) FROM PUBLIC;
+GRANT EXECUTE ON FUNCTION gateway.workspace_spend_band(date) TO upmo_app;
+
 CREATE TABLE gateway.embedding_reindex (
   id bool PRIMARY KEY DEFAULT true CHECK (id),
   run_id uuid NOT NULL,
@@ -1627,6 +1682,7 @@ DROP FUNCTION IF EXISTS gateway.dispatch_may_open(uuid, text, text, text, text, 
 DROP FUNCTION IF EXISTS gateway.embedding_reindex_size();
 DROP FUNCTION IF EXISTS gateway.start_embedding_reindex(uuid, text);
 DROP TABLE IF EXISTS gateway.embedding_reindex;
+DROP FUNCTION IF EXISTS gateway.workspace_spend_band(date);
 DROP FUNCTION IF EXISTS gateway.spend_open(uuid);
 DROP FUNCTION IF EXISTS gateway.task_ledger_totals(uuid, uuid);
 REVOKE USAGE ON SCHEMA gateway FROM upmo_runner;

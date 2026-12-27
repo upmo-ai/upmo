@@ -36,6 +36,8 @@ const (
 	limViewCustom = "40000000-0000-7000-8000-000000000004"
 	limManageRole = "40000000-0000-7000-8000-000000000005"
 	limDisabled   = "40000000-0000-7000-8000-000000000006"
+	limViewer     = "40000000-0000-7000-8000-000000000007"
+	limAdmin      = "40000000-0000-7000-8000-000000000008"
 	limAgent      = "40000000-0000-7000-8000-000000000099"
 )
 
@@ -79,6 +81,8 @@ func newLimitRig(t *testing.T) *limitRig {
 		{limViewCustom, "lim-view@example.com", "UsageViewer", false},
 		{limManageRole, "lim-mgr@example.com", "LimitsManager", false},
 		{limDisabled, "lim-off@example.com", "member", true},
+		{limViewer, "lim-viewer@example.com", "viewer", false},
+		{limAdmin, "lim-admin@example.com", "admin", false},
 	} {
 		if p.disabled {
 			exec(`
@@ -95,7 +99,7 @@ func newLimitRig(t *testing.T) *limitRig {
 	// Each enabled person gets a live session, so a request carries the
 	// principal brain's RequireSession would put on it.
 	hashes := map[string][]byte{}
-	for _, id := range []string{limOwner, limMemberA, limMemberB, limViewCustom, limManageRole} {
+	for _, id := range []string{limOwner, limMemberA, limMemberB, limViewCustom, limManageRole, limViewer, limAdmin} {
 		var hash []byte
 		if err := pool.QueryRow(ctx, `
 			INSERT INTO identity.sessions (user_id, token_hash, created_at, last_seen_at, expires_at)
@@ -916,5 +920,91 @@ func TestFeature_UPM357_PutSetChangeRemoveAuditAndValidation(t *testing.T) {
 	var totalRows int
 	if err := rig.owner.QueryRow(ctx, `SELECT count(*) FROM gateway.usage_limits`).Scan(&totalRows); err != nil || totalRows != 0 {
 		t.Fatalf("usage_limits rows = %d (%v), want 0", totalRows, err)
+	}
+}
+
+// UPM-316 5.a: GET /api/usage/limits gives every role own.workspace_band,
+// counting held spend, and the workspace figures and rows only to a role with
+// usage:view. Viewer and member have no usage:view; the UsageViewer custom
+// role (a manager here) and admin do.
+func TestUsageLimitsWorkspaceBandAccessAndThresholds(t *testing.T) {
+	rig := newLimitRig(t)
+	ctx := context.Background()
+	if _, err := rig.owner.Exec(ctx, `UPDATE identity.workspace SET time_zone = 'UTC' WHERE id = true`); err != nil {
+		t.Fatal(err)
+	}
+	ptr := func(v int64) *int64 { return &v }
+	cases := []struct {
+		name        string
+		limit       *int64
+		spent, held int64
+		refused     *int64
+		want        string
+	}{
+		{"79.99999%", ptr(10_000_000), 7_999_999, 0, nil, "none"},
+		{"exact 80% with held", ptr(10_000_000), 7_000_000, 1_000_000, nil, "80%"},
+		{"100% with held", ptr(10_000_000), 9_500_000, 500_000, nil, "reached"},
+		{"refused at the limit", ptr(10_000_000), 100, 0, ptr(10_000_000), "reached"},
+		{"no workspace limit", nil, 9_500_000, 500_000, nil, "none"},
+	}
+	roles := []struct {
+		name, id  string
+		usageView bool
+	}{
+		{"viewer", limViewer, false},
+		{"member", limMemberA, false},
+		{"manager", limViewCustom, true},
+		{"admin", limAdmin, true},
+	}
+	for _, tc := range cases {
+		for _, q := range []string{`DELETE FROM gateway.usage_limits`, `DELETE FROM gateway.usage_spend`} {
+			if _, err := rig.owner.Exec(ctx, q); err != nil {
+				t.Fatal(err)
+			}
+		}
+		if tc.limit != nil {
+			if _, err := rig.owner.Exec(ctx, `INSERT INTO gateway.usage_limits (kind, subject_id, amount_micro_usd) VALUES ('workspace', NULL, $1)`, *tc.limit); err != nil {
+				t.Fatal(err)
+			}
+		}
+		if _, err := rig.owner.Exec(ctx, `
+			INSERT INTO gateway.usage_spend (kind, subject_id, period_start, spent_micro_usd, held_micro_usd, refused_limit_micro_usd)
+			VALUES ('workspace', NULL, '2026-12-01', $1, $2, $3)`, tc.spent, tc.held, tc.refused); err != nil {
+			t.Fatal(err)
+		}
+		for _, role := range roles {
+			rec := rig.do(http.MethodGet, role.id, "")
+			if rec.Code != http.StatusOK {
+				t.Fatalf("%s %s GET = %d %s", tc.name, role.name, rec.Code, rec.Body.String())
+			}
+			var raw struct {
+				PeriodStart string           `json:"period_start"`
+				Own         map[string]any   `json:"own"`
+				Rows        *json.RawMessage `json:"rows"`
+			}
+			if err := json.Unmarshal(rec.Body.Bytes(), &raw); err != nil {
+				t.Fatal(err)
+			}
+			if raw.PeriodStart != "2026-12-01" {
+				t.Fatalf("%s %s period_start = %q, want 2026-12-01", tc.name, role.name, raw.PeriodStart)
+			}
+			if raw.Own["workspace_band"] != tc.want {
+				t.Fatalf("%s %s own.workspace_band = %v, want %q: %s", tc.name, role.name, raw.Own["workspace_band"], tc.want, rec.Body.String())
+			}
+			if role.usageView {
+				if raw.Own["workspace_spent_micro_usd"] != float64(tc.spent) || raw.Own["workspace_held_micro_usd"] != float64(tc.held) || raw.Rows == nil {
+					t.Fatalf("%s %s want workspace spent/held %d/%d and rows: %s", tc.name, role.name, tc.spent, tc.held, rec.Body.String())
+				}
+				continue
+			}
+			for _, key := range []string{"workspace_spent_micro_usd", "workspace_held_micro_usd"} {
+				if _, ok := raw.Own[key]; ok {
+					t.Fatalf("%s %s without usage:view got own.%s: %s", tc.name, role.name, key, rec.Body.String())
+				}
+			}
+			if raw.Rows != nil {
+				t.Fatalf("%s %s without usage:view got rows: %s", tc.name, role.name, rec.Body.String())
+			}
+		}
 	}
 }

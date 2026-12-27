@@ -16,12 +16,22 @@ const (
 	MaxFallbackExchangeDrops    = 8
 )
 
+// SummaryUpdate is a new rolling summary and the usage and cost of the call
+// that wrote it. Tokens is input + output + cache read + cache write.
 type SummaryUpdate struct {
 	Text                 string
 	UpToLineID           string
 	UpToSeq              int
 	Tokens               int
+	InputTokens          int
+	OutputTokens         int
+	CacheReadTokens      int
+	CacheWriteTokens     int
+	ReasoningTokens      int
+	UsageArrived         bool
 	ReportedCostMicroUSD *int64
+	PriceSource          string
+	Estimated            bool
 	ChargeMicroUSD       int64
 }
 

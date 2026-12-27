@@ -806,3 +806,48 @@ func TestAHoldRoundThatRollsBackLeavesNoHoldEvent(t *testing.T) {
 		}
 	}
 }
+
+// UPM-316 4.a: the live line event and a reload of the chat carry the same
+// line, byte for byte, token detail, cost and window included.
+func TestChatSSELineMatchesReloadTokenDetail(t *testing.T) {
+	r := newStreamRig(t, quiet(), app.ReplyConfig{})
+	chatID := r.open()
+	r.say(chatID, "hi", "")
+	queued := r.lastJob()
+	r.stub.reply(func(_ int, s *frames) {
+		s.delta("Hello")
+		s.doneUsage(usage{Model: "m1", In: 100, Out: 50, CacheRead: 25, CacheWrite: 10, Reason: 15, Arrived: true,
+			Cost: i64(42), PriceSource: "estimate", Estimated: true, Window: 200000})
+	})
+	live := r.stream("owner", chatID, nil, "")
+	if err := result(t, r.runAsync(queued, 1)); err != nil {
+		t.Fatal(err)
+	}
+	var streamed string
+	for streamed == "" {
+		f := live.expect()
+		var line struct {
+			ID string `json:"id"`
+		}
+		if f.event == "line" && json.Unmarshal([]byte(f.data), &line) == nil && line.ID == queued.Args.ReplyID {
+			streamed = f.data
+		}
+	}
+	resp, cancel := r.get("owner", "/api/chats/"+chatID, nil)
+	defer cancel()
+	defer func() { _ = resp.Body.Close() }()
+	var body struct {
+		Lines []json.RawMessage `json:"lines"`
+	}
+	if resp.StatusCode != http.StatusOK || json.NewDecoder(resp.Body).Decode(&body) != nil || len(body.Lines) != 2 {
+		t.Fatalf("GET chat = %d, %d lines", resp.StatusCode, len(body.Lines))
+	}
+	reloaded := string(body.Lines[1])
+	want := `tokens=185 input_tokens=100 output_tokens=50 cache_read=25 cache_write=10 reasoning=15 cost_micro_usd=42 cost_usd=0.000042 price_source="estimate" estimated=true context_window=200000`
+	if got := detailOf(t, []byte(streamed)); got != want {
+		t.Errorf("SSE line =\n%s\nwant\n%s", got, want)
+	}
+	if reloaded != streamed {
+		t.Errorf("reload line =\n%s\nSSE line =\n%s", reloaded, streamed)
+	}
+}

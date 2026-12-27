@@ -363,6 +363,15 @@ func (l ChatActionLog) PriorMutating(ctx context.Context, rec agentloop.ActionRe
 	return agentloop.ToolResult{Output: cached.Output, IsError: cached.IsError, Untrusted: cached.Untrusted, Private: cached.Private}, true, nil
 }
 
+// priceSource is the gateway's price source as stored: unknown and empty are
+// no source.
+func priceSource(source string) string {
+	if source == "unknown" {
+		return ""
+	}
+	return source
+}
+
 // InsertTurnRows writes turn transcript entries into chat.turns inside tx.
 func InsertTurnRows(ctx context.Context, tx pgx.Tx, commit agentloop.TurnCommit) error {
 	seq := commit.SeqStart
@@ -386,15 +395,19 @@ func InsertTurnRows(ctx context.Context, tx pgx.Tx, commit agentloop.TurnCommit)
 		if _, err := tx.Exec(ctx, `
 			INSERT INTO chat.turns (
 				chat_id, line_id, seq, role, body, tool_calls, tool_name, tool_id,
-				is_error, offloaded, tainted, private_read, model, input_tokens, output_tokens, cost_micro_usd, author_id
+				is_error, offloaded, tainted, private_read, model, input_tokens, output_tokens, cost_micro_usd, author_id,
+				cache_read, cache_write, reasoning, usage_arrived, price_source, estimated, context_window
 			) VALUES (
 				$1::uuid, NULLIF($2, '')::uuid, $3, $4, $5, $6::jsonb, $7, $8,
-				$9, $10, $11, $12, $13, $14, $15, $16, NULLIF($17, '')::uuid
+				$9, $10, $11, $12, $13, $14, $15, $16, NULLIF($17, '')::uuid,
+				$18, $19, $20, $21, NULLIF($22, ''), $23, NULLIF($24, 0)
 			)`,
 			commit.ObjectID, commit.RunID, seq, role, msg.Text, toolCalls,
 			msg.ToolName, msg.ToolID, msg.IsError, msg.Offload,
 			commit.Exposure.Tainted, commit.Exposure.PrivateRead,
-			commit.Model, commit.InputTokens, commit.OutputTokens, cost, commit.UserID); err != nil {
+			commit.Model, commit.InputTokens, commit.OutputTokens, cost, commit.UserID,
+			commit.CacheReadTokens, commit.CacheWriteTokens, commit.ReasoningTokens, commit.UsageArrived,
+			priceSource(commit.PriceSource), commit.Estimated, commit.ContextWindow); err != nil {
 			return fmt.Errorf("chat: insert turn: %w", err)
 		}
 		seq++

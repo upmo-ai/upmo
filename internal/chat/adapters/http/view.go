@@ -58,9 +58,18 @@ type lineJSON struct {
 	Tokens       int      `json:"tokens"`
 	InputTokens  *int     `json:"input_tokens,omitempty"`
 	OutputTokens *int     `json:"output_tokens,omitempty"`
+	CacheRead    *int     `json:"cache_read,omitempty"`
+	CacheWrite   *int     `json:"cache_write,omitempty"`
+	Reasoning    *int     `json:"reasoning,omitempty"`
 	DurationMS   *int64   `json:"duration_ms,omitempty"`
 	CostUSD      *float64 `json:"cost_usd"`
-	At           string   `json:"at"`
+	// CostMicroUSD is the exact cost, null when unknown. PriceSource names
+	// where a known cost came from; Estimated says the gateway estimated it.
+	CostMicroUSD  *int64  `json:"cost_micro_usd"`
+	PriceSource   *string `json:"price_source"`
+	Estimated     bool    `json:"estimated"`
+	ContextWindow *int    `json:"context_window,omitempty"`
+	At            string  `json:"at"`
 	// Status is done, failed, or stopped. ReplyTo is the user line a reply answers.
 	// Attempts, on a failed line, are the models tried and why each failed.
 	Status      string           `json:"status"`
@@ -167,26 +176,33 @@ func lineBody(line app.Line) lineJSON {
 		}
 	}
 	return lineJSON{
-		ID:           line.ID,
-		Role:         line.Role,
-		Body:         line.Body,
-		AuthorID:     line.AuthorID,
-		AuthorName:   line.AuthorName,
-		AuthorAvatar: line.AuthorAvatar,
-		Model:        line.Model,
-		Tokens:       line.Tokens,
-		InputTokens:  line.InputTokens,
-		OutputTokens: line.OutputTokens,
-		DurationMS:   line.DurationMS,
-		CostUSD:      cost,
-		At:           line.At.UTC().Format(time.RFC3339Nano),
-		Status:       line.Status,
-		ReplyTo:      line.ReplyTo,
-		Attempts:     attempts,
-		Attachments:  attachments,
-		Route:        line.Route,
-		Pin:          pin,
-		AgentID:      line.AgentID,
-		Pending:      line.Pending,
+		ID:            line.ID,
+		Role:          line.Role,
+		Body:          line.Body,
+		AuthorID:      line.AuthorID,
+		AuthorName:    line.AuthorName,
+		AuthorAvatar:  line.AuthorAvatar,
+		Model:         line.Model,
+		Tokens:        line.Tokens,
+		InputTokens:   line.InputTokens,
+		OutputTokens:  line.OutputTokens,
+		CacheRead:     line.CacheRead,
+		CacheWrite:    line.CacheWrite,
+		Reasoning:     line.Reasoning,
+		DurationMS:    line.DurationMS,
+		CostUSD:       cost,
+		CostMicroUSD:  line.CostMicroUSD,
+		PriceSource:   line.PriceSource,
+		Estimated:     line.Estimated,
+		ContextWindow: line.ContextWindow,
+		At:            line.At.UTC().Format(time.RFC3339Nano),
+		Status:        line.Status,
+		ReplyTo:       line.ReplyTo,
+		Attempts:      attempts,
+		Attachments:   attachments,
+		Route:         line.Route,
+		Pin:           pin,
+		AgentID:       line.AgentID,
+		Pending:       line.Pending,
 	}
 }

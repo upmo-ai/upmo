@@ -456,7 +456,7 @@ func TestChatStreamDecodesDoneCountersAndWindow(t *testing.T) {
 	secret := serviceKey(t, 'k')
 	srv := httptest.NewServer(mustGateway(t, secret, http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
 		w.Header().Set("Content-Type", "application/x-ndjson")
-		_, _ = fmt.Fprintf(w, "%s\n", `{"done":{"model":"m","input_tokens":100,"output_tokens":50,"cache_read":25,"cache_write":10,"reasoning":5,"context_window":200000}}`)
+		_, _ = fmt.Fprintf(w, "%s\n", `{"done":{"model":"m","input_tokens":100,"output_tokens":50,"cache_read":25,"cache_write":10,"reasoning":5,"arrived":true,"cost_micro_usd":42,"price_source":"estimate","estimated":true,"context_window":200000}}`)
 	})))
 	t.Cleanup(srv.Close)
 	client, err := Open(srv.URL, secret, true, "")
@@ -467,7 +467,8 @@ func TestChatStreamDecodesDoneCountersAndWindow(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	want := Done{Model: "m", InputTokens: 100, OutputTokens: 50, CacheRead: 25, CacheWrite: 10, Reasoning: 5, ContextWindow: 200000}
+	want := Done{Model: "m", InputTokens: 100, OutputTokens: 50, CacheRead: 25, CacheWrite: 10, Reasoning: 5, Arrived: true,
+		CostMicroUSD: i64p(42), PriceSource: "estimate", Estimated: true, ContextWindow: 200000}
 	if !reflect.DeepEqual(done, want) {
 		t.Fatalf("done = %+v, want %+v", done, want)
 	}

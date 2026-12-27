@@ -108,6 +108,9 @@ func (m turnModel) Complete(ctx context.Context, req agentloop.PromptRequest) (a
 		},
 		CostMicroUSD:  done.CostMicroUSD,
 		ContextWindow: done.ContextWindow,
+		UsageArrived:  done.Arrived,
+		PriceSource:   done.PriceSource,
+		Estimated:     done.Estimated,
 	}, nil
 }
 

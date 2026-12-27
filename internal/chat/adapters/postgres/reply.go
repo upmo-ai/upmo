@@ -608,27 +608,53 @@ func (s Store) CommitRound(ctx context.Context, access app.Access, claim app.Cla
 	if err != nil {
 		return err
 	}
-	roundTokens := rc.Turn.InputTokens + rc.Turn.OutputTokens
+	// The round's usage and cost are the summary call's, when there is one,
+	// and the round's own. Any unknown cost makes the round's unknown.
+	in, out := rc.Turn.InputTokens, rc.Turn.OutputTokens
+	cacheRead, cacheWrite, reasoning := rc.Turn.CacheReadTokens, rc.Turn.CacheWriteTokens, rc.Turn.ReasoningTokens
+	arrived, estimated := rc.Turn.UsageArrived, rc.Turn.Estimated
 	roundCost := int64(0)
 	roundCostKnown := rc.Turn.ReportedCostMicroUSD != nil
 	if rc.Turn.ReportedCostMicroUSD != nil {
 		roundCost += *rc.Turn.ReportedCostMicroUSD
 	}
-	if rc.Summary != nil {
-		roundTokens += rc.Summary.Tokens
-		if rc.Summary.ReportedCostMicroUSD != nil {
-			roundCost += *rc.Summary.ReportedCostMicroUSD
+	source := priceSource(rc.Turn.PriceSource)
+	if sum := rc.Summary; sum != nil {
+		in, out = in+sum.InputTokens, out+sum.OutputTokens
+		cacheRead, cacheWrite, reasoning = cacheRead+sum.CacheReadTokens, cacheWrite+sum.CacheWriteTokens, reasoning+sum.ReasoningTokens
+		arrived = arrived || sum.UsageArrived
+		estimated = estimated || sum.Estimated
+		if sum.ReportedCostMicroUSD != nil {
+			roundCost += *sum.ReportedCostMicroUSD
 		} else {
 			roundCostKnown = false
 		}
+		// A not billed reply does not name the source of a summary that cost something.
+		if source == "" || (source == "not_billed" && roundCost > 0) {
+			source = priceSource(sum.PriceSource)
+		}
+	}
+	roundTokens := in + out + cacheRead + cacheWrite
+	if !roundCostKnown {
+		source, estimated = "", false
+	} else if estimated {
+		source = "estimate"
 	}
 	if _, err := tx.Exec(ctx, `
 		UPDATE chat.runs SET round = $2, history = $3::jsonb, tokens = tokens + $4,
 		  input_tokens = input_tokens + $5, output_tokens = output_tokens + $6,
+		  cache_read = cache_read + $10, cache_write = cache_write + $11, reasoning = reasoning + $12,
 		  cost_micro_usd = cost_micro_usd + $7,
-		  cost_known = cost_known AND $8, model = $9
+		  cost_known = cost_known AND $8, model = $9,
+		  usage_arrived = usage_arrived OR $13,
+		  estimated = CASE WHEN NOT (cost_known AND $8) THEN false ELSE (estimated OR $14) END,
+		  price_source = CASE WHEN NOT (cost_known AND $8) THEN NULL WHEN estimated OR $14 THEN 'estimate'
+		    WHEN $15 = '' OR ($15 = 'not_billed' AND cost_micro_usd + $7 > 0) THEN price_source
+		    ELSE $15 END,
+		  context_window = CASE WHEN $16 > 0 THEN $16 ELSE context_window END
 		WHERE id = $1::uuid`, claim.Job.ReplyID, claim.Job.Round, rawHistory,
-		roundTokens, rc.Turn.InputTokens, rc.Turn.OutputTokens, roundCost, roundCostKnown, rc.Turn.Model); err != nil {
+		roundTokens, in, out, roundCost, roundCostKnown, rc.Turn.Model,
+		cacheRead, cacheWrite, reasoning, arrived, estimated, source, rc.Turn.ContextWindow); err != nil {
 		return fmt.Errorf("chat: commit round: %w", err)
 	}
 	switch rc.End {
@@ -725,7 +751,13 @@ func (s Store) Stop(ctx context.Context, access app.Access, chatID string) error
 	if err != nil {
 		return err
 	}
-	if _, err := tx.Exec(ctx, `INSERT INTO chat.lines (id, chat_id, seq, role, body, model, tokens, input_tokens, output_tokens, duration_ms, cost_micro_usd, status, reply_to) SELECT run.id, run.chat_id, (SELECT COALESCE(max(seq), 0) + 1 FROM chat.lines WHERE chat_id = run.chat_id), 'assistant', left($2, 64000), CASE WHEN run.model <> '' THEN run.model ELSE 'stopped' END, run.tokens, CASE WHEN run.input_tokens > 0 OR run.output_tokens > 0 THEN run.input_tokens END, CASE WHEN run.input_tokens > 0 OR run.output_tokens > 0 THEN run.output_tokens END, GREATEST(0, (EXTRACT(EPOCH FROM (now() - run.created_at)) * 1000)::bigint), CASE WHEN run.cost_known THEN run.cost_micro_usd END, 'stopped', run.line_id FROM chat.runs AS run WHERE run.id = $1::uuid`, runID, text); err != nil {
+	if _, err := tx.Exec(ctx, `
+		INSERT INTO chat.lines (id, chat_id, seq, role, body, model, tokens, `+lineUsageColumns+`, duration_ms, status, reply_to)
+		SELECT run.id, run.chat_id, (SELECT COALESCE(max(seq), 0) + 1 FROM chat.lines WHERE chat_id = run.chat_id),
+		       'assistant', left($2, 64000), CASE WHEN run.model <> '' THEN run.model ELSE 'stopped' END, run.tokens,
+		       `+runUsage("true")+`,
+		       GREATEST(0, (EXTRACT(EPOCH FROM (now() - run.created_at)) * 1000)::bigint), 'stopped', run.line_id
+		FROM chat.runs AS run WHERE run.id = $1::uuid`, runID, text); err != nil {
 		return writeErr(err)
 	}
 	if _, err := tx.Exec(ctx, `DELETE FROM chat.deltas WHERE chat_id = $1::uuid AND line_id = $2::uuid`, chatID, runID); err != nil {
@@ -884,6 +916,22 @@ func replyTextTx(ctx context.Context, tx pgx.Tx, chatID, runID string, tail app.
 	return text, nil
 }
 
+// lineUsageColumns are the chat.lines columns runUsage fills.
+const lineUsageColumns = `input_tokens, output_tokens, cache_read, cache_write, reasoning,
+	cost_micro_usd, price_source, estimated, context_window`
+
+// runUsage is the usage, cost and window of a chat.runs row named run, as a
+// line stores them: the token counts only when usage arrived, the cost facts
+// only when the cost is known and keepCost, an SQL boolean, holds.
+func runUsage(keepCost string) string {
+	known := `(` + keepCost + ` AND run.cost_known)`
+	return `CASE WHEN run.usage_arrived THEN run.input_tokens END, CASE WHEN run.usage_arrived THEN run.output_tokens END,
+	       CASE WHEN run.usage_arrived THEN run.cache_read END, CASE WHEN run.usage_arrived THEN run.cache_write END,
+	       CASE WHEN run.usage_arrived THEN run.reasoning END,
+	       CASE WHEN ` + known + ` THEN run.cost_micro_usd END, CASE WHEN ` + known + ` THEN run.price_source END,
+	       ` + known + ` AND run.estimated, run.context_window`
+}
+
 // doneLineTx stores the done line of a reply and ends its run.
 func doneLineTx(ctx context.Context, tx pgx.Tx, chatID, runID string, tail app.Pending) error {
 	text, err := replyTextTx(ctx, tx, chatID, runID, tail)
@@ -891,13 +939,11 @@ func doneLineTx(ctx context.Context, tx pgx.Tx, chatID, runID string, tail app.P
 		return err
 	}
 	if _, err := tx.Exec(ctx, `
-		INSERT INTO chat.lines (id, chat_id, seq, role, body, model, tokens, input_tokens, output_tokens, duration_ms, cost_micro_usd, status, reply_to)
+		INSERT INTO chat.lines (id, chat_id, seq, role, body, model, tokens, `+lineUsageColumns+`, duration_ms, status, reply_to)
 		SELECT run.id, run.chat_id, (SELECT COALESCE(max(seq), 0) + 1 FROM chat.lines WHERE chat_id = run.chat_id),
 		       'assistant', left($2, 64000), run.model, run.tokens,
-		       CASE WHEN run.input_tokens > 0 OR run.output_tokens > 0 THEN run.input_tokens END,
-		       CASE WHEN run.input_tokens > 0 OR run.output_tokens > 0 THEN run.output_tokens END,
-		       GREATEST(0, (EXTRACT(EPOCH FROM (now() - run.created_at)) * 1000)::bigint),
-		       CASE WHEN run.cost_known THEN run.cost_micro_usd END, 'done', run.line_id
+		       `+runUsage("true")+`,
+		       GREATEST(0, (EXTRACT(EPOCH FROM (now() - run.created_at)) * 1000)::bigint), 'done', run.line_id
 		FROM chat.runs AS run WHERE run.id = $1::uuid`, runID, text); err != nil {
 		return writeErr(err)
 	}
@@ -923,13 +969,11 @@ func failRunTx(ctx context.Context, tx pgx.Tx, chatID, runID string, end app.Rep
 		return err
 	}
 	if _, err := tx.Exec(ctx, `
-		INSERT INTO chat.lines (id, chat_id, seq, role, body, model, tokens, input_tokens, output_tokens, duration_ms, cost_micro_usd, status, reply_to, attempts)
+		INSERT INTO chat.lines (id, chat_id, seq, role, body, model, tokens, `+lineUsageColumns+`, duration_ms, status, reply_to, attempts)
 		SELECT run.id, run.chat_id, (SELECT COALESCE(max(seq), 0) + 1 FROM chat.lines WHERE chat_id = run.chat_id),
 		       'assistant', left($2, 64000), $3, run.tokens,
-		       CASE WHEN run.input_tokens > 0 OR run.output_tokens > 0 THEN run.input_tokens END,
-		       CASE WHEN run.input_tokens > 0 OR run.output_tokens > 0 THEN run.output_tokens END,
-		       GREATEST(0, (EXTRACT(EPOCH FROM (now() - run.created_at)) * 1000)::bigint),
-		       CASE WHEN $4 AND run.cost_known THEN run.cost_micro_usd END, 'failed', run.line_id, $5::jsonb
+		       `+runUsage("$4")+`,
+		       GREATEST(0, (EXTRACT(EPOCH FROM (now() - run.created_at)) * 1000)::bigint), 'failed', run.line_id, $5::jsonb
 		FROM chat.runs AS run WHERE run.id = $1::uuid`, runID, text, end.Model, keepCost, attempts); err != nil {
 		return writeErr(err)
 	}

@@ -15,6 +15,8 @@ import (
 	"time"
 
 	"github.com/jackc/pgx/v5"
+	"github.com/jackc/pgx/v5/pgconn"
+	"github.com/jackc/pgx/v5/pgxpool"
 
 	"github.com/upmo-ai/upmo/internal/agents"
 	"github.com/upmo-ai/upmo/internal/chat"
@@ -1776,5 +1778,325 @@ func TestAFirstChatWithNoRouteRepliesFromTheOwnAccount(t *testing.T) {
 	}
 	if rows != 1 || route != "chat" || position != 1 || accountID != account || class != "" {
 		t.Fatalf("ledger rows=%d route=%q position=%d account=%q class=%q", rows, route, position, accountID, class)
+	}
+}
+
+// detailKeys are the token, cost and window fields of a line on the wire.
+var detailKeys = []string{"tokens", "input_tokens", "output_tokens", "cache_read", "cache_write", "reasoning",
+	"cost_micro_usd", "cost_usd", "price_source", "estimated", "context_window"}
+
+// detailOf writes the detailKeys of a line's JSON as key=raw, or key absent.
+func detailOf(t *testing.T, raw []byte) string {
+	t.Helper()
+	var fields map[string]json.RawMessage
+	if err := json.Unmarshal(raw, &fields); err != nil {
+		t.Fatal(err)
+	}
+	parts := make([]string, 0, len(detailKeys))
+	for _, key := range detailKeys {
+		if v, ok := fields[key]; ok {
+			parts = append(parts, key+"="+string(v))
+		} else {
+			parts = append(parts, key+" absent")
+		}
+	}
+	return strings.Join(parts, " ")
+}
+
+// readLine is the raw JSON of one line GET /api/chats/{id} answers.
+func readLine(t *testing.T, mux *http.ServeMux, chatID, lineID string) []byte {
+	t.Helper()
+	rec := httptest.NewRecorder()
+	mux.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/api/chats/"+chatID, nil))
+	if rec.Code != http.StatusOK {
+		t.Fatalf("GET chat = %d %s", rec.Code, rec.Body.String())
+	}
+	var body struct {
+		Lines []json.RawMessage `json:"lines"`
+	}
+	if err := json.Unmarshal(rec.Body.Bytes(), &body); err != nil {
+		t.Fatal(err)
+	}
+	for _, raw := range body.Lines {
+		var line struct {
+			ID string `json:"id"`
+		}
+		if err := json.Unmarshal(raw, &line); err != nil {
+			t.Fatal(err)
+		}
+		if line.ID == lineID {
+			return raw
+		}
+	}
+	t.Fatalf("GET chat has no line %s: %s", lineID, rec.Body.String())
+	return nil
+}
+
+// replyOnce says q in a new chat, answers it with u and returns the chat and
+// the reply line.
+func replyOnce(t *testing.T, r *rig, u usage) (string, string) {
+	t.Helper()
+	chatID := r.open()
+	r.say(chatID, "q", "")
+	job := r.lastJob()
+	r.stub.reply(func(_ int, s *frames) {
+		s.delta("answer")
+		s.doneUsage(u)
+	})
+	if err := r.run(job, 1); err != nil {
+		t.Fatal(err)
+	}
+	return chatID, job.Args.ReplyID
+}
+
+// UPM-316 1.a, 1.b, 2.a: a reply stores its full token breakdown, its cost
+// state and its window on the line and on its turns; usage that never
+// arrived stays null, and the cost is exact micro-USD in each of the four
+// states.
+func TestChatReplyTokenDetailAndCostStates(t *testing.T) {
+	r := newRig(t, app.ReplyConfig{})
+	ctx := context.Background()
+	mux := r.httpMux(ownerAccess)
+
+	// 1.a: the full breakdown. Reasoning is part of the output and not added again.
+	chatID, replyID := replyOnce(t, r, usage{Model: "m1", In: 100, Out: 50, CacheRead: 25, CacheWrite: 10, Reason: 15, Arrived: true,
+		Cost: i64(17), PriceSource: "provider", Window: 200000})
+	want := `tokens=185 input_tokens=100 output_tokens=50 cache_read=25 cache_write=10 reasoning=15 cost_micro_usd=17 cost_usd=0.000017 price_source="provider" estimated=false context_window=200000`
+	if got := detailOf(t, readLine(t, mux, chatID, replyID)); got != want {
+		t.Errorf("1.a line =\n%s\nwant\n%s", got, want)
+	}
+	var in, out, cacheRead, cacheWrite, reasoning, window int
+	var arrived, estimated bool
+	var source *string
+	var cost *int64
+	if err := r.owner.QueryRow(ctx, `
+		SELECT input_tokens, output_tokens, cache_read, cache_write, reasoning, usage_arrived, price_source, estimated, context_window, cost_micro_usd
+		FROM chat.turns WHERE line_id = $1::uuid AND role = 'assistant'`, replyID).Scan(
+		&in, &out, &cacheRead, &cacheWrite, &reasoning, &arrived, &source, &estimated, &window, &cost); err != nil {
+		t.Errorf("1.a turn: %v", err)
+	} else if in != 100 || out != 50 || cacheRead != 25 || cacheWrite != 10 || reasoning != 15 || !arrived ||
+		source == nil || *source != "provider" || estimated || window != 200000 || cost == nil || *cost != 17 {
+		t.Errorf("1.a turn = %d %d %d %d %d arrived %v source %v estimated %v window %d cost %v",
+			in, out, cacheRead, cacheWrite, reasoning, arrived, source, estimated, window, cost)
+	}
+
+	// A branch copies the line's detail as it is.
+	if _, err := r.owner.Exec(ctx, `
+		INSERT INTO identity.users (id, email, email_hash, email_hash_key_id, name, role_id, joined_at)
+		VALUES ($1::uuid, $2, sha256(convert_to($2, 'UTF8')), 'k1', $2, (SELECT id FROM identity.roles WHERE key = 'owner'), now())
+		ON CONFLICT (id) DO NOTHING`, ownerUser, "detail-owner@example.com"); err != nil {
+		t.Fatal(err)
+	}
+	rec := postBranch(t, mux, chatID, replyID, false)
+	if rec.Code != http.StatusCreated {
+		t.Fatalf("branch = %d %s", rec.Code, rec.Body.String())
+	}
+	branched := decodeSummary(t, rec.Body.Bytes()).ID
+	if lines := r.lines(branched); len(lines) != 2 {
+		t.Errorf("branched lines = %+v", lines)
+	} else if got := detailOf(t, readLine(t, mux, branched, lines[1].ID)); got != want {
+		t.Errorf("branched line =\n%s\nwant\n%s", got, want)
+	}
+
+	// 1.b: usage that never arrived is null in the store and absent on the wire, never 0.
+	chatID, replyID = replyOnce(t, r, usage{Model: "m1", Arrived: false, PriceSource: "unknown", Window: 128000})
+	want = `tokens=0 input_tokens absent output_tokens absent cache_read absent cache_write absent reasoning absent cost_micro_usd=null cost_usd=null price_source=null estimated=false context_window=128000`
+	if got := detailOf(t, readLine(t, mux, chatID, replyID)); got != want {
+		t.Errorf("1.b line =\n%s\nwant\n%s", got, want)
+	}
+	var allNull bool
+	if err := r.owner.QueryRow(ctx, `
+		SELECT input_tokens IS NULL AND output_tokens IS NULL AND cache_read IS NULL AND cache_write IS NULL AND reasoning IS NULL
+		FROM chat.lines WHERE id = $1::uuid`, replyID).Scan(&allNull); err != nil || !allNull {
+		t.Errorf("1.b stored usage all null = %v, %v", allNull, err)
+	}
+
+	// 2.a: the four cost states.
+	for _, tc := range []struct {
+		name string
+		u    usage
+		want string
+	}{
+		{"exact", usage{Model: "m1", In: 3, Out: 4, Arrived: true, Cost: i64(17), PriceSource: "models_dev"},
+			`cost_micro_usd=17 cost_usd=0.000017 price_source="models_dev" estimated=false`},
+		{"estimated", usage{Model: "m1", In: 3, Out: 4, Arrived: true, Cost: i64(42), PriceSource: "estimate", Estimated: true},
+			`cost_micro_usd=42 cost_usd=0.000042 price_source="estimate" estimated=true`},
+		{"not billed", usage{Model: "m1", In: 3, Out: 4, Arrived: true, Cost: i64(0), PriceSource: "not_billed"},
+			`cost_micro_usd=0 cost_usd=0 price_source="not_billed" estimated=false`},
+		{"unknown", usage{Model: "m1", In: 3, Out: 4, Arrived: true, PriceSource: "unknown"},
+			`cost_micro_usd=null cost_usd=null price_source=null estimated=false`},
+	} {
+		chatID, replyID := replyOnce(t, r, tc.u)
+		want := `tokens=7 input_tokens=3 output_tokens=4 cache_read=0 cache_write=0 reasoning=0 ` + tc.want + ` context_window absent`
+		if got := detailOf(t, readLine(t, mux, chatID, replyID)); got != want {
+			t.Errorf("2.a %s line =\n%s\nwant\n%s", tc.name, got, want)
+		}
+	}
+
+	// The store refuses a line whose usage or cost facts disagree.
+	for name, insert := range map[string]string{
+		"partial usage":       `INSERT INTO chat.lines (chat_id, seq, body, role, model, tokens, input_tokens, output_tokens) VALUES ($1::uuid, 90, 'x', 'assistant', 'm', 2, 1, 1)`,
+		"tokens off the sum":  `INSERT INTO chat.lines (chat_id, seq, body, role, model, tokens, input_tokens, output_tokens, cache_read, cache_write, reasoning) VALUES ($1::uuid, 91, 'x', 'assistant', 'm', 3, 1, 1, 0, 0, 1)`,
+		"estimated no source": `INSERT INTO chat.lines (chat_id, seq, body, role, model, cost_micro_usd, price_source, estimated) VALUES ($1::uuid, 92, 'x', 'assistant', 'm', 5, 'models_dev', true)`,
+		"not billed nonzero":  `INSERT INTO chat.lines (chat_id, seq, body, role, model, cost_micro_usd, price_source) VALUES ($1::uuid, 93, 'x', 'assistant', 'm', 5, 'not_billed')`,
+		"source no cost":      `INSERT INTO chat.lines (chat_id, seq, body, role, model, price_source) VALUES ($1::uuid, 94, 'x', 'assistant', 'm', 'provider')`,
+		"zero window":         `INSERT INTO chat.lines (chat_id, seq, body, role, model, context_window) VALUES ($1::uuid, 95, 'x', 'assistant', 'm', 0)`,
+		"user with window":    `INSERT INTO chat.lines (chat_id, seq, body, role, context_window) VALUES ($1::uuid, 96, 'x', 'user', 1000)`,
+	} {
+		_, err := r.owner.Exec(ctx, insert, chatID)
+		var pgErr *pgconn.PgError
+		if !errors.As(err, &pgErr) || pgErr.Code != "23514" {
+			t.Errorf("%s: insert err = %v, want check violation", name, err)
+		}
+	}
+}
+
+// chatStatements records every statement a pool sends.
+type chatStatements struct {
+	mu    sync.Mutex
+	stmts []chatStatement
+}
+
+type chatStatement struct {
+	sql  string
+	args []any
+}
+
+func (l *chatStatements) TraceQueryStart(ctx context.Context, _ *pgx.Conn, data pgx.TraceQueryStartData) context.Context {
+	l.mu.Lock()
+	l.stmts = append(l.stmts, chatStatement{sql: data.SQL, args: data.Args})
+	l.mu.Unlock()
+	return ctx
+}
+
+func (l *chatStatements) TraceQueryEnd(context.Context, *pgx.Conn, pgx.TraceQueryEndData) {}
+
+func (l *chatStatements) take() []chatStatement {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	out := l.stmts
+	l.stmts = nil
+	return out
+}
+
+// planReads collects every relation an EXPLAIN (FORMAT JSON) plan reads.
+func planReads(node any, out map[string]bool) {
+	switch v := node.(type) {
+	case map[string]any:
+		if name, ok := v["Relation Name"].(string); ok {
+			out[name] = true
+		}
+		for _, child := range v {
+			planReads(child, out)
+		}
+	case []any:
+		for _, child := range v {
+			planReads(child, out)
+		}
+	}
+}
+
+// UPM-316 6.a (chat side): every statement GET /api/chats/{id} sends plans
+// and runs without reading gateway.ledger, with ledger rows of the reader
+// present.
+func TestUsageLimitsAndChatReadNeverScanLedger(t *testing.T) {
+	r := newRig(t, app.ReplyConfig{})
+	ctx := context.Background()
+	chatID, replyID := replyOnce(t, r, usage{Model: "m1", In: 100, Out: 50, CacheRead: 25, CacheWrite: 10, Reason: 15, Arrived: true,
+		Cost: i64(17), PriceSource: "provider", Window: 200000})
+	if _, err := r.owner.Exec(ctx, `
+		INSERT INTO gateway.ledger (route, link_position, model, plan_kind, failure_class, user_id, cost_micro_usd, source, source_id, price_source)
+		SELECT 'r', 1, 'm', 'metered', '', $1::uuid, 25, 'chat', $2::uuid, 'models_dev' FROM generate_series(1, 50)`, ownerUser, chatID); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := r.owner.Exec(ctx, `ANALYZE gateway.ledger`); err != nil {
+		t.Fatal(err)
+	}
+
+	log := &chatStatements{}
+	cfg := r.pool.Config()
+	cfg.ConnConfig.Tracer = log
+	traced, err := pgxpool.NewWithConfig(ctx, cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(traced.Close)
+	mux := http.NewServeMux()
+	chat.Handler{Book: chat.NewStore(traced, r.work), Access: func(*http.Request) (chat.Access, bool) { return ownerAccess, true }}.Mount(mux, nil)
+	want := `tokens=185 input_tokens=100 output_tokens=50 cache_read=25 cache_write=10 reasoning=15 cost_micro_usd=17 cost_usd=0.000017 price_source="provider" estimated=false context_window=200000`
+	if got := detailOf(t, readLine(t, mux, chatID, replyID)); got != want {
+		t.Fatalf("line =\n%s\nwant\n%s", got, want)
+	}
+	stmts := log.take()
+
+	// Pending backend stats can hold earlier transactions on the same
+	// connection, so the check compares the counter within one transaction.
+	ledgerReads := func(tx pgx.Tx) int64 {
+		t.Helper()
+		var n int64
+		if err := tx.QueryRow(ctx, `
+			SELECT COALESCE(sum(seq_scan + COALESCE(idx_scan, 0)), 0)::bigint
+			FROM pg_stat_xact_user_tables WHERE schemaname = 'gateway' AND relname = 'ledger'`).Scan(&n); err != nil {
+			t.Fatal(err)
+		}
+		return n
+	}
+	tx, err := r.pool.Begin(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = tx.Rollback(ctx) }()
+	sawLines := false
+	for _, st := range stmts {
+		if strings.Contains(st.sql, "set_config(") {
+			if _, err := tx.Exec(ctx, st.sql, st.args...); err != nil {
+				t.Fatalf("run %q: %v", st.sql, err)
+			}
+		}
+	}
+	// The control: the reader can see the ledger rows, and reading them shows.
+	before := ledgerReads(tx)
+	var seen int
+	if err := tx.QueryRow(ctx, `SELECT count(*) FROM gateway.ledger`).Scan(&seen); err != nil || seen != 50 {
+		t.Fatalf("control ledger count = %d, %v, want 50", seen, err)
+	}
+	if ledgerReads(tx) == before {
+		t.Fatal("control: pg_stat_xact_user_tables shows no ledger read after reading it")
+	}
+	before = ledgerReads(tx)
+	for _, st := range stmts {
+		if strings.Contains(st.sql, "set_config(") || !strings.Contains(strings.ToUpper(st.sql), "SELECT") {
+			continue
+		}
+		if strings.Contains(st.sql, "FROM chat.lines AS line") {
+			sawLines = true
+		}
+		var raw []byte
+		if err := tx.QueryRow(ctx, `EXPLAIN (FORMAT JSON) `+st.sql, st.args...).Scan(&raw); err != nil {
+			t.Fatalf("explain %q: %v", st.sql, err)
+		}
+		var plan any
+		if err := json.Unmarshal(raw, &plan); err != nil {
+			t.Fatal(err)
+		}
+		rels := map[string]bool{}
+		planReads(plan, rels)
+		if rels["ledger"] {
+			t.Fatalf("plan of %q reads gateway.ledger:\n%s", st.sql, raw)
+		}
+		rows, err := tx.Query(ctx, st.sql, st.args...)
+		if err != nil {
+			t.Fatalf("run %q: %v", st.sql, err)
+		}
+		rows.Close()
+		if err := rows.Err(); err != nil {
+			t.Fatalf("run %q: %v", st.sql, err)
+		}
+	}
+	if n := ledgerReads(tx) - before; n != 0 {
+		t.Fatalf("GET /api/chats/{id} statements read gateway.ledger %d times", n)
+	}
+	if !sawLines {
+		t.Fatalf("GET /api/chats/{id} sent no chat.lines read; statements: %v", stmts)
 	}
 }

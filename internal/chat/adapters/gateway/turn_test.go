@@ -26,7 +26,7 @@ func TestTurnsCompleteMapsPromptAndResponse(t *testing.T) {
 			t.Fatal(err)
 		}
 		w.Header().Set("Content-Type", "application/x-ndjson")
-		done := `{"done":{"model":"m2","input_tokens":3,"output_tokens":4,"cache_read":1,"cache_write":2,"reasoning":1,"cost_micro_usd":17,"tool_calls":[{"id":"t1","name":"lookup","arguments":{"q":1}}],"stop_reason":"tool_calls"}}`
+		done := `{"done":{"model":"m2","input_tokens":3,"output_tokens":4,"cache_read":1,"cache_write":2,"reasoning":1,"arrived":true,"cost_micro_usd":17,"price_source":"estimate","estimated":true,"context_window":200000,"tool_calls":[{"id":"t1","name":"lookup","arguments":{"q":1}}],"stop_reason":"tool_calls"}}`
 		if calls == 2 {
 			done = `{"done":{"model":"m2","input_tokens":3,"output_tokens":4,"cache_read":1,"cache_write":2,"reasoning":1,"cost_micro_usd":null,"tool_calls":[{"id":"t1","name":"lookup","arguments":{"q":1}}],"stop_reason":"tool_calls"}}`
 		}
@@ -63,12 +63,16 @@ func TestTurnsCompleteMapsPromptAndResponse(t *testing.T) {
 		t.Fatal(err)
 	}
 	want := agentloop.PromptResponse{
-		Text:         "Hello",
-		ToolCalls:    []agentloop.ToolCall{{ID: "t1", Name: "lookup", Arguments: json.RawMessage(`{"q":1}`)}},
-		StopReason:   "tool_calls",
-		Model:        "m2",
-		Usage:        kernel.TokenUsage{InputTokens: 3, OutputTokens: 4, CacheReadTokens: 1, CacheWriteTokens: 2, ReasoningTokens: 1},
-		CostMicroUSD: i64p(17),
+		Text:          "Hello",
+		ToolCalls:     []agentloop.ToolCall{{ID: "t1", Name: "lookup", Arguments: json.RawMessage(`{"q":1}`)}},
+		StopReason:    "tool_calls",
+		Model:         "m2",
+		Usage:         kernel.TokenUsage{InputTokens: 3, OutputTokens: 4, CacheReadTokens: 1, CacheWriteTokens: 2, ReasoningTokens: 1},
+		CostMicroUSD:  i64p(17),
+		ContextWindow: 200000,
+		UsageArrived:  true,
+		PriceSource:   "estimate",
+		Estimated:     true,
 	}
 	if !reflect.DeepEqual(resp, want) {
 		t.Fatalf("response = %+v, want %+v", resp, want)

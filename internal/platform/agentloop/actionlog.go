@@ -141,6 +141,14 @@ type TurnCommit struct {
 	EnqueueNext     bool
 	// ReportedCostMicroUSD is the gateway's cost of this turn: nil unknown, 0 known free.
 	ReportedCostMicroUSD *int64
+	// The rest of the turn's usage and the gateway's facts about it.
+	CacheReadTokens  int
+	CacheWriteTokens int
+	ReasoningTokens  int
+	UsageArrived     bool
+	PriceSource      string
+	Estimated        bool
+	ContextWindow    int
 }
 
 // TurnStore commits tx3 (turn transcript row + state + batch hold + next River job).

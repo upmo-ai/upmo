@@ -151,6 +151,9 @@ func (s Store) lookupCallPricing(ctx context.Context, q querier, accountID, vend
 			if p, ok := domain.ParseSeenPricingMicroUSD(seen.Pricing); ok {
 				out.ProviderList = &p
 			}
+			if seen.ContextLength > 0 {
+				out.SeenContextWindow = seen.ContextLength
+			}
 		}
 	}
 	cat, found, cross, err := s.lookupCatalogPrices(ctx, q, vendor, catalogModel)

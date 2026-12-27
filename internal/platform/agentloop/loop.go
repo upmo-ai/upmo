@@ -463,6 +463,13 @@ func (e Engine) RunTurn(ctx context.Context, run *RunState, messages []Message, 
 			SimulatedEvents:      outcome.SimulatedEvents,
 			EnqueueNext:          enqueueNext,
 			ReportedCostMicroUSD: resp.CostMicroUSD,
+			CacheReadTokens:      int(resp.Usage.CacheReadTokens),
+			CacheWriteTokens:     int(resp.Usage.CacheWriteTokens),
+			ReasoningTokens:      int(resp.Usage.ReasoningTokens),
+			UsageArrived:         resp.UsageArrived,
+			PriceSource:          resp.PriceSource,
+			Estimated:            resp.Estimated,
+			ContextWindow:        resp.ContextWindow,
 		}
 		if err := e.TurnStore.CommitTurnAndEnqueue(ctx, commit); err != nil {
 			return TurnOutcome{}, err

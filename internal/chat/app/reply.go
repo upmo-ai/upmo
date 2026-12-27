@@ -851,8 +851,22 @@ func (w *replyWorker) round(ctx context.Context, access Access, claim Claim, rec
 			// The reply keeps its own window, never the summary model's.
 			if summaryErr == nil {
 				rollingSummary = strings.TrimSpace(resp.Text)
-				store.summary = &SummaryUpdate{Text: rollingSummary, UpToLineID: cutLineID, UpToSeq: cutSeq,
-					Tokens: int(resp.Usage.InputTokens + resp.Usage.OutputTokens), ReportedCostMicroUSD: resp.CostMicroUSD}
+				u := resp.Usage
+				store.summary = &SummaryUpdate{
+					Text:                 rollingSummary,
+					UpToLineID:           cutLineID,
+					UpToSeq:              cutSeq,
+					Tokens:               int(u.InputTokens + u.OutputTokens + u.CacheReadTokens + u.CacheWriteTokens),
+					InputTokens:          int(u.InputTokens),
+					OutputTokens:         int(u.OutputTokens),
+					CacheReadTokens:      int(u.CacheReadTokens),
+					CacheWriteTokens:     int(u.CacheWriteTokens),
+					ReasoningTokens:      int(u.ReasoningTokens),
+					UsageArrived:         resp.UsageArrived,
+					ReportedCostMicroUSD: resp.CostMicroUSD,
+					PriceSource:          resp.PriceSource,
+					Estimated:            resp.Estimated,
+				}
 			} else if callCtx.Err() != nil {
 				err = summaryErr
 			} else {
