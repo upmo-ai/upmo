@@ -343,3 +343,98 @@ func TestSSORedeemHTTPAndFreshIntegration(t *testing.T) {
 		t.Fatalf("audit.Verify = %+v, err=%v", res, err)
 	}
 }
+
+// Invariant 6: brain's SSO redeem reaches the worker, which spends an 'sso'
+// link for a new session and an 'sso_stepup' link to freshen the live one.
+// A replayed, expired or other-purpose link opens and freshens nothing.
+func TestProvisionSSOLink(t *testing.T) {
+	r := newAuthRig(t)
+	prov := identity.Provision(r.owner, sealer.NewEmail(t), "http://localhost:5173")
+	member, err := prov.CreateMember(r.ctx, identity.ProvisionMemberInput{
+		ExternalID: "sso-link-user", Email: "ssolink@example.com", Name: "SSO Link", Role: "owner", KeyID: "k-test",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	user, err := domain.ParseUserID(member.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	redeem := func(token, session string) *httptest.ResponseRecorder {
+		raw, _ := json.Marshal(map[string]string{"token": token})
+		req := httptest.NewRequest(http.MethodPost, "/api/sso/redeem", bytes.NewReader(raw))
+		if session != "" {
+			req.AddCookie(&http.Cookie{Name: httpapi.CookieName, Value: session})
+		}
+		rec := httptest.NewRecorder()
+		r.mux.ServeHTTP(rec, req)
+		return rec
+	}
+	sessions := func() int {
+		return r.count(t, `SELECT count(*) FROM identity.sessions WHERE user_id = $1`, user)
+	}
+	invalid := func(label string, rec *httptest.ResponseRecorder, want int) {
+		t.Helper()
+		if rec.Code != http.StatusBadRequest || rec.Body.String() != `{"error":"invalid link"}`+"\n" {
+			t.Fatalf("%s = %d %q, want 400 invalid link", label, rec.Code, rec.Body.String())
+		}
+		if n := sessions(); n != want {
+			t.Fatalf("sessions after %s = %d, want %d", label, n, want)
+		}
+	}
+
+	sso, err := prov.IssueProvisionLink(r.ctx, member.ExternalID, "sso", "k-test")
+	if err != nil {
+		t.Fatal(err)
+	}
+	opened := redeem(sso.Token, "")
+	if opened.Code != http.StatusNoContent {
+		t.Fatalf("sso redeem = %d %s, want 204", opened.Code, opened.Body.String())
+	}
+	session := cookie(t, opened, httpapi.CookieName)
+	if n := sessions(); n != 1 {
+		t.Fatalf("sessions after sso = %d, want 1", n)
+	}
+	invalid("replayed sso link", redeem(sso.Token, ""), 1)
+
+	stale := r.clock.Add(-time.Hour)
+	if _, err := r.owner.Exec(r.ctx, `UPDATE identity.sessions SET signed_in_at = $2 WHERE user_id = $1`, user, stale); err != nil {
+		t.Fatal(err)
+	}
+	stepUp, err := prov.IssueProvisionLink(r.ctx, member.ExternalID, "sso_stepup", "k-test")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if rec := redeem(stepUp.Token, session); rec.Code != http.StatusNoContent || len(rec.Result().Cookies()) != 0 {
+		t.Fatalf("sso_stepup redeem = %d %v, want 204 and no new cookie", rec.Code, rec.Result().Cookies())
+	}
+	if method, at := r.signedIn(t, hashOf(t, session)); method != "sso" || !at.Equal(r.clock) {
+		t.Fatalf("sso_stepup left (%s, %s), want (sso, %s)", method, at, r.clock)
+	}
+	if _, err := r.owner.Exec(r.ctx, `UPDATE identity.sessions SET signed_in_at = $2 WHERE user_id = $1`, user, stale); err != nil {
+		t.Fatal(err)
+	}
+	invalid("replayed sso_stepup link", redeem(stepUp.Token, session), 1)
+	if _, at := r.signedIn(t, hashOf(t, session)); !at.Equal(stale) {
+		t.Fatalf("replayed sso_stepup freshened the session to %s", at)
+	}
+
+	late, err := prov.IssueProvisionLink(r.ctx, member.ExternalID, "sso", "k-test")
+	if err != nil {
+		t.Fatal(err)
+	}
+	r.clock = r.clock.Add(domain.RecoverLifetime + time.Minute)
+	invalid("expired sso link", redeem(late.Token, ""), 1)
+	r.clock = r.clock.Add(-domain.RecoverLifetime - time.Minute)
+
+	recoverToken, recoverText, err := domain.NewToken()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := r.owner.Exec(r.ctx, `
+		INSERT INTO identity.sign_in_links (token_hash, user_id, purpose, expires_at)
+		VALUES ($1, $2, 'recover', $3)`, domain.Hash(recoverToken), user, r.clock.Add(time.Hour)); err != nil {
+		t.Fatal(err)
+	}
+	invalid("recover link", redeem(recoverText, ""), 1)
+}

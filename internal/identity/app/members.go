@@ -63,6 +63,9 @@ type Members struct {
 	// PublicURL is the browser origin the emailed link opens.
 	PublicURL string
 	Log       *slog.Logger
+	// Worker, when set, replaces invite and recover links, which brain's
+	// role cannot write; brain then mails the link it returns.
+	Worker AuthWorker
 }
 
 func (m Members) now() time.Time {
@@ -175,6 +178,14 @@ func (m Members) Recover(ctx context.Context, email string) (string, error) {
 }
 
 func (m Members) replace(ctx context.Context, session Session, target domain.UserID, purpose string) (string, error) {
+	if m.Worker != nil {
+		text, err := m.Worker.MemberLink(ctx, session.TokenHash, target, purpose)
+		if err != nil {
+			return "", err
+		}
+		m.sendTo(ctx, purpose, session, target, text)
+		return text, nil
+	}
 	if err := requireStepUp(ctx, m.Store, session, m.now()); err != nil {
 		return "", err
 	}

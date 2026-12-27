@@ -191,7 +191,7 @@ func (h Passkeys) stepUpOptions(w http.ResponseWriter, r *http.Request) {
 	if !ok {
 		return
 	}
-	cookie, options, err := h.Pass.BeginStepUp(r.Context(), session.UserID)
+	cookie, options, err := h.Pass.BeginStepUp(r.Context(), session.UserID, session.TokenHash)
 	if refuseSignedOut(w, err) {
 		return
 	}
@@ -217,7 +217,7 @@ func (h Passkeys) stepUpFinish(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	body, _ := io.ReadAll(io.LimitReader(r.Body, 1<<16))
-	if err := h.Pass.FinishStepUp(r.Context(), session.UserID, session.ID, challenge(r), body); err != nil {
+	if err := h.Pass.FinishStepUp(r.Context(), session.UserID, session.ID, session.TokenHash, challenge(r), body); err != nil {
 		clearChallenge(w)
 		if refuseSignedOut(w, err) {
 			return

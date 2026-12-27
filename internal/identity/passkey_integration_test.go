@@ -27,6 +27,7 @@ import (
 	"github.com/upmo-ai/upmo/internal/identity"
 	"github.com/upmo-ai/upmo/internal/identity/domain"
 	"github.com/upmo-ai/upmo/internal/testutil/sealer"
+	"github.com/upmo-ai/upmo/internal/testutil/workerkeys"
 )
 
 func TestPasskeySignIn(t *testing.T) {
@@ -38,11 +39,14 @@ func TestPasskeySignIn(t *testing.T) {
 	clock = now
 	sessions := identity.Sessions(pool, domain.IdleTimeout, domain.MaxAge)
 	sessions.Now = func() time.Time { return clock }
-	passkeys, err := identity.Passkeys(pool, sealer.WorkerEmail(t, ownerPool), sessions, "http://localhost:5173", "localhost", slog.New(slog.NewTextHandler(io.Discard, nil)))
+	worker := workerkeys.StartAt(t, ownerPool, sealer.Ring(t), sessions.Now)
+	passkeys, err := identity.Passkeys(pool, sealer.WorkerEmailOn(t, worker), sessions, "http://localhost:5173", "localhost", slog.New(slog.NewTextHandler(io.Discard, nil)))
 	if err != nil {
 		t.Fatal(err)
 	}
 	passkeys.Now = sessions.Now
+	passkeys.Worker = worker.Auth(t)
+	links := asOwner(passkeys, ownerPool)
 	_, network, err := net.ParseCIDR("203.0.113.8/32")
 	if err != nil {
 		t.Fatal(err)
@@ -70,7 +74,7 @@ func TestPasskeySignIn(t *testing.T) {
 		t.Fatalf("session = %d %s", session.Code, session.Body.String())
 	}
 
-	other, err := passkeys.IssueLink(ctx, adaID(t, ctx, pool), "recover")
+	other, err := links.IssueLink(ctx, adaID(t, ctx, pool), "recover")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -79,7 +83,7 @@ func TestPasskeySignIn(t *testing.T) {
 		t.Fatalf("recover finish %d %s", used.Code, used.Body.String())
 	}
 	again := callJSON(mux, http.MethodPost, "/api/passkeys/link/options", "", map[string]string{"token": other})
-	fresh, err := passkeys.IssueLink(ctx, adaID(t, ctx, pool), "recover")
+	fresh, err := links.IssueLink(ctx, adaID(t, ctx, pool), "recover")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -101,7 +105,7 @@ func TestPasskeySignIn(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	bobLink, err := passkeys.IssueLink(ctx, bobID, "recover")
+	bobLink, err := links.IssueLink(ctx, bobID, "recover")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -139,6 +143,33 @@ func TestPasskeySignIn(t *testing.T) {
 		t.Fatalf("reused challenge %d", replay.Code)
 	}
 	passkeyCookie := cookie(t, signed, httpapi.CookieName)
+
+	// A forged assertion against a live challenge opens no session.
+	var sessionsBefore int
+	if err := ownerPool.QueryRow(ctx, `SELECT count(*) FROM identity.sessions`).Scan(&sessionsBefore); err != nil {
+		t.Fatal(err)
+	}
+	forged := callJSON(mux, http.MethodPost, "/api/passkeys/sign-in/options", "", map[string]string{})
+	if forged.Code != http.StatusOK {
+		t.Fatalf("forged options %d %s", forged.Code, forged.Body.String())
+	}
+	forgedAssertion, err := soft.Login("localhost", "http://localhost:5173", publicChallenge(t, forged.Body.Bytes()), handle)
+	if err != nil {
+		t.Fatal(err)
+	}
+	forgedAssertion = bytes.Replace(forgedAssertion, []byte(`"signature":"`), []byte(`"signature":"AAAA`), 1)
+	forgedReq := httptest.NewRequest(http.MethodPost, "/api/passkeys/sign-in/finish", bytes.NewReader(forgedAssertion))
+	forgedReq.RemoteAddr = "198.51.100.9:1000"
+	forgedReq.AddCookie(&http.Cookie{Name: httpapi.ChallengeCookie, Value: cookie(t, forged, httpapi.ChallengeCookie)})
+	forgedRec := httptest.NewRecorder()
+	mux.ServeHTTP(forgedRec, forgedReq)
+	var sessionsAfter int
+	if err := ownerPool.QueryRow(ctx, `SELECT count(*) FROM identity.sessions`).Scan(&sessionsAfter); err != nil {
+		t.Fatal(err)
+	}
+	if forgedRec.Code != http.StatusUnauthorized || sessionsAfter != sessionsBefore {
+		t.Fatalf("forged assertion = %d with %d sessions, want 401 with %d", forgedRec.Code, sessionsAfter, sessionsBefore)
+	}
 
 	held := callJSON(mux, http.MethodPost, "/api/passkeys/sign-in/options", "", map[string]string{})
 	if held.Code != http.StatusOK {
@@ -582,18 +613,32 @@ func identityMuxWithOwner(t *testing.T, now time.Time) (*pgxpool.Pool, *pgxpool.
 	owner, pool, ctx := upBoth(t)
 	// The worker opens a link's address against the database clock: now is
 	// a time near it.
-	emails := sealer.WorkerEmail(t, owner)
+	clock := func() time.Time { return now }
+	worker := workerkeys.StartAt(t, owner, sealer.Ring(t), clock)
+	emails := sealer.WorkerEmailOn(t, worker)
 	sessions := identity.Sessions(pool, domain.IdleTimeout, domain.MaxAge)
-	sessions.Now = func() time.Time { return now }
+	sessions.Now = clock
 	passkeys, err := identity.Passkeys(pool, emails, sessions, "http://localhost:5173", "localhost", slog.New(slog.NewTextHandler(io.Discard, nil)))
 	if err != nil {
 		t.Fatal(err)
 	}
 	passkeys.Now = sessions.Now
+	passkeys.Worker = worker.Auth(t)
+	passwords := identity.Passwords(pool, emails, sessions)
+	passwords.Worker = passkeys.Worker
 	mux := http.NewServeMux()
 	identity.MountSessions(mux, sessions, slog.New(slog.NewTextHandler(io.Discard, nil)), nil)
-	identity.MountPasskeys(mux, passkeys, identity.Passwords(pool, emails, sessions), nil)
+	identity.MountPasskeys(mux, passkeys, passwords, nil)
 	return owner, pool, mux, passkeys, ctx
+}
+
+// asOwner is p on the owner pool with no worker, as the worker and the
+// commands run it, to seed links and sessions brain's role cannot write.
+func asOwner(p app.Passkeys, owner *pgxpool.Pool) app.Passkeys {
+	p.Store = postgres.Passkeys{Pool: owner}
+	p.Sessions.Store = postgres.Sessions{Pool: owner}
+	p.Worker = nil
+	return p
 }
 
 type finishResult struct {
@@ -788,4 +833,87 @@ func adaID(t *testing.T, ctx context.Context, pool *pgxpool.Pool) domain.UserID 
 
 func errorsIsExists(err error) bool {
 	return err != nil && err.Error() == "identity: someone already exists"
+}
+
+// addFinish posts a registration to add finish with the session and
+// challenge cookies.
+func addFinish(mux http.Handler, session, challenge string, created []byte) *httptest.ResponseRecorder {
+	req := httptest.NewRequest(http.MethodPost, "/api/passkeys/finish", bytes.NewReader(created))
+	req.RemoteAddr = "198.51.100.9:1000"
+	req.AddCookie(&http.Cookie{Name: httpapi.CookieName, Value: session})
+	req.AddCookie(&http.Cookie{Name: httpapi.ChallengeCookie, Value: challenge})
+	rec := httptest.NewRecorder()
+	mux.ServeHTTP(rec, req)
+	return rec
+}
+
+// Invariant 5: a passkey add finishes only for a live session that may
+// still make a sensitive change. The worker checks both itself when it
+// finishes, so options issued to a session that went stale or ended add
+// nothing; the same options pass once the session is fresh again.
+func TestPasskeyAddRequiresLiveFreshSession(t *testing.T) {
+	r := newStepUpRig(t)
+	r.stepUp(t)
+	passkeys := func() int {
+		var n int
+		if err := r.owner.QueryRow(r.ctx, `SELECT count(*) FROM identity.passkeys WHERE user_id = $1`, r.ada).Scan(&n); err != nil {
+			t.Fatal(err)
+		}
+		return n
+	}
+	before := passkeys()
+	auth := r.worker.Auth(t)
+	hash := hashOf(t, r.cookie)
+	register := func() (string, []byte) {
+		t.Helper()
+		added, err := webauthn.NewSoft()
+		if err != nil {
+			t.Fatal(err)
+		}
+		options := call(r.mux, http.MethodPost, "/api/passkeys/options", r.cookie, nil)
+		if options.Code != http.StatusOK {
+			t.Fatalf("add options = %d %s", options.Code, options.Body.String())
+		}
+		created, err := added.Register("localhost", "http://localhost:5173", publicChallenge(t, options.Body.Bytes()), nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return cookie(t, options, httpapi.ChallengeCookie), created
+	}
+
+	challenge, created := register()
+	r.at(t, r.ada, "passkey", r.when(-1, 0))
+	if rec := addFinish(r.mux, r.cookie, challenge, created); rec.Code != http.StatusForbidden || rec.Body.String() != signInAgain {
+		t.Fatalf("brain add on a stale session = %d %q, want 403 %q", rec.Code, rec.Body.String(), signInAgain)
+	}
+	if err := auth.FinishAdd(r.ctx, hash, challenge, created); !errors.Is(err, app.ErrStale) {
+		t.Fatalf("worker add on a stale session = %v, want %v", err, app.ErrStale)
+	}
+	if _, _, err := auth.BeginAdd(r.ctx, hash); !errors.Is(err, app.ErrStale) {
+		t.Fatalf("worker add options on a stale session = %v, want %v", err, app.ErrStale)
+	}
+	if n := passkeys(); n != before {
+		t.Fatalf("passkeys after stale adds = %d, want %d", n, before)
+	}
+	r.at(t, r.ada, "passkey", *r.clock)
+	if err := auth.FinishAdd(r.ctx, hash, challenge, created); err != nil {
+		t.Fatalf("worker add once fresh again = %v", err)
+	}
+	if n := passkeys(); n != before+1 {
+		t.Fatalf("passkeys after a fresh add = %d, want %d", n, before+1)
+	}
+
+	challenge, created = register()
+	if _, err := r.owner.Exec(r.ctx, `DELETE FROM identity.sessions WHERE user_id = $1`, r.ada); err != nil {
+		t.Fatal(err)
+	}
+	if rec := addFinish(r.mux, r.cookie, challenge, created); rec.Code != http.StatusUnauthorized {
+		t.Fatalf("brain add on an ended session = %d %s, want 401", rec.Code, rec.Body.String())
+	}
+	if err := auth.FinishAdd(r.ctx, hash, challenge, created); !errors.Is(err, app.ErrNotSignedIn) {
+		t.Fatalf("worker add on an ended session = %v, want %v", err, app.ErrNotSignedIn)
+	}
+	if n := passkeys(); n != before+1 {
+		t.Fatalf("passkeys after an ended add = %d, want %d", n, before+1)
+	}
 }
