@@ -599,6 +599,102 @@ describe("UPM-483 Models settings", () => {
     expect(within(advanced).queryAllByRole("button", { name: /default/i })).toHaveLength(0);
   });
 
+  it("UPM-370 lists catalog models with effective prices, filters, and no sample fallback", async () => {
+    const stub = createStubApi();
+    const client: ApiClient = {
+      ...stub,
+      providers: {
+        ...stub.providers,
+        async list() {
+          const [account] = await stub.providers.list();
+          return [{ ...account!, id: "priced", name: "OpenAI production", provider: "openai", pricing_provider: "openai", pricing_models: { "text-embedding-3-small": "text-embedding-3-small" }, models: ["gpt-vision", "text-embedding-3-small"], usable_models: ["gpt-vision", "text-embedding-3-small"] }];
+        },
+        async catalog() {
+          return [
+            { model: "gpt-vision", kind: "chat", inputs: ["text", "image"], tools: true, structured: true, reasoning: true, lifecycle: "active", context_window: 128000, input_usd_per_mtok: 2.5, output_usd_per_mtok: 10, cache_read_usd_per_mtok: null, cache_write_usd_per_mtok: null },
+            { model: "text-embedding-3-small", kind: "embedding", inputs: ["text"], tools: false, structured: false, reasoning: false, lifecycle: "active", context_window: 8192, input_usd_per_mtok: null, output_usd_per_mtok: null, cache_read_usd_per_mtok: null, cache_write_usd_per_mtok: null },
+          ] as unknown as Awaited<ReturnType<typeof stub.providers.catalog>>;
+        },
+        async pricing(id, model) {
+          if (id === "priced" && model === "gpt-vision") {
+            return {
+              model,
+              rates: { input: 2_500_000, output: 10_000_000, cache_read: null, cache_write: null },
+              sources: { input: "override", output: "catalog", cache_read: "none", cache_write: "none" },
+              warnings: [],
+            } as unknown as Awaited<ReturnType<typeof stub.providers.pricing>>;
+          }
+          if (id === "priced") {
+            return {
+              model,
+              rates: { input: null, output: null, cache_read: null, cache_write: null },
+              sources: { input: "none", output: "none", cache_read: "none", cache_write: "none" },
+              warnings: [],
+            } as unknown as Awaited<ReturnType<typeof stub.providers.pricing>>;
+          }
+          return stub.providers.pricing(id, model);
+        },
+      },
+    };
+    renderAt("/settings/models", client);
+
+    const catalog = await screen.findByRole("table", { name: "Catalog models" });
+    expect((await within(catalog).findAllByText("OpenAI production")).length).toBeGreaterThan(0);
+    expect(within(catalog).getByText("embedding")).toBeTruthy();
+    expect(within(catalog).getByText("8192")).toBeTruthy();
+    expect(within(catalog).getByText("override")).toBeTruthy();
+    expect(within(catalog).getByText("catalog")).toBeTruthy();
+    expect(within(catalog).getByText(/image/)).toBeTruthy();
+    expect(within(catalog).getAllByText(/Available/).length).toBeGreaterThan(0);
+    expect(within(catalog).getByText("Unknown")).toBeTruthy();
+    expect(within(catalog).queryByText(/\$0(?:\.00)?/)).toBeNull();
+    fireEvent.change(screen.getByRole("textbox", { name: "Search models" }), { target: { value: "embedding" } });
+    expect(within(catalog).queryByText("gpt-vision")).toBeNull();
+    expect(within(catalog).getByText("text-embedding-3-small")).toBeTruthy();
+    const kindListbox = screen.getByRole("listbox", { name: "Kind", hidden: true });
+    fireEvent.click(within(kindListbox).getByRole("option", { name: "Chat", hidden: true }));
+    expect(within(catalog).getByText("gpt-vision")).toBeTruthy();
+    expect(within(catalog).queryByText("text-embedding-3-small")).toBeNull();
+  });
+
+  it("UPM-370 shows catalog and pricing loading or errors without sample rows", async () => {
+    const stub = createStubApi();
+    const client: ApiClient = { ...stub, providers: { ...stub.providers, async catalog() { throw new BrainError(500, "catalog down"); } } };
+    renderAt("/settings/models", client);
+    await pageSays("Catalog models could not be loaded.");
+    const catalogSection = screen.getByRole("region", { name: "Catalog models" });
+    expect(within(catalogSection).queryByText("claude-3-7-sonnet")).toBeNull();
+    expect(within(catalogSection).getByRole("button", { name: "Retry catalog models" })).toBeTruthy();
+  });
+
+  it("UPM-370 estimates, confirms, saves, and displays a running embedding reindex", async () => {
+    renderAt("/settings/models", createStubApi());
+    const section = await screen.findByRole("region", { name: "Embeddings" });
+    expect(await within(section).findByRole("combobox", { name: "Embedding model" })).toBeTruthy();
+    expect(await within(section).findByText(/Document size/)).toBeTruthy();
+    expect(within(section).getByText(/Estimated cost/)).toBeTruthy();
+    expect(within(section).getByText(/Receiving provider/)).toBeTruthy();
+    const changeButton = within(section).getByRole("button", { name: "Change embedding model" });
+    await waitFor(() => expect((changeButton as HTMLButtonElement).disabled).toBe(false));
+    fireEvent.click(changeButton);
+    const confirm = await screen.findByRole("dialog", { name: "Change embedding model" });
+    expect(within(confirm).getByText(/Document size/)).toBeTruthy();
+    expect(within(confirm).getByText(/Estimated cost/)).toBeTruthy();
+    expect(within(confirm).getByText(/Receiving provider/)).toBeTruthy();
+    fireEvent.click(within(confirm).getByRole("button", { name: "Confirm" }));
+    expect(await within(section).findByText(/Reindexing/)).toBeTruthy();
+    expect(within(section).getByText(/progress/i)).toBeTruthy();
+  });
+
+  it("UPM-370 keeps embeddings read only without settings:manage", async () => {
+    const stub = createStubApi();
+    await stub.me.viewAs("member");
+    renderAt("/settings/models", stub);
+    const section = await screen.findByRole("region", { name: "Embeddings" });
+    expect(await within(section).findByText("Read only")).toBeTruthy();
+    expect(within(section).queryByRole("button", { name: "Change embedding model" })).toBeNull();
+  });
+
   it("UPM-202 puts Models and routes in the navigation for an admin and opens the page", async () => {
     renderAt("/");
     await screen.findByRole("heading", { level: 1, name: "Home" });

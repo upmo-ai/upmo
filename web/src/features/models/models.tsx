@@ -1,7 +1,7 @@
 import { Group, Stack, Text, Title } from "@mantine/core";
-import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
+import { useMutation, useQueries, useQuery, useQueryClient } from "@tanstack/react-query";
 import { Link } from "@tanstack/react-router";
-import { useId, useState } from "react";
+import { useEffect, useId, useState } from "react";
 import {
   Badge,
   Button,
@@ -9,6 +9,7 @@ import {
   DataTable,
   EmptyState,
   PageHeader,
+  Input,
   Select,
   StatusAlert,
   Table,
@@ -18,12 +19,16 @@ import {
 import {
   BrainError,
   gatewayRoutesQueryKey,
+  embeddingSettingQueryKey,
   modelRolesQueryKey,
+  providerCatalogQueryKey,
+  providerPricingQueryKey,
   providersQueryKey,
   useApi,
   type ChatDefaultChoice,
   type GatewayRoute,
 } from "../../app/api";
+import { formatMicroUsd } from "../usage/format";
 import { StepUpCanceled, StepUpRefused } from "../../app/passkeys";
 import { ShellIcon } from "../../ui/icons";
 import { useMemberRoutesOff } from "./member-routes";
@@ -315,10 +320,31 @@ function saveProblem(error: Error): string {
   return "Could not save your chat default.";
 }
 
+type CatalogRow = { key: string; account: string; account_id: string; model: string; kind: string; inputs: string[]; context: number; price: number | null; source: string; capabilities: string; lifecycle: string; usable: boolean };
+
+function CatalogTable({ rows }: { rows: CatalogRow[] }) {
+  const columns: DataTableColumn<CatalogRow>[] = [
+    { key: "model", header: "Model", mono: true, render: (row) => row.model },
+    { key: "account", header: "Account", render: (row) => row.account },
+    { key: "kind", header: "Kind", render: (row) => row.kind || "Unknown" },
+    { key: "inputs", header: "Inputs", render: (row) => row.inputs.join(", ") || "Unknown" },
+    { key: "context", header: "Context window", render: (row) => row.context || "Unavailable" },
+    { key: "price", header: "Effective price", render: (row) => formatMicroUsd(row.price) },
+    { key: "source", header: "Price source", render: (row) => row.source },
+    { key: "capabilities", header: "Capabilities", render: (row) => row.capabilities || "None" },
+    { key: "status", header: "Status", render: (row) => row.usable ? "Available" : row.lifecycle || "Unavailable" },
+  ];
+  return <DataTable aria-label="Catalog models" caption="Catalog models and their effective prices." minWidth={1000} columns={columns} rows={rows} rowKey={(row) => row.key} />;
+}
+
 export function ModelsPage() {
   const api = useApi();
   const queryClient = useQueryClient();
   const [problem, setProblem] = useState("");
+  const [search, setSearch] = useState("");
+  const [kind, setKind] = useState<string | null>(null);
+  const [embeddingModel, setEmbeddingModel] = useState<string | null>(null);
+  const [confirmEmbedding, setConfirmEmbedding] = useState(false);
 
   const routes = useQuery({
     queryKey: gatewayRoutesQueryKey(),
@@ -332,6 +358,28 @@ export function ModelsPage() {
     queryKey: modelRolesQueryKey(),
     queryFn: () => api.models.roles(),
   });
+  const embedding = useQuery({
+    queryKey: embeddingSettingQueryKey(),
+    queryFn: () => api.embedding.get(),
+    refetchInterval: (query) => query.state.data?.reindex?.state === "running" ? 1000 : false,
+  });
+  const accounts = providers.data ?? [];
+  const vendors = [...new Set(accounts.map((account) => account.pricing_provider || account.provider))];
+  const catalogQueries = useQueries({
+    queries: vendors.map((vendor) => ({
+      queryKey: providerCatalogQueryKey(vendor),
+      queryFn: () => api.providers.catalog(vendor),
+    })),
+  });
+  const pricingTargets = accounts.flatMap((account) =>
+    account.models.map((model) => ({ accountId: account.id, model })),
+  );
+  const pricingQueries = useQueries({
+    queries: pricingTargets.map(({ accountId, model }) => ({
+      queryKey: providerPricingQueryKey(accountId, model),
+      queryFn: () => api.providers.pricing(accountId, model),
+    })),
+  });
   const routesOff = useMemberRoutesOff();
 
   const save = useMutation({
@@ -341,14 +389,54 @@ export function ModelsPage() {
     onSuccess: () => queryClient.invalidateQueries({ queryKey: modelRolesQueryKey() }),
     onError: (error: Error) => setProblem(saveProblem(error)),
   });
+  const estimate = useMutation({ mutationFn: (input: { account_id: string; model: string }) => api.embedding.estimate(input) });
+  const updateEmbedding = useMutation({
+    mutationFn: (input: { account_id: string; model: string }) => api.embedding.update(input),
+    onSuccess: async () => {
+      await queryClient.invalidateQueries({ queryKey: embeddingSettingQueryKey() });
+      setConfirmEmbedding(false);
+    },
+  });
 
-  const accounts = providers.data ?? [];
   const rows = modelRows(accounts);
   const usableRows = rows.filter((row) => row.usable);
   const pickRoutes = defaultRoutes(routes.data ?? []);
   const accountName = (id: string) => accounts.find((account) => account.id === id)?.name ?? id;
   const chatRole = roles.data?.find((role) => role.role === "chat");
   const value = chatValue(chatRole);
+  const catalogByVendor = new Map(vendors.map((vendor, index) => [vendor, catalogQueries[index]?.data ?? []]));
+  const pricingByTarget = new Map(
+    pricingTargets.map((target, index) => [`${target.accountId}\0${target.model}`, pricingQueries[index]?.data]),
+  );
+  const catalogRows = accounts.flatMap((account) => {
+    const vendor = account.pricing_provider || account.provider;
+    const catalog = catalogByVendor.get(vendor) ?? [];
+    return account.models.map((model) => {
+      const mapped = account.pricing_models?.[model] ?? model;
+      const item = catalog.find((row) => row.model === mapped);
+      const pricing = pricingByTarget.get(`${account.id}\0${model}`);
+      const price = pricing?.rates.input ?? (item?.input_usd_per_mtok === null || item?.input_usd_per_mtok === undefined ? null : item.input_usd_per_mtok * 1_000_000);
+      const rawSource = pricing?.sources.input;
+      const source = rawSource === "override" ? "override" : rawSource === "none" || rawSource === undefined ? (item ? "catalog" : "unknown") : "catalog";
+      const capabilities = item ? [item.tools && "tools", item.structured && "structured", item.reasoning && "reasoning"].filter(Boolean).join(", ") : "";
+      return { key: `${account.id}/${model}`, account: account.name, account_id: account.id, model, kind: item?.kind ?? "unknown", inputs: item?.inputs ?? [], context: item?.context_window ?? 0, price, source, capabilities, lifecycle: item?.lifecycle ?? "Unavailable", usable: account.usable_models.includes(model) };
+    });
+  });
+  const filteredCatalogRows = catalogRows.filter((row) => (kind === null || kind === "" || row.kind === kind) && `${row.model} ${row.account}`.toLowerCase().includes(search.toLowerCase()));
+  const embeddingChoices = catalogRows.filter((row) => row.kind === "embedding").map((row) => ({ value: row.model, label: `${row.model} on ${row.account}` }));
+  const selectedEmbedding = embeddingChoices.find((choice) => choice.value === embeddingModel)?.value ?? embedding.data?.model ?? embeddingChoices[0]?.value ?? null;
+  const embeddingRow = catalogRows.find((row) => row.model === selectedEmbedding && row.kind === "embedding");
+
+  const estimateMutate = estimate.mutate;
+  const canEstimate = Boolean(embedding.data?.can_change && embeddingRow && !estimate.data && !estimate.isPending && !estimate.isError);
+  const estimateAccountId = embeddingRow?.account_id;
+  const estimateModel = embeddingRow?.model;
+
+  useEffect(() => {
+    if (canEstimate && estimateAccountId && estimateModel) {
+      estimateMutate({ account_id: estimateAccountId, model: estimateModel });
+    }
+  }, [canEstimate, estimateAccountId, estimateModel, estimateMutate]);
 
   const choices = [
     { value: AUTOMATIC, label: "Default (automatic)" },
@@ -358,7 +446,7 @@ export function ModelsPage() {
             group: "Models",
             items: usableRows.map((row) => ({
               value: modelValue(row.account_id, row.model),
-              label: `${row.model} on ${row.account}`,
+              label: `${row.model} on ${row.account}${row.inputs.length > 1 ? ` (${row.inputs.join(", ")})` : ""}${row.reasoning ? " (reasoning)" : ""}`,
             })),
           },
         ]
@@ -447,6 +535,52 @@ export function ModelsPage() {
             onSetDefault={(row) => save.mutate({ account_id: row.account_id, model_id: row.model })}
           />
         )}
+      </Stack>
+
+      <Stack gap="sm" component="section" aria-labelledby="catalog-models-heading">
+        <Title order={2} id="catalog-models-heading">Catalog models</Title>
+        {catalogQueries.some((query) => query.isError) ? (
+          <StatusAlert tone="critical" title="Catalog models could not be loaded.">
+            <Button size="compact-sm" onClick={() => void Promise.all(catalogQueries.map((query) => query.refetch()))}>Retry catalog models</Button>
+          </StatusAlert>
+        ) : providers.isPending || catalogQueries.some((query) => query.isPending) || pricingQueries.some((query) => query.isPending) ? (
+          <Text c="dimmed" role="status">Loading catalog models</Text>
+        ) : (
+          <>
+            {pricingQueries.some((query) => query.isError) ? <StatusAlert tone="critical">Effective prices could not be loaded. Unavailable prices are shown as Unknown.</StatusAlert> : null}
+            <Group align="flex-end" wrap="wrap">
+              <Input label="Search models" value={search} onChange={(event) => setSearch(event.currentTarget.value)} />
+              <Select label="Kind" data={[{ value: "chat", label: "Chat" }, { value: "embedding", label: "Embedding" }]} value={kind} clearable onChange={(next) => { setKind(next); setSearch(""); }} />
+            </Group>
+            <CatalogTable rows={filteredCatalogRows} />
+          </>
+        )}
+      </Stack>
+
+      <Stack gap="sm" component="section" aria-labelledby="embeddings-heading">
+        <Title order={2} id="embeddings-heading">Embeddings</Title>
+        {embedding.isError ? <StatusAlert tone="critical">Embedding settings could not be loaded. <Button size="compact-sm" onClick={() => void embedding.refetch()}>Retry embedding settings</Button></StatusAlert> : null}
+        {embedding.isPending ? <Text c="dimmed" role="status">Loading embedding settings</Text> : null}
+        {embedding.data ? (
+          <>
+            {!embedding.data.can_change ? <Text c="dimmed">Read only</Text> : null}
+            <Select label="Embedding model" data={embeddingChoices} value={selectedEmbedding} disabled={!embedding.data.can_change || embeddingChoices.length === 0} onChange={(next) => {
+              setEmbeddingModel(next);
+              const choice = catalogRows.find((row) => row.model === next && row.kind === "embedding");
+              if (choice && next) estimate.mutate({ account_id: choice.account_id, model: next });
+            }} />
+            <Text>Document size: {estimate.data ? `${estimate.data.chunks} chunks, ${estimate.data.facts} facts` : "Unavailable"}. Estimated cost: {formatMicroUsd(estimate.data?.cost_micro_usd)}. Receiving provider: {estimate.data?.account.label ?? "Unavailable"}.</Text>
+            {estimate.isError ? <StatusAlert tone="critical">Embedding estimate could not be loaded.</StatusAlert> : null}
+            {embedding.data.reindex?.state === "running" ? <Text>Reindexing: progress {embedding.data.reindex.done} of {embedding.data.reindex.total}</Text> : null}
+            {embedding.data.can_change ? <Button disabled={!embeddingRow || estimate.isPending || !estimate.data} onClick={() => setConfirmEmbedding(true)}>Change embedding model</Button> : null}
+            <ConfirmDialog opened={confirmEmbedding} title="Change embedding model" body="This starts a full reindex." action="Confirm" busy={updateEmbedding.isPending} onClose={() => setConfirmEmbedding(false)} onConfirm={() => {
+              if (embeddingRow) updateEmbedding.mutate({ account_id: embeddingRow.account_id, model: embeddingRow.model });
+            }}>
+              {estimate.data ? <Text>Document size: {estimate.data.chunks} chunks, {estimate.data.facts} facts. Estimated cost: {formatMicroUsd(estimate.data.cost_micro_usd)}. Receiving provider: {estimate.data.account.label}.</Text> : null}
+              {updateEmbedding.isError ? <StatusAlert tone="critical">{updateEmbedding.error instanceof BrainError && updateEmbedding.error.error ? updateEmbedding.error.error : "Embedding model could not be changed."}</StatusAlert> : null}
+            </ConfirmDialog>
+          </>
+        ) : null}
       </Stack>
 
       <Stack gap="sm" component="section" aria-labelledby="models-advanced-heading">

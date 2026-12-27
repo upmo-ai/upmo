@@ -6,6 +6,10 @@ import {
   type AgentProfile,
   type ApiClient,
   type CatalogModel,
+  type EmbeddingAccount,
+  type EmbeddingEstimate,
+  type EmbeddingReindex,
+  type EmbeddingSetting,
   type EnabledModel,
   type MicroRates,
   type ModelPricing,
@@ -55,13 +59,20 @@ import {
   type NotificationKind,
 } from "../features/notifications/types";
 import {
+  checkKinds,
+  checkVerdicts,
+  findingStates,
   phases,
   taskStatuses,
   type NewTask,
   type Phase,
+  type PlanCriterion,
   type Subtask,
   type Task,
+  type TaskCheck,
   type TaskEvent,
+  type TaskFinding,
+  type TaskPlan,
   type TaskStatus,
 } from "../features/tasks/types";
 import {
@@ -260,6 +271,56 @@ function fromParent(source: Json): boolean {
   return value;
 }
 
+function toPlan(value: unknown): TaskPlan {
+  return {
+    units: list(record(value, "plan").units, "units").map((item) => {
+      const unit = record(item, "unit");
+      return {
+        unit: whole(unit, "unit"),
+        title: text(unit, "title"),
+        criteria: list(unit.criteria, "criteria").map((entry) => {
+          const source = record(entry, "criterion");
+          const criterion: PlanCriterion = {
+            criterion: whole(source, "criterion"),
+            text: text(source, "text"),
+            kind: oneOf(source, "kind", checkKinds),
+          };
+          if (typeof source.target === "string" && source.target !== "") criterion.target = source.target;
+          return criterion;
+        }),
+      };
+    }),
+  };
+}
+
+function toCheck(value: unknown): TaskCheck {
+  const source = record(value, "check");
+  return {
+    unit: whole(source, "unit"),
+    criterion: whole(source, "criterion"),
+    kind: oneOf(source, "kind", checkKinds),
+    verdict: oneOf(source, "verdict", checkVerdicts),
+    excerpt: text(source, "excerpt"),
+    same_model: flag(source, "same_model"),
+    stale: flag(source, "stale"),
+  };
+}
+
+function toFinding(value: unknown): TaskFinding {
+  const source = record(value, "finding");
+  return {
+    seq: whole(source, "seq"),
+    unit: whole(source, "unit"),
+    criterion: whole(source, "criterion"),
+    title: text(source, "title"),
+    detail: text(source, "detail"),
+    evidence: text(source, "evidence"),
+    blocking: flag(source, "blocking"),
+    state: oneOf(source, "state", findingStates),
+    plan_digest: text(source, "plan_digest"),
+  };
+}
+
 function toSubtask(value: unknown): Subtask {
   const source = record(value, "subtask");
   return { id: text(source, "id"), title: text(source, "title"), status: statusOf(source) };
@@ -313,6 +374,10 @@ export function toTask(value: unknown): Task {
   }
   if ("subtasks" in source) task.subtasks = list(source.subtasks, "subtasks").map(toSubtask);
   if ("events" in source) task.events = list(source.events, "events").map(toEvent);
+  if ("plan" in source) task.plan = source.plan === null ? null : toPlan(source.plan);
+  if ("plan_digest" in source) task.plan_digest = text(source, "plan_digest");
+  if ("checks" in source) task.checks = list(source.checks, "checks").map(toCheck);
+  if ("findings" in source) task.findings = list(source.findings, "findings").map(toFinding);
   return task;
 }
 
@@ -710,7 +775,7 @@ export function toProvider(value: unknown): ListedProvider {
     is_owner: source.is_owner,
   };
   if (typeof source.base_url === "string" && source.base_url !== "") account.base_url = source.base_url;
-  if (typeof source.pricing_provider === "string") account.pricing_provider = source.pricing_provider;
+  if (typeof source.pricing_provider === "string" && source.pricing_provider !== "") account.pricing_provider = source.pricing_provider;
   if (isRecord(source.pricing_models)) {
     account.pricing_models = Object.fromEntries(Object.entries(source.pricing_models).filter((entry): entry is [string, string] => typeof entry[1] === "string"));
   }
@@ -728,7 +793,11 @@ export function toProvider(value: unknown): ListedProvider {
 
 function toEnabledModel(value: unknown): EnabledModel {
   const source = record(value, "enabled model");
-  return { id: text(source, "id"), listed: source.listed === true, retired: source.retired === true };
+  const model: EnabledModel = { id: text(source, "id"), listed: source.listed === true, retired: source.retired === true };
+  if (typeof source.kind === "string") model.kind = source.kind;
+  if (Array.isArray(source.inputs)) model.inputs = source.inputs.filter((input): input is string => typeof input === "string");
+  if (typeof source.reasoning === "boolean") model.reasoning = source.reasoning;
+  return model;
 }
 
 /** A whole number, or undefined when the brain left it out. */
@@ -791,10 +860,35 @@ export function toCatalogModel(value: unknown): CatalogModel {
     output_usd_per_mtok: usdRate(source, "output_usd_per_mtok"),
     cache_read_usd_per_mtok: usdRate(source, "cache_read_usd_per_mtok"),
     cache_write_usd_per_mtok: usdRate(source, "cache_write_usd_per_mtok"),
+    inputs: Array.isArray(source.inputs) ? source.inputs.filter((input): input is string => typeof input === "string") : [],
+    tools: source.tools === true,
+    structured: source.structured === true,
+    reasoning: source.reasoning === true,
   };
   if (typeof source.lifecycle === "string" && source.lifecycle !== "") row.lifecycle = source.lifecycle;
   if (typeof source.retires_at === "string" && source.retires_at !== "") row.retires_at = source.retires_at;
   return row;
+}
+
+function toEmbeddingAccount(value: unknown): EmbeddingAccount {
+  const source = record(value, "embedding account");
+  return { id: text(source, "id"), label: text(source, "label"), house: source.house === true };
+}
+
+function toEmbeddingReindex(value: unknown): EmbeddingReindex | null {
+  if (value === null || value === undefined) return null;
+  const source = record(value, "embedding reindex");
+  return { state: text(source, "state"), account_id: text(source, "account_id"), model: text(source, "model"), total: whole(source, "total"), done: whole(source, "done"), error: text(source, "error") };
+}
+
+function toEmbeddingSetting(value: unknown): EmbeddingSetting {
+  const source = record(value, "embedding setting");
+  return { account: source.account === null ? null : toEmbeddingAccount(source.account), model: text(source, "model"), can_change: source.can_change === true, reindex: toEmbeddingReindex(source.reindex) };
+}
+
+function toEmbeddingEstimate(value: unknown): EmbeddingEstimate {
+  const source = record(value, "embedding estimate");
+  return { chunks: whole(source, "chunks"), facts: whole(source, "facts"), tokens: whole(source, "tokens"), cost_micro_usd: microRate(source, "cost_micro_usd"), cost_source: text(source, "cost_source"), account: toEmbeddingAccount(source.account) };
 }
 
 const priceRates: readonly PriceRate[] = ["input", "output", "cache_read", "cache_write"];
@@ -1632,6 +1726,9 @@ export function createBrainApi(): ApiClient {
     async resumeTask(taskId) {
       return toTask(await call(`${taskPath(taskId)}/resume`, { method: "POST" }));
     },
+    async acceptFinding(taskId, seq) {
+      await call(`${taskPath(taskId)}/findings/${seq}/accept`, { method: "POST" });
+    },
     async createTask(goal, repo, auto) {
       if (auto) {
         const task = toTask(await call("/api/tasks", {
@@ -1793,6 +1890,17 @@ export function createBrainApi(): ApiClient {
       },
       async setPricingMap(id, pricing_provider, models) {
         await call(`${providerPath(id)}/pricing-map`, { method: "PUT", body: { ...(pricing_provider === undefined ? {} : { pricing_provider }), models } });
+      },
+    },
+    embedding: {
+      async get() {
+        return toEmbeddingSetting(await call("/api/settings/embedding"));
+      },
+      async estimate(input) {
+        return toEmbeddingEstimate(await call("/api/settings/embedding/estimate", { method: "POST", body: input }));
+      },
+      async update(input) {
+        await call("/api/settings/embedding", { method: "PUT", body: input });
       },
     },
     agents: {

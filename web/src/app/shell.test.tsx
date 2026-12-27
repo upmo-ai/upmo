@@ -138,7 +138,7 @@ const signedOut: CurrentUser = {
   offerDismissed: false,
 };
 
-function identityStub(): Pick<ApiClient, "session" | "me" | "passkeys" | "password" | "members" | "shares" | "tokens" | "connectors" | "providers" | "agents" | "knowledge" | "createTask" | "failTask" | "fundTask" | "endTask" | "resumeTask" | "defaultAgentId" | "workspaceName" | "postTaskMessage" | "gateway" | "models"> {
+function identityStub(): Pick<ApiClient, "session" | "me" | "passkeys" | "password" | "members" | "shares" | "tokens" | "connectors" | "providers" | "agents" | "knowledge" | "createTask" | "failTask" | "fundTask" | "endTask" | "resumeTask" | "acceptFinding" | "defaultAgentId" | "workspaceName" | "postTaskMessage" | "gateway" | "models"> {
   const passkey: Passkey = { id: "pk", name: "Passkey", added: "", lastUsed: "" };
   const member: Member = { id: "m", name: "Member", email: "member@aster.example", role: "member", teams: [] };
   const share: TaskShare = { visibility: "private", members: [] };
@@ -165,6 +165,9 @@ function identityStub(): Pick<ApiClient, "session" | "me" | "passkeys" | "passwo
       throw new Error("not used");
     },
     async resumeTask() {
+      throw new Error("not used");
+    },
+    async acceptFinding() {
       throw new Error("not used");
     },
     async defaultAgentId() {
@@ -808,6 +811,7 @@ describe("app shell", () => {
         },
       },
       ...identityStub(),
+      embedding: createStubApi().embedding,
       chats: createStubApi().chats,
       artifacts: createStubApi().artifacts,
       async usage(range) {
@@ -1092,6 +1096,7 @@ describe("app shell", () => {
         },
       },
       ...identityStub(),
+      embedding: createStubApi().embedding,
       chats: createStubApi().chats,
       artifacts: createStubApi().artifacts,
       async usage(range) {
