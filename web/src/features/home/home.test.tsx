@@ -5,15 +5,15 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { App } from "../../App";
 import {
   BrainError,
-  createStubApi,
   type ApiClient,
   type AppNotification,
   type Approval,
   type Task,
 } from "../../app/api";
+import { createStubApi } from "../../test/stub-api";
 import { AppProviders } from "../../theme";
 
-function renderAt(path: string, client?: ApiClient) {
+function renderAt(path: string, client: ApiClient = createStubApi()) {
   const history = createMemoryHistory({ initialEntries: [path] });
   render(
     <AppProviders>

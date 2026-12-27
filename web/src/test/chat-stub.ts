@@ -1,5 +1,5 @@
-import { BrainError, type ApiClient, type ChatPicks, type ShareUpdate, type TaskShare } from "../../app/api";
-import type { Chat, ChatLine, ChatSummary } from "./types";
+import { BrainError, type ApiClient, type ChatPicks, type ShareUpdate, type TaskShare } from "../app/api";
+import type { Chat, ChatLine, ChatSummary } from "../features/chat/types";
 
 // How long the stub takes to answer. A real model takes longer.
 export const defaultReplyDelayMs = 600;

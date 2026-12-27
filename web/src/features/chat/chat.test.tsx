@@ -3,7 +3,8 @@ import { act, cleanup, fireEvent, render, screen, waitFor, within } from "@testi
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
 import { App } from "../../App";
-import { BrainError, createStubApi, type ApiClient, type Chat, type ChatSummary } from "../../app/api";
+import { BrainError, type ApiClient, type Chat, type ChatSummary } from "../../app/api";
+import { createStubApi } from "../../test/stub-api";
 import { toChatLine } from "../../app/brain-api";
 import { AppProviders } from "../../theme";
 import type { ChatAttempt } from "./types";

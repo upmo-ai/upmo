@@ -3,13 +3,14 @@ import { act, cleanup, render, screen, waitFor, within } from "@testing-library/
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
 import { App } from "../../App";
-import { createStubApi, passkeyOfferStorageKey, type ApiClient } from "../../app/api";
+import { passkeyOfferStorageKey, type ApiClient } from "../../app/api";
+import { createStubApi } from "../../test/stub-api";
 import { createBrainApi } from "../../app/brain-api";
 import { AppProviders } from "../../theme";
 
 const offerName = "Add a passkey for next time";
 
-function renderHome(client?: ApiClient) {
+function renderHome(client: ApiClient = createStubApi()) {
   const history = createMemoryHistory({ initialEntries: ["/"] });
   render(
     <AppProviders>

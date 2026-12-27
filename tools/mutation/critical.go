@@ -76,7 +76,6 @@ var criticalRules = []rule{
 	{"internal/gateway/app/openrouter.go", classSecurity},
 	{"web/src/app/passkeys.ts", classSecurity},
 	{"web/src/app/sign-in.tsx", classSecurity},
-	{"web/src/app/stub-mode.ts", classSecurity},
 	{"web/src/features/connectors/connector-form.tsx", classSecurity},
 	{"web/src/features/providers/provider-form.tsx", classSecurity},
 	{"web/src/features/providers/rules.ts", classSecurity},

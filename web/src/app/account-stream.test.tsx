@@ -6,7 +6,8 @@ import { App } from "../App";
 import { AppProviders } from "../theme";
 import { LIVE_POLL_MS } from "./live";
 import { ACCOUNT_SILENCE_MS } from "./account-stream";
-import { createStubApi, type ApiClient } from "./api";
+import { type ApiClient } from "./api";
+import { createStubApi } from "../test/stub-api";
 import { createBrainApi } from "./brain-api";
 import { STREAM_RETRY_MS } from "../features/tasks/stream";
 

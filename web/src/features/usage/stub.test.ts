@@ -1,6 +1,7 @@
 import { describe, expect, it } from "vitest";
 
-import { createStubApi, type UsageRange } from "../../app/api";
+import { type UsageRange } from "../../app/api";
+import { createStubApi } from "../../test/stub-api";
 
 const ranges: UsageRange[] = ["today", 7, 30, 90];
 

@@ -1,6 +1,6 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
-import { createChatsStub } from "./stub";
+import { createChatsStub } from "../../test/chat-stub";
 
 describe("UPM-201 chat stub", () => {
   beforeEach(() => {

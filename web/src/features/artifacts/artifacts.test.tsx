@@ -3,7 +3,8 @@ import { act, cleanup, render, screen, waitFor, within } from "@testing-library/
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
 import { App } from "../../App";
-import { createStubApi, type ApiClient, type ArtifactRecord } from "../../app/api";
+import { type ApiClient, type ArtifactRecord } from "../../app/api";
+import { createStubApi } from "../../test/stub-api";
 import { AppProviders } from "../../theme";
 import { languageFor } from "./editor-language";
 import { mounted, resetFake } from "./fake-surface";
@@ -14,7 +15,7 @@ import { MAX_CSV_ROWS, htmlSandbox, viewerFor } from "./viewer";
 // editor is the stand-in, and the real one is covered by e2e/artifacts.mjs.
 vi.mock("./monaco-surface", () => import("./fake-surface"));
 
-function renderAt(path: string, client?: ApiClient) {
+function renderAt(path: string, client: ApiClient = createStubApi()) {
   const history = createMemoryHistory({ initialEntries: [path] });
   render(
     <AppProviders>
@@ -146,7 +147,7 @@ describe("task artifacts", () => {
     const history = createMemoryHistory({ initialEntries: ["/tasks/aster-digest"] });
     render(
       <AppProviders>
-        <App history={history} />
+        <App history={history} client={createStubApi()} />
       </AppProviders>,
     );
     await screen.findByRole("heading", { level: 1, name: "Daily finance digest" });

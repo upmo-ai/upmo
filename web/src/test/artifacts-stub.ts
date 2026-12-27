@@ -1,4 +1,4 @@
-import type { ArtifactDiffFile, ArtifactKind, ArtifactRecord, ArtifactsApi } from "./types";
+import type { ArtifactDiffFile, ArtifactKind, ArtifactRecord, ArtifactsApi } from "../features/artifacts/types";
 
 interface StoredArtifact extends ArtifactRecord {
   /** The body of a text file. */

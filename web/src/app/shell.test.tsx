@@ -6,7 +6,6 @@ import { App } from "../App";
 import { AppProviders } from "../theme";
 import {
   BrainError,
-  createStubApi,
   type ApiClient,
   type ApiToken,
   type AppNotification,
@@ -17,6 +16,7 @@ import {
   type TaskShare,
   type Team,
 } from "./api";
+import { createStubApi } from "../test/stub-api";
 import { createBrainApi } from "./brain-api";
 import { isSigningOut } from "../features/knowledge/clip";
 
@@ -43,7 +43,7 @@ const userSettingsRoutes = [
   ["/tokens", "API tokens"],
 ] as const;
 
-function renderAt(path: string, client?: ApiClient) {
+function renderAt(path: string, client: ApiClient = createStubApi()) {
   const history = createMemoryHistory({ initialEntries: [path] });
   render(
     <AppProviders>
@@ -670,7 +670,7 @@ describe("app shell", () => {
     const history = createMemoryHistory({ initialEntries: ["/"] });
     render(
       <AppProviders>
-        <App history={history} />
+        <App history={history} client={createStubApi()} />
       </AppProviders>,
     );
     await screen.findByRole("heading", { level: 1, name: "Home" });

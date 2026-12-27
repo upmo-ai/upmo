@@ -12,7 +12,8 @@ import type {
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
 import { App } from "../../App";
-import { createStubApi, type ApiClient, type Usage, type UsageBucket, type UsageRange } from "../../app/api";
+import { type ApiClient, type Usage, type UsageBucket, type UsageRange } from "../../app/api";
+import { createStubApi } from "../../test/stub-api";
 import { AppProviders } from "../../theme";
 import { chartProps, resetChartProps } from "./chart-spy";
 import {
@@ -53,7 +54,7 @@ const lineCharts = [
   "Requests and error rate",
 ];
 
-function renderAt(path: string, client?: ApiClient) {
+function renderAt(path: string, client: ApiClient = createStubApi()) {
   const history = createMemoryHistory({ initialEntries: [path] });
   render(
     <AppProviders>

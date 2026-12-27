@@ -3,7 +3,8 @@ import { act, cleanup, fireEvent, render, screen, waitFor, within } from "@testi
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
 import { App } from "../../App";
-import { BrainError, createStubApi, type ApiClient, type Approval, type Task } from "../../app/api";
+import { BrainError, type ApiClient, type Approval, type Task } from "../../app/api";
+import { createStubApi } from "../../test/stub-api";
 import { StepUpCanceled } from "../../app/passkeys";
 import { AppProviders } from "../../theme";
 import { ApprovalAnnouncer } from "./approval-card";
@@ -11,7 +12,7 @@ import type { Subtask } from "./types";
 
 const placeholder = "The final result shows up here when the task is done.";
 
-function renderAt(path: string, client?: ApiClient) {
+function renderAt(path: string, client: ApiClient = createStubApi()) {
   const history = createMemoryHistory({ initialEntries: [path] });
   render(
     <AppProviders>

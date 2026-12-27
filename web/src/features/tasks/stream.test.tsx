@@ -7,11 +7,11 @@ import { App } from "../../App";
 import {
   artifactDiffQueryKey,
   artifactTextQueryKey,
-  createStubApi,
   taskArtifactsQueryKey,
   taskQueryKey,
   type ApiClient,
 } from "../../app/api";
+import { createStubApi } from "../../test/stub-api";
 import { createBrainApi } from "../../app/brain-api";
 import { AppProviders } from "../../theme";
 import { WORKING_POLL_MS } from "./preparing";

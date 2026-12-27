@@ -2,11 +2,10 @@ import { MutationCache, QueryCache, QueryClient, QueryClientProvider } from "@ta
 import { RouterProvider } from "@tanstack/react-router";
 import { useState } from "react";
 
-import { ApiProvider, BrainError, createStubApi, type ApiClient } from "./app/api";
+import { ApiProvider, BrainError, type ApiClient } from "./app/api";
 import { createBrainApi } from "./app/brain-api";
 import { DEFAULT_STALE_MS } from "./app/live";
 import { createAppRouter, type RouterHistory } from "./app/router";
-import { stubMode } from "./app/stub-mode";
 import { isSigningOut, rememberSignInReturn } from "./features/knowledge/clip";
 
 function isUnauthorized(error: unknown): boolean {
@@ -35,7 +34,7 @@ export function App({
   history?: RouterHistory;
   client?: ApiClient;
 } = {}) {
-  const [api] = useState(() => client ?? (stubMode() ? createStubApi() : createBrainApi()));
+  const [api] = useState(() => client ?? createBrainApi());
   const [router] = useState(() => createAppRouter(history));
   const [queryClient] = useState(() => {
     // A read or a write the brain refuses as signed out sends the person to sign in, then back here.

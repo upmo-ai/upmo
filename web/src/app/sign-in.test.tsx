@@ -6,8 +6,9 @@ import { App } from "../App";
 import { AppProviders } from "../theme";
 import type { ApiClient } from "./api";
 import { createBrainApi } from "./brain-api";
+import { createStubApi } from "../test/stub-api";
 
-function renderAt(path: string, client?: ApiClient) {
+function renderAt(path: string, client: ApiClient = createStubApi()) {
   const history = createMemoryHistory({ initialEntries: [path] });
   render(
     <AppProviders>
