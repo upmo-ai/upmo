@@ -135,6 +135,7 @@ func TestGetReturnsATask(t *testing.T) {
 		Detail:        "parent_canceled",
 		Subtasks:      []app.SubtaskView{{ID: "sub-1", Title: "Sort the mail", Status: domain.ShownDone}},
 		Events:        []app.Event{{ID: "ev-1", Time: at, Phase: domain.Working, Type: "pause", Message: "Waiting for approval"}},
+		Checks:        []domain.Check{{Unit: 1, Criterion: 2, Batch: 3, Name: "u1c2", Kind: domain.CheckRule, Verdict: domain.VerdictPass, Excerpt: "ok", Model: "m", Stale: true}},
 		WaitingReason: "ask",
 	}}
 	rec := call(t, book, http.MethodGet, "/api/tasks/"+taskID, "", true)
@@ -154,7 +155,11 @@ func TestGetReturnsATask(t *testing.T) {
 		"events": []any{map[string]any{
 			"id": "ev-1", "time": "2026-11-07T09:30:00Z", "phase": "Working", "type": "pause", "message": "Waiting for approval",
 		}},
-		"plan": nil, "plan_digest": "", "checks": []any{}, "findings": []any{}, "waiting_reason": "ask",
+		"plan": nil, "plan_digest": "", "findings": []any{}, "waiting_reason": "ask",
+		"checks": []any{map[string]any{
+			"unit": float64(1), "criterion": float64(2), "batch": float64(3), "name": "u1c2", "kind": "rule", "verdict": "pass",
+			"code": float64(0), "excerpt": "ok", "model": "m", "same_model": false, "stale": true,
+		}},
 	}
 	if !reflect.DeepEqual(got, want) {
 		t.Fatalf("task = %#v", got)

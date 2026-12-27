@@ -706,6 +706,11 @@ export interface ApiClient {
   endTask(taskId: string): Promise<Task>;
   resumeTask(taskId: string): Promise<Task>;
   /**
+   * POST /api/tasks/{id}/findings/{seq}/accept, the owner only. A settled
+   * finding, a finished task or a verifying one is a BrainError 409.
+   */
+  acceptFinding(taskId: string, seq: number): Promise<void>;
+  /**
    * POST /api/tasks {goal, repo?, tool_classes?} answers 201 {id, status, goal}.
    * Auto-run opens use an agent, a budget in micro-USD, and an idempotency key.
    */
@@ -2091,6 +2096,10 @@ export function createStubApi(options: StubOptions = {}): ApiClient {
       if (task.run_state !== "awaiting") task.run_state = "admitted";
       task.pause_reason = null;
       return copy(task);
+    },
+    async acceptFinding() {
+      // The sample tasks have no findings.
+      throw new BrainError(404, "no such finding");
     },
     async createTask(goal, repo, auto) {
       const title = goal.trim();

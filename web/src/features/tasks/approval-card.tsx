@@ -127,6 +127,7 @@ function PlanApprovalCard({ approval }: { approval: Approval }) {
   return (
     <UpmoApprovalCard
       action={approvalAction(approval)}
+      description="Read the plan below, then approve it or say what should change."
       busy={approve.isPending || deny.isPending}
       onApprove={() => approve.mutate()}
       onDeny={() => deny.mutate(note.trim() || undefined)}

@@ -174,6 +174,83 @@ describe("toTask", () => {
     );
     expect(toTask({ ...head, status: "Done", detail: "parent_canceled" }).detail).toBe("parent_canceled");
   });
+
+  describe("UPM-292 plan, checks and findings", () => {
+    const plan = {
+      flow: "standard",
+      units: [{
+        unit: 1,
+        title: "Draft",
+        criteria: [
+          { criterion: 1, text: "Report exists", kind: "exists", source: "template", target: "report.md", digest: "d1" },
+          { criterion: 2, text: "Totals add up", kind: "rule", source: "model" },
+        ],
+      }],
+    };
+    const check = {
+      unit: 1, criterion: 2, batch: 3, name: "u1c2", kind: "rule", verdict: "fail", code: 1,
+      excerpt: "totals differ", model: "m", same_model: true, stale: false,
+    };
+    const finding = {
+      seq: 4, unit: 1, criterion: 2, title: "Totals differ", detail: "Q3 is off", evidence: "total 31",
+      blocking: true, state: "open", round: 1, settled_by: null, plan_digest: "pd",
+    };
+    const full = { ...head, plan, plan_digest: "pd", checks: [check], findings: [finding] };
+
+    it("11.a reads plan, plan_digest, checks and findings", () => {
+      expect(toTask(full)).toMatchObject({
+        plan: {
+          units: [{
+            unit: 1,
+            title: "Draft",
+            criteria: [
+              { criterion: 1, text: "Report exists", kind: "exists", target: "report.md" },
+              { criterion: 2, text: "Totals add up", kind: "rule" },
+            ],
+          }],
+        },
+        plan_digest: "pd",
+        checks: [{ unit: 1, criterion: 2, kind: "rule", verdict: "fail", excerpt: "totals differ", same_model: true, stale: false }],
+        findings: [{
+          seq: 4, unit: 1, criterion: 2, title: "Totals differ", detail: "Q3 is off", evidence: "total 31",
+          blocking: true, state: "open", plan_digest: "pd",
+        }],
+      });
+      expect(toTask(full).plan?.units[0]?.criteria[1]).not.toHaveProperty("target");
+      expect(toTask({ ...full, plan: null }).plan).toBeNull();
+    });
+
+    it("11.a leaves them undefined when absent", () => {
+      const task = toTask(head);
+      for (const key of ["plan", "plan_digest", "checks", "findings"]) expect(task).not.toHaveProperty(key);
+    });
+
+    it("11.a refuses an unknown verdict, kind or state", () => {
+      expect(() => toTask({ ...full, checks: [{ ...check, verdict: "maybe" }] })).toThrow("The brain sent an unknown verdict.");
+      expect(() => toTask({ ...full, checks: [{ ...check, kind: "vibe" }] })).toThrow("The brain sent an unknown kind.");
+      const unit = { ...plan.units[0]!, criteria: [{ ...plan.units[0]!.criteria[1]!, kind: "vibe" }] };
+      expect(() => toTask({ ...full, plan: { ...plan, units: [unit] } })).toThrow("The brain sent an unknown kind.");
+      expect(() => toTask({ ...full, findings: [{ ...finding, state: "lost" }] })).toThrow("The brain sent an unknown state.");
+      expect(() => toTask({ ...full, checks: [{ ...check, stale: "no" }] })).toThrow("The brain sent no stale.");
+    });
+
+    it("7.b accepts a finding by POST to its accept route", async () => {
+      const calls: string[] = [];
+      vi.stubGlobal(
+        "fetch",
+        vi.fn<typeof fetch>(async (input: RequestInfo | URL, init?: RequestInit) => {
+          calls.push(`${init?.method ?? "GET"} ${String(input)}`);
+          return Response.json(finding);
+        }),
+      );
+      try {
+        await createBrainApi().acceptFinding("t 1", 4);
+      } finally {
+        vi.unstubAllGlobals();
+      }
+      expect(calls).toEqual(["POST /api/tasks/t%201/findings/4/accept"]);
+    });
+  });
 });
 
 describe("toApproval", () => {
