@@ -82,7 +82,9 @@ type (
 	AgentItem       = app.AgentItem
 	AutomationInput = app.AutomationInput
 	AccessScope     = agentloop.AccessScope
+	KnowledgeQuery  = agentloop.KnowledgeQuery
 	KnowledgeHit    = agentloop.KnowledgeHit
+	KnowledgeResult = agentloop.KnowledgeResult
 	Lesson          = agentloop.Lesson
 	LessonCard      = agentloop.LessonCard
 )

@@ -30,11 +30,20 @@ func TestFuseHandlesZeroOneAndManyLists(t *testing.T) {
 
 func TestRerankErrorKeepsFusedOrder(t *testing.T) {
 	fused := []string{"a", "b"}
-	got := Rerank(context.Background(), "query", fused, func(s string) string { return s }, func(context.Context, string, []string) ([]string, error) {
+	got, ranked := Rerank(context.Background(), "query", fused, func(s string) string { return s }, func(context.Context, string, []string) ([]string, error) {
 		return []string{"b"}, errors.New("ranker unavailable")
 	})
-	if !slices.Equal(got, fused) {
-		t.Fatalf("Rerank() = %v, want %v", got, fused)
+	if !slices.Equal(got, fused) || ranked {
+		t.Fatalf("Rerank() = %v %t, want %v false", got, ranked, fused)
+	}
+}
+
+func TestRerankReportsWhenItsOrderIsUsed(t *testing.T) {
+	got, ranked := Rerank(context.Background(), "query", []string{"a", "b"}, func(s string) string { return s }, func(context.Context, string, []string) ([]string, error) {
+		return []string{"b", "invented", "a"}, nil
+	})
+	if !slices.Equal(got, []string{"b", "a"}) || !ranked {
+		t.Fatalf("Rerank() = %v %t, want [b a] true", got, ranked)
 	}
 }
 

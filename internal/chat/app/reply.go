@@ -209,7 +209,9 @@ type MemoryLookup interface {
 	SearchMemory(context.Context, Access, string) (string, bool, bool, error)
 }
 type KnowledgeLookup interface {
-	SearchKnowledge(context.Context, Access, agentloop.AccessScope, string, string) ([]agentloop.KnowledgeHit, error)
+	// SearchKnowledge searches as the person. agentFolders is the reply agent's
+	// folder list; an empty list does not narrow.
+	SearchKnowledge(ctx context.Context, access Access, scope agentloop.AccessScope, agentFolders []string, q agentloop.KnowledgeQuery) (agentloop.KnowledgeResult, error)
 }
 
 // ModelAttempt is a model that failed before any text, and the next one.
@@ -404,6 +406,8 @@ type Agent struct {
 	Enabled       bool
 	// Cards are the house rules the model may open by id.
 	Cards []agentloop.LessonCard
+	// KnowledgeFolderIDs narrows search_knowledge; empty means no limit.
+	KnowledgeFolderIDs []string
 }
 
 // Defaults are what the agent contributes to the choice of route and model.
@@ -750,6 +754,10 @@ func (w *replyWorker) round(ctx context.Context, access Access, claim Claim, rec
 		return err
 	}
 	store := &roundStore{w: w, ctx: ctx, claim: claim, live: live, sink: sink, attempts: &attempts}
+	var agentFolders []string
+	if agent != nil {
+		agentFolders = agent.KnowledgeFolderIDs
+	}
 	bound := w.deps.Turns.Bind(turnRoute, sink.add, onAttempt)
 	engine := agentloop.Engine{
 		Model: imageModel{inner: bound, access: func(ctx context.Context) (Access, error) {
@@ -765,7 +773,7 @@ func (w *replyWorker) round(ctx context.Context, access Access, claim Claim, rec
 		Executor: timedExecutor{limit: ToolTimeout, inner: agentloop.DefaultExecutor{
 			Lessons:         lessonOpener{lookup: w.deps.Lessons, live: live},
 			Memory:          memorySearcher{lookup: w.deps.Memory, rows: w.deps.Rows, live: live, chatID: args.ChatID},
-			Knowledge:       knowledgeSearcher{lookup: w.deps.Knowledge, rows: w.deps.Rows, live: live, scope: claim.Scope, chatID: args.ChatID},
+			Knowledge:       knowledgeSearcher{lookup: w.deps.Knowledge, rows: w.deps.Rows, live: live, scope: claim.Scope, chatID: args.ChatID, folders: agentFolders},
 			Outputs:         outs,
 			OffloadAtTokens: w.cfg.OffloadAtTokens,
 			Direct:          directTools(w, claim, live),

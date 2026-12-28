@@ -87,7 +87,7 @@ func Retrieve(ctx context.Context, store RetrievalStore, embedder Embedder, rera
 	if reranker != nil {
 		rank = reranker.Rerank
 	}
-	out := retrieval.Rerank(ctx, query, fused, func(c Candidate) string { return c.ID }, rank)
+	out, _ := retrieval.Rerank(ctx, query, fused, func(c Candidate) string { return c.ID }, rank)
 	out = retrieval.Pack(out, RetrieveLimit, func(Candidate) int { return 1 })
 	return out, nil
 }

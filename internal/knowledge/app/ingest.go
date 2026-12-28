@@ -32,6 +32,8 @@ var (
 	ErrFolder = errors.New("knowledge: folder")
 	// ErrQuery is a blank search query.
 	ErrQuery = errors.New("knowledge: query")
+	// ErrDates is a search date that does not parse, or a range that runs backwards.
+	ErrDates = errors.New("knowledge: dates must be YYYY-MM-DD or RFC 3339, with from before to")
 	// ErrBody is a source body that is not valid UTF-8.
 	ErrBody = errors.New("knowledge: body")
 	// ErrNoEmbeddingModel leaves chunks stored for full-text search.

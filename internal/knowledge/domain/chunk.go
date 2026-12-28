@@ -38,7 +38,7 @@ func Chunk(source string) ([]ChunkResult, error) {
 	}
 	blocks := parseBlocks(source)
 	markers := headingMarkers(blocks)
-	if estTokens(source) <= MaxTokens {
+	if EstTokens(source) <= MaxTokens {
 		return []ChunkResult{{
 			Body:        source,
 			HeadingPath: headingPathAt(firstNonblank(source, 0, len(source)), markers),
@@ -64,7 +64,8 @@ func Chunk(source string) ([]ChunkResult, error) {
 	return out, nil
 }
 
-func estTokens(s string) int {
+// EstTokens estimates the tokens in s: four bytes are one token.
+func EstTokens(s string) int {
 	return (len(s) + TokenBytes - 1) / TokenBytes
 }
 

@@ -16,8 +16,8 @@ func TestSearchMergeKeepsUntrustedProvenance(t *testing.T) {
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			finder := &searchFinder{
-				lexical: []Lexical{{SourceID: sourceID, Seq: 0, Body: "same", Provenance: tc.lexical}},
-				near:    []Lexical{{SourceID: sourceID, Seq: 0, Body: "same", Provenance: tc.dense}},
+				lexical: []Hit{{SourceID: sourceID, Seq: 0, Body: "same", Provenance: tc.lexical}},
+				near:    []Hit{{SourceID: sourceID, Seq: 0, Body: "same", Provenance: tc.dense}},
 			}
 			got, err := Search(context.Background(), finder, &scriptEmbed{model: "m", vector: hot(0)}, nil, allowAll, folderID, "tea")
 			if err != nil {

@@ -40,15 +40,17 @@ func Migrations() fs.FS {
 // Handler serves folders and sources to a signed-in person. Access is who
 // asks, and Store keeps folders and sources in the knowledge schema.
 type (
-	Handler      = httpapi.Handler
-	Access       = app.Access
-	Store        = postgres.Store
-	Embedder     = app.Embedder
-	FolderLister = app.FolderLister
-	Finder       = app.Finder
-	Folder       = app.Folder
-	Hit          = app.Hit
-	Provenance   = app.Provenance
+	Handler    = httpapi.Handler
+	Access     = app.Access
+	Store      = postgres.Store
+	Embedder   = app.Embedder
+	Finder     = app.Finder
+	Hit        = app.Hit
+	Provenance = app.Provenance
+	// Scope, SearchRequest and SearchResult are the search across folders.
+	Scope         = app.Scope
+	SearchRequest = app.SearchRequest
+	SearchResult  = app.SearchResult
 	// ShareGrants is the identity side of a folder share; brain joins it.
 	ShareGrants = app.ShareGrants
 	ShareMember = app.ShareMember
@@ -95,14 +97,20 @@ func OpenEmbedder(baseURL, serviceKey string, development bool, caFile string) (
 	return gateway.Open(baseURL, serviceKey, development, caFile)
 }
 
-// ListFolders returns the folders access may see.
-func ListFolders(ctx context.Context, book FolderLister, access Access) ([]Folder, error) {
-	return app.ListFolders(ctx, book, access)
-}
-
 // Search returns the hits for query in one folder.
 func Search(ctx context.Context, finder Finder, embedder Embedder, reranker app.Reranker, access Access, folderID, query string) ([]Hit, error) {
 	return app.Search(ctx, finder, embedder, reranker, access, folderID, query)
+}
+
+// NewSearchRequest parses a caller's folders and dates into a request that
+// stays inside the allowed folders. No allowed folder means no limit.
+func NewSearchRequest(query string, folders, allowed []string, from, to string) (SearchRequest, error) {
+	return app.NewSearchRequest(query, folders, allowed, from, to)
+}
+
+// SearchFolders returns the hits for a request across the folders access may view.
+func SearchFolders(ctx context.Context, finder Finder, embedder Embedder, reranker app.Reranker, access Access, req SearchRequest) (SearchResult, error) {
+	return app.SearchFolders(ctx, finder, embedder, reranker, access, req)
 }
 
 // EmbedText is the exact text a stored chunk sends to the embedding model.
