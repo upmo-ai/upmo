@@ -174,6 +174,18 @@ describe("toUsageLimits", () => {
     expect(zero.workspace_held_micro_usd).toBe(0);
   });
 
+  it("UPM-550 2.b keeps each workspace band, leaves an absent one out and refuses any other", () => {
+    expect("workspace_band" in toUsageLimits({ period_start: "2026-12-01", own }).own).toBe(false);
+    for (const band of ["none", "80%", "reached"]) {
+      expect(toUsageLimits({ period_start: "2026-12-01", own: { ...own, workspace_band: band } }).own.workspace_band).toBe(band);
+    }
+    for (const bad of ["90%", "", null, 80]) {
+      expect(() => toUsageLimits({ period_start: "2026-12-01", own: { ...own, workspace_band: bad } }), `${bad}`).toThrow(
+        "unknown workspace_band",
+      );
+    }
+  });
+
   it("UPM-533 leaves the workspace spend out when the gateway left it out or sent null", () => {
     const omitted = toUsageLimits({ period_start: "2026-11-01", own }).own;
     expect("workspace_spent_micro_usd" in omitted).toBe(false);

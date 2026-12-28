@@ -238,6 +238,8 @@ export type ModelPricing = {
   sources: Record<PriceRate, PriceSource>;
   lifecycle?: string;
   retires_at?: string;
+  /** In tokens. 0 when the catalog does not know it. */
+  context_window?: number;
   override?: PriceOverride;
   warnings: PriceWarning[];
 };
@@ -510,7 +512,11 @@ export type OwnUsageLimits = {
   workspace_spent_micro_usd?: number | null;
   /** Held across the workspace for calls in progress. Sent with workspace_spent_micro_usd or not at all. */
   workspace_held_micro_usd?: number | null;
+  /** How near the workspace is to its limit. Everyone is sent it, with or without the figures. */
+  workspace_band?: WorkspaceBand;
 };
+
+export type WorkspaceBand = "none" | "80%" | "reached";
 
 /** One limit with its spend so far. Only people who hold usage:view are sent these. */
 export type UsageLimitRow = {

@@ -3,11 +3,11 @@ import { act, cleanup, fireEvent, render, screen, waitFor, within } from "@testi
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
 import { App } from "../../App";
-import { BrainError, type ApiClient, type Chat, type ChatSummary } from "../../app/api";
+import { BrainError, type ApiClient, type Chat, type ChatSummary, type ModelPricing, type UsageLimits } from "../../app/api";
 import { createStubApi } from "../../test/stub-api";
 import { toChatLine } from "../../app/brain-api";
 import { AppProviders } from "../../theme";
-import type { ChatAttempt } from "./types";
+import type { ChatAttempt, ChatLine } from "./types";
 
 // A reply that lands at once, so most tests do not wait for the stub's delay.
 const quick = () => createStubApi({ replyDelayMs: 0 });
@@ -2079,5 +2079,343 @@ describe("chat reply markdown and icon actions", () => {
     const log = messageLog();
     expect(within(log).getByText("deepseek-v4.1-flash:free · 24.2k→1.1k tok · 28.1s · US$0.00")).toBeTruthy();
     expect(within(log).getByRole("button", { name: "Copy message" })).toBeTruthy();
+  });
+});
+
+/** Monthly limits with nothing set and nothing spent, but for own. */
+function monthLimits(own: Partial<UsageLimits["own"]> = {}): UsageLimits {
+  return {
+    period_start: "2026-12-01",
+    own: { limit_micro_usd: null, workspace_limit_micro_usd: null, spent_micro_usd: 0, held_micro_usd: 0, ...own },
+  };
+}
+
+/** The stub with the roadmap chat answered by these replies, read by a person with these limits. */
+async function meterClient(
+  replies: Partial<ChatLine>[],
+  options: { own?: Partial<UsageLimits["own"]>; view?: "admin" | "member"; pricing?: ApiClient["providers"]["pricing"] } = {},
+): Promise<ApiClient> {
+  const base = createStubApi({ replyDelayMs: 0, usageLimits: monthLimits(options.own) });
+  if (options.view) await base.me.viewAs(options.view);
+  return {
+    ...base,
+    providers: { ...base.providers, ...(options.pricing ? { pricing: options.pricing } : {}) },
+    chats: {
+      ...base.chats,
+      async get(id) {
+        const chat = await base.chats.get(id);
+        if (id !== "roadmap-priorities") return chat;
+        const lines = replies.map((extra, index): ChatLine => ({ ...retriedReply(`r${index}`, "Done.", "done"), ...extra }));
+        return { ...chat, lines: [chat.lines[0]!, ...lines] };
+      },
+    },
+  };
+}
+
+/** Example 1.a: a reply with every detail. */
+const fullReply: Partial<ChatLine> = {
+  tokens: 185,
+  input_tokens: 100,
+  output_tokens: 50,
+  cache_read: 25,
+  cache_write: 10,
+  reasoning: 15,
+  context_tokens: 185,
+  cost_micro_usd: 17,
+  cost_usd: 0.000017,
+  price_source: "provider",
+  estimated: false,
+};
+
+/** Example 3.a: the last model call filled 41,000 of a 200,000 window. */
+const contextReply: Partial<ChatLine> = { ...fullReply, context_tokens: 41_000, context_window: 200_000 };
+
+async function openDetail() {
+  fireEvent.click(await screen.findByRole("button", { name: "Reply details" }));
+  return screen.findByRole("dialog", { name: "Reply details" });
+}
+
+const detailWords = (detail: HTMLElement) => [...detail.querySelectorAll("li")].map((item) => item.textContent);
+
+const workspaceMeter = () => screen.queryByRole("group", { name: "Workspace monthly limit" });
+const ownMeter = () => screen.queryByRole("group", { name: "Your monthly limit" });
+
+describe("UPM-550 reply detail", () => {
+  beforeEach(() => {
+    localStorage.clear();
+  });
+
+  afterEach(() => {
+    cleanup();
+  });
+
+  it("UPM-550 1.a shows the short meta row and every count, the exact cost and its source in the detail", async () => {
+    renderChat("/chat", await meterClient([fullReply]));
+    expect(await screen.findByText("m1 · 100→50 tok · Under US$0.0001")).toBeTruthy();
+    expect(detailWords(await openDetail())).toEqual([
+      "Input tokens: 100",
+      "Output tokens: 50",
+      "Reasoning tokens: 15",
+      "Reasoning is part of output",
+      "Cache read: 25",
+      "Cache write: 10",
+      "Total tokens: 185",
+      "Context tokens: 185",
+      "Cost: US$0.000017",
+      "State: Exact",
+      "Price source: Provider",
+    ]);
+  });
+
+  it("UPM-550 1.a reads a real zero as 0 and a missing count as Unavailable, with no total from a part", async () => {
+    renderChat("/chat", await meterClient([{ input_tokens: 0, output_tokens: 50, cache_read: 0 }]));
+    const words = detailWords(await openDetail());
+    expect(words).toEqual([
+      "Input tokens: 0",
+      "Output tokens: 50",
+      "Reasoning tokens: Unavailable",
+      "Cache read: 0",
+      "Cache write: Unavailable",
+      "Context tokens: Unavailable",
+      "Cost: Unknown",
+      "State: Unknown",
+    ]);
+  });
+
+  it("UPM-550 1.c shows an unknown cost as Unknown in the row and the detail, with no source", async () => {
+    renderChat("/chat", await meterClient([{ cost_usd: null, cost_micro_usd: null, price_source: null }]));
+    expect(await screen.findByText("m1 · 4 tokens · Unknown")).toBeTruthy();
+    expect(detailWords(await openDetail())).toEqual(["Token breakdown unavailable", "Cost: Unknown", "State: Unknown"]);
+    expect(document.body.textContent).not.toMatch(/\$0\.00/);
+  });
+
+  it("UPM-550 1.d is a closed native button that names what it opens, and Escape closes it and returns focus", async () => {
+    renderChat("/chat", await meterClient([fullReply]));
+    const button = await screen.findByRole("button", { name: "Reply details" });
+    // A native button is what turns Enter and Space into this click; e2e/chat.mjs presses the keys.
+    expect(button.tagName).toBe("BUTTON");
+    expect(button.getAttribute("aria-expanded")).toBe("false");
+    expect(screen.queryByRole("dialog", { name: "Reply details" })).toBeNull();
+
+    const detail = await openDetail();
+    expect(button.getAttribute("aria-expanded")).toBe("true");
+    expect(button.getAttribute("aria-controls")).toBe(detail.id);
+    await waitFor(() => expect(detail.contains(document.activeElement)).toBe(true));
+
+    fireEvent.keyDown(document.activeElement!, { key: "Escape" });
+    await waitFor(() => expect(screen.queryByRole("dialog", { name: "Reply details" })).toBeNull());
+    expect(button.getAttribute("aria-expanded")).toBe("false");
+    await waitFor(() => expect(document.activeElement).toBe(button));
+  });
+
+  it.each([
+    ["override", "Exact", "Override", "US$0.000017"],
+    ["provider", "Exact", "Provider", "US$0.000017"],
+    ["provider_list", "Exact", "Provider list", "US$0.000017"],
+    ["models_dev", "Exact", "Models.dev", "US$0.000017"],
+    ["estimate", "Estimated", "Estimate", "US$0.000017"],
+    ["not_billed", "Not billed", "Not billed", "US$0.00"],
+    [null, "Exact", "Legacy price", "US$0.000017"],
+  ] as const)("UPM-550 2.a words the price source %s", async (source, state, label, cost) => {
+    const micro = source === "not_billed" ? null : 17;
+    const line = { ...fullReply, price_source: source, cost_micro_usd: micro, cost_usd: null, estimated: source === "estimate" };
+    renderChat("/chat", await meterClient([line]));
+    expect(await screen.findByText(`m1 · 100→50 tok · ${source === "not_billed" ? "US$0.00" : "Under US$0.0001"}`)).toBeTruthy();
+    expect(detailWords(await openDetail()).slice(-3)).toEqual([`Cost: ${cost}`, `State: ${state}`, `Price source: ${label}`]);
+  });
+
+  it("UPM-550 3.b keeps the row, the detail and the actions on a stopped reply", async () => {
+    renderChat("/chat", await meterClient([{ ...contextReply, status: "stopped", body: "" }]));
+    expect(await screen.findByText("Reply stopped.")).toBeTruthy();
+    expect(screen.getByText("m1 · 100→50 tok · Under US$0.0001")).toBeTruthy();
+    expect(within(messageLog()).getByRole("button", { name: "Retry" })).toBeTruthy();
+    expect(await screen.findByText("Context: 41,000 / 200,000 (20%)")).toBeTruthy();
+    expect(detailWords(await openDetail())).toContain("Context tokens: 41,000");
+  });
+
+  it("UPM-550 3.b keeps the row and the detail on a failed reply, which gives the header no context", async () => {
+    const attempts: ChatAttempt[] = [{ model: "m1", reason: "timed out" }];
+    renderChat("/chat", await meterClient([{ ...contextReply, status: "failed", attempts }], { own: { limit_micro_usd: 0 } }));
+    expect(await screen.findByText("Tried m1 (timed out).")).toBeTruthy();
+    expect(screen.getByText("m1 · 100→50 tok · Under US$0.0001")).toBeTruthy();
+    expect(detailWords(await openDetail())).toContain("Context tokens: 41,000");
+    // The limit meter shows, so the header has drawn what it has.
+    expect(await screen.findByText("Monthly limit reached")).toBeTruthy();
+    expect(screen.queryByText(/^Context:/)).toBeNull();
+  });
+
+  it("UPM-550 3.b says a failed reply without usage has no token breakdown, and its cost state", async () => {
+    renderChat("/chat", await meterClient([{ status: "failed", model: null, tokens: 0 }]));
+    expect(await screen.findByText("Upmo · 0 tokens · Unknown")).toBeTruthy();
+    expect(detailWords(await openDetail())).toEqual(["Token breakdown unavailable", "Cost: Unknown", "State: Unknown"]);
+  });
+
+  it("UPM-550 3.b gives a pending reply neither the row nor the detail", async () => {
+    renderChat("/chat", await meterClient([{ ...contextReply, status: "pending", body: "Half" }], { own: { limit_micro_usd: 0 } }));
+    expect(await screen.findByText("Half")).toBeTruthy();
+    expect(await screen.findByText("Monthly limit reached")).toBeTruthy();
+    expect(screen.queryByRole("button", { name: "Reply details" })).toBeNull();
+    expect(screen.queryByText(/tok ·/)).toBeNull();
+    expect(screen.queryByText(/^Context:/)).toBeNull();
+  });
+});
+
+describe("UPM-550 header meters", () => {
+  const pinned = "provider-anthropic/claude-3-7-sonnet";
+  const window = (context_window?: number): ModelPricing => ({
+    model: "claude-3-7-sonnet",
+    rates: { input: null, output: null, cache_read: null, cache_write: null },
+    sources: { input: "none", output: "none", cache_read: "none", cache_write: "none" },
+    warnings: [],
+    ...(context_window === undefined ? {} : { context_window }),
+  });
+  const remember = (target: string) => localStorage.setItem("upmo.chat.picks", JSON.stringify({ agent: "auto", target }));
+
+  beforeEach(() => {
+    localStorage.clear();
+  });
+
+  afterEach(() => {
+    cleanup();
+  });
+
+  it("UPM-550 3.a shows the last call's context against the reply's window", async () => {
+    renderChat("/chat", await meterClient([contextReply]));
+    expect(await screen.findByText("Context: 41,000 / 200,000 (20%)")).toBeTruthy();
+    expect(screen.getByRole("progressbar", { name: "Context used" }).getAttribute("aria-valuenow")).toBe("20");
+  });
+
+  it("UPM-550 3.a shows the sample chats' own context", async () => {
+    renderChat();
+    const list = await findChatList();
+    fireEvent.click(await within(list).findByRole("button", { name: /Research summary/ }));
+    expect(await screen.findByText("Context: 97 / 200,000 (0%)")).toBeTruthy();
+  });
+
+  it("UPM-550 2.c measures against the pinned model's window, read by account and model", async () => {
+    remember(pinned);
+    const pricing = vi.fn<ApiClient["providers"]["pricing"]>(async () => window(400_000));
+    // The pin gives the window, so the reply needs none of its own.
+    renderChat("/chat", await meterClient([{ ...contextReply, context_window: null }], { pricing }));
+    expect(await screen.findByText("Context: 41,000 / 400,000 (10%)")).toBeTruthy();
+    expect(pricing).toHaveBeenCalledWith("provider-anthropic", "claude-3-7-sonnet");
+  });
+
+  it.each([
+    ["auto", "Auto"],
+    ["route:chat", "chat"],
+  ])("UPM-550 2.c reads no price for %s and keeps the reply's window", async (target, label) => {
+    remember(target);
+    const pricing = vi.fn<ApiClient["providers"]["pricing"]>(async () => window(400_000));
+    renderChat("/chat", await meterClient([contextReply], { pricing }));
+    expect(await screen.findByText("Context: 41,000 / 200,000 (20%)")).toBeTruthy();
+    expect(await screen.findByRole("button", { name: `Agent, route and model: Auto · ${label}` })).toBeTruthy();
+    expect(pricing).not.toHaveBeenCalled();
+  });
+
+  it.each([
+    ["is loading", () => new Promise<ModelPricing>(() => {})],
+    ["is refused", () => Promise.reject(new BrainError(403, "forbidden"))],
+    ["has no window", async () => window()],
+    ["has a zero window", async () => window(0)],
+  ])("UPM-550 2.c hides the context while the pin's price %s, never the reply's window", async (_, read) => {
+    remember(pinned);
+    const pricing = vi.fn<ApiClient["providers"]["pricing"]>(read);
+    renderChat("/chat", await meterClient([contextReply], { pricing, own: { limit_micro_usd: 0 } }));
+    await waitFor(() => expect(pricing).toHaveBeenCalled());
+    expect(await screen.findByText("Monthly limit reached")).toBeTruthy();
+    await act(async () => {});
+    expect(screen.queryByText(/^Context:/)).toBeNull();
+  });
+
+  it("UPM-550 2.c hides the context until the provider list says whether a remembered pin is there", async () => {
+    remember(pinned);
+    const client = await meterClient([contextReply], { pricing: async () => window(400_000), own: { limit_micro_usd: 0 } });
+    let answer: () => void = () => {};
+    const held = new Promise<void>((resolve) => {
+      answer = resolve;
+    });
+    const list = client.providers.list;
+    client.providers = {
+      ...client.providers,
+      list: async () => {
+        await held;
+        return list();
+      },
+    };
+    renderChat("/chat", client);
+    expect(await screen.findByText("Monthly limit reached")).toBeTruthy();
+    expect(await screen.findByText("Done.")).toBeTruthy();
+    expect(screen.queryByText(/^Context:/)).toBeNull();
+    answer();
+    expect(await screen.findByText("Context: 41,000 / 400,000 (10%)")).toBeTruthy();
+  });
+
+  it.each([
+    [80_000_000, 0, "80% of your monthly limit used"],
+    [95_000_000, 0, "95% of your monthly limit used"],
+    [99_600_000, 0, "99% of your monthly limit used"],
+    [79_000_000, 1_000_000, "80% of your monthly limit usedUS$1.00 is held for calls in progress"],
+    [100_000_000, 0, "Monthly limit reached"],
+  ])("UPM-550 4.a words %i spent and %i held of the person's limit", async (spent, held, words) => {
+    const own = { limit_micro_usd: 100_000_000, spent_micro_usd: spent, held_micro_usd: held };
+    renderChat("/chat", await meterClient([contextReply], { own, view: "member" }));
+    await waitFor(() => expect(ownMeter()?.textContent).toBe(words));
+  });
+
+  it("UPM-550 4.a says nothing one micro-dollar below 80%", async () => {
+    const own = { limit_micro_usd: 100_000_000, spent_micro_usd: 79_999_999, workspace_band: "80%" as const };
+    renderChat("/chat", await meterClient([contextReply], { own, view: "member" }));
+    // The band shows once the limits are read, so the person's meter had its turn.
+    expect(await screen.findByText("Workspace monthly limit warning")).toBeTruthy();
+    expect(ownMeter()).toBeNull();
+  });
+
+  it("UPM-550 4.b 5.b shows the workspace's figures to a person who may view usage", async () => {
+    const own = { workspace_limit_micro_usd: 200_000_000, workspace_spent_micro_usd: 160_000_000, workspace_held_micro_usd: 0, workspace_band: "80%" as const };
+    renderChat("/chat", await meterClient([contextReply], { own }));
+    await waitFor(() => expect(workspaceMeter()?.textContent).toBe("Workspace: US$160.00 / US$200.00 (80%)"));
+  });
+
+  it("UPM-550 4.b counts what is held, and trusts the figures when the band is left out", async () => {
+    const own = { workspace_limit_micro_usd: 100_000_000, workspace_spent_micro_usd: 79_000_000, workspace_held_micro_usd: 1_000_000 };
+    renderChat("/chat", await meterClient([contextReply], { own }));
+    await waitFor(() =>
+      expect(workspaceMeter()?.textContent).toBe("Workspace: US$80.00 / US$100.00 (80%)US$1.00 is held for calls in progress"),
+    );
+  });
+
+  it("UPM-550 4.b a reached band wins over lower figures, which still show", async () => {
+    const own = { workspace_limit_micro_usd: 100_000_000, workspace_spent_micro_usd: 70_000_000, workspace_held_micro_usd: 0, workspace_band: "reached" as const };
+    renderChat("/chat", await meterClient([contextReply], { own }));
+    await waitFor(() =>
+      expect(workspaceMeter()?.textContent).toBe("Workspace monthly limit reachedWorkspace: US$70.00 / US$100.00 (70%)"),
+    );
+  });
+
+  it("UPM-550 4.b says a reached workspace limit without figures when there are none", async () => {
+    renderChat("/chat", await meterClient([contextReply], { own: { workspace_band: "reached" } }));
+    await waitFor(() => expect(workspaceMeter()?.textContent).toBe("Workspace monthly limit reached"));
+  });
+
+  it.each([
+    ["80%", "Workspace monthly limit warning"],
+    ["reached", "Workspace monthly limit reached"],
+  ] as const)("UPM-550 4.c 5.b shows a member the %s band in words, with no figure", async (band, words) => {
+    // The brain sends a member the workspace's cap, so the meter must leave it out by itself.
+    const own = { workspace_limit_micro_usd: 200_000_000, workspace_spent_micro_usd: 160_000_000, workspace_held_micro_usd: 5_000_000, workspace_band: band };
+    renderChat("/chat", await meterClient([contextReply], { own, view: "member" }));
+    await waitFor(() => expect(workspaceMeter()?.textContent).toBe(words));
+    expect(workspaceMeter()?.outerHTML).not.toMatch(/\$|%|160|200|165/);
+  });
+
+  it("UPM-550 4.c hides the workspace meter from a member below the band, and when no band is sent", async () => {
+    for (const workspace_band of ["none", undefined] as const) {
+      const own = { limit_micro_usd: 0, workspace_limit_micro_usd: 200_000_000, ...(workspace_band ? { workspace_band } : {}) };
+      renderChat("/chat", await meterClient([contextReply], { own, view: "member" }));
+      expect(await screen.findByText("Monthly limit reached")).toBeTruthy();
+      expect(workspaceMeter()).toBeNull();
+      cleanup();
+    }
   });
 });

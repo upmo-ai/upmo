@@ -1,5 +1,5 @@
 import { BrainError } from "../../app/api";
-import { formatUsd } from "../usage/format";
+import { formatTokens, formatUsd } from "../usage/format";
 import type { ChatLine, ChatSummary } from "./types";
 
 export const chatDays = ["Today", "Yesterday", "Earlier"] as const;
@@ -64,6 +64,79 @@ export function formatCost(value: number | null): string {
   if (value === null) return formatUsd(null);
   if (value > 0 && value < 0.0001) return `Under ${cost.format(0.0001)}`;
   return cost.format(value);
+}
+
+const exactCost = new Intl.NumberFormat("en-GB", {
+  style: "currency",
+  currency: "USD",
+  minimumFractionDigits: 2,
+  maximumFractionDigits: 6,
+});
+
+/** A cost to the micro-dollar, for the reply's detail only. */
+export function formatExactMicroUsd(micro: number): string {
+  return exactCost.format(micro / 1_000_000);
+}
+
+/** A reply's cost in its short form. cost_usd stands in only where the exact cost is missing. */
+export function replyCost(line: ChatLine): string {
+  return formatCost(line.cost_micro_usd != null ? line.cost_micro_usd / 1_000_000 : line.cost_usd);
+}
+
+export type CostState = "not_billed" | "unknown" | "estimated" | "exact";
+
+/** What is known of a reply's cost. An estimate with no cost is unknown. */
+export function costState(line: ChatLine): CostState {
+  if (line.price_source === "not_billed") return "not_billed";
+  if (line.cost_micro_usd == null && line.cost_usd == null) return "unknown";
+  return line.estimated === true || line.price_source === "estimate" ? "estimated" : "exact";
+}
+
+/**
+ * The newest finished reply that knows its last call's context. A pinned model
+ * brings its own window; without one the reply must carry the window it had.
+ */
+export function latestContextReply(lines: readonly ChatLine[], hasPin: boolean): ChatLine | undefined {
+  return [...lines].reverse().find((line) => {
+    const status = line.status ?? "done";
+    return (
+      line.role === "assistant" &&
+      (status === "done" || status === "stopped") &&
+      line.context_tokens != null &&
+      line.context_tokens >= 0 &&
+      (hasPin || (line.context_window ?? 0) > 0)
+    );
+  });
+}
+
+/** How full a context window is, or null with no window to measure against. percent is for the bar, so it stops at 100. */
+export function contextMeter(tokens: number, window: number | null | undefined): { text: string; percent: number } | null {
+  if (window == null || !Number.isFinite(window) || window <= 0) return null;
+  const percent = Math.floor((tokens * 100) / window);
+  return {
+    text: `Context: ${formatTokens(tokens)} / ${formatTokens(window)} (${percent}%)`,
+    percent: Math.min(100, percent),
+  };
+}
+
+export type SpendMeter = { state: "hidden" | "near" | "reached"; used: number; percent: number };
+
+/**
+ * Where a monthly limit stands, held spend included. The state is decided on
+ * whole micro-USD, so 80% is near exactly, and the percentage is rounded down,
+ * so it never reads 100% below the limit. A limit of 0 is always reached.
+ */
+export function spendMeter(spent: number, held: number, limit: number | null): SpendMeter {
+  if (limit === null || ![spent, held, limit].every((amount) => Number.isSafeInteger(amount) && amount >= 0)) {
+    return { state: "hidden", used: 0, percent: 0 };
+  }
+  const used = BigInt(spent) + BigInt(held);
+  const cap = BigInt(limit);
+  return {
+    state: used >= cap ? "reached" : used * 5n >= cap * 4n ? "near" : "hidden",
+    used: Number(used),
+    percent: cap === 0n ? 100 : Number((used * 100n) / cap),
+  };
 }
 
 function compactTokens(count: number): string {

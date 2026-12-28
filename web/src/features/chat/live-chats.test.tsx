@@ -18,6 +18,7 @@ type StoredLine = {
   model: string | null;
   tokens: number;
   cost_usd: number | null;
+  cost_micro_usd?: number;
   at: string;
 };
 type StoredChat = { id: string; createdAt: string; lines: StoredLine[] };
@@ -215,6 +216,25 @@ describe("chats from the brain", () => {
     await within(log).findByText(/Prices are stable to the year end/);
     expect(within(log).getByText("llama3.3:70b · 58 tokens · Unknown")).toBeTruthy();
     expect(log.textContent).not.toMatch(/\$0\.00(?!\d)/);
+  });
+
+  it("UPM-550 1.b keeps a legacy reply's cost and detail, the same after a reload", async () => {
+    const { fetcher, chats } = brain();
+    chats[0].lines[1].cost_micro_usd = 3100;
+    vi.stubGlobal("fetch", fetcher);
+    for (const when of ["first load", "reload"]) {
+      renderChatAt("/chat");
+      const log = await screen.findByRole("log", { name: "Messages" });
+      expect(await within(log).findByText("claude-opus-5-5 · 412 tokens · US$0.0031"), `${when}`).toBeTruthy();
+      fireEvent.click(within(log).getByRole("button", { name: "Reply details" }));
+      const detail = await screen.findByRole("dialog", { name: "Reply details" });
+      for (const words of ["Token breakdown unavailable", "Cost: US$0.0031", "State: Exact", "Price source: Legacy price"]) {
+        expect(within(detail).getByText(words), `${when} ${words}`).toBeTruthy();
+      }
+      // tokens is not the context: a legacy reply has no context meter.
+      expect(screen.queryByText(/^Context:/)).toBeNull();
+      cleanup();
+    }
   });
 
   it("opens an empty chat as a blank page", async () => {

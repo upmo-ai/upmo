@@ -43,6 +43,7 @@ import {
   type UsageSource,
   type UsageTask,
   type UsageTaskModel,
+  type WorkspaceBand,
   type WorkspaceUsage,
   type AuditEvent,
   type AuditEventsPage,
@@ -109,7 +110,7 @@ import {
   type SourceProvenance,
   type SourceStatus,
 } from "../features/knowledge/types";
-import type { Chat, ChatAttachment, ChatAttempt, ChatHold, ChatHoldCall, ChatLimitKind, ChatLine, ChatSummary, LineRole } from "../features/chat/types";
+import type { Chat, ChatAttachment, ChatAttempt, ChatHold, ChatHoldCall, ChatLimitKind, ChatLine, ChatPriceSource, ChatSummary, LineRole } from "../features/chat/types";
 import {
   routeCapabilities,
   type ChatDefaultChoice,
@@ -166,6 +167,25 @@ function isRole(value: unknown): value is LineRole {
 function isChatLimit(value: unknown): value is ChatLimitKind {
   return value === "person" || value === "workspace" || value === "ceiling";
 }
+
+const chatPriceSources: readonly unknown[] = ["override", "provider", "provider_list", "models_dev", "estimate", "not_billed", null];
+
+function chatPriceSource(value: unknown): ChatPriceSource {
+  if (!chatPriceSources.includes(value)) throw new Error("The brain sent an unknown price_source.");
+  return value as ChatPriceSource;
+}
+
+/** The parts of a reply's detail that are whole and never negative. */
+const lineCounts = [
+  "input_tokens",
+  "output_tokens",
+  "cache_read",
+  "cache_write",
+  "reasoning",
+  "context_tokens",
+  "context_window",
+  "cost_micro_usd",
+] as const;
 
 /** A real calendar day written YYYY-MM-DD. */
 function isCalendarDay(value: unknown): value is string {
@@ -514,7 +534,7 @@ export function toChatLine(value: unknown): ChatLine {
   const model = source.model;
   if (model !== null && typeof model !== "string") throw new Error("The brain sent no model.");
   const cost = source.cost_usd;
-  if (cost !== null && typeof cost !== "number") throw new Error("The brain sent no cost_usd.");
+  if (cost !== null && !(typeof cost === "number" && cost >= 0)) throw new Error("The brain sent no cost_usd.");
   const parsed: ChatLine = {
     id: text(source, "id"),
     role,
@@ -524,12 +544,12 @@ export function toChatLine(value: unknown): ChatLine {
     cost_usd: cost,
     at: text(source, "at"),
   };
-  if (typeof source.input_tokens === "number" && Number.isFinite(source.input_tokens)) {
-    parsed.input_tokens = Math.max(0, Math.trunc(source.input_tokens));
+  // A legacy line omits its detail or sends null. What is sent is taken as it is or refused, never clamped.
+  for (const key of lineCounts) {
+    if (source[key] != null) parsed[key] = nonNegativeWhole(source, key);
   }
-  if (typeof source.output_tokens === "number" && Number.isFinite(source.output_tokens)) {
-    parsed.output_tokens = Math.max(0, Math.trunc(source.output_tokens));
-  }
+  if (source.price_source !== undefined) parsed.price_source = chatPriceSource(source.price_source);
+  if (source.estimated !== undefined) parsed.estimated = flag(source, "estimated");
   if (typeof source.duration_ms === "number" && Number.isFinite(source.duration_ms)) {
     parsed.duration_ms = Math.max(0, Math.trunc(source.duration_ms));
   }
@@ -961,6 +981,7 @@ export function toModelPricing(value: unknown): ModelPricing {
       ? source.warnings.map(toPriceWarning).filter((item): item is PriceWarning => item !== null)
       : [],
   };
+  if (merged.context_window !== undefined) pricing.context_window = nonNegativeWhole(merged, "context_window");
   if (override) pricing.override = override;
   if (typeof merged.lifecycle === "string" && merged.lifecycle !== "") pricing.lifecycle = merged.lifecycle;
   if (typeof merged.retires_at === "string" && merged.retires_at !== "") pricing.retires_at = merged.retires_at;
@@ -1371,6 +1392,11 @@ export function toUsage(value: unknown): Usage {
   };
 }
 
+function workspaceBand(value: unknown): WorkspaceBand {
+  if (value === "none" || value === "80%" || value === "reached") return value;
+  throw new Error("The brain sent an unknown workspace_band.");
+}
+
 function toLimitRow(value: unknown): UsageLimitRow {
   const source = record(value, "limit row");
   return {
@@ -1410,10 +1436,11 @@ export function toUsageLimits(value: unknown): UsageLimits {
       held_micro_usd: micro(own, "held_micro_usd"),
       ...(hasSpent
         ? {
-            workspace_spent_micro_usd: nonNegativeMicro(own, "workspace_spent_micro_usd"),
-            workspace_held_micro_usd: nonNegativeMicro(own, "workspace_held_micro_usd"),
+            workspace_spent_micro_usd: nonNegativeWhole(own, "workspace_spent_micro_usd"),
+            workspace_held_micro_usd: nonNegativeWhole(own, "workspace_held_micro_usd"),
           }
         : {}),
+      ...(own.workspace_band === undefined ? {} : { workspace_band: workspaceBand(own.workspace_band) }),
     },
     ...(Array.isArray(source.rows) ? { rows: source.rows.map(toLimitRow) } : {}),
   };
@@ -1512,7 +1539,7 @@ export function auditPath(after: number, filter: AuditFilter): string {
 }
 
 /** Whole micro-USD that can never be below zero, such as a spend counter. */
-function nonNegativeMicro(source: Json, key: string): number {
+function nonNegativeWhole(source: Json, key: string): number {
   const value = micro(source, key);
   if (value < 0) throw new Error(`The brain sent no ${key}.`);
   return value;
