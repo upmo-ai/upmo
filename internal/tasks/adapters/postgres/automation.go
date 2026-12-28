@@ -2,12 +2,14 @@ package postgres
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"strings"
 
 	"github.com/google/uuid"
 	"github.com/jackc/pgx/v5"
+	"github.com/jackc/pgx/v5/pgconn"
 	"github.com/jackc/pgx/v5/pgxpool"
 
 	"github.com/upmo-ai/upmo/internal/platform/audit"
@@ -49,8 +51,14 @@ func (s Store) SaveAutomation(ctx context.Context, access app.Access, in domain.
 }
 
 // FireAgent reads the template agent before the readiness gate runs.
-func (s Store) FireAgent(ctx context.Context, access app.Access, automationID string) (string, error) {
-	tx, err := s.beginWith(ctx, access, pgx.TxOptions{IsoLevel: pgx.ReadCommitted, AccessMode: pgx.ReadOnly})
+func (s Store) FireAgent(ctx context.Context, access app.Access, automationID string, runner bool) (string, error) {
+	var tx pgx.Tx
+	var err error
+	if runner {
+		tx, err = s.beginRunnerWith(ctx, access, pgx.TxOptions{IsoLevel: pgx.ReadCommitted, AccessMode: pgx.ReadOnly})
+	} else {
+		tx, err = s.beginWith(ctx, access, pgx.TxOptions{IsoLevel: pgx.ReadCommitted, AccessMode: pgx.ReadOnly})
+	}
 	if err != nil {
 		return "", err
 	}
@@ -72,7 +80,13 @@ func (s Store) FireAgent(ctx context.Context, access app.Access, automationID st
 // Fire opens one runner-owned task from the template. The same dedup key returns
 // the task already opened.
 func (s Store) Fire(ctx context.Context, access app.Access, in app.FireInput) (string, bool, error) {
-	tx, err := s.begin(ctx, access)
+	var tx pgx.Tx
+	var err error
+	if in.Runner {
+		tx, err = s.beginRunner(ctx, access)
+	} else {
+		tx, err = s.begin(ctx, access)
+	}
 	if err != nil {
 		return "", false, err
 	}
@@ -114,24 +128,48 @@ func (s Store) Fire(ctx context.Context, access app.Access, in app.FireInput) (s
 		}
 	}
 	var existing *string
+	pending := false
 	var outcome, reason string
 	err = tx.QueryRow(ctx, `
 		SELECT task_id::text, outcome, reason
 		FROM tasks.automation_fires
 		WHERE automation_id = $1::uuid AND dedup_key = $2`, in.AutomationID, in.Dedup).Scan(&existing, &outcome, &reason)
 	if err == nil {
-		if err := tx.Commit(ctx); err != nil {
-			return "", false, err
+		if outcome == domain.OutcomePending && reason == "scheduled" && in.Runner {
+			pending = true
+		} else {
+			if err := tx.Commit(ctx); err != nil {
+				return "", false, err
+			}
+			if existing == nil {
+				return "", true, domain.NotOpened{Outcome: outcome, Reason: reason}
+			}
+			return *existing, true, nil
 		}
-		if existing == nil {
-			return "", true, domain.NotOpened{Outcome: outcome, Reason: reason}
-		}
-		return *existing, true, nil
 	}
-	if !errors.Is(err, pgx.ErrNoRows) {
+	if err != nil && !errors.Is(err, pgx.ErrNoRows) {
 		return "", false, fmt.Errorf("tasks: dedup: %w", err)
 	}
-	if err := requireLiveAccessTx(ctx, tx, access.UserID, "task:create", "task:edit"); err != nil {
+	if pending {
+		var open bool
+		if err := tx.QueryRow(ctx, `SELECT EXISTS(SELECT 1 FROM tasks.tasks WHERE automation_id=$1::uuid AND status NOT IN ('Done','Failed') AND pause_reason IS DISTINCT FROM 'ended')`, in.AutomationID).Scan(&open); err != nil {
+			return "", false, err
+		}
+		if open {
+			return s.finishPending(ctx, tx, in.AutomationID, in.Dedup, kind, domain.OutcomeSkipped, domain.ReasonPreviousOpen)
+		}
+	}
+	if in.Runner {
+		var active bool
+		var allow []string
+		err = tx.QueryRow(ctx, `SELECT active, allow FROM identity.runner_access($1::uuid)`, access.UserID).Scan(&active, &allow)
+		if errors.Is(err, pgx.ErrNoRows) || !active || !hasPermission(strings.Join(allow, ","), "task:create") || !hasPermission(strings.Join(allow, ","), "task:edit") {
+			return "", false, app.ErrAccess
+		}
+		if err != nil {
+			return "", false, err
+		}
+	} else if err := requireLiveAccessTx(ctx, tx, access.UserID, "task:create", "task:edit"); err != nil {
 		return "", false, err
 	}
 	var opened int
@@ -144,14 +182,23 @@ func (s Store) Fire(ctx context.Context, access app.Access, in app.FireInput) (s
 		return "", false, fmt.Errorf("tasks: fire count: %w", err)
 	}
 	if opened >= domain.MaxFiresPerDay {
-		_, err := tx.Exec(ctx, `
-			INSERT INTO tasks.automation_fires (automation_id, dedup_key, outcome, reason)
-			VALUES ($1::uuid, $2, 'refused', $3)`, in.AutomationID, in.Dedup, domain.ReasonDailyLimit)
+		var tag pgconn.CommandTag
+		if pending {
+			tag, err = tx.Exec(ctx, `UPDATE tasks.automation_fires SET outcome = 'refused', reason = $3 WHERE automation_id = $1::uuid AND dedup_key = $2 AND outcome = 'pending'`, in.AutomationID, in.Dedup, domain.ReasonDailyLimit)
+		} else {
+			tag, err = tx.Exec(ctx, `INSERT INTO tasks.automation_fires (automation_id, dedup_key, outcome, reason) VALUES ($1::uuid, $2, 'refused', $3)`, in.AutomationID, in.Dedup, domain.ReasonDailyLimit)
+		}
+		_ = tag
 		if isAccessRefusal(err) {
 			return "", false, app.ErrAccess
 		}
 		if err != nil {
 			return "", false, fmt.Errorf("tasks: refuse fire: %w", err)
+		}
+		if in.Runner {
+			if _, err := tx.Exec(ctx, `UPDATE tasks.automations SET mode=CASE WHEN $2='once' THEN 'off' ELSE mode END, scheduled_pending=EXISTS(SELECT 1 FROM tasks.automation_fires WHERE automation_id=$1::uuid AND outcome='pending') WHERE id=$1::uuid`, in.AutomationID, kind); err != nil {
+				return "", false, automationWriteErr(err)
+			}
 		}
 		if err := tx.Commit(ctx); err != nil {
 			return "", false, err
@@ -163,7 +210,7 @@ func (s Store) Fire(ctx context.Context, access app.Access, in app.FireInput) (s
 	var budget int64
 	err = tx.QueryRow(ctx, `SELECT goal, budget, agent_id::text FROM tasks.automation_template($1::uuid)`, in.AutomationID).Scan(&goal, &budget, &agentID)
 	if errors.Is(err, pgx.ErrNoRows) {
-		return s.trip(ctx, tx, in.AutomationID, app.ErrGone)
+		return s.trip(ctx, tx, in.AutomationID, pending, in.Dedup, kind, app.ErrGone)
 	}
 	if err != nil {
 		return "", false, fmt.Errorf("tasks: template body: %w", err)
@@ -176,13 +223,13 @@ func (s Store) Fire(ctx context.Context, access app.Access, in app.FireInput) (s
 	}
 	if in.GateErr != nil {
 		if errors.Is(in.GateErr, app.ErrAgentUnusable) {
-			return s.trip(ctx, tx, in.AutomationID, in.GateErr)
+			return s.trip(ctx, tx, in.AutomationID, pending, in.Dedup, kind, in.GateErr)
 		}
 		return "", false, in.GateErr
 	}
 	filled, err := domain.Fill(goal, in.Values)
 	if err != nil {
-		return s.trip(ctx, tx, in.AutomationID, err)
+		return s.trip(ctx, tx, in.AutomationID, pending, in.Dedup, kind, err)
 	}
 	next, effect, err := domain.Step("", domain.Input{Kind: domain.Open, Goal: filled, To: domain.Planning})
 	if err != nil {
@@ -193,7 +240,7 @@ func (s Store) Fire(ctx context.Context, access app.Access, in app.FireInput) (s
 	if pref == "" {
 		pref = domain.PlanApprovalRisky
 	}
-	tainted := kind != domain.KindCron || sourceTainted
+	tainted := (kind != domain.KindCron && kind != domain.KindOnce) || sourceTainted
 	err = tx.QueryRow(ctx, `
 		INSERT INTO tasks.tasks (owner_user_id, visibility, goal, status, allow, automation_id, budget, runner_owned, agent_id, plan_approval, tainted)
 		VALUES ($1::uuid, 'private', $2, $3, $4, $5::uuid, $6, true, $7::uuid, $8, $9)
@@ -224,20 +271,47 @@ func (s Store) Fire(ctx context.Context, access app.Access, in app.FireInput) (s
 	}); err != nil {
 		return "", false, err
 	}
-	_, err = tx.Exec(ctx, `
-		INSERT INTO tasks.automation_fires (automation_id, dedup_key, task_id, outcome)
-		VALUES ($1::uuid, $2, $3::uuid, 'opened')`, in.AutomationID, in.Dedup, taskID)
+	if pending {
+		_, err = tx.Exec(ctx, `UPDATE tasks.automation_fires SET task_id = $3::uuid, outcome = 'opened', reason = '' WHERE automation_id = $1::uuid AND dedup_key = $2 AND outcome = 'pending'`, in.AutomationID, in.Dedup, taskID)
+	} else {
+		_, err = tx.Exec(ctx, `INSERT INTO tasks.automation_fires (automation_id, dedup_key, task_id, outcome) VALUES ($1::uuid, $2, $3::uuid, 'opened')`, in.AutomationID, in.Dedup, taskID)
+	}
 	if isAccessRefusal(err) {
 		return "", false, app.ErrAccess
 	}
 	if err != nil {
 		return "", false, fmt.Errorf("tasks: fire: %w", err)
 	}
+	if in.Runner {
+		if _, err := tx.Exec(ctx, `UPDATE tasks.automations SET mode=CASE WHEN $2='once' THEN 'off' ELSE mode END, scheduled_pending=EXISTS(SELECT 1 FROM tasks.automation_fires WHERE automation_id=$1::uuid AND outcome='pending') WHERE id=$1::uuid`, in.AutomationID, kind); err != nil {
+			return "", false, automationWriteErr(err)
+		}
+	}
 	if _, err := tx.Exec(ctx, `SELECT tasks.count_automation_fire($1::uuid, false)`, in.AutomationID); err != nil {
 		return "", false, automationWriteErr(err)
 	}
 	if run.State == domain.RunAdmitted {
-		if err := enqueueTaskRunConfirmedTx(ctx, tx, s.Enqueuer, taskID); err != nil {
+		if in.Runner {
+			args := app.RunJobArgs{TaskID: taskID, RunID: run.ID, Seq: 1, UserID: access.UserID}
+			encoded, err := json.Marshal(args)
+			if err != nil {
+				return "", false, fmt.Errorf("tasks: encode scheduled runner turn: %w", err)
+			}
+			uniqueKey, uniqueStates, err := taskRunUnique(args)
+			if err != nil {
+				return "", false, fmt.Errorf("tasks: build scheduled runner uniqueness: %w", err)
+			}
+			tag, err := tx.Exec(ctx, `INSERT INTO platform.river_job (args, kind, max_attempts, queue, unique_key, unique_states) VALUES ($1::jsonb, $2, $3, $4, $5, $6::integer::bit(8)) ON CONFLICT (unique_key) WHERE unique_key IS NOT NULL AND unique_states IS NOT NULL AND platform.river_job_state_in_bitmask(unique_states, state) DO NOTHING`, encoded, args.Kind(), app.RunMaxAttempts, app.RunQueue, uniqueKey, uniqueStates)
+			if err != nil {
+				return "", false, fmt.Errorf("tasks: enqueue scheduled runner turn: %w", err)
+			}
+			if tag.RowsAffected() != 1 {
+				return "", false, app.ErrRunnerUnavailable
+			}
+			if _, err := tx.Exec(ctx, `SELECT pg_notify('platform.river_insert', '{"queue":"task_run"}')`); err != nil {
+				return "", false, fmt.Errorf("tasks: notify task runner: %w", err)
+			}
+		} else if err := enqueueTaskRunConfirmedTx(ctx, tx, s.Enqueuer, taskID); err != nil {
 			return "", false, err
 		}
 	}
@@ -339,7 +413,15 @@ func (s Store) Reassign(ctx context.Context, access app.Access, automationID, us
 	return tx.Commit(ctx)
 }
 
-func (s Store) trip(ctx context.Context, tx pgx.Tx, automationID string, cause error) (string, bool, error) {
+func (s Store) trip(ctx context.Context, tx pgx.Tx, automationID string, pending bool, dedup, kind string, cause error) (string, bool, error) {
+	if pending {
+		if _, err := tx.Exec(ctx, `UPDATE tasks.automation_fires SET outcome='skipped', reason='fire_failed' WHERE automation_id=$1::uuid AND dedup_key=$2 AND outcome='pending'`, automationID, dedup); err != nil {
+			return "", false, automationWriteErr(err)
+		}
+		if _, err := tx.Exec(ctx, `UPDATE tasks.automations SET mode=CASE WHEN $2='once' THEN 'off' ELSE mode END, scheduled_pending=EXISTS(SELECT 1 FROM tasks.automation_fires WHERE automation_id=$1::uuid AND outcome='pending') WHERE id=$1::uuid`, automationID, kind); err != nil {
+			return "", false, automationWriteErr(err)
+		}
+	}
 	if _, err := tx.Exec(ctx, `SELECT tasks.count_automation_fire($1::uuid, true)`, automationID); err != nil {
 		return "", false, automationWriteErr(err)
 	}
@@ -347,6 +429,19 @@ func (s Store) trip(ctx context.Context, tx pgx.Tx, automationID string, cause e
 		return "", false, err
 	}
 	return "", false, cause
+}
+
+func (s Store) finishPending(ctx context.Context, tx pgx.Tx, automationID, dedup, kind, outcome, reason string) (string, bool, error) {
+	if _, err := tx.Exec(ctx, `UPDATE tasks.automation_fires SET outcome=$3, reason=$4 WHERE automation_id=$1::uuid AND dedup_key=$2 AND outcome='pending'`, automationID, dedup, outcome, reason); err != nil {
+		return "", false, automationWriteErr(err)
+	}
+	if _, err := tx.Exec(ctx, `UPDATE tasks.automations SET mode=CASE WHEN $2='once' THEN 'off' ELSE mode END, scheduled_pending=EXISTS(SELECT 1 FROM tasks.automation_fires WHERE automation_id=$1::uuid AND outcome='pending') WHERE id=$1::uuid`, automationID, kind); err != nil {
+		return "", false, automationWriteErr(err)
+	}
+	if err := tx.Commit(ctx); err != nil {
+		return "", false, err
+	}
+	return "", false, domain.NotOpened{Outcome: outcome, Reason: reason}
 }
 
 func automationWriteErr(err error) error {

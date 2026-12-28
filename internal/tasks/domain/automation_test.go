@@ -8,12 +8,12 @@ import (
 
 func TestTriggerAcceptsTheFourKinds(t *testing.T) {
 	for _, kind := range []string{KindCron, KindEvent, KindWebhook, KindChannel} {
-		got, err := Trigger(kind, "  0 9 * * 1  ")
+		got, err := Trigger(kind, "  0 9 * * 1  ", "UTC")
 		if err != nil || got != "0 9 * * 1" {
 			t.Fatalf("%s: %q %v", kind, got, err)
 		}
 	}
-	if _, err := Trigger("manual", "daily"); !errors.Is(err, ErrInput) {
+	if _, err := Trigger("manual", "daily", "UTC"); !errors.Is(err, ErrInput) {
 		t.Fatalf("kind error = %v", err)
 	}
 }
@@ -51,7 +51,7 @@ func TestAutomationTextRefusesNUL(t *testing.T) {
 	if _, err := AutomationName("a\x00b"); !errors.Is(err, ErrInput) {
 		t.Fatalf("name error = %v", err)
 	}
-	if _, err := Trigger(KindCron, "a\x00b"); !errors.Is(err, ErrInput) {
+	if _, err := Trigger(KindCron, "a\x00b", "UTC"); !errors.Is(err, ErrInput) {
 		t.Fatalf("spec error = %v", err)
 	}
 }

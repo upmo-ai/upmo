@@ -617,7 +617,7 @@ func TestMigrateCommandAppliesAllSchemasAndAgents(t *testing.T) {
 			Insert: []string{"automation_id", "dedup_key", "outcome", "reason", "task_id"},
 		},
 		"tasks.automations": {
-			Select: []string{"armed_at", "failures", "id", "kind", "mode", "name", "next_fire_at", "notify", "owner_user_id", "reason", "spec", "template_id", "time_zone"},
+			Select: []string{"armed_at", "failures", "id", "kind", "mode", "name", "next_fire_at", "notify", "owner_user_id", "reason", "scheduled_pending", "spec", "template_id", "time_zone"},
 			Insert: []string{"kind", "name", "notify", "owner_user_id", "spec", "template_id", "time_zone"},
 			Update: []string{"mode", "owner_user_id", "reason"},
 		},
@@ -781,7 +781,8 @@ func TestMigrateCommandAppliesAllSchemasAndAgents(t *testing.T) {
 		fn              string
 		appExec, runner bool
 	}{
-		{"tasks.count_automation_fire(uuid, boolean)", true, false},
+		{"tasks.automation_template(uuid)", true, true},
+		{"tasks.count_automation_fire(uuid, boolean)", true, true},
 		{"tasks.automations_due(integer)", false, true},
 	} {
 		var appExec, runnerExec, publicExec, publicACL, definer, pinned bool
@@ -988,6 +989,7 @@ func TestRunnerGrantMap(t *testing.T) {
 	want["tasks.tasks"] = rolePrivs{
 		Table:  []string{"SELECT"},
 		Select: taskCols,
+		Insert: []string{"agent_id", "allow", "automation_id", "budget", "goal", "owner_user_id", "plan_approval", "runner_owned", "status", "tainted", "visibility"},
 		Update: []string{"awaiting", "cause", "claim_token", "decision_seen", "failures", "last_gap", "lease_until", "parent_seen", "passes", "paused", "plan", "plan_digest", "private_read", "replanned", "reserved", "result", "spent", "stalls", "status", "tainted", "updated_at"},
 	}
 	checkCols := []string{"at", "batch", "code", "criterion", "digest", "excerpt", "kind", "model", "name", "regressed", "same_model", "seq", "task_id", "unit", "verdict"}
@@ -1010,17 +1012,19 @@ func TestRunnerGrantMap(t *testing.T) {
 	eventCols := []string{"actor", "at", "from_status", "id", "input", "seq", "task_id", "to_status"}
 	want["tasks.task_events"] = rolePrivs{Table: []string{"INSERT", "SELECT"}, Select: eventCols, Insert: eventCols}
 	runCols := []string{"created_at", "id", "msg_seq", "snoozes", "state", "task_id", "turn_seq"}
-	want["tasks.runs"] = rolePrivs{Table: []string{"SELECT"}, Select: runCols, Update: []string{"msg_seq", "snoozes", "turn_seq"}}
+	want["tasks.runs"] = rolePrivs{Table: []string{"INSERT", "SELECT"}, Select: runCols, Insert: runCols, Update: []string{"msg_seq", "snoozes", "turn_seq"}}
 	runEventCols := []string{"at", "from_state", "id", "input", "run_id", "seq", "to_state"}
-	want["tasks.run_events"] = rolePrivs{Table: []string{"SELECT"}, Select: runEventCols}
+	want["tasks.run_events"] = rolePrivs{Table: []string{"INSERT", "SELECT"}, Select: runEventCols, Insert: runEventCols}
 	runHistoryCols := []string{"history", "run_id", "updated_at"}
 	want["tasks.run_history"] = rolePrivs{Table: []string{"INSERT", "SELECT"}, Select: runHistoryCols, Insert: runHistoryCols, Update: []string{"history", "updated_at"}}
 	settlementCols := []string{"amount", "at", "claim_token", "task_id"}
 	want["tasks.settlements"] = rolePrivs{Table: []string{"INSERT", "SELECT"}, Select: settlementCols, Insert: settlementCols, Update: []string{"amount"}}
 	orphanChargeCols := []string{"amount", "created_at", "task_id", "token"}
 	want["tasks.orphan_charges"] = rolePrivs{Table: []string{"INSERT", "SELECT"}, Select: orphanChargeCols, Insert: orphanChargeCols}
-	automationCols := []string{"armed_at", "id", "kind", "mode", "next_fire_at", "owner_user_id", "spec", "time_zone"}
-	want["tasks.automations"] = rolePrivs{Select: automationCols, Update: []string{"next_fire_at"}}
+	automationCols := []string{"armed_at", "id", "kind", "mode", "next_fire_at", "owner_user_id", "reason", "scheduled_pending", "spec", "time_zone"}
+	want["tasks.automations"] = rolePrivs{Select: automationCols, Update: []string{"mode", "next_fire_at", "scheduled_pending"}}
+	fireCols := []string{"automation_id", "dedup_key", "fired_at", "outcome", "reason", "task_id"}
+	want["tasks.automation_fires"] = rolePrivs{Table: []string{"SELECT"}, Select: fireCols, Insert: []string{"automation_id", "dedup_key", "outcome", "reason", "task_id"}, Update: []string{"outcome", "reason", "task_id"}}
 	want["audit.pending"] = rolePrivs{
 		Table:  []string{"INSERT"},
 		Insert: []string{"action", "actor_id", "actor_role_id", "actor_type", "changes", "credential_id", "credential_type", "id", "occurred_at", "outcome", "reason", "request_id", "service", "source_ip", "target_id", "target_type", "user_agent"},

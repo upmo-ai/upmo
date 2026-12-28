@@ -568,7 +568,7 @@ func TestFireUsesTheRealAgentCheck(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	automationID, err := taskapp.SaveAutomation(ctx, store, access, taskdomain.NewAutomation{Name: "Real agent", TemplateID: templateID, Kind: taskdomain.KindCron, Spec: "daily", TimeZone: "UTC"})
+	automationID, err := taskapp.SaveAutomation(ctx, store, access, taskdomain.NewAutomation{Name: "Real agent", TemplateID: templateID, Kind: taskdomain.KindCron, Spec: "0 9 * * *", TimeZone: "UTC"})
 	if err != nil {
 		t.Fatal(err)
 	}

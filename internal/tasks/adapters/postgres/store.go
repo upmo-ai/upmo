@@ -655,10 +655,14 @@ func (s Store) begin(ctx context.Context, access app.Access) (pgx.Tx, error) {
 }
 
 func (s Store) beginRunner(ctx context.Context, access app.Access) (pgx.Tx, error) {
+	return s.beginRunnerWith(ctx, access, pgx.TxOptions{IsoLevel: pgx.ReadCommitted})
+}
+
+func (s Store) beginRunnerWith(ctx context.Context, access app.Access, opts pgx.TxOptions) (pgx.Tx, error) {
 	if s.Runner == nil {
 		return nil, fmt.Errorf("tasks: no runner database")
 	}
-	tx, err := s.Runner.BeginTx(ctx, pgx.TxOptions{IsoLevel: pgx.ReadCommitted})
+	tx, err := s.Runner.BeginTx(ctx, opts)
 	if err != nil {
 		return nil, err
 	}
