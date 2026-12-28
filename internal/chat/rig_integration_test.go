@@ -211,6 +211,8 @@ func (l *agentLookup) Agent(ctx context.Context, access chat.Access, id string) 
 		ModelID:       a.DefaultModelID,
 		Enabled:       a.Enabled,
 		Cards:         lessonCards,
+
+		KnowledgeFolderIDs: a.KnowledgeFolderIDs,
 	}, nil
 }
 

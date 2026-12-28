@@ -9,6 +9,7 @@ import (
 	"io"
 	"net/http"
 	"net/http/httptest"
+	"reflect"
 	"strings"
 	"sync"
 	"testing"
@@ -235,8 +236,8 @@ func (replyMemory) SearchMemory(context.Context, chat.Access, string) (string, b
 
 type replyKnowledge struct{}
 
-func (replyKnowledge) SearchKnowledge(context.Context, chat.Access, chat.AccessScope, string, string) ([]chat.KnowledgeHit, error) {
-	return []chat.KnowledgeHit{{SourceID: "source", Seq: 1, Body: "curated knowledge"}}, nil
+func (replyKnowledge) SearchKnowledge(context.Context, chat.Access, chat.AccessScope, []string, chat.KnowledgeQuery) (chat.KnowledgeResult, error) {
+	return chat.KnowledgeResult{Hits: []chat.KnowledgeHit{{SourceID: "source", Seq: 1, Body: "curated knowledge"}}}, nil
 }
 
 type countingReplyMemory struct{ calls int }
@@ -246,11 +247,44 @@ func (m *countingReplyMemory) SearchMemory(context.Context, chat.Access, string)
 	return "private memory", false, true, nil
 }
 
-type countingReplyKnowledge struct{ calls int }
+type countingReplyKnowledge struct {
+	calls   int
+	folders [][]string
+	queries []chat.KnowledgeQuery
+}
 
-func (k *countingReplyKnowledge) SearchKnowledge(context.Context, chat.Access, chat.AccessScope, string, string) ([]chat.KnowledgeHit, error) {
+func (k *countingReplyKnowledge) SearchKnowledge(_ context.Context, _ chat.Access, _ chat.AccessScope, agentFolders []string, q chat.KnowledgeQuery) (chat.KnowledgeResult, error) {
 	k.calls++
-	return []chat.KnowledgeHit{{SourceID: "source", Seq: 1, Body: "private knowledge"}}, nil
+	k.folders, k.queries = append(k.folders, agentFolders), append(k.queries, q)
+	return chat.KnowledgeResult{Hits: []chat.KnowledgeHit{{SourceID: "source", Seq: 1, Body: "private knowledge"}}}, nil
+}
+
+// UPM-328 7.e: the lookup gets the reply agent's folders, and none without an agent.
+func TestAgentFoldersReachTheKnowledgeLookup(t *testing.T) {
+	const folderA = "018f3b2c-7a10-7c4a-8e11-aaaaaaaaaaaa"
+	r := newRig(t, app.ReplyConfig{})
+	knowledge := &countingReplyKnowledge{}
+	r.deps.Knowledge = knowledge
+	worker, err := app.NewReplyWorker(r.deps)
+	if err != nil {
+		t.Fatal(err)
+	}
+	r.worker = worker
+	r.stub.reply(func(_ int, s *frames) {
+		s.doneCalls("m1", 1, 1, nil, stubTool{ID: "knowledge", Name: "search_knowledge", Args: `{"query":"notes","folders":["f1"],"from":"2026-12-25","to":"2026-12-26"}`})
+	})
+	agent := r.agent(ownerAccess, agents.AgentFields{Name: "Research", Instructions: "Look it up.", Enabled: true, KnowledgeFolderIDs: []string{folderA}})
+
+	r.sayWith(r.open(), app.Picks{AgentID: agent.ID})
+	r.sayWith(r.open(), app.Picks{})
+
+	if want := [][]string{{folderA}, nil}; !reflect.DeepEqual(knowledge.folders, want) {
+		t.Fatalf("agent folders = %#v, want %#v", knowledge.folders, want)
+	}
+	want := chat.KnowledgeQuery{Query: "notes", Folders: []string{"f1"}, From: "2026-12-25", To: "2026-12-26"}
+	if !reflect.DeepEqual(knowledge.queries, []chat.KnowledgeQuery{want, want}) {
+		t.Fatalf("queries = %+v, want %+v twice", knowledge.queries, want)
+	}
 }
 
 func TestPrivateSearchToolsRunOnlyInPrivateChatAndPersistPrivateEvidence(t *testing.T) {

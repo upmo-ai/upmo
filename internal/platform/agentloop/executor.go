@@ -1,15 +1,19 @@
 package agentloop
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
+	"slices"
 	"strconv"
 	"strings"
 	"time"
 	"unicode/utf8"
+
+	"github.com/upmo-ai/upmo/internal/platform/trustfence"
 )
 
 // SandboxCommand describes a command executed inside a sandbox.
@@ -41,17 +45,40 @@ type SandboxReplacer interface {
 	Replaced() (seatID, note string)
 }
 
-// KnowledgeHit is one knowledge search chunk with provenance.
-type KnowledgeHit struct {
-	SourceID  string
-	Seq       int
-	Body      string
-	Untrusted bool
+// KnowledgeQuery is the arguments of search_knowledge. No folders means every
+// folder the person may view.
+type KnowledgeQuery struct {
+	Query   string   `json:"query"`
+	Folders []string `json:"folders"`
+	From    string   `json:"from"`
+	To      string   `json:"to"`
 }
 
-// KnowledgeSearcher searches curated/web knowledge folders for a run.
+// KnowledgeHit is one knowledge search chunk with what a model needs to cite it.
+type KnowledgeHit struct {
+	ID         string `json:"id"`
+	SourceID   string `json:"source_id"`
+	Revision   int    `json:"revision"`
+	Seq        int    `json:"seq"`
+	Title      string `json:"title"`
+	FolderID   string `json:"folder_id"`
+	FolderName string `json:"folder_name"`
+	UpdatedAt  string `json:"updated_at"`
+	Body       string `json:"body"`
+	Untrusted  bool   `json:"untrusted"`
+}
+
+// KnowledgeResult is what search_knowledge answers with.
+type KnowledgeResult struct {
+	Hits     []KnowledgeHit `json:"hits"`
+	Unranked bool           `json:"unranked"`
+	Message  string         `json:"message,omitempty"`
+}
+
+// KnowledgeSearcher searches curated/web knowledge folders for a run. Hits
+// carry raw text; the executor fences the untrusted ones.
 type KnowledgeSearcher interface {
-	Search(ctx context.Context, run *RunState, folderID, query string) ([]KnowledgeHit, error)
+	Search(ctx context.Context, run *RunState, q KnowledgeQuery) (KnowledgeResult, error)
 }
 
 // LessonOpener opens one non-inline house rule on demand.
@@ -283,28 +310,44 @@ func (e DefaultExecutor) execSearchKnowledge(ctx context.Context, run *RunState,
 	if e.Knowledge == nil {
 		return ToolResult{Output: "knowledge search unavailable", IsError: true}, fmt.Errorf("agentloop: knowledge nil")
 	}
-	var args struct {
-		FolderID string `json:"folder_id"`
-		Query    string `json:"query"`
+	var q KnowledgeQuery
+	dec := json.NewDecoder(bytes.NewReader(call.Arguments))
+	// An ignored argument, like the old folder_id, would widen the search.
+	dec.DisallowUnknownFields()
+	err := dec.Decode(&q)
+	if err == nil && !errors.Is(dec.Decode(&struct{}{}), io.EOF) {
+		err = errors.New("agentloop: trailing data in tool arguments")
 	}
-	if err := json.Unmarshal(call.Arguments, &args); err != nil {
+	if err != nil {
 		return ToolResult{Output: "invalid arguments", IsError: true}, err
 	}
-	hits, err := e.Knowledge.Search(ctx, run, args.FolderID, args.Query)
+	found, err := e.Knowledge.Search(ctx, run, q)
 	if err != nil {
 		return ToolResult{Output: err.Error(), IsError: true}, err
 	}
-	untrusted := false
-	for _, hit := range hits {
+	hits := make([]KnowledgeHit, 0, len(found.Hits))
+	for _, hit := range found.Hits {
 		if hit.Untrusted {
-			untrusted = true
-			break
+			hit.Title = trustfence.Wrap(trustfence.TagUntrust, "knowledge", hit.Title)
+			hit.Body = trustfence.Wrap(trustfence.TagUntrust, "knowledge", hit.Body)
 		}
+		hits = append(hits, hit)
 	}
-	raw, err := json.Marshal(hits)
+	found.Hits = hits
+	offloadAt := e.OffloadAtTokens
+	if offloadAt <= 0 {
+		offloadAt = DefaultOffloadTokens
+	}
+	raw, err := json.Marshal(found)
+	// Fewer whole hits beat an offloaded output the model must page through.
+	for err == nil && len(found.Hits) > 1 && TokenEstimate(string(raw)) > offloadAt {
+		found.Hits = found.Hits[:len(found.Hits)-1]
+		raw, err = json.Marshal(found)
+	}
 	if err != nil {
 		return ToolResult{IsError: true}, err
 	}
+	untrusted := slices.ContainsFunc(found.Hits, func(hit KnowledgeHit) bool { return hit.Untrusted })
 	return ToolResult{Output: string(raw), Untrusted: untrusted, Private: true}, nil
 }
 

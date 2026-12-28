@@ -750,16 +750,17 @@ func New(ctx context.Context, cfg Config, opts ...Option) (*App, error) {
 			cleanupPools()
 			return nil, fmt.Errorf("brain: memory gateway: %w", err)
 		}
-		knowledgeBook := knowledge.NewStore(pool, nil)
+		embedClient, err := knowledge.OpenEmbedder(cfg.GatewayURL, cfg.GatewayKey, env == config.EnvDevelopment, cfg.TLSCAFile)
+		if err != nil {
+			cleanupPools()
+			return nil, fmt.Errorf("brain: knowledge embedder: %w", err)
+		}
+		reader := knowledgeReader{finder: knowledge.NewStore(pool, nil), embedFor: embedClient.For, members: members}
 		tasks.AddScoutWorker(workers, tasks.ScoutDeps{
-			Goals:  tasks.NewStore(pool, runner, nil),
-			Chat:   scoutChat{store: chat.NewStore(pool, nil), members: members},
-			Memory: scoutMemory{editor: memoryFacts},
-			Knowledge: scoutKnowledge{
-				folders: knowledgeBook,
-				finder:  knowledgeBook,
-				members: members,
-			},
+			Goals:     tasks.NewStore(pool, runner, nil),
+			Chat:      scoutChat{store: chat.NewStore(pool, nil), members: members},
+			Memory:    scoutMemory{editor: memoryFacts},
+			Knowledge: scoutKnowledge{knowledgeReader: reader},
 			Propose: func(_ context.Context, userID uuid.UUID) tasks.Proposer {
 				return scoutProposer{inner: gw.ForTask(userID.String())}
 			},
@@ -790,7 +791,7 @@ func New(ctx context.Context, cfg Config, opts ...Option) (*App, error) {
 			Turns:     chatTurns,
 			Profiles:  memoryFacts,
 			Memory:    chatMemoryLookup{facts: memoryFacts, embed: func(userID string) memory.Embedder { return gw.For(userID) }},
-			Knowledge: chatKnowledgeLookup{folders: knowledgeBook, finder: knowledgeBook, embedFor: func(userID string) knowledge.Embedder { return gw.For(userID) }, members: members},
+			Knowledge: chatKnowledgeLookup{knowledgeReader: reader},
 			Tools: chatActionTools{tasks: tasks.NewStore(pool, runner, lazy), agents: agentStore, memory: memoryFacts, members: members,
 				// The worker registers below; the gate reads the flag at call time.
 				gate: tasks.AutoGate{Registered: func() bool { return ideps.taskWorkerRegistered }, AgentUsable: agentUsable(members, agentStore)}},
@@ -1601,6 +1602,8 @@ func (l chatAgentLookup) Agent(ctx context.Context, access chat.Access, id strin
 		ModelID:       a.DefaultModelID,
 		Enabled:       a.Enabled,
 		Cards:         lessonCards,
+
+		KnowledgeFolderIDs: a.KnowledgeFolderIDs,
 	}, nil
 }
 
@@ -1747,11 +1750,15 @@ func (s scoutMemory) ProfileAndFacts(ctx context.Context, userID uuid.UUID) (str
 	return page.Profile, facts, nil
 }
 
-type scoutKnowledge struct {
-	folders knowledge.FolderLister
-	finder  knowledge.Finder
-	members identity.MemberService
+// knowledgeReader is what a search across folders needs. The scout and the
+// chat tool share one.
+type knowledgeReader struct {
+	finder   knowledge.Finder
+	embedFor func(userID string) knowledge.Embedder
+	members  identity.MemberService
 }
+
+type scoutKnowledge struct{ knowledgeReader }
 
 type chatMemoryLookup struct {
 	facts memory.RetrievalStore
@@ -1763,25 +1770,23 @@ func (s chatMemoryLookup) SearchMemory(ctx context.Context, access chat.Access, 
 	return recall.Text, recall.Exposure.Untrusted, recall.Exposure.Private, err
 }
 
-type chatKnowledgeLookup struct {
-	folders  knowledge.FolderLister
-	finder   knowledge.Finder
-	embedFor func(string) knowledge.Embedder
-	members  identity.MemberService
-}
+type chatKnowledgeLookup struct{ knowledgeReader }
 
-func (s chatKnowledgeLookup) SearchKnowledge(ctx context.Context, chatAccess chat.Access, scope chat.AccessScope, folderID, query string) ([]chat.KnowledgeHit, error) {
+// SearchKnowledge reads the person's folder rights on each call, so a revoked
+// share is gone at the next search. A chat that is not private never lends its
+// author's folder shares.
+func (s chatKnowledgeLookup) SearchKnowledge(ctx context.Context, chatAccess chat.Access, scope chat.AccessScope, agentFolders []string, q chat.KnowledgeQuery) (chat.KnowledgeResult, error) {
 	person, err := identity.ParseUserID(chatAccess.UserID)
 	if err != nil {
-		return nil, err
+		return chat.KnowledgeResult{}, err
 	}
 	allow, err := s.members.FolderAllow(ctx, person)
 	if err != nil {
-		return nil, err
+		return chat.KnowledgeResult{}, err
 	}
 	shares, err := s.members.ShareAccess(ctx, person, identity.TypeFolder)
 	if err != nil {
-		return nil, err
+		return chat.KnowledgeResult{}, err
 	}
 	access := knowledge.Access{
 		UserID:     chatAccess.UserID,
@@ -1790,36 +1795,26 @@ func (s chatKnowledgeLookup) SearchKnowledge(ctx context.Context, chatAccess cha
 		SharedView: "{}",
 		SharedEdit: "{}",
 	}
-	folders := []knowledge.Folder{}
-	if folderID != "" {
-		folders = append(folders, knowledge.Folder{ID: folderID})
-	} else {
-		folders, err = knowledge.ListFolders(ctx, s.folders, access)
-		if err != nil {
-			return nil, err
-		}
+	if scope.ObjectVisibility == "private" {
+		access.SharedView, access.SharedEdit = shares.SharedView, shares.SharedEdit
 	}
-	out := make([]chat.KnowledgeHit, 0, 8)
-	for _, folder := range folders {
-		if len(out) >= 8 {
-			break
-		}
-		hits, err := knowledge.Search(ctx, s.finder, s.embedFor(chatAccess.UserID), nil, access, folder.ID, query)
-		if err != nil {
-			return nil, err
-		}
-		for _, hit := range hits {
-			if len(out) >= 8 {
-				break
-			}
-			body := hit.Body
-			if hit.Provenance.Untrusted() {
-				body = trustfence.Wrap(trustfence.TagUntrust, "knowledge", body)
-			}
-			out = append(out, chat.KnowledgeHit{SourceID: hit.SourceID, Seq: hit.Seq, Body: body, Untrusted: hit.Provenance.Untrusted()})
-		}
+	req, err := knowledge.NewSearchRequest(q.Query, q.Folders, agentFolders, q.From, q.To)
+	if err != nil {
+		return chat.KnowledgeResult{}, err
 	}
-	return out, nil
+	found, err := knowledge.SearchFolders(ctx, s.finder, s.embedFor(chatAccess.UserID), nil, access, req)
+	if err != nil {
+		return chat.KnowledgeResult{}, err
+	}
+	hits := make([]chat.KnowledgeHit, 0, len(found.Hits))
+	for _, hit := range found.Hits {
+		hits = append(hits, chat.KnowledgeHit{
+			ID: hit.ID(), SourceID: hit.SourceID, Revision: hit.Revision, Seq: hit.Seq, Title: hit.Title,
+			FolderID: hit.FolderID, FolderName: hit.FolderName, UpdatedAt: hit.UpdatedAt,
+			Body: hit.Body, Untrusted: hit.Provenance.Untrusted(),
+		})
+	}
+	return chat.KnowledgeResult{Hits: hits, Unranked: found.Unranked, Message: found.Message}, nil
 }
 
 // agentUsable reports whether the person may run the agent and the agent's
@@ -2083,31 +2078,18 @@ func (s scoutKnowledge) Search(ctx context.Context, userID uuid.UUID, query stri
 		SharedView: shares.SharedView,
 		SharedEdit: shares.SharedEdit,
 	}
-	folders, err := knowledge.ListFolders(ctx, s.folders, access)
+	found, err := knowledge.SearchFolders(ctx, s.finder, s.embedFor(access.UserID), nil, access, knowledge.SearchRequest{Query: query})
 	if err != nil {
 		return nil, err
 	}
-	var out []tasks.KnowledgeHit
-	seen := map[string]bool{}
-	for _, folder := range folders {
-		if len(out) >= limit {
-			break
+	hits := found.Hits[:min(len(found.Hits), limit)]
+	out := make([]tasks.KnowledgeHit, 0, len(hits))
+	for _, hit := range hits {
+		body := hit.Body
+		if hit.Provenance.Untrusted() {
+			body = trustfence.Wrap(trustfence.TagUntrust, "knowledge", body)
 		}
-		hits, err := knowledge.Search(ctx, s.finder, nil, nil, access, folder.ID, query)
-		if err != nil {
-			return nil, err
-		}
-		for _, hit := range hits {
-			if len(out) >= limit {
-				break
-			}
-			key := hit.SourceID + ":" + hit.Body
-			if seen[key] {
-				continue
-			}
-			seen[key] = true
-			out = append(out, tasks.KnowledgeHit{SourceID: hit.SourceID, Body: hit.Body})
-		}
+		out = append(out, tasks.KnowledgeHit{SourceID: hit.SourceID, Body: body})
 	}
 	return out, nil
 }

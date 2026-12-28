@@ -14,6 +14,7 @@ import (
 	"maps"
 	"net/http"
 	"net/http/httptest"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -903,6 +904,7 @@ func TestChatAgentLookupIntegration(t *testing.T) {
 		ownerID = "018f3b2c-7a10-7c4a-8e11-111111111111"
 		otherID = "018f3b2c-7a10-7c4a-8e11-222222222222"
 		allow   = "agent:create,agent:view,agent:edit"
+		folderA = "018f3b2c-7a10-7c4a-8e11-aaaaaaaaaaaa"
 	)
 	ownerAccess := agents.Access{UserID: ownerID, Allow: allow}
 	ownerChat := chat.Access{UserID: ownerID, Allow: allow}
@@ -916,6 +918,7 @@ func TestChatAgentLookupIntegration(t *testing.T) {
 		DefaultRoute:         "work",
 		DefaultModelProvider: "Anthropic",
 		DefaultModelID:       "claude-sonnet-4-5",
+		KnowledgeFolderIDs:   []string{folderA},
 		Enabled:              true,
 		Visibility:           agents.VisibilityPrivate,
 	})
@@ -946,6 +949,9 @@ func TestChatAgentLookupIntegration(t *testing.T) {
 	if got.ID != active.ID || got.Name != "Bookkeeper" || got.Description != "AP specialist" ||
 		got.Route != "work" || got.ModelProvider != "Anthropic" || got.ModelID != "claude-sonnet-4-5" || !got.Enabled {
 		t.Fatalf("got metadata = %+v", got)
+	}
+	if !slices.Equal(got.KnowledgeFolderIDs, []string{folderA}) {
+		t.Fatalf("KnowledgeFolderIDs = %v, want [%s]", got.KnowledgeFolderIDs, folderA)
 	}
 	if !strings.Contains(got.PromptOverlay, "Check VAT and PO numbers.") ||
 		!strings.Contains(got.PromptOverlay, "## EU Reverse Charge\n\nVerify VAT ID before booking.") ||

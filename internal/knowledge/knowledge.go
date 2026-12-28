@@ -40,15 +40,13 @@ func Migrations() fs.FS {
 // Handler serves folders and sources to a signed-in person. Access is who
 // asks, and Store keeps folders and sources in the knowledge schema.
 type (
-	Handler      = httpapi.Handler
-	Access       = app.Access
-	Store        = postgres.Store
-	Embedder     = app.Embedder
-	FolderLister = app.FolderLister
-	Finder       = app.Finder
-	Folder       = app.Folder
-	Hit          = app.Hit
-	Provenance   = app.Provenance
+	Handler    = httpapi.Handler
+	Access     = app.Access
+	Store      = postgres.Store
+	Embedder   = app.Embedder
+	Finder     = app.Finder
+	Hit        = app.Hit
+	Provenance = app.Provenance
 	// Scope, SearchRequest and SearchResult are the search across folders.
 	Scope         = app.Scope
 	SearchRequest = app.SearchRequest
@@ -97,11 +95,6 @@ func OpenSidecar(baseURL, markitdownKey string, development bool, caFile string)
 // gateway must offer.
 func OpenEmbedder(baseURL, serviceKey string, development bool, caFile string) (EmbedClient, error) {
 	return gateway.Open(baseURL, serviceKey, development, caFile)
-}
-
-// ListFolders returns the folders access may see.
-func ListFolders(ctx context.Context, book FolderLister, access Access) ([]Folder, error) {
-	return app.ListFolders(ctx, book, access)
 }
 
 // Search returns the hits for query in one folder.
