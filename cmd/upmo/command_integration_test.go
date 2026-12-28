@@ -342,14 +342,14 @@ func TestMigrateCommandAppliesAllSchemasAndAgents(t *testing.T) {
 		},
 		"chat.lines": {
 			Table:  []string{"INSERT", "SELECT"},
-			Select: []string{"agent_id", "at", "attachments", "attempts", "author_id", "body", "body_tsv", "cache_read", "cache_write", "chat_id", "context_window", "cost_micro_usd", "duration_ms", "estimated", "feed_id", "id", "input_tokens", "model", "output_tokens", "pin_account_id", "pin_model", "price_source", "reasoning", "reply_to", "role", "route", "seq", "status", "tokens"},
-			Insert: []string{"agent_id", "at", "attachments", "attempts", "author_id", "body", "body_tsv", "cache_read", "cache_write", "chat_id", "context_window", "cost_micro_usd", "duration_ms", "estimated", "feed_id", "id", "input_tokens", "model", "output_tokens", "pin_account_id", "pin_model", "price_source", "reasoning", "reply_to", "role", "route", "seq", "status", "tokens"},
+			Select: []string{"agent_id", "at", "attachments", "attempts", "author_id", "body", "body_tsv", "cache_read", "cache_write", "chat_id", "context_tokens", "context_window", "cost_micro_usd", "duration_ms", "estimated", "feed_id", "id", "input_tokens", "model", "output_tokens", "pin_account_id", "pin_model", "price_source", "reasoning", "reply_to", "role", "route", "seq", "status", "tokens"},
+			Insert: []string{"agent_id", "at", "attachments", "attempts", "author_id", "body", "body_tsv", "cache_read", "cache_write", "chat_id", "context_tokens", "context_window", "cost_micro_usd", "duration_ms", "estimated", "feed_id", "id", "input_tokens", "model", "output_tokens", "pin_account_id", "pin_model", "price_source", "reasoning", "reply_to", "role", "route", "seq", "status", "tokens"},
 		},
 		"chat.runs": {
 			Table:  []string{"INSERT", "SELECT"},
-			Select: []string{"agent_id", "author_id", "cache_read", "cache_write", "chat_id", "claim", "claim_round", "context_window", "cost_known", "cost_micro_usd", "created_at", "estimated", "finished_at", "history", "id", "input_tokens", "line_id", "model", "output_tokens", "price_source", "reasoning", "round", "round_seq", "state", "tokens", "usage_arrived"},
-			Insert: []string{"agent_id", "author_id", "cache_read", "cache_write", "chat_id", "claim", "claim_round", "context_window", "cost_known", "cost_micro_usd", "created_at", "estimated", "finished_at", "history", "id", "input_tokens", "line_id", "model", "output_tokens", "price_source", "reasoning", "round", "round_seq", "state", "tokens", "usage_arrived"},
-			Update: []string{"cache_read", "cache_write", "claim", "claim_round", "context_window", "cost_known", "cost_micro_usd", "created_at", "estimated", "finished_at", "history", "input_tokens", "model", "output_tokens", "price_source", "reasoning", "round", "round_seq", "state", "tokens", "usage_arrived"},
+			Select: []string{"agent_id", "author_id", "cache_read", "cache_write", "chat_id", "claim", "claim_round", "context_tokens", "context_window", "cost_known", "cost_micro_usd", "created_at", "estimated", "finished_at", "history", "id", "input_tokens", "line_id", "model", "output_tokens", "price_source", "reasoning", "round", "round_seq", "state", "tokens", "usage_arrived"},
+			Insert: []string{"agent_id", "author_id", "cache_read", "cache_write", "chat_id", "claim", "claim_round", "context_tokens", "context_window", "cost_known", "cost_micro_usd", "created_at", "estimated", "finished_at", "history", "id", "input_tokens", "line_id", "model", "output_tokens", "price_source", "reasoning", "round", "round_seq", "state", "tokens", "usage_arrived"},
+			Update: []string{"cache_read", "cache_write", "claim", "claim_round", "context_tokens", "context_window", "cost_known", "cost_micro_usd", "created_at", "estimated", "finished_at", "history", "input_tokens", "model", "output_tokens", "price_source", "reasoning", "round", "round_seq", "state", "tokens", "usage_arrived"},
 		},
 		"chat.tool_allowances": {
 			Table:  []string{"DELETE", "INSERT", "SELECT"},

@@ -843,7 +843,7 @@ func TestChatSSELineMatchesReloadTokenDetail(t *testing.T) {
 		t.Fatalf("GET chat = %d, %d lines", resp.StatusCode, len(body.Lines))
 	}
 	reloaded := string(body.Lines[1])
-	want := `tokens=185 input_tokens=100 output_tokens=50 cache_read=25 cache_write=10 reasoning=15 cost_micro_usd=42 cost_usd=0.000042 price_source="estimate" estimated=true context_window=200000`
+	want := `tokens=185 input_tokens=100 output_tokens=50 cache_read=25 cache_write=10 reasoning=15 cost_micro_usd=42 cost_usd=0.000042 price_source="estimate" estimated=true context_window=200000 context_tokens=185`
 	if got := detailOf(t, []byte(streamed)); got != want {
 		t.Errorf("SSE line =\n%s\nwant\n%s", got, want)
 	}

@@ -106,10 +106,12 @@ type Line struct {
 	DurationMS   *int64
 	CostMicroUSD *int64
 	// PriceSource names where a known cost came from; Estimated says the
-	// gateway estimated it. ContextWindow is the reply model's window.
+	// gateway estimated it. ContextWindow is the reply model's window, and
+	// ContextTokens the size of its last model call, null when unknown.
 	PriceSource   *string
 	Estimated     bool
 	ContextWindow *int
+	ContextTokens *int
 	At            time.Time
 	Status        string
 	ReplyTo       *string

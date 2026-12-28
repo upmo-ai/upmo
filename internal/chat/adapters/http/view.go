@@ -69,6 +69,7 @@ type lineJSON struct {
 	PriceSource   *string `json:"price_source"`
 	Estimated     bool    `json:"estimated"`
 	ContextWindow *int    `json:"context_window,omitempty"`
+	ContextTokens *int    `json:"context_tokens,omitempty"`
 	At            string  `json:"at"`
 	// Status is done, failed, or stopped. ReplyTo is the user line a reply answers.
 	// Attempts, on a failed line, are the models tried and why each failed.
@@ -195,6 +196,7 @@ func lineBody(line app.Line) lineJSON {
 		PriceSource:   line.PriceSource,
 		Estimated:     line.Estimated,
 		ContextWindow: line.ContextWindow,
+		ContextTokens: line.ContextTokens,
 		At:            line.At.UTC().Format(time.RFC3339Nano),
 		Status:        line.Status,
 		ReplyTo:       line.ReplyTo,

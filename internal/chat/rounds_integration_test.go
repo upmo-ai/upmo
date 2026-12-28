@@ -1891,14 +1891,14 @@ func TestChatMultiRoundTokenAndCostRollup(t *testing.T) {
 	}{
 		{"estimated second round",
 			usage{Model: "m1", In: 20, Out: 6, CacheRead: 3, Reason: 2, Arrived: true, Cost: i64(7), PriceSource: "estimate", Estimated: true, Window: 200000},
-			`tokens=44 input_tokens=30 output_tokens=11 cache_read=3 cache_write=0 reasoning=2 cost_micro_usd=17 cost_usd=0.000017 price_source="estimate" estimated=true context_window=200000`},
+			`tokens=44 input_tokens=30 output_tokens=11 cache_read=3 cache_write=0 reasoning=2 cost_micro_usd=17 cost_usd=0.000017 price_source="estimate" estimated=true context_window=200000 context_tokens=29`},
 		{"unknown second round",
 			usage{Model: "m1", In: 20, Out: 6, CacheRead: 3, Reason: 2, Arrived: true, PriceSource: "unknown", Window: 200000},
-			`tokens=44 input_tokens=30 output_tokens=11 cache_read=3 cache_write=0 reasoning=2 cost_micro_usd=null cost_usd=null price_source=null estimated=false context_window=200000`},
+			`tokens=44 input_tokens=30 output_tokens=11 cache_read=3 cache_write=0 reasoning=2 cost_micro_usd=null cost_usd=null price_source=null estimated=false context_window=200000 context_tokens=29`},
 		// A not billed round adds nothing and names no source over a paid one.
 		{"not billed second round",
 			usage{Model: "m1", In: 20, Out: 6, CacheRead: 3, Reason: 2, Arrived: true, Cost: i64(0), PriceSource: "not_billed", Window: 200000},
-			`tokens=44 input_tokens=30 output_tokens=11 cache_read=3 cache_write=0 reasoning=2 cost_micro_usd=10 cost_usd=0.00001 price_source="models_dev" estimated=false context_window=200000`},
+			`tokens=44 input_tokens=30 output_tokens=11 cache_read=3 cache_write=0 reasoning=2 cost_micro_usd=10 cost_usd=0.00001 price_source="models_dev" estimated=false context_window=200000 context_tokens=29`},
 	} {
 		r := newRig(t, app.ReplyConfig{})
 		chatID := r.open()
@@ -1943,8 +1943,122 @@ func TestChatMultiRoundTokenAndCostRollup(t *testing.T) {
 	if calls := r.stub.seen(); len(calls) != 2 {
 		t.Fatalf("calls = %d, want the summary and the reply", len(calls))
 	}
-	want := `tokens=235 input_tokens=140 output_tokens=60 cache_read=25 cache_write=10 reasoning=5 cost_micro_usd=17 cost_usd=0.000017 price_source="provider" estimated=false context_window=1000`
+	want := `tokens=235 input_tokens=140 output_tokens=60 cache_read=25 cache_write=10 reasoning=5 cost_micro_usd=17 cost_usd=0.000017 price_source="provider" estimated=false context_window=1000 context_tokens=180`
 	if got := detailOf(t, readLine(t, r.httpMux(ownerAccess), chatID, job.Args.ReplyID)); got != want {
 		t.Errorf("2.c line =\n%s\nwant\n%s", got, want)
+	}
+}
+
+// UPM-550 3.a: context_tokens is the last model call's own size. Earlier
+// rounds and the summary call count only in the totals, and a last call
+// without usage leaves it unknown.
+func TestChatContextTokensAreTheLastModelCalls(t *testing.T) {
+	ctx := context.Background()
+	find := stubTool{ID: "c1", Name: "find_tool", Args: `{"query":"x"}`}
+
+	r, chatID := summarizeRig(t, app.ReplyConfig{ContextWindow: 1000}, "")
+	r.say(chatID, "current question", "")
+	job := r.lastJob()
+	r.stub.reply(func(call int, s *frames) {
+		round := usage{Model: "m1", In: 40_000, Out: 1_000, Arrived: true, Cost: i64(10), PriceSource: "provider", Window: 200000}
+		switch call {
+		case 1:
+			s.delta("Summary")
+			s.doneUsage(usage{Model: "s1", In: 5_000, Arrived: true, Cost: i64(1), PriceSource: "provider", Window: 200000})
+		case 2:
+			round.Calls = []stubTool{find}
+			s.doneUsage(round)
+		default:
+			s.delta("Final answer")
+			s.doneUsage(round)
+		}
+	})
+	if err := r.run(job, 1); err != nil {
+		t.Fatal(err)
+	}
+	if err := r.run(r.lastJob(), 1); err != nil {
+		t.Fatal(err)
+	}
+	if calls := r.stub.seen(); len(calls) != 3 {
+		t.Fatalf("calls = %d, want the summary and two rounds", len(calls))
+	}
+	want := `tokens=87000 input_tokens=85000 output_tokens=2000 cache_read=0 cache_write=0 reasoning=0 cost_micro_usd=21 cost_usd=0.000021 price_source="provider" estimated=false context_window=200000 context_tokens=41000`
+	if got := detailOf(t, readLine(t, r.httpMux(ownerAccess), chatID, job.Args.ReplyID)); got != want {
+		t.Errorf("two rounds and a summary: line =\n%s\nwant\n%s", got, want)
+	}
+
+	r = newRig(t, app.ReplyConfig{})
+	chatID = r.open()
+	r.say(chatID, "q", "")
+	job = r.lastJob()
+	r.stub.reply(func(call int, s *frames) {
+		if call == 1 {
+			s.doneUsage(usage{Model: "m1", In: 10, Out: 5, Arrived: true, Window: 200000, Calls: []stubTool{find}})
+			return
+		}
+		s.delta("ok")
+		s.doneUsage(usage{Model: "m1", Window: 200000})
+	})
+	if err := r.run(job, 1); err != nil {
+		t.Fatal(err)
+	}
+	stored := func(table string) *int {
+		t.Helper()
+		var tokens *int
+		if err := r.owner.QueryRow(ctx, `SELECT context_tokens FROM chat.`+table+` WHERE id = $1::uuid`, job.Args.ReplyID).Scan(&tokens); err != nil {
+			t.Fatal(err)
+		}
+		return tokens
+	}
+	if got := stored("runs"); got == nil || *got != 15 {
+		t.Fatalf("run context after round 1 = %v, want 15", got)
+	}
+	if err := r.run(r.lastJob(), 1); err != nil {
+		t.Fatal(err)
+	}
+	if run, line := stored("runs"), stored("lines"); run != nil || line != nil {
+		t.Errorf("context after a last call without usage: run %v line %v, want null", run, line)
+	}
+	want = `tokens=15 input_tokens=10 output_tokens=5 cache_read=0 cache_write=0 reasoning=0 cost_micro_usd=null cost_usd=null price_source=null estimated=false context_window=200000 context_tokens absent`
+	if got := detailOf(t, readLine(t, r.httpMux(ownerAccess), chatID, job.Args.ReplyID)); got != want {
+		t.Errorf("last call without usage: line =\n%s\nwant\n%s", got, want)
+	}
+}
+
+// UPM-550 3.b: a reply that ends after a committed round, without another
+// one, keeps that round's context.
+func TestChatEndedReplyKeepsTheCommittedContextTokens(t *testing.T) {
+	ctx := context.Background()
+	for name, end := range map[string]func(*rig, string) error{
+		"failed": func(r *rig, _ string) error {
+			stored, err := r.store.FailReply(ctx, r.lastJob().Args, "", "access")
+			if err == nil && !stored {
+				return errors.New("no line stored")
+			}
+			return err
+		},
+		"stopped": func(r *rig, chatID string) error { return r.store.Stop(ctx, ownerAccess, chatID) },
+	} {
+		r := newRig(t, app.ReplyConfig{})
+		chatID := r.open()
+		r.say(chatID, "q", "")
+		job := r.lastJob()
+		r.stub.reply(func(_ int, s *frames) {
+			s.doneUsage(usage{Model: "m1", In: 100, Out: 50, CacheRead: 25, CacheWrite: 10, Reason: 15, Arrived: true, Window: 200000,
+				Calls: []stubTool{{ID: "c1", Name: "find_tool", Args: `{"query":"x"}`}}})
+		})
+		if err := r.run(job, 1); err != nil {
+			t.Fatal(err)
+		}
+		if err := end(r, chatID); err != nil {
+			t.Fatalf("%s: %v", name, err)
+		}
+		if got := r.lines(chatID)[1].Status; got != name {
+			t.Fatalf("status = %s, want %s", got, name)
+		}
+		want := `tokens=185 input_tokens=100 output_tokens=50 cache_read=25 cache_write=10 reasoning=15 cost_micro_usd=null cost_usd=null price_source=null estimated=false context_window=200000 context_tokens=185`
+		if got := detailOf(t, readLine(t, r.httpMux(ownerAccess), chatID, job.Args.ReplyID)); got != want {
+			t.Errorf("%s line =\n%s\nwant\n%s", name, got, want)
+		}
 	}
 }
