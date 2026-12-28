@@ -92,6 +92,8 @@ CREATE INDEX chunks_body_fts ON knowledge.chunks USING gin (folder_id, body_tsv)
 -- carries no index.
 CREATE INDEX chunks_embedding_hnsw
   ON knowledge.chunks USING hnsw (embedding halfvec_cosine_ops);
+-- Vector search counts and scans one scope of folders; a btree can stop at the count's cap.
+CREATE INDEX chunks_folder ON knowledge.chunks (folder_id);
 
 CREATE TABLE knowledge.chunk_vectors_next (
   source_id uuid NOT NULL,

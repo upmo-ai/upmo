@@ -69,6 +69,7 @@ func (h Handler) Mount(mux *http.ServeMux, guard func(http.Handler) http.Handler
 	mux.Handle("POST /api/knowledge/folders/{id}/sources/url", wrap(http.HandlerFunc(h.ingestURL)))
 	mux.Handle("POST /api/knowledge/folders/{id}/sources/file", wrap(http.HandlerFunc(h.ingestFile)))
 	mux.Handle("POST /api/knowledge/folders/{id}/sources/clip", wrap(http.HandlerFunc(h.ingestClip)))
+	mux.Handle("GET /api/knowledge/search", wrap(http.HandlerFunc(h.searchFolders)))
 	mux.Handle("GET /api/knowledge/folders/{id}/search", wrap(http.HandlerFunc(h.search)))
 	mux.Handle("GET /api/knowledge/folders/{id}/share", wrap(http.HandlerFunc(h.share)))
 	mux.Handle("PUT /api/knowledge/folders/{id}/share", wrap(http.HandlerFunc(h.putShare)))
@@ -516,15 +517,53 @@ func (h Handler) search(w http.ResponseWriter, r *http.Request) {
 	if refuse(w, err) {
 		return
 	}
+	writeJSON(w, http.StatusOK, hitBodies(hits))
+}
+
+// searchFolders searches every folder the person may view, or the
+// comma-separated folders asked for.
+func (h Handler) searchFolders(w http.ResponseWriter, r *http.Request) {
+	access, ok := h.person(w, r)
+	if !ok {
+		return
+	}
+	query := r.URL.Query()
+	var folders []string
+	if raw := strings.TrimSpace(query.Get("folders")); raw != "" {
+		folders = strings.Split(raw, ",")
+	}
+	req, err := app.NewSearchRequest(query.Get("q"), folders, nil, query.Get("from"), query.Get("to"))
+	if refuse(w, err) {
+		return
+	}
+	found, err := app.SearchFolders(r.Context(), h.Finder, h.embedder(access.UserID), h.Reranker, access, req)
+	if refuse(w, err) {
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{
+		"hits":     hitBodies(found.Hits),
+		"unranked": found.Unranked,
+		"message":  found.Message,
+	})
+}
+
+func hitBodies(hits []app.Hit) []map[string]any {
 	body := make([]map[string]any, 0, len(hits))
 	for _, hit := range hits {
 		body = append(body, map[string]any{
-			"source_id": hit.SourceID,
-			"seq":       hit.Seq,
-			"body":      hit.Body,
+			"id":          hit.ID(),
+			"source_id":   hit.SourceID,
+			"revision":    hit.Revision,
+			"seq":         hit.Seq,
+			"title":       hit.Title,
+			"folder_id":   hit.FolderID,
+			"folder_name": hit.FolderName,
+			"updated_at":  hit.UpdatedAt,
+			"body":        hit.Body,
+			"provenance":  hit.Provenance,
 		})
 	}
-	writeJSON(w, http.StatusOK, body)
+	return body
 }
 
 func (h Handler) embedder(userID string) app.Embedder {
@@ -570,7 +609,7 @@ func refuse(w http.ResponseWriter, err error) bool {
 		writeError(w, http.StatusForbidden, "unauthorized")
 	case errors.Is(err, app.ErrGone):
 		writeError(w, http.StatusNotFound, "not found")
-	case errors.Is(err, app.ErrFolder), errors.Is(err, app.ErrTitle), errors.Is(err, app.ErrName), errors.Is(err, app.ErrQuery), errors.Is(err, app.ErrURL), errors.Is(err, app.ErrURLBlocked), errors.Is(err, app.ErrFile), errors.Is(err, app.ErrFileSize), errors.Is(err, app.ErrReingest), errors.Is(err, domain.ErrEmpty):
+	case errors.Is(err, app.ErrFolder), errors.Is(err, app.ErrTitle), errors.Is(err, app.ErrName), errors.Is(err, app.ErrQuery), errors.Is(err, app.ErrDates), errors.Is(err, app.ErrURL), errors.Is(err, app.ErrURLBlocked), errors.Is(err, app.ErrFile), errors.Is(err, app.ErrFileSize), errors.Is(err, app.ErrReingest), errors.Is(err, domain.ErrEmpty):
 		writeError(w, http.StatusBadRequest, "the knowledge input was refused")
 	default:
 		writeError(w, http.StatusInternalServerError, "knowledge")

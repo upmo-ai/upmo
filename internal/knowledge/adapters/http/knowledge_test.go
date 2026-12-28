@@ -9,8 +9,10 @@ import (
 	"mime/multipart"
 	"net/http"
 	"net/http/httptest"
+	"slices"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/upmo-ai/upmo/internal/knowledge/app"
 	"github.com/upmo-ai/upmo/internal/knowledge/domain"
@@ -135,19 +137,21 @@ func (fakeTx) FindClip(context.Context, string) (string, string, error) {
 
 type fakeFinder struct {
 	calls int
-	hits  []app.Lexical
+	scope app.Scope
+	hits  []app.Hit
 	err   error
 }
 
-func (f *fakeFinder) Lexical(context.Context, app.Access, string, string, int) ([]app.Lexical, error) {
+func (f *fakeFinder) Lexical(_ context.Context, _ app.Access, scope app.Scope, _ string, _ int) ([]app.Hit, error) {
 	f.calls++
+	f.scope = scope
 	if f.err != nil {
 		return nil, f.err
 	}
 	return f.hits, nil
 }
 
-func (f *fakeFinder) Near(context.Context, app.Access, string, string, []float32, int) ([]app.Lexical, error) {
+func (f *fakeFinder) Near(context.Context, app.Access, app.Scope, string, []float32, int) ([]app.Hit, error) {
 	return nil, nil
 }
 
@@ -202,22 +206,91 @@ func TestIngestSourceAccessIsForbidden(t *testing.T) {
 	}
 }
 
+// fullHit is a hit with every field set, and fullHitJSON is its wire form.
+var fullHit = app.Hit{
+	SourceID: sourceID, Revision: 3, Seq: 1, Title: "Tea notes", FolderID: folderID, FolderName: "Tea",
+	UpdatedAt: "2026-12-25T10:00:00Z", Body: "Hello world", Provenance: app.ProvenanceCurated,
+}
+
+const fullHitJSON = `{"body":"Hello world","folder_id":"` + folderID + `","folder_name":"Tea","id":"` + sourceID + `:3:1",` +
+	`"provenance":"curated","revision":3,"seq":1,"source_id":"` + sourceID + `","title":"Tea notes","updated_at":"2026-12-25T10:00:00Z"}`
+
+// UPM-328 9.c: the folder route is still an array, and each hit has ten keys.
 func TestSearchReturnsHits(t *testing.T) {
 	store := &fakeStore{}
-	finder := &fakeFinder{hits: []app.Lexical{{SourceID: sourceID, Seq: 1, Body: "Hello world"}}}
+	finder := &fakeFinder{hits: []app.Hit{fullHit}}
 	rec := call(t, store, finder, http.MethodGet, "/api/knowledge/folders/"+folderID+"/search?q=Hello", "", true)
 	if rec.Code != http.StatusOK || finder.calls != 1 {
 		t.Fatalf("status %d calls %d body %s", rec.Code, finder.calls, rec.Body.String())
 	}
-	var got []map[string]any
-	if err := json.Unmarshal(rec.Body.Bytes(), &got); err != nil || len(got) != 1 || got[0]["body"] != "Hello world" {
-		t.Fatalf("got = %#v err %v", got, err)
+	if want := "[" + fullHitJSON + "]\n"; rec.Body.String() != want {
+		t.Fatalf("body = %s, want %s", rec.Body.String(), want)
+	}
+}
+
+// UPM-328 9.b.
+func TestSearchFoldersReturnsHits(t *testing.T) {
+	finder := &fakeFinder{hits: []app.Hit{fullHit}}
+	rec := call(t, &fakeStore{}, finder, http.MethodGet, "/api/knowledge/search?q=Hello&folders=&from=&to=", "", true)
+	if want := `{"hits":[` + fullHitJSON + `],"message":"","unranked":true}` + "\n"; rec.Code != http.StatusOK || rec.Body.String() != want {
+		t.Fatalf("search = %d %s, want 200 %s", rec.Code, rec.Body.String(), want)
+	}
+	if finder.calls != 1 || finder.scope.Folders != nil || finder.scope.From != nil || finder.scope.To != nil {
+		t.Fatalf("calls=%d scope=%+v, want one call with no filter", finder.calls, finder.scope)
+	}
+
+	other := "018f3b2c-7a10-7c4a-8e11-cccccccccccc"
+	call(t, &fakeStore{}, finder, http.MethodGet, "/api/knowledge/search?q=Hello&folders="+folderID+","+other+"&from=2026-12-25&to=2026-12-25", "", true)
+	if got := finder.scope; !slices.Equal(got.Folders, []string{folderID, other}) || got.From == nil || got.To == nil ||
+		got.From.Format(time.RFC3339Nano) != "2026-12-25T00:00:00Z" || got.To.Format(time.RFC3339Nano) != "2026-12-25T23:59:59.999999Z" {
+		t.Fatalf("scope = %+v, want both folders and the whole day", got)
+	}
+}
+
+// UPM-328 9.a.
+func TestSearchFoldersRefusesBadInput(t *testing.T) {
+	for _, query := range []string{"q=%20", "q=tea&folders=nope", "q=tea&folders=,", "q=tea&from=25-12-2026", "q=tea&from=2026-12-26&to=2026-12-25"} {
+		finder := &fakeFinder{}
+		rec := call(t, &fakeStore{}, finder, http.MethodGet, "/api/knowledge/search?"+query, "", true)
+		if rec.Code != http.StatusBadRequest || rec.Body.String() != "{\"error\":\"the knowledge input was refused\"}\n" || finder.calls != 0 {
+			t.Errorf("%s = %d %q with %d finder calls, want 400 refused and none", query, rec.Code, rec.Body.String(), finder.calls)
+		}
+	}
+}
+
+// UPM-328 1.g, and the other two refusals before the search runs.
+func TestSearchFoldersNeedsAFolderPermission(t *testing.T) {
+	for _, tc := range []struct {
+		name, bearer string
+		access       app.Access
+		signedIn     bool
+		status       int
+		body         string
+	}{
+		{"no permission", "", app.Access{UserID: userID}, true, http.StatusForbidden, "unauthorized"},
+		{"no session", "", app.Access{}, false, http.StatusUnauthorized, "unauthorized"},
+		{"bearer", "Bearer upmo_pat_secret", app.Access{UserID: userID, Allow: "folder:view"}, true, http.StatusForbidden, "needs a signed-in person"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			finder := &fakeFinder{hits: []app.Hit{fullHit}}
+			mux := http.NewServeMux()
+			Handler{Finder: finder, Access: func(*http.Request) (app.Access, bool) { return tc.access, tc.signedIn }}.Mount(mux, nil)
+			req := httptest.NewRequest(http.MethodGet, "/api/knowledge/search?q=tea", nil)
+			if tc.bearer != "" {
+				req.Header.Set("Authorization", tc.bearer)
+			}
+			rec := httptest.NewRecorder()
+			mux.ServeHTTP(rec, req)
+			if want := `{"error":"` + tc.body + `"}` + "\n"; rec.Code != tc.status || rec.Body.String() != want || finder.calls != 0 {
+				t.Fatalf("search = %d %q with %d finder calls, want %d %q and none", rec.Code, rec.Body.String(), finder.calls, tc.status, want)
+			}
+		})
 	}
 }
 
 func TestSearchUsesEmbedForPerson(t *testing.T) {
 	store := &fakeStore{}
-	finder := &fakeFinder{hits: []app.Lexical{{SourceID: sourceID, Seq: 1, Body: "Hello world"}}}
+	finder := &fakeFinder{hits: []app.Hit{{SourceID: sourceID, Seq: 1, Body: "Hello world"}}}
 	var bound string
 	mux := http.NewServeMux()
 	Handler{

@@ -203,7 +203,7 @@ func TestReindexKeepsOldVectors(t *testing.T) {
 		Done: 64, Total: 73, OldRows: 72, Bare: 1, Staged: 64,
 	})
 	store := knowledge.NewStore(pgtest.App(t, owner), nil)
-	hits, err := store.Near(t.Context(), knowledge.Access{UserID: reindexPerson, Allow: "folder:view"}, reindexFolder, "old", reindexAxis(0), 5)
+	hits, err := store.Near(t.Context(), knowledge.Access{UserID: reindexPerson, Allow: "folder:view"}, knowledge.Scope{Folders: []string{reindexFolder}}, "old", reindexAxis(0), 5)
 	if err != nil || len(hits) != 5 {
 		t.Fatalf("old vector hits = %d %v, want 5", len(hits), err)
 	}

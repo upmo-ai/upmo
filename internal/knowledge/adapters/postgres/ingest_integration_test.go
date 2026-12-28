@@ -315,7 +315,7 @@ func TestNearNeedsTheSameModel(t *testing.T) {
 	}); err != nil {
 		t.Fatal(err)
 	}
-	hits, err := store.Near(context.Background(), ownerAccess, folder, "model-b", embeddingAxis(0), 1)
+	hits, err := store.Near(context.Background(), ownerAccess, app.Scope{Folders: []string{folder}}, "model-b", embeddingAxis(0), 1)
 	if err != nil || len(hits) != 0 {
 		t.Fatalf("other-model near = %+v %v, want no rows", hits, err)
 	}
@@ -689,14 +689,14 @@ func TestLexicalServesEachLanguageAndHoldsTheLimitAcrossLanguages(t *testing.T) 
 	if err != nil {
 		t.Fatal(err)
 	}
-	dutchHits, err := store.Lexical(ctx, ownerAccess, folder, "eend", 2)
+	dutchHits, err := store.Lexical(ctx, ownerAccess, app.Scope{Folders: []string{folder}}, "eend", 2)
 	if err != nil {
 		t.Fatal(err)
 	}
 	if len(dutchHits) != 1 || dutchHits[0].SourceID != dutch.ID {
 		t.Fatalf("dutch query hits = %+v", dutchHits)
 	}
-	englishHits, err := store.Lexical(ctx, ownerAccess, folder, "kettles", 2)
+	englishHits, err := store.Lexical(ctx, ownerAccess, app.Scope{Folders: []string{folder}}, "kettles", 2)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -705,7 +705,7 @@ func TestLexicalServesEachLanguageAndHoldsTheLimitAcrossLanguages(t *testing.T) 
 	}
 	// One shared term matches both languages; the limit must hold across
 	// them, not per language.
-	shared, err := store.Lexical(ctx, ownerAccess, folder, "oolong", 1)
+	shared, err := store.Lexical(ctx, ownerAccess, app.Scope{Folders: []string{folder}}, "oolong", 1)
 	if err != nil {
 		t.Fatal(err)
 	}

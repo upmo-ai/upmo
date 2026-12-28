@@ -49,6 +49,10 @@ type (
 	Folder       = app.Folder
 	Hit          = app.Hit
 	Provenance   = app.Provenance
+	// Scope, SearchRequest and SearchResult are the search across folders.
+	Scope         = app.Scope
+	SearchRequest = app.SearchRequest
+	SearchResult  = app.SearchResult
 	// ShareGrants is the identity side of a folder share; brain joins it.
 	ShareGrants = app.ShareGrants
 	ShareMember = app.ShareMember
@@ -103,6 +107,17 @@ func ListFolders(ctx context.Context, book FolderLister, access Access) ([]Folde
 // Search returns the hits for query in one folder.
 func Search(ctx context.Context, finder Finder, embedder Embedder, reranker app.Reranker, access Access, folderID, query string) ([]Hit, error) {
 	return app.Search(ctx, finder, embedder, reranker, access, folderID, query)
+}
+
+// NewSearchRequest parses a caller's folders and dates into a request that
+// stays inside the allowed folders. No allowed folder means no limit.
+func NewSearchRequest(query string, folders, allowed []string, from, to string) (SearchRequest, error) {
+	return app.NewSearchRequest(query, folders, allowed, from, to)
+}
+
+// SearchFolders returns the hits for a request across the folders access may view.
+func SearchFolders(ctx context.Context, finder Finder, embedder Embedder, reranker app.Reranker, access Access, req SearchRequest) (SearchResult, error) {
+	return app.SearchFolders(ctx, finder, embedder, reranker, access, req)
 }
 
 // EmbedText is the exact text a stored chunk sends to the embedding model.

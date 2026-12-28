@@ -310,113 +310,173 @@ func (s Store) ResetPending(ctx context.Context, access app.Access, sourceID str
 	return tx.Commit(ctx)
 }
 
-// Lexical runs the folder-scoped full-text search. The folder's languages
-// come from its sources, one row per source; each language parses the query
-// once and drives a per-language lateral that filters chunks on folder,
-// language and body match, so the folder-leading GIN index carries the
-// folder and text conditions together. Each lateral keeps the rank order
-// and limit, and the outer query applies them again across languages. The
-// source join stays for the current revision and row security, and a
-// prefix match alone still cannot introduce a hit.
-func (s Store) Lexical(ctx context.Context, access app.Access, folderID, query string, limit int) ([]app.Lexical, error) {
-	tx, err := s.begin(ctx, access)
+// exactScanMax is the number of chunks in scope from which Near uses the
+// vector index. Below it every chunk in scope is measured.
+// shortcut: from this size the vector list is approximate and can hold fewer
+// rows than the limit; full text still covers it. Raise it if recall suffers.
+const exactScanMax = 20000
+
+// visibleFolders returns the folders in scope that row security shows. The
+// later queries filter on these ids, which an index can serve; row security
+// still applies to every row they read.
+func visibleFolders(ctx context.Context, tx pgx.Tx, folders []string) ([]string, error) {
+	rows, err := tx.Query(ctx, `
+		SELECT id::text FROM knowledge.folders WHERE $1::uuid[] IS NULL OR id = ANY ($1::uuid[])`, folders)
 	if err != nil {
 		return nil, err
 	}
-	defer func() { _ = tx.Rollback(ctx) }()
-	rows, err := tx.Query(ctx, `
-		SELECT hits.source_id::text, hits.seq, hits.body, hits.embedding, hits.provenance
-		FROM (
-			SELECT DISTINCT language FROM knowledge.sources WHERE folder_id = $1::uuid
-		) AS lang
-		CROSS JOIN LATERAL websearch_to_tsquery(lang.language, $2) AS q
-		JOIN LATERAL (
-			SELECT chunk.source_id::text, chunk.seq, chunk.body, chunk.embedding::text, source.provenance,
-			       ts_rank(chunk.body_tsv, q) + 0.3 * ts_rank(chunk.prefix_tsv, q) AS rank
-			FROM knowledge.chunks AS chunk
-			JOIN knowledge.sources AS source
-			  ON source.id = chunk.source_id
-			 AND source.revision = chunk.revision
-			 AND source.folder_id = $1::uuid
-			WHERE chunk.folder_id = $1::uuid
-			  AND chunk.language = lang.language
-			  AND chunk.body_tsv @@ q
-			ORDER BY rank DESC, source_id::text, seq
-			LIMIT $3
-		) AS hits ON true
-		ORDER BY hits.rank DESC, hits.source_id::text, hits.seq
-		LIMIT $3`, folderID, query, limit)
+	return pgx.CollectRows(rows, pgx.RowTo[string])
+}
+
+// Lexical runs the full-text search over the folders in scope. Their languages
+// come from their sources, one row per source; each language parses the query
+// once and drives a per-language lateral that filters chunks on folder,
+// language and body match. @@ is not leakproof, so under row security an index
+// serves the folders and the words are tested per row. Each lateral keeps the
+// rank order and limit, and the outer query applies them again across
+// languages. The source join stays for the current revision and row security,
+// and a prefix match alone still cannot introduce a hit.
+func (s Store) Lexical(ctx context.Context, access app.Access, scope app.Scope, query string, limit int) ([]app.Hit, error) {
+	hits, err := s.inScope(ctx, access, scope, func(tx pgx.Tx, folders []string) ([]app.Hit, error) {
+		rows, err := tx.Query(ctx, `
+			SELECT hits.source_id, hits.revision, hits.seq, hits.title, hits.folder_id, hits.folder_name,
+			       hits.updated_at, hits.body, hits.provenance
+			FROM (
+				SELECT DISTINCT language FROM knowledge.sources WHERE folder_id = ANY ($1::uuid[])
+			) AS lang
+			CROSS JOIN LATERAL websearch_to_tsquery(lang.language, $2) AS q
+			JOIN LATERAL (
+				SELECT chunk.source_id::text AS source_id, chunk.revision, chunk.seq, source.title,
+				       folder.id::text AS folder_id, folder.name AS folder_name, source.updated_at,
+				       chunk.body, source.provenance,
+				       ts_rank(chunk.body_tsv, q) + 0.3 * ts_rank(chunk.prefix_tsv, q) AS rank
+				FROM knowledge.chunks AS chunk
+				JOIN knowledge.sources AS source
+				  ON source.id = chunk.source_id
+				 AND source.revision = chunk.revision
+				JOIN knowledge.folders AS folder ON folder.id = source.folder_id
+				WHERE chunk.folder_id = ANY ($1::uuid[])
+				  AND chunk.language = lang.language
+				  AND chunk.body_tsv @@ q
+				  AND ($3::timestamptz IS NULL OR source.updated_at >= $3)
+				  AND ($4::timestamptz IS NULL OR source.updated_at <= $4)
+				ORDER BY rank DESC, chunk.source_id::text, chunk.seq
+				LIMIT $5
+			) AS hits ON true
+			ORDER BY hits.rank DESC, hits.source_id, hits.seq
+			LIMIT $5`, folders, query, scope.From, scope.To, limit)
+		if err != nil {
+			return nil, err
+		}
+		return pgx.CollectRows(rows, scanHit)
+	})
 	if err != nil {
 		return nil, fmt.Errorf("knowledge: search: %w", err)
-	}
-	defer rows.Close()
-	hits, err := scanLexical(rows)
-	if err != nil {
-		return nil, err
-	}
-	if err := tx.Commit(ctx); err != nil {
-		return nil, err
 	}
 	return hits, nil
 }
 
-// Near returns the closest embedded chunks in a folder.
-func (s Store) Near(ctx context.Context, access app.Access, folderID, model string, vector []float32, limit int) ([]app.Lexical, error) {
-	tx, err := s.begin(ctx, access)
-	if err != nil {
-		return nil, err
-	}
-	defer func() { _ = tx.Rollback(ctx) }()
-	if _, err := tx.Exec(ctx, `SET LOCAL hnsw.iterative_scan = relaxed_order`); err != nil {
-		return nil, fmt.Errorf("knowledge: near: %w", err)
-	}
-	if _, err := tx.Exec(ctx, `SET LOCAL hnsw.ef_search = 100`); err != nil {
-		return nil, fmt.Errorf("knowledge: near: %w", err)
-	}
-	rows, err := tx.Query(ctx, `
-		SELECT chunk.source_id::text, chunk.seq, chunk.body, chunk.embedding::text, source.provenance
+// embeddedFrom and embeddedWhere are the chunks Near may return: the current
+// revision, in the folders, with a vector of the query's model, inside the dates.
+const (
+	embeddedFrom = `
 		FROM knowledge.chunks AS chunk
 		JOIN knowledge.sources AS source
 		  ON source.id = chunk.source_id
-		 AND source.revision = chunk.revision
-		WHERE source.folder_id = $1::uuid
+		 AND source.revision = chunk.revision`
+	embeddedWhere = `
+		WHERE chunk.folder_id = ANY ($1::uuid[])
 		  AND chunk.embedding IS NOT NULL
 		  AND chunk.embedding_model = $2
-		ORDER BY chunk.embedding <=> $3::halfvec(1024)
-		LIMIT $4`, folderID, model, formatHalfvec(vector), limit)
+		  AND ($3::timestamptz IS NULL OR source.updated_at >= $3)
+		  AND ($4::timestamptz IS NULL OR source.updated_at <= $4)`
+)
+
+// The two forms of Near differ only in the inner order. The vector index can
+// serve the bare distance and nothing else, so "+ 0" measures every chunk in
+// scope. The outer sort is there because relaxed_order may return rows
+// slightly out of order.
+const (
+	nearestHead = `
+		WITH nearest AS MATERIALIZED (
+		SELECT chunk.source_id::text AS source_id, chunk.revision, chunk.seq, source.title,
+		       folder.id::text AS folder_id, folder.name AS folder_name, source.updated_at,
+		       chunk.body, source.provenance, chunk.embedding <=> $5::halfvec(1024) AS distance` + embeddedFrom + `
+		JOIN knowledge.folders AS folder ON folder.id = source.folder_id` + embeddedWhere + `
+		ORDER BY `
+	nearestTail = `
+		LIMIT $6)
+		SELECT source_id, revision, seq, title, folder_id, folder_name, updated_at, body, provenance
+		FROM nearest ORDER BY distance + 0, source_id, seq`
+
+	nearestExact   = nearestHead + `(chunk.embedding <=> $5::halfvec(1024)) + 0` + nearestTail
+	nearestIndexed = nearestHead + `chunk.embedding <=> $5::halfvec(1024)` + nearestTail
+)
+
+// Near returns the closest embedded chunks in scope. Under exactScanMax chunks
+// it measures them all: an index scan filters after it has walked the whole
+// workspace, so a small folder beside a large one could find nothing.
+func (s Store) Near(ctx context.Context, access app.Access, scope app.Scope, model string, vector []float32, limit int) ([]app.Hit, error) {
+	hits, err := s.inScope(ctx, access, scope, func(tx pgx.Tx, folders []string) ([]app.Hit, error) {
+		var chunks int
+		if err := tx.QueryRow(ctx, `SELECT count(*) FROM (SELECT 1`+embeddedFrom+embeddedWhere+` LIMIT $5) AS scoped`,
+			folders, model, scope.From, scope.To, exactScanMax+1).Scan(&chunks); err != nil {
+			return nil, err
+		}
+		if chunks == 0 {
+			return nil, nil
+		}
+		nearest := nearestExact
+		if chunks >= exactScanMax {
+			nearest = nearestIndexed
+			if _, err := tx.Exec(ctx, `SET LOCAL hnsw.iterative_scan = relaxed_order`); err != nil {
+				return nil, err
+			}
+			if _, err := tx.Exec(ctx, `SET LOCAL hnsw.ef_search = 100`); err != nil {
+				return nil, err
+			}
+		}
+		rows, err := tx.Query(ctx, nearest, folders, model, scope.From, scope.To, formatHalfvec(vector), limit)
+		if err != nil {
+			return nil, err
+		}
+		return pgx.CollectRows(rows, scanHit)
+	})
 	if err != nil {
 		return nil, fmt.Errorf("knowledge: near: %w", err)
-	}
-	defer rows.Close()
-	hits, err := scanLexical(rows)
-	if err != nil {
-		return nil, err
-	}
-	if err := tx.Commit(ctx); err != nil {
-		return nil, err
 	}
 	return hits, nil
 }
 
-func scanLexical(rows pgx.Rows) ([]app.Lexical, error) {
-	var hits []app.Lexical
-	for rows.Next() {
-		var hit app.Lexical
-		var raw *string
-		var provenance string
-		if err := rows.Scan(&hit.SourceID, &hit.Seq, &hit.Body, &raw, &provenance); err != nil {
-			return nil, fmt.Errorf("knowledge: search: %w", err)
-		}
-		hit.Provenance = app.Provenance(provenance)
-		if raw != nil {
-			hit.Vector = parseHalfvec(*raw)
-		}
-		hits = append(hits, hit)
+// inScope runs find in one transaction with the folders in scope the person
+// may view. No such folder is no hit, and a refused role is app.ErrAccess.
+func (s Store) inScope(ctx context.Context, access app.Access, scope app.Scope, find func(tx pgx.Tx, folders []string) ([]app.Hit, error)) ([]app.Hit, error) {
+	tx, err := s.begin(ctx, access)
+	if err != nil {
+		return nil, denied(err)
 	}
-	if err := rows.Err(); err != nil {
-		return nil, fmt.Errorf("knowledge: search: %w", err)
+	defer func() { _ = tx.Rollback(ctx) }()
+	folders, err := visibleFolders(ctx, tx, scope.Folders)
+	if err != nil {
+		return nil, denied(err)
 	}
-	return hits, nil
+	if len(folders) == 0 {
+		return nil, nil
+	}
+	hits, err := find(tx, folders)
+	if err != nil {
+		return nil, denied(err)
+	}
+	return hits, tx.Commit(ctx)
+}
+
+func scanHit(row pgx.CollectableRow) (app.Hit, error) {
+	var hit app.Hit
+	var updated time.Time
+	err := row.Scan(&hit.SourceID, &hit.Revision, &hit.Seq, &hit.Title, &hit.FolderID, &hit.FolderName,
+		&updated, &hit.Body, &hit.Provenance)
+	hit.UpdatedAt = updated.UTC().Format(time.RFC3339)
+	return hit, err
 }
 
 func (s Store) begin(ctx context.Context, access app.Access) (pgx.Tx, error) {
@@ -635,23 +695,6 @@ func formatHalfvec(v []float32) string {
 	}
 	b.WriteByte(']')
 	return b.String()
-}
-
-func parseHalfvec(raw string) []float32 {
-	raw = strings.Trim(raw, "[]")
-	if raw == "" {
-		return nil
-	}
-	parts := strings.Split(raw, ",")
-	out := make([]float32, len(parts))
-	for i, part := range parts {
-		value, err := strconv.ParseFloat(strings.TrimSpace(part), 32)
-		if err != nil {
-			return nil
-		}
-		out[i] = float32(value)
-	}
-	return out
 }
 
 // ListFolders returns folders this person can see under row security.

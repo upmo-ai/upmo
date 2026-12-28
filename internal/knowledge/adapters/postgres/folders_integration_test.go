@@ -303,6 +303,7 @@ type shareWorld struct {
 	team    string
 	ids     map[string]string
 	hashes  map[string][]byte
+	folders map[string]string
 }
 
 // The share world's callers. "owner" owns the folders; "member" shares a

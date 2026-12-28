@@ -45,14 +45,15 @@ func Fuse[T any, K comparable](lists [][]T, key func(T) K, less func(T, T) bool,
 	return out
 }
 
-// Rerank keeps fused order when ranking fails or returns no known items.
-func Rerank[T any, K comparable](ctx context.Context, query string, fused []T, key func(T) K, rank func(context.Context, string, []T) ([]T, error)) []T {
+// Rerank keeps fused order when ranking fails or returns no known items. It
+// reports whether the ranker's order was used.
+func Rerank[T any, K comparable](ctx context.Context, query string, fused []T, key func(T) K, rank func(context.Context, string, []T) ([]T, error)) ([]T, bool) {
 	if rank == nil || len(fused) == 0 {
-		return fused
+		return fused, false
 	}
 	got, err := rank(ctx, query, fused)
 	if err != nil || len(got) == 0 {
-		return fused
+		return fused, false
 	}
 	known := make(map[K]T, len(fused))
 	for _, item := range fused {
@@ -73,9 +74,9 @@ func Rerank[T any, K comparable](ctx context.Context, query string, fused []T, k
 		out = append(out, original)
 	}
 	if len(out) == 0 {
-		return fused
+		return fused, false
 	}
-	return out
+	return out, true
 }
 
 // Pack returns the longest prefix of whole items whose costs fit the budget.
