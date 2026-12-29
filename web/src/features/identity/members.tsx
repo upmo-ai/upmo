@@ -1,5 +1,5 @@
 import { Group, Stack, Text } from "@mantine/core";
-import { useQuery } from "@tanstack/react-query";
+import { useQuery, useQueryClient } from "@tanstack/react-query";
 import { useState } from "react";
 import { Badge, Button, Checkbox, ConfirmDialog, Input, PageHeader, Select, Table } from "@upmo-ai/components";
 
@@ -7,6 +7,7 @@ import {
   BrainError,
   MEMBERS_KEY,
   SESSION_KEY,
+  USAGE_KEY,
   meQueryKey,
   membersQueryKey,
   useApi,
@@ -48,6 +49,7 @@ export function MembersPage() {
 
 function StubMembers() {
   const api = useApi();
+  const queryClient = useQueryClient();
   const me = useQuery({ queryKey: meQueryKey(), queryFn: () => api.me.current() });
   const members = useQuery({
     queryKey: membersQueryKey(),
@@ -59,7 +61,11 @@ function StubMembers() {
   const [removeId, setRemoveId] = useState<string | null>(null);
   const [pendingRole, setPendingRole] = useState<{ member: Member; role: InviteRole } | null>(null);
 
-  const viewAs = useWrite((next: ViewRole) => api.me.viewAs(next), [MEMBERS_KEY, SESSION_KEY]);
+  const viewAs = useWrite((next: ViewRole) => api.me.viewAs(next), [MEMBERS_KEY, SESSION_KEY, USAGE_KEY], {
+    onSuccess: () => {
+      queryClient.removeQueries({ queryKey: USAGE_KEY });
+    },
+  });
   const invite = useWrite(
     () => api.members.invite({ email, role }),
     [MEMBERS_KEY],

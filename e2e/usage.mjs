@@ -146,6 +146,84 @@ async function memberLink(page) {
   throw new Error(`neither an invite link nor a reset link could be made for the member (${answers.join(", ")})`);
 }
 
+// UPM-550: runs check with seed(spent, held, personLimit), which writes the
+// workspace's spend for the period, a workspace limit of US$100.00 and the
+// person's own limit. The rows it writes over are put back as they were, and a
+// row that was not there before is deleted.
+async function withWorkspaceSpend(period, userId, check) {
+  const db = new Client({ connectionString: databaseUrl });
+  await db.connect();
+  const spendRows = "((kind = 'workspace' AND subject_id IS NULL) OR (kind = 'person' AND subject_id = $2::uuid)) AND period_start = $1::date";
+  const limitRows = "((kind = 'workspace' AND subject_id IS NULL) OR (kind = 'person' AND subject_id = $1::uuid))";
+  const spendBefore = await db.query(`SELECT to_jsonb(s)::text AS row FROM gateway.usage_spend AS s WHERE ${spendRows}`, [period, userId]);
+  const limitsBefore = await db.query(`SELECT to_jsonb(l)::text AS row FROM gateway.usage_limits AS l WHERE ${limitRows}`, [userId]);
+  const clear = async () => {
+    await db.query(`DELETE FROM gateway.usage_spend WHERE ${spendRows}`, [period, userId]);
+    await db.query(`DELETE FROM gateway.usage_limits WHERE ${limitRows}`, [userId]);
+  };
+  const inOneStep = async (write) => {
+    await db.query("BEGIN");
+    try {
+      await clear();
+      await write();
+      await db.query("COMMIT");
+    } catch (err) {
+      await db.query("ROLLBACK");
+      throw err;
+    }
+  };
+  try {
+    await check((spent, held, personLimit, personSpent = 0, personHeld = 0) =>
+      inOneStep(async () => {
+        await db.query(
+          "INSERT INTO gateway.usage_spend (kind, period_start, spent_micro_usd, held_micro_usd) VALUES ('workspace', $1::date, $2, $3)",
+          [period, spent, held],
+        );
+        if (personSpent > 0 || personHeld > 0) {
+          await db.query(
+            "INSERT INTO gateway.usage_spend (kind, subject_id, period_start, spent_micro_usd, held_micro_usd) VALUES ('person', $1::uuid, $2::date, $3, $4)",
+            [userId, period, personSpent, personHeld],
+          );
+        }
+        await db.query("INSERT INTO gateway.usage_limits (kind, amount_micro_usd) VALUES ('workspace', 100000000)");
+        if (personLimit !== null) {
+          await db.query("INSERT INTO gateway.usage_limits (kind, subject_id, amount_micro_usd) VALUES ('person', $1::uuid, $2)", [
+            userId,
+            personLimit,
+          ]);
+        }
+      }),
+    );
+  } finally {
+    try {
+      await inOneStep(async () => {
+        for (const { row } of spendBefore.rows) {
+          await db.query("INSERT INTO gateway.usage_spend SELECT * FROM jsonb_populate_record(NULL::gateway.usage_spend, $1::jsonb)", [
+            row,
+          ]);
+        }
+        for (const { row } of limitsBefore.rows) {
+          await db.query("INSERT INTO gateway.usage_limits SELECT * FROM jsonb_populate_record(NULL::gateway.usage_limits, $1::jsonb)", [
+            row,
+          ]);
+        }
+      });
+    } finally {
+      await db.end();
+    }
+  }
+}
+
+// The words of the workspace meter on the chat page, or null when it is not
+// there. The person's limit of 0 always shows as reached, and both meters come
+// from one read, so its words say the workspace meter had its turn.
+async function workspaceMeter(page) {
+  await page.goto(pageUrl("/chat"), { waitUntil: "domcontentloaded", timeout: 30_000 });
+  await page.getByText("Monthly limit reached", { exact: true }).waitFor();
+  const meter = page.locator(".chat-workspace-meter");
+  return (await meter.count()) === 0 ? null : (await meter.innerText()).trim();
+}
+
 // Watches a page's API traffic the way e2e/passkeys.mjs does. The address
 // throttle answers 429 and a denied attempt still costs a token, so the first
 // 429 ends the run instead of leaving a wait to time out. A failure names the
@@ -286,6 +364,38 @@ try {
   if ((await page.getByRole("progressbar").count()) !== 0) {
     throw new Error("a limit bar was drawn with no limit set");
   }
+
+  // UPM-550 4.a & 5.a: the chat header warns at exactly 80% of the workspace's
+  // and person's limits, includes holds, and floors below 100% until reached.
+  await withWorkspaceSpend(limits.period_start, me.user_id, async (seed) => {
+    await seed(79_999_999, 0, 0);
+    const below = await workspaceMeter(page);
+    if (below !== null) throw new Error(`UPM-550: below 80% the workspace meter read ${JSON.stringify(below)}`);
+    await seed(80_000_000, 0, 0);
+    const near = await workspaceMeter(page);
+    if (near !== "Workspace: US$80.00 / US$100.00 (80%)") {
+      throw new Error(`UPM-550: at 80% the workspace meter read ${JSON.stringify(near)}`);
+    }
+    for (const [personSpent, personHeld, want] of [
+      [80_000_000, 0, "80% of your monthly limit used"],
+      [95_000_000, 0, "95% of your monthly limit used"],
+      [99_600_000, 0, "99% of your monthly limit used"],
+      [79_000_000, 1_000_000, "80% of your monthly limit used US$1.00 is held for calls in progress"],
+      [100_000_000, 0, "Monthly limit reached"],
+    ]) {
+      await seed(0, 0, 100_000_000, personSpent, personHeld);
+      await page.goto(pageUrl("/chat"), { waitUntil: "domcontentloaded", timeout: 30_000 });
+      const ownGroup = page.getByRole("group", { name: "Your monthly limit" });
+      await ownGroup.waitFor({ timeout: 30_000 });
+      const got = (await ownGroup.innerText()).replace(/\s+/g, " ").trim();
+      if (got !== want) {
+        throw new Error(`UPM-550 4.a (${personSpent}/${personHeld}): own meter read ${JSON.stringify(got)}, want ${JSON.stringify(want)}`);
+      }
+    }
+  });
+  await page.goto(pageUrl("/usage"), { waitUntil: "domcontentloaded", timeout: 30_000 });
+  await page.getByText("No monthly spend limit is set.").waitFor();
+
   try {
     await setLimit(50_000_000);
     await page.reload({ waitUntil: "domcontentloaded" });
@@ -642,6 +752,23 @@ try {
         throw new Error(`${path} answered ${refused.status()} to a member, want 403`);
       }
     }
+    // UPM-550 5.a: a member is told how near the workspace's limit is in words
+    // alone, though the gateway sends them the cap.
+    const memberId = (await (await memberPage.request.get(pageUrl("/api/session"))).json()).user_id;
+    await withWorkspaceSpend(limitsAsMember.period_start, memberId, async (seed) => {
+      for (const [spent, words] of [
+        [80_000_000, "Workspace monthly limit warning"],
+        [100_000_000, "Workspace monthly limit reached"],
+      ]) {
+        await seed(spent, 0, 0);
+        const said = await workspaceMeter(memberPage);
+        if (said !== words) throw new Error(`UPM-550: the member's workspace meter read ${JSON.stringify(said)}, want ${words}`);
+        const markup = await memberPage.locator(".chat-workspace-meter").evaluate((meter) => meter.outerHTML);
+        if (/US\$|\$|%|\b(?:80|100)\b/.test(markup)) {
+          throw new Error(`UPM-550: the member's workspace meter holds a figure: ${markup}`);
+        }
+      }
+    });
     // The member's own usage is still theirs: the reply above was Ada's.
     const own = await memberPage.request.get(pageUrl("/api/usage?range=7"));
     if (!own.ok() || sum((await own.json()).buckets, "requests") !== 0) {

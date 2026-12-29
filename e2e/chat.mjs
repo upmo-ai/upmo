@@ -331,6 +331,65 @@ async function openFreshChatPage(page, firstTitle) {
   await page.getByRole("heading", { level: 2, name: firstTitle }).waitFor();
 }
 
+// UPM-550: opens the detail of the reply that says body with a key, reads its
+// lines, and closes it with Escape, which gives focus back to the button.
+async function replyDetail(page, body, key) {
+  const reply = messageLog(page).locator(".upmo-chat-msg--assistant").filter({ hasText: body });
+  const button = reply.getByRole("button", { name: "Reply details" });
+  const detail = page.getByRole("dialog", { name: "Reply details" });
+  if ((await button.getAttribute("aria-expanded")) !== "false") throw new Error(`UPM-550: the detail of ${body} starts open`);
+  await button.focus();
+  await page.keyboard.press(key);
+  await detail.waitFor();
+  const rows = await detail.getByRole("listitem").allInnerTexts();
+  await until(`UPM-550 focus enters the detail of ${body}`, async () => ({
+    ok: await detail.evaluate((box) => box.contains(document.activeElement)),
+  }));
+  await page.keyboard.press("Escape");
+  await detail.waitFor({ state: "hidden" });
+  await until(`UPM-550 Escape returns focus from the detail of ${body}`, async () => ({
+    ok: await button.evaluate((el) => el === document.activeElement),
+  }));
+  return rows;
+}
+
+function expectRows(label, rows, want) {
+  if (JSON.stringify(rows) !== JSON.stringify(want)) {
+    throw new Error(`UPM-550 ${label}: the detail reads ${JSON.stringify(rows)}`);
+  }
+}
+
+// UPM-550: the title, Share and Delete keep the header's first row, whole and
+// inside it, and the meters sit under them.
+async function expectHeaderRows(page, label) {
+  await until(`${label} header`, () =>
+    page.evaluate(() => {
+      const header = document.querySelector(".chat-thread-header").getBoundingClientRect();
+      const title = document.querySelector(".chat-thread-title").getBoundingClientRect();
+      const share = document.querySelector(".chat-share-btn").getBoundingClientRect();
+      const remove = document.querySelector(".chat-delete-btn").getBoundingClientRect();
+      const meters = document.querySelector(".chat-header-meters")?.getBoundingClientRect();
+      if (!meters) return { ok: false, reason: "no meters" };
+      const inside = (box) =>
+        box.width > 0 &&
+        box.left >= header.left - 0.5 &&
+        box.right <= header.right + 0.5 &&
+        box.top >= header.top - 0.5 &&
+        box.bottom <= header.bottom + 0.5;
+      const above = [title, share, remove].every((box) => box.bottom <= meters.top + 0.5);
+      return {
+        ok: [title, share, remove, meters].every(inside) && above && Math.abs(meters.width - header.width) <= 1,
+        ...Object.fromEntries(
+          Object.entries({ header, title, share, remove, meters }).map(([name, box]) => [
+            name,
+            [box.left, box.top, box.right, box.bottom].map(Math.round),
+          ]),
+        ),
+      };
+    }),
+  );
+}
+
 const browser = await chromium.launch({
   args: ["--no-sandbox", "--disable-dev-shm-usage"],
 });
@@ -473,6 +532,19 @@ try {
     throw new Error(`UPM-201: an empty chat shows a preview, ${JSON.stringify(tips[2])}`);
   }
 
+  // UPM-550 1.b: a reply stored before the detail was kept has its exact cost,
+  // no breakdown and no context, the same after a reload.
+  const legacyBody = "Start with the supplier statements, then reconcile the ledger.";
+  const legacyRows = ["Token breakdown unavailable", "Cost: US$0.0031", "State: Exact", "Price source: Legacy price"];
+  await messageLog(page).getByText("claude-opus-5-5 · 412 tokens · US$0.0031").waitFor();
+  expectRows("1.b", await replyDetail(page, legacyBody, "Enter"), legacyRows);
+  await page.reload({ waitUntil: "domcontentloaded", timeout: 30_000 });
+  await messageLog(page).getByText("claude-opus-5-5 · 412 tokens · US$0.0031").waitFor();
+  expectRows("1.b after a reload", await replyDetail(page, legacyBody, "Space"), legacyRows);
+  if ((await page.getByText(/^Context:/).count()) !== 0) {
+    throw new Error("UPM-550 3.b: a chat with no known context shows a context meter");
+  }
+
   // Another chat shows its own lines, and keeps the layout guarantees. Its
   // assistant line has no cost, which reads Unknown and never zero.
   await openChat(page, pricesTitle);
@@ -482,6 +554,11 @@ try {
   if (/\$0\.00(?!\d)/.test(pricesText)) {
     throw new Error(`UPM-201: a cost shows as zero, ${JSON.stringify(pricesText)}`);
   }
+  expectRows("1.c", await replyDetail(page, "Prices are stable to the year end", "Enter"), [
+    "Token breakdown unavailable",
+    "Cost: Unknown",
+    "State: Unknown",
+  ]);
   await expectComposerOnScreen(page, "UPM-201 after opening another chat");
 
   // A new chat is created with a POST, takes the line, names itself from it
@@ -592,6 +669,36 @@ try {
   await send(page, "Asked on a phone");
   await expectComposerOnScreen(page, "UPM-201 at 390x800 after a line");
   await expectNoSideScroll(page, "UPM-201 at 390x800 after a line");
+
+  // UPM-550 3.c: with the context and the limit meter both showing, nothing
+  // scrolls sideways and the header holds its two rows at every width. A limit
+  // of 0 is reached with nothing spent.
+  const me = await (await page.request.get(new URL("/api/session", url).href)).json();
+  const setPersonLimit = async (amount) => {
+    const put = await page.request.put(new URL("/api/usage/limits", url).href, {
+      data: { kind: "person", subject_id: me.user_id, amount_micro_usd: amount },
+    });
+    if (!put.ok()) throw new Error(`UPM-550: setting the person limit answered ${put.status()}`);
+  };
+  try {
+    await setPersonLimit(0);
+    await openFreshChatPage(page, pricesTitle);
+    for (const size of [{ width: 390, height: 800 }, { width: 700, height: 900 }, viewport]) {
+      const label = `UPM-550 at ${size.width}x${size.height}`;
+      await page.setViewportSize(size);
+      await page.getByText("Context: 41,000 / 200,000 (20%)", { exact: true }).waitFor();
+      await page.getByText("Monthly limit reached", { exact: true }).waitFor();
+      await expectHeaderRows(page, label);
+      await expectNoSideScroll(page, label);
+      await expectComposerOnScreen(page, label);
+      const maxWidth = await page.evaluate(() => getComputedStyle(document.querySelector(".chat-thread-header")).maxWidth);
+      if (size.width === 390 && maxWidth !== "none") {
+        throw new Error(`${label}: the thread header max-width is ${maxWidth}`);
+      }
+    }
+  } finally {
+    await setPersonLimit(null);
+  }
   await page.setViewportSize(viewport);
 
   // UPM-318: attach an in-memory .md file via the composer file input, send,

@@ -36,9 +36,20 @@ export interface ChatLine {
   tokens: number;
   input_tokens?: number | null;
   output_tokens?: number | null;
+  cache_read?: number | null;
+  cache_write?: number | null;
+  /** Part of output_tokens, never added to them. */
+  reasoning?: number | null;
+  /** What the reply's last model call held, never a sum over its calls. */
+  context_tokens?: number | null;
+  context_window?: number | null;
   duration_ms?: number | null;
   /** Null means the cost is unknown. It is never stored as 0. */
   cost_usd: number | null;
+  /** The exact cost. A brain that sends it sends null for an unknown cost. */
+  cost_micro_usd?: number | null;
+  price_source?: ChatPriceSource;
+  estimated?: boolean;
   /** ISO 8601 instant. */
   at: string;
   /** Absent means done. "pending" is a reply still being written; it lives only in the page. */
@@ -54,6 +65,9 @@ export interface ChatLine {
   /** The last delta applied to a pending reply, so a replayed one is not added twice. */
   seq?: number;
 }
+
+/** Where a reply's cost came from. Null for an unknown cost, and for one stored before sources were kept. */
+export type ChatPriceSource = "override" | "provider" | "provider_list" | "models_dev" | "estimate" | "not_billed" | null;
 
 export type LineStatus = "done" | "failed" | "stopped" | "pending";
 

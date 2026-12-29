@@ -608,6 +608,13 @@ func (s Store) CommitRound(ctx context.Context, access app.Access, claim app.Cla
 	if err != nil {
 		return err
 	}
+	// The context is the size of the round's own model call alone, never the
+	// summary call's or an earlier round's.
+	var roundContextTokens *int
+	if rc.Turn.UsageArrived {
+		size := rc.Turn.InputTokens + rc.Turn.CacheReadTokens + rc.Turn.CacheWriteTokens + rc.Turn.OutputTokens
+		roundContextTokens = &size
+	}
 	// The round's usage and cost are the summary call's, when there is one,
 	// and the round's own. Any unknown cost makes the round's unknown.
 	in, out := rc.Turn.InputTokens, rc.Turn.OutputTokens
@@ -651,10 +658,11 @@ func (s Store) CommitRound(ctx context.Context, access app.Access, claim app.Cla
 		  price_source = CASE WHEN NOT (cost_known AND $8) THEN NULL WHEN estimated OR $14 THEN 'estimate'
 		    WHEN $15 = '' OR ($15 = 'not_billed' AND cost_micro_usd + $7 > 0) THEN price_source
 		    ELSE $15 END,
-		  context_window = CASE WHEN $16 > 0 THEN $16 ELSE context_window END
+		  context_window = CASE WHEN $16 > 0 THEN $16 ELSE context_window END,
+		  context_tokens = $17
 		WHERE id = $1::uuid`, claim.Job.ReplyID, claim.Job.Round, rawHistory,
 		roundTokens, in, out, roundCost, roundCostKnown, rc.Turn.Model,
-		cacheRead, cacheWrite, reasoning, arrived, estimated, source, rc.Turn.ContextWindow); err != nil {
+		cacheRead, cacheWrite, reasoning, arrived, estimated, source, rc.Turn.ContextWindow, roundContextTokens); err != nil {
 		return fmt.Errorf("chat: commit round: %w", err)
 	}
 	switch rc.End {
@@ -918,9 +926,9 @@ func replyTextTx(ctx context.Context, tx pgx.Tx, chatID, runID string, tail app.
 
 // lineUsageColumns are the chat.lines columns runUsage fills.
 const lineUsageColumns = `input_tokens, output_tokens, cache_read, cache_write, reasoning,
-	cost_micro_usd, price_source, estimated, context_window`
+	cost_micro_usd, price_source, estimated, context_window, context_tokens`
 
-// runUsage is the usage, cost and window of a chat.runs row named run, as a
+// runUsage is the usage, cost, window and context of a chat.runs row named run, as a
 // line stores them: the token counts only when usage arrived, the cost facts
 // only when the cost is known and keepCost, an SQL boolean, holds.
 func runUsage(keepCost string) string {
@@ -929,7 +937,7 @@ func runUsage(keepCost string) string {
 	       CASE WHEN run.usage_arrived THEN run.cache_read END, CASE WHEN run.usage_arrived THEN run.cache_write END,
 	       CASE WHEN run.usage_arrived THEN run.reasoning END,
 	       CASE WHEN ` + known + ` THEN run.cost_micro_usd END, CASE WHEN ` + known + ` THEN run.price_source END,
-	       ` + known + ` AND run.estimated, run.context_window`
+	       ` + known + ` AND run.estimated, run.context_window, run.context_tokens`
 }
 
 // doneLineTx stores the done line of a reply and ends its run.

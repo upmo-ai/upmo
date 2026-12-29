@@ -73,6 +73,24 @@ describe("chat stream rules", () => {
     expect(parseLine("nope")).toBeNull();
   });
 
+  it("UPM-550 2.a keeps the detail of a line event, and refuses a line with a bad count or source", () => {
+    const detailed = stored("r1", "assistant", "Hello", {
+      input_tokens: 100,
+      output_tokens: 50,
+      cache_read: 25,
+      cache_write: 10,
+      reasoning: 15,
+      context_tokens: 185,
+      context_window: 200_000,
+      cost_micro_usd: 17,
+      price_source: "models_dev",
+      estimated: false,
+    });
+    expect(parseLine(JSON.stringify(detailed))).toEqual(detailed);
+    expect(parseLine(JSON.stringify({ ...detailed, context_tokens: -1 }))).toBeNull();
+    expect(parseLine(JSON.stringify({ ...detailed, price_source: "other_provider" }))).toBeNull();
+  });
+
   it("grows the pending reply by each delta, starting it with the first", () => {
     const chat: Chat = { id: "c", lines: [user] };
     const first = withDelta(chat, { lineId: "r1", seq: 1, body: "Hel" });
@@ -253,6 +271,8 @@ function brain(
     decide?: (path: string) => Response | Promise<Response> | undefined;
     // Awaited before a chat read answers, so a test can hold the read.
     readGate?: () => Promise<void> | undefined;
+    // The person's monthly limits; without it the limits read answers 404.
+    limits?: () => unknown;
   } = {},
 ) {
   const failedAt = Date.now() - 60_000;
@@ -290,6 +310,7 @@ function brain(
     }
     if (path === "/api/session" && method === "GET") return Response.json({ user_id: "ada", sign_in_method: "password", has_password: true });
     if (path === "/api/tasks" && method === "GET") return Response.json([]);
+    if (path === "/api/usage/limits" && options.limits) return Response.json(options.limits());
     if (options.listsFail && method === "GET" && ["/api/gateway/routes", "/api/agents", "/api/providers"].includes(path)) {
       return Response.json({ error: "down" }, { status: options.listsFail });
     }
@@ -390,6 +411,7 @@ function renderChat() {
       <App history={history} client={createBrainApi()} />
     </AppProviders>,
   );
+  return history;
 }
 
 function log() {
@@ -687,6 +709,192 @@ describe("chat stream page", () => {
     await waitFor(() => {
       expect(threadReads(calls, failedChatId)).toBeGreaterThanOrEqual(before + 3);
     });
+  });
+});
+
+describe("UPM-550 limits follow the replies", () => {
+  beforeEach(() => {
+    localStorage.clear();
+    FakeEventSource.instances.length = 0;
+    vi.stubGlobal("EventSource", FakeEventSource);
+  });
+
+  afterEach(() => {
+    cleanup();
+    vi.unstubAllGlobals();
+  });
+
+  /** A brain whose person has a US$100.00 limit and has spent what month says, in whole dollars. */
+  function spendingBrain(options: Parameters<typeof brain>[0] = {}) {
+    const month = { spent: 80, held: 0 };
+    const own = () => ({
+      limit_micro_usd: 100_000_000,
+      workspace_limit_micro_usd: null,
+      spent_micro_usd: month.spent * 1_000_000,
+      held_micro_usd: month.held * 1_000_000,
+      workspace_band: "none",
+    });
+    const made = brain({ ...options, limits: () => ({ period_start: "2026-12-01", own: own() }) });
+    vi.stubGlobal("fetch", made.fetcher);
+    const reads = (path: string) => made.calls.filter((call) => call.method === "GET" && call.path === path).length;
+    return { ...made, month, reads };
+  }
+
+  const used = (percent: number) => screen.findByText(`${percent}% of your monthly limit used`);
+
+  it("UPM-550 4.d a send, its first words and its stored reply each read the limits again", async () => {
+    const { month, chats, calls, reads } = spendingBrain();
+    renderChat();
+    const source = await openStream();
+    expect(await used(80)).toBeTruthy();
+
+    month.held = 5;
+    await sendLine("And the venue?");
+    await waitFor(() => expect(sentTo(calls, `/api/chats/${askedId}`)).toHaveLength(1));
+    expect(await screen.findByText("US$5.00 is held for calls in progress")).toBeTruthy();
+    expect(await used(85)).toBeTruthy();
+
+    month.held = 4;
+    act(() => {
+      source.emit("delta", { line_id: "r1", seq: 1, body: "Hel" }, "e1");
+    });
+    expect(await screen.findByText("US$4.00 is held for calls in progress")).toBeTruthy();
+
+    month.held = 0;
+    month.spent = 90;
+    const lists = reads("/api/chats");
+    const reply = stored("r1", "assistant", "Hello there.", { status: "done", reply_to: "u1" });
+    chats[0].lines = [...chats[0].lines, reply];
+    act(() => {
+      source.emit("line", reply, "e2");
+    });
+    expect(await used(90)).toBeTruthy();
+    expect(screen.queryByText(/is held for calls in progress/)).toBeNull();
+    expect(reads("/api/chats")).toBeGreaterThan(lists);
+
+    // The same line read again is not a new reply.
+    await pause(100);
+    const after = reads("/api/usage/limits");
+    const threads = threadReads(calls, askedId);
+    act(() => {
+      source.emit("line", reply, "e3");
+      source.emit("end", {}, "e4");
+    });
+    await waitFor(() => expect(threadReads(calls, askedId)).toBeGreaterThan(threads));
+    await pause(100);
+    expect(reads("/api/usage/limits")).toBe(after);
+  });
+
+  it("UPM-550 4.d a reply found by polling after a reload reads the chat list and the limits again", async () => {
+    const { month, chats, reads } = spendingBrain({ pendingMarker: true });
+    renderChat();
+    // The stream never opens, so the page polls for the reply it found owed.
+    expect(await within(await screen.findByRole("log", { name: "Messages" })).findByText("Thinking")).toBeTruthy();
+    expect(await used(80)).toBeTruthy();
+    const lists = reads("/api/chats");
+
+    month.spent = 90;
+    chats[0].lines = [user, stored("r1", "assistant", "Hello there.", { status: "done", reply_to: "u1" })];
+    expect(await within(log()).findByText("Hello there.")).toBeTruthy();
+    expect(await used(90)).toBeTruthy();
+    expect(reads("/api/chats")).toBeGreaterThan(lists);
+  });
+
+  it("UPM-550 4.d a retry reads the limits when it is accepted and when polling finds its reply", async () => {
+    const { month, chats, reads } = spendingBrain();
+    renderChat();
+    const list = await screen.findByRole("navigation", { name: "Chat list" });
+    fireEvent.click(await within(list).findByRole("button", { name: /Summarize the prices/ }));
+    expect(await within(log()).findByText("No model could answer.")).toBeTruthy();
+    expect(await used(80)).toBeTruthy();
+
+    month.held = 5;
+    fireEvent.click(within(log()).getByRole("button", { name: "Retry" }));
+    expect(await screen.findByText("US$5.00 is held for calls in progress")).toBeTruthy();
+
+    month.held = 0;
+    month.spent = 90;
+    const lists = reads("/api/chats");
+    chats[1].lines = [stored("u2", "user", "Summarize the prices"), stored("r2", "assistant", "Here they are.", { status: "done", reply_to: "u2" })];
+    expect(await within(log()).findByText("Here they are.")).toBeTruthy();
+    expect(await used(90)).toBeTruthy();
+    await waitFor(() => expect(reads("/api/chats")).toBeGreaterThan(lists));
+  });
+
+  it("UPM-550 4.d a send completed by polling reads the chat list and limits again", async () => {
+    const { month, chats, calls, reads } = spendingBrain();
+    renderChat();
+    expect(await used(80)).toBeTruthy();
+
+    // The stream stays closed, so the page polls after sending.
+    month.held = 5;
+    await sendLine("And the venue?");
+    await waitFor(() => expect(sentTo(calls, `/api/chats/${askedId}`)).toHaveLength(1));
+    expect(await screen.findByText("US$5.00 is held for calls in progress")).toBeTruthy();
+
+    month.held = 0;
+    month.spent = 90;
+    const lists = reads("/api/chats");
+    const limitsBefore = reads("/api/usage/limits");
+    chats[0].lines = [...chats[0].lines, stored("r1", "assistant", "By polling.", { status: "done", reply_to: "u1" })];
+    expect(await within(log()).findByText("By polling.")).toBeTruthy();
+    expect(await used(90)).toBeTruthy();
+    expect(screen.queryByText(/is held for calls in progress/)).toBeNull();
+    expect(reads("/api/usage/limits")).toBeGreaterThan(limitsBefore);
+    await waitFor(() => expect(reads("/api/chats")).toBeGreaterThan(lists));
+  });
+
+  it("UPM-550 4.d leaving chat while a reply is pending and returning after it lands refreshes limits and the chat list", async () => {
+    const { month, chats, calls, reads } = spendingBrain();
+    const history = renderChat();
+    await openStream();
+    expect(await used(80)).toBeTruthy();
+
+    month.held = 5;
+    await sendLine("And the venue?");
+    await waitFor(() => expect(sentTo(calls, `/api/chats/${askedId}`)).toHaveLength(1));
+    expect(await screen.findByText("US$5.00 is held for calls in progress")).toBeTruthy();
+
+    // Leave Chat while the reply is pending, then complete it before returning.
+    history.push("/usage");
+    await waitFor(() => expect(screen.queryByRole("log", { name: "Messages" })).toBeNull());
+    month.held = 0;
+    month.spent = 90;
+    chats[0].lines = [...chats[0].lines, stored("r1", "assistant", "Landed while away.", { status: "done", reply_to: "u1" })];
+    const lists = reads("/api/chats");
+    const limitsBefore = reads("/api/usage/limits");
+
+    history.push("/chat");
+    await openStream();
+    expect(await within(await screen.findByRole("log", { name: "Messages" })).findByText("Landed while away.")).toBeTruthy();
+    expect(await used(90)).toBeTruthy();
+    expect(screen.queryByText(/is held for calls in progress/)).toBeNull();
+    expect(reads("/api/usage/limits")).toBeGreaterThan(limitsBefore);
+    await waitFor(() => expect(reads("/api/chats")).toBeGreaterThan(lists));
+  });
+
+  it("UPM-550 4.d a failed limits read leaves the thread and Send working under one notice", async () => {
+    const { fetcher, calls } = brain();
+    vi.stubGlobal("fetch", fetcher);
+    renderChat();
+    await openStream();
+    expect(await screen.findAllByText("Monthly limit status is unavailable.")).toHaveLength(1);
+    expect(screen.queryByText(/monthly limit used|limit reached/i)).toBeNull();
+    await sendLine("And the venue?");
+    await waitFor(() => expect(sentTo(calls, `/api/chats/${askedId}`)).toEqual([{ body: "And the venue?" }]));
+  });
+
+  it("UPM-550 2.c reads the pinned model's price from the brain, and none for Auto or a route", async () => {
+    const { calls } = spendingBrain(pickLists);
+    const priced = () => calls.filter((call) => call.path.includes("/pricing")).map((call) => call.path);
+    renderChat();
+    await openStream();
+    await choose("Model or route", "chat", "Routes");
+    await choose("Model or route", "Auto");
+    await choose("Agent", "Writer");
+    expect(priced()).toEqual([]);
+    await choose("Model or route", "gpt-x");
+    await waitFor(() => expect(priced()).toEqual(["/api/providers/acc-own/pricing?model=gpt-x"]));
   });
 });
 

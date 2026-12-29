@@ -205,4 +205,23 @@ describe("usage stub", () => {
     expect("rows" in (await api.usageLimits())).toBe(false);
     await expect(api.workspaceUsage(7, "person")).rejects.toMatchObject({ status: 403 });
   });
+
+  it("UPM-550 5.b the stub keeps a member's workspace band and strips both workspace totals", async () => {
+    const own = {
+      limit_micro_usd: null,
+      workspace_limit_micro_usd: 200_000_000,
+      spent_micro_usd: 0,
+      held_micro_usd: 0,
+      workspace_band: "80%" as const,
+    };
+    const api = createStubApi({
+      usageLimits: {
+        period_start: "2026-12-01",
+        own: { ...own, workspace_spent_micro_usd: 160_000_000, workspace_held_micro_usd: 0 },
+      },
+    });
+    expect((await api.usageLimits()).own.workspace_spent_micro_usd).toBe(160_000_000);
+    await api.me.viewAs("member");
+    expect((await api.usageLimits()).own).toEqual(own);
+  });
 });

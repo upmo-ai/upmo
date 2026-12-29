@@ -542,6 +542,85 @@ describe("toChatSummary", () => {
   });
 });
 
+describe("UPM-550 reply detail", () => {
+  const legacy = {
+    id: "r1",
+    role: "assistant",
+    body: "Done.",
+    model: "claude-opus-5-5",
+    tokens: 185,
+    cost_usd: 0.000017,
+    at: "2026-12-28T09:12:00Z",
+  };
+  const detailed = {
+    ...legacy,
+    input_tokens: 100,
+    output_tokens: 50,
+    cache_read: 25,
+    cache_write: 10,
+    reasoning: 15,
+    context_tokens: 185,
+    context_window: 200_000,
+    cost_micro_usd: 17,
+    price_source: "provider",
+    estimated: false,
+  };
+
+  it("UPM-550 2.a keeps every detail field, real zeros included", () => {
+    expect(toChatLine(detailed)).toEqual(detailed);
+    const zeros = { ...detailed, input_tokens: 0, output_tokens: 0, cache_read: 0, cache_write: 0, reasoning: 0, context_tokens: 0, cost_micro_usd: 0 };
+    expect(toChatLine(zeros)).toEqual(zeros);
+  });
+
+  it("UPM-550 2.a refuses a count, window or cost that is negative, fractional, unsafe or not a number", () => {
+    for (const key of [
+      "tokens",
+      "input_tokens",
+      "output_tokens",
+      "cache_read",
+      "cache_write",
+      "reasoning",
+      "context_tokens",
+      "context_window",
+      "cost_micro_usd",
+    ]) {
+      for (const bad of [-1, 1.5, Number.MAX_SAFE_INTEGER + 1, "5", true]) {
+        expect(() => toChatLine({ ...detailed, [key]: bad }), `${key} ${String(bad)}`).toThrow(`The brain sent no ${key}.`);
+      }
+    }
+    for (const bad of [-1, Number.POSITIVE_INFINITY, Number.NaN, "5"]) {
+      expect(() => toChatLine({ ...detailed, cost_usd: bad }), `cost_usd ${String(bad)}`).toThrow("The brain sent no cost_usd.");
+    }
+  });
+
+  it("UPM-550 2.a reads each price source and refuses any other", () => {
+    for (const source of ["override", "provider", "provider_list", "models_dev", "estimate", "not_billed", null]) {
+      expect(toChatLine({ ...detailed, price_source: source }).price_source).toBe(source);
+    }
+    for (const bad of ["other_provider", "none", "unknown", "", 7]) {
+      expect(() => toChatLine({ ...detailed, price_source: bad }), `${bad}`).toThrow("unknown price_source");
+    }
+    expect(() => toChatLine({ ...detailed, estimated: "true" })).toThrow("no estimated");
+  });
+
+  it("UPM-550 2.a accepts a legacy line without the detail, and nulls in its place", () => {
+    expect(toChatLine(legacy)).toEqual(legacy);
+    const nulls = {
+      input_tokens: null,
+      output_tokens: null,
+      cache_read: null,
+      cache_write: null,
+      reasoning: null,
+      context_tokens: null,
+      context_window: null,
+      cost_micro_usd: null,
+      price_source: null,
+    };
+    const line = toChatLine({ ...legacy, cost_usd: null, ...nulls });
+    for (const key of Object.keys(nulls)) expect(line[key as keyof typeof line] ?? null, `${key}`).toBeNull();
+  });
+});
+
 describe("toChat and toChatLine", () => {
   const userLine = {
     id: "01990000-0000-7000-8000-00000000l101",
@@ -632,6 +711,7 @@ describe("toChat and toChatLine", () => {
     expect(() => toChatLine({ ...assistantLine, role: "system" })).toThrow("unknown role");
     expect(() => toChatLine({ ...assistantLine, model: undefined })).toThrow("no model");
     expect(() => toChatLine({ ...assistantLine, cost_usd: "0.0031" })).toThrow("no cost_usd");
+    expect(() => toChatLine({ ...assistantLine, cost_usd: -1 })).toThrow("no cost_usd");
     expect(() => toChat({ id: "01990000-0000-7000-8000-0000000000c1", lines: "none" })).toThrow("no lines");
   });
 
@@ -916,6 +996,16 @@ describe("provider catalog and prices", () => {
       },
       warnings: [{ rate: "input", override: 290_000, base: 3_000_000, base_source: "provider" }],
     });
+  });
+
+  it("UPM-550 2.b keeps a context window, leaves an absent one out and refuses a bad one", () => {
+    const merged = { model: "model-a", sources: {} };
+    expect("context_window" in toModelPricing({ merged })).toBe(false);
+    expect(toModelPricing({ merged: { ...merged, context_window: 200_000 } }).context_window).toBe(200_000);
+    expect(toModelPricing({ merged: { ...merged, context_window: 0 } }).context_window).toBe(0);
+    for (const bad of [-1, 1.5, "200000", Number.MAX_SAFE_INTEGER + 1]) {
+      expect(() => toModelPricing({ merged: { ...merged, context_window: bad } }), `${bad}`).toThrow("no context_window");
+    }
   });
 
   it("sends every override rate in micro-USD, null where it is not set", () => {

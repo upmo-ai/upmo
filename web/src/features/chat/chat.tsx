@@ -1,7 +1,7 @@
-import { Anchor, Card, Stack, Text, ThemeIcon, Title, Tooltip, useMantineTheme } from "@mantine/core";
+import { Anchor, Card, Popover, Progress, Stack, Text, ThemeIcon, Title, Tooltip, useMantineTheme } from "@mantine/core";
 import { useMediaQuery } from "@mantine/hooks";
-import { IconCheck, IconGitBranch, IconLayoutSidebar, IconPencil, IconPlus, IconRefresh, IconSearch, IconServer, IconTrash } from "@tabler/icons-react";
-import { useQuery, useQueryClient } from "@tanstack/react-query";
+import { IconCheck, IconGitBranch, IconInfoCircle, IconLayoutSidebar, IconPencil, IconPlus, IconRefresh, IconSearch, IconServer, IconTrash } from "@tabler/icons-react";
+import { useQuery, useQueryClient, type QueryClient } from "@tanstack/react-query";
 import { Link } from "@tanstack/react-router";
 import { Fragment, useCallback, useEffect, useLayoutEffect, useRef, useState, type ChangeEvent } from "react";
 import { Button, ChatMessage, ChatThread, Composer, CopyButton, IconButton, Input, StatusAlert, Wordmark } from "@upmo-ai/components";
@@ -15,8 +15,11 @@ import {
   chatShareQueryKey,
   chatsQueryKey,
   gatewayRoutesQueryKey,
+  meQueryKey,
+  providerPricingQueryKey,
   providersQueryKey,
   sessionQueryKey,
+  usageLimitsQueryKey,
   useApi,
   useWrite,
   type Chat,
@@ -30,7 +33,23 @@ import { canAccessAdminPath, sampleAdminPermissions } from "../identity/rules";
 import { ShareDialog } from "../identity/share-dialog";
 import { MarkdownView } from "../artifacts/markdown-view";
 import { ShellIcon } from "../../ui/icons";
-import { awaitingReply, formatCost, formatDurationMs, formatTokenPair, groupByDay, holdRefusal, sendRefusal } from "./format";
+import { formatMicroUsd, formatTokens } from "../usage/format";
+import {
+  awaitingReply,
+  contextMeter,
+  costState,
+  formatCost,
+  formatDurationMs,
+  formatExactMicroUsd,
+  formatTokenPair,
+  groupByDay,
+  holdRefusal,
+  latestContextReply,
+  replyCost,
+  sendRefusal,
+  spendMeter,
+  type CostState,
+} from "./format";
 import { HoldAnnouncer, HoldCard } from "./hold-card";
 import {
   AUTO,
@@ -47,7 +66,7 @@ import {
   type Picks,
 } from "./picks";
 import { attemptsText, keepPending, limitText, noticeText, resetText, stoppedAtLimit, useChatStream } from "./stream";
-import type { ChatAttempt } from "./types";
+import type { ChatAttempt, ChatPriceSource } from "./types";
 
 import "./chat.css";
 
@@ -120,6 +139,204 @@ function LimitStop({ limit }: { limit: Required<ChatAttempt> }) {
       )}
       {resetText(limit.resets_on)}
     </Text>
+  );
+}
+
+const costStateNames: Record<CostState, string> = {
+  not_billed: "Not billed",
+  unknown: "Unknown",
+  estimated: "Estimated",
+  exact: "Exact",
+};
+
+const priceSourceNames: Record<NonNullable<ChatPriceSource>, string> = {
+  override: "Override",
+  provider: "Provider",
+  provider_list: "Provider list",
+  models_dev: "Models.dev",
+  estimate: "Estimate",
+  not_billed: "Not billed",
+};
+
+/** Everything stored about a reply's tokens and cost, a line each. A count that is not known is never a 0. */
+function detailRows(line: ChatLine): string[] {
+  const { input_tokens: input, output_tokens: output, cache_read: read, cache_write: write, reasoning, context_tokens: context } = line;
+  const count = (label: string, value: number | null | undefined) =>
+    `${label}: ${value == null ? "Unavailable" : formatTokens(value)}`;
+  const rows = [input, output, read, write, reasoning, context].every((value) => value == null)
+    ? ["Token breakdown unavailable"]
+    : [
+        count("Input tokens", input),
+        count("Output tokens", output),
+        count("Reasoning tokens", reasoning),
+        ...(reasoning == null ? [] : ["Reasoning is part of output"]),
+        count("Cache read", read),
+        count("Cache write", write),
+        ...(input == null || output == null || read == null || write == null
+          ? []
+          : [count("Total tokens", input + output + read + write)]),
+        count("Context tokens", context),
+      ];
+  const state = costState(line);
+  const cost =
+    state === "not_billed"
+      ? formatCost(0)
+      : line.cost_micro_usd != null
+        ? formatExactMicroUsd(line.cost_micro_usd)
+        : formatCost(line.cost_usd);
+  rows.push(`Cost: ${cost}`, `State: ${costStateNames[state]}`);
+  if (state !== "unknown") {
+    const source = state === "estimated" ? "estimate" : line.price_source;
+    rows.push(`Price source: ${source ? priceSourceNames[source] : "Legacy price"}`);
+  }
+  return rows;
+}
+
+/** A stored reply's model, tokens, time and cost in short, and the button that opens the rest. */
+function ReplyMeta({ line }: { line: ChatLine }) {
+  const [opened, setOpened] = useState(false);
+  const buttonRef = useRef<HTMLButtonElement>(null);
+  const wasOpen = useRef(false);
+  const focusDetail = useCallback((el: HTMLUListElement | null) => {
+    el?.focus();
+  }, []);
+  useEffect(() => {
+    if (opened) {
+      wasOpen.current = true;
+    } else if (wasOpen.current) {
+      wasOpen.current = false;
+      buttonRef.current?.focus();
+    }
+  }, [opened]);
+  const tokenLabel =
+    line.input_tokens != null && line.output_tokens != null
+      ? formatTokenPair(line.input_tokens, line.output_tokens)
+      : line.tokens != null
+        ? `${line.tokens} tokens`
+        : null;
+  const durationLabel = line.duration_ms != null ? formatDurationMs(line.duration_ms) : null;
+  const costLabel = costState(line) === "not_billed" ? formatCost(0) : replyCost(line);
+  return (
+    <>
+      <span>{[line.model ?? "Upmo", tokenLabel, durationLabel, costLabel].filter(Boolean).join(" · ")}</span>
+      <Popover
+        opened={opened}
+        onChange={setOpened}
+        position="bottom-start"
+        trapFocus
+        hideDetached={false}
+        transitionProps={{ duration: 0 }}
+      >
+        <Popover.Target>
+          <IconButton
+            aria-label="Reply details"
+            variant="subtle"
+            size={24}
+            className="chat-line-action-btn"
+            onClick={(e) => {
+              buttonRef.current = e.currentTarget;
+              setOpened((v) => !v);
+            }}
+          >
+            <IconInfoCircle size={15} stroke={1.75} aria-hidden="true" />
+          </IconButton>
+        </Popover.Target>
+        <Popover.Dropdown>
+          <ul
+            ref={focusDetail}
+            className="chat-reply-detail"
+            tabIndex={-1}
+            onKeyDown={(e) => {
+              if (e.key === "Escape") {
+                e.stopPropagation();
+                setOpened(false);
+              }
+            }}
+          >
+            {detailRows(line).map((row) => (
+              <li key={row}>{row}</li>
+            ))}
+          </ul>
+        </Popover.Dropdown>
+      </Popover>
+    </>
+  );
+}
+
+// Keep the per-chat seen-reply baseline on the QueryClient so navigating away
+// from Chat while a reply is pending and returning after it lands still sees
+// the new reply and refreshes limits and the chat list.
+const seenRepliesByClient = new WeakMap<QueryClient, Map<string, ReadonlySet<string>>>();
+
+function seenRepliesFor(queryClient: QueryClient): Map<string, ReadonlySet<string>> {
+  let map = seenRepliesByClient.get(queryClient);
+  if (!map) {
+    map = new Map();
+    seenRepliesByClient.set(queryClient, map);
+  }
+  return map;
+}
+
+const heldNote = (held: number) => (held > 0 ? <span>{`${formatMicroUsd(held)} is held for calls in progress`}</span> : null);
+
+/**
+ * How full the context is and how near the monthly limits are, under the
+ * chat's title. A pinned model is measured by its own window alone, so the
+ * reply's window never stands in for one still loading or not known. A person
+ * without usage:view is sent the workspace's cap but no spend, and sees words only.
+ */
+function ChatHeaderMeters({ lines, pin, pinUnread }: { lines: readonly ChatLine[]; pin: ChatPicks["pin"]; pinUnread: boolean }) {
+  const api = useApi();
+  const me = useQuery({ queryKey: meQueryKey(), queryFn: () => api.me.current() });
+  const limits = useQuery({
+    queryKey: [...usageLimitsQueryKey(), me.data?.memberId ?? "", me.data?.view ?? ""],
+    queryFn: () => api.usageLimits(),
+    enabled: me.isSuccess,
+  });
+  const pricing = useQuery({
+    queryKey: providerPricingQueryKey(pin?.account_id ?? "", pin?.model ?? ""),
+    queryFn: () => api.providers.pricing(pin?.account_id ?? "", pin?.model ?? ""),
+    enabled: pin !== undefined,
+  });
+
+  const reply = pinUnread ? undefined : latestContextReply(lines, pin !== undefined);
+  const pinWindow = pricing.isSuccess ? pricing.data.context_window : undefined;
+  const context = reply?.context_tokens == null ? null : contextMeter(reply.context_tokens, pin ? pinWindow : reply.context_window);
+
+  const own = limits.isSuccess ? limits.data.own : undefined;
+  const mine = own && spendMeter(own.spent_micro_usd, own.held_micro_usd, own.limit_micro_usd);
+  const { workspace_spent_micro_usd: spent, workspace_held_micro_usd: held, workspace_limit_micro_usd: cap } = own ?? {};
+  const shared = spent != null && held != null && cap != null ? { ...spendMeter(spent, held, cap), held, cap } : undefined;
+  const reached = own?.workspace_band === "reached" || shared?.state === "reached";
+  const near = own?.workspace_band === "80%" || shared?.state === "near";
+
+  const showMine = mine !== undefined && mine.state !== "hidden";
+  if (!context && !showMine && !reached && !near && !limits.isError) return null;
+  return (
+    <div className="chat-header-meters">
+      {context ? (
+        <div className="chat-meter">
+          <span>{context.text}</span>
+          <Progress className="chat-context-bar" size="sm" value={context.percent} aria-label="Context used" />
+        </div>
+      ) : null}
+      {own && showMine ? (
+        <div className="chat-meter" role="group" aria-label="Your monthly limit" data-state={mine.state}>
+          <span>{mine.state === "reached" ? "Monthly limit reached" : `${mine.percent}% of your monthly limit used`}</span>
+          {mine.state === "near" ? heldNote(own.held_micro_usd) : null}
+        </div>
+      ) : null}
+      {reached || near ? (
+        <div className="chat-meter chat-workspace-meter" role="group" aria-label="Workspace monthly limit" data-state={reached ? "reached" : "near"}>
+          {reached ? <span>Workspace monthly limit reached</span> : shared ? null : <span>Workspace monthly limit warning</span>}
+          {shared ? (
+            <span>{`Workspace: ${formatMicroUsd(shared.used)} / ${formatMicroUsd(shared.cap)} (${shared.percent}%)`}</span>
+          ) : null}
+          {shared && !reached ? heldNote(shared.held) : null}
+        </div>
+      ) : null}
+      {limits.isError ? <StatusAlert tone="attention">Monthly limit status is unavailable.</StatusAlert> : null}
+    </div>
   );
 }
 
@@ -359,6 +576,8 @@ export function ChatPage() {
   const agentsKnown = agentList.isSuccess;
   const routesKnown = gatewayRoutes.isSuccess;
   const modelsKnown = accountList.isSuccess;
+  // A remembered model cannot be told from one that is gone until the providers are read.
+  const pinUnread = accountList.data === undefined && remembered.target !== AUTO && !remembered.target.startsWith(ROUTE_PREFIX);
   // Nothing usable anywhere: no model and no route can answer, so the thread
   // guides the person to a provider first. Only lists that loaded may say
   // so, or a slow brain would flash the guide.
@@ -432,6 +651,7 @@ export function ChatPage() {
         void queryClient.invalidateQueries({ queryKey: chatQueryKey(input.id) });
         setSentCounts((counts) => ({ ...counts, [input.id]: (counts[input.id] ?? 0) + 1 }));
         setAsked((before) => ({ ...before, [input.id]: true }));
+        void queryClient.invalidateQueries({ queryKey: usageLimitsQueryKey() });
       },
       onError: (error, input) => {
         awaited.current.delete(input.id);
@@ -453,6 +673,7 @@ export function ChatPage() {
       shown: true,
       onSuccess: (_, input) => {
         setAsked((before) => ({ ...before, [input.id]: true }));
+        void queryClient.invalidateQueries({ queryKey: usageLimitsQueryKey() });
       },
       onError: (error, input) => {
         setRetrying((ids) => new Set([...ids].filter((id) => id !== input.lineId)));
@@ -525,6 +746,7 @@ export function ChatPage() {
     {
       shown: true,
       onSuccess: (created) => {
+        seenRepliesFor(queryClient).set(created.id, new Set());
         setSelectedId(created.id);
         dismissDrawer();
       },
@@ -535,6 +757,7 @@ export function ChatPage() {
   const create = useWrite(() => api.chats.create(), [chatsQueryKey()], {
     shown: true,
     onSuccess: (created) => {
+      seenRepliesFor(queryClient).set(created.id, new Set());
       setSelectedId(created.id);
       dismissDrawer();
     },
@@ -564,16 +787,32 @@ export function ChatPage() {
     },
   );
 
-  // The reply has landed in the chat it was awaited in: read it out, and bring
-  // the list's preview and time up to date.
+  // The reply has landed in the chat it was awaited in: read it out.
   useEffect(() => {
     const last = lines.at(-1);
     if (activeId === undefined || !awaited.current.has(activeId)) return;
     if (last?.role !== "assistant" || last.status === "pending" || last.id === awaited.current.get(activeId)) return;
     awaited.current.delete(activeId);
     setAnnouncement(last.body);
-    void queryClient.invalidateQueries({ queryKey: chatsQueryKey() });
-  }, [lines, activeId, queryClient]);
+  }, [lines, activeId]);
+
+  // A reply that is new to the open chat, however it got here (the stream, a
+  // poll or a reload), moved the month's spend; once stored it also moved the
+  // list's preview and time. Its first words count once and its stored line once.
+  const threadRead = thread.data !== undefined;
+  useEffect(() => {
+    if (activeId === undefined || !threadRead) return;
+    const replies = lines
+      .filter((line) => line.role === "assistant")
+      .map((line) => ({ key: line.status === "pending" ? `pending:${line.id}` : line.id, stored: line.status !== "pending" }));
+    const seenReplies = seenRepliesFor(queryClient);
+    const seen = seenReplies.get(activeId);
+    seenReplies.set(activeId, new Set([...(seen ?? []), ...replies.map((reply) => reply.key)]));
+    if (!seen) return;
+    const fresh = replies.filter((reply) => !seen.has(reply.key));
+    if (fresh.length > 0) void queryClient.invalidateQueries({ queryKey: usageLimitsQueryKey() });
+    if (fresh.some((reply) => reply.stored)) void queryClient.invalidateQueries({ queryKey: chatsQueryKey() });
+  }, [lines, threadRead, activeId, queryClient]);
 
   // The server answers the search: no client-side filtering of the list.
   const needle = query.trim().toLocaleLowerCase("en-GB");
@@ -687,7 +926,12 @@ export function ChatPage() {
       </>
     );
   };
-  const lineActions = (line: ChatLine) => <div className="chat-line-actions">{lineActionButtons(line)}</div>;
+  const lineActions = (line: ChatLine) => (
+    <div className="chat-line-actions">
+      <ReplyMeta line={line} />
+      {lineActionButtons(line)}
+    </div>
+  );
 
   const handleDraftChange = (value: string) => {
     setDraft(value);
@@ -888,6 +1132,7 @@ export function ChatPage() {
                 <IconTrash size={16} stroke={1.75} aria-hidden="true" />
               </IconButton>
             ) : null}
+            <ChatHeaderMeters lines={thread.isError ? noLines : lines} pin={currentPicks().pin} pinUnread={pinUnread} />
           </div>
 
           <HoldAnnouncer hold={hold} />
@@ -984,16 +1229,6 @@ export function ChatPage() {
                   </div>
                 );
               }
-              const tokenLabel =
-                line.input_tokens != null && line.output_tokens != null
-                  ? formatTokenPair(line.input_tokens, line.output_tokens)
-                  : line.tokens != null
-                    ? `${line.tokens} tokens`
-                    : null;
-              const durationLabel = line.duration_ms != null ? formatDurationMs(line.duration_ms) : null;
-              const metaText = [line.model ?? "Upmo", tokenLabel, durationLabel, formatCost(line.cost_usd)]
-                .filter(Boolean)
-                .join(" · ");
               return (
                 <ChatMessage
                   key={line.id}
@@ -1004,7 +1239,7 @@ export function ChatPage() {
                 >
                   <MarkdownView source={line.body} />
                   <div className="upmo-chat-msg__meta chat-reply-meta">
-                    <span>{metaText}</span>
+                    <ReplyMeta line={line} />
                     {line.body ? <CopyButton value={line.body} label="Copy reply" copiedLabel="Copied" size={15} /> : null}
                     {lineActionButtons(line)}
                   </div>

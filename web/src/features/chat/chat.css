@@ -238,6 +238,7 @@
 
 .chat-thread-header {
   display: flex;
+  flex-wrap: wrap;
   align-items: center;
   justify-content: space-between;
   gap: var(--space-2);
@@ -257,12 +258,55 @@
   align-items: center;
   gap: var(--space-2);
   min-width: 0;
-  flex: 1 1 auto;
+  /* From nothing up, so a long title is cut short and never wraps Share and Delete off the first row. */
+  flex: 1 1 0;
 }
 
 /* The title gives way first, so Share and Delete never clip. */
 .chat-thread-header > :not(.chat-thread-header-left) {
   flex-shrink: 0;
+}
+
+/* A row of its own under the title and actions, at every width. */
+.chat-thread-header > .chat-header-meters {
+  display: flex;
+  flex: 1 0 100%;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: var(--space-1) var(--space-4);
+  min-width: 0;
+  font-size: 12px;
+  color: var(--ink-muted);
+  font-variant-numeric: tabular-nums;
+}
+
+.chat-meter {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: var(--space-1) var(--space-2);
+  min-width: 0;
+}
+
+.chat-meter[data-state="near"] > :first-child {
+  color: var(--warning);
+}
+
+.chat-meter[data-state="reached"] > :first-child {
+  color: var(--danger);
+}
+
+.chat-context-bar {
+  width: 80px;
+}
+
+.chat-reply-detail {
+  margin: 0;
+  padding: 0;
+  list-style: none;
+  font-size: 12px;
+  line-height: 1.6;
+  font-variant-numeric: tabular-nums;
 }
 
 .chat-rename {
@@ -408,8 +452,12 @@
 
 .chat-line-actions {
   display: flex;
+  flex-wrap: wrap;
   align-items: center;
   gap: var(--space-1);
+  font-size: var(--text-caption-size);
+  color: var(--ink-muted);
+  font-variant-numeric: tabular-nums;
 }
 
 /* Align action icons under the assistant reply column (24px avatar + gap) on

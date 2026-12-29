@@ -1817,7 +1817,7 @@ func TestAFirstChatWithNoRouteRepliesFromTheOwnAccount(t *testing.T) {
 
 // detailKeys are the token, cost and window fields of a line on the wire.
 var detailKeys = []string{"tokens", "input_tokens", "output_tokens", "cache_read", "cache_write", "reasoning",
-	"cost_micro_usd", "cost_usd", "price_source", "estimated", "context_window"}
+	"cost_micro_usd", "cost_usd", "price_source", "estimated", "context_window", "context_tokens"}
 
 // detailOf writes the detailKeys of a line's JSON as key=raw, or key absent.
 func detailOf(t *testing.T, raw []byte) string {
@@ -1895,7 +1895,7 @@ func TestChatReplyTokenDetailAndCostStates(t *testing.T) {
 	// 1.a: the full breakdown. Reasoning is part of the output and not added again.
 	chatID, replyID := replyOnce(t, r, usage{Model: "m1", In: 100, Out: 50, CacheRead: 25, CacheWrite: 10, Reason: 15, Arrived: true,
 		Cost: i64(17), PriceSource: "provider", Window: 200000})
-	want := `tokens=185 input_tokens=100 output_tokens=50 cache_read=25 cache_write=10 reasoning=15 cost_micro_usd=17 cost_usd=0.000017 price_source="provider" estimated=false context_window=200000`
+	want := `tokens=185 input_tokens=100 output_tokens=50 cache_read=25 cache_write=10 reasoning=15 cost_micro_usd=17 cost_usd=0.000017 price_source="provider" estimated=false context_window=200000 context_tokens=185`
 	if got := detailOf(t, readLine(t, mux, chatID, replyID)); got != want {
 		t.Errorf("1.a line =\n%s\nwant\n%s", got, want)
 	}
@@ -1934,7 +1934,7 @@ func TestChatReplyTokenDetailAndCostStates(t *testing.T) {
 
 	// 1.b: usage that never arrived is null in the store and absent on the wire, never 0.
 	chatID, replyID = replyOnce(t, r, usage{Model: "m1", Arrived: false, PriceSource: "unknown", Window: 128000})
-	want = `tokens=0 input_tokens absent output_tokens absent cache_read absent cache_write absent reasoning absent cost_micro_usd=null cost_usd=null price_source=null estimated=false context_window=128000`
+	want = `tokens=0 input_tokens absent output_tokens absent cache_read absent cache_write absent reasoning absent cost_micro_usd=null cost_usd=null price_source=null estimated=false context_window=128000 context_tokens absent`
 	if got := detailOf(t, readLine(t, mux, chatID, replyID)); got != want {
 		t.Errorf("1.b line =\n%s\nwant\n%s", got, want)
 	}
@@ -1961,7 +1961,7 @@ func TestChatReplyTokenDetailAndCostStates(t *testing.T) {
 			`cost_micro_usd=null cost_usd=null price_source=null estimated=false`},
 	} {
 		chatID, replyID := replyOnce(t, r, tc.u)
-		want := `tokens=7 input_tokens=3 output_tokens=4 cache_read=0 cache_write=0 reasoning=0 ` + tc.want + ` context_window absent`
+		want := `tokens=7 input_tokens=3 output_tokens=4 cache_read=0 cache_write=0 reasoning=0 ` + tc.want + ` context_window absent context_tokens=7`
 		if got := detailOf(t, readLine(t, mux, chatID, replyID)); got != want {
 			t.Errorf("2.a %s line =\n%s\nwant\n%s", tc.name, got, want)
 		}
@@ -1976,6 +1976,9 @@ func TestChatReplyTokenDetailAndCostStates(t *testing.T) {
 		"source no cost":      `INSERT INTO chat.lines (chat_id, seq, body, role, model, price_source) VALUES ($1::uuid, 94, 'x', 'assistant', 'm', 'provider')`,
 		"zero window":         `INSERT INTO chat.lines (chat_id, seq, body, role, model, context_window) VALUES ($1::uuid, 95, 'x', 'assistant', 'm', 0)`,
 		"user with window":    `INSERT INTO chat.lines (chat_id, seq, body, role, context_window) VALUES ($1::uuid, 96, 'x', 'user', 1000)`,
+		"negative context":    `INSERT INTO chat.lines (chat_id, seq, body, role, model, context_tokens) VALUES ($1::uuid, 97, 'x', 'assistant', 'm', -1)`,
+		"user with context":   `INSERT INTO chat.lines (chat_id, seq, body, role, context_tokens) VALUES ($1::uuid, 98, 'x', 'user', 0)`,
+		"negative run":        `UPDATE chat.runs SET context_tokens = -1 WHERE chat_id = $1::uuid`,
 	} {
 		_, err := r.owner.Exec(ctx, insert, chatID)
 		var pgErr *pgconn.PgError
@@ -2057,7 +2060,7 @@ func TestUsageLimitsAndChatReadNeverScanLedger(t *testing.T) {
 	t.Cleanup(traced.Close)
 	mux := http.NewServeMux()
 	chat.Handler{Book: chat.NewStore(traced, r.work), Access: func(*http.Request) (chat.Access, bool) { return ownerAccess, true }}.Mount(mux, nil)
-	want := `tokens=185 input_tokens=100 output_tokens=50 cache_read=25 cache_write=10 reasoning=15 cost_micro_usd=17 cost_usd=0.000017 price_source="provider" estimated=false context_window=200000`
+	want := `tokens=185 input_tokens=100 output_tokens=50 cache_read=25 cache_write=10 reasoning=15 cost_micro_usd=17 cost_usd=0.000017 price_source="provider" estimated=false context_window=200000 context_tokens=185`
 	if got := detailOf(t, readLine(t, mux, chatID, replyID)); got != want {
 		t.Fatalf("line =\n%s\nwant\n%s", got, want)
 	}

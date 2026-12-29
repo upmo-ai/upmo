@@ -44,6 +44,7 @@ CREATE TABLE chat.lines (
   price_source text,
   estimated boolean NOT NULL DEFAULT false,
   context_window int,
+  context_tokens integer,
   status text NOT NULL DEFAULT 'done',
   reply_to uuid,
   attempts jsonb,
@@ -73,6 +74,7 @@ CREATE TABLE chat.lines (
         AND tokens = input_tokens + output_tokens + cache_read + cache_write)
   ),
   CONSTRAINT lines_context_window_check CHECK (context_window IS NULL OR context_window > 0),
+  CONSTRAINT lines_context_tokens_check CHECK (context_tokens IS NULL OR context_tokens >= 0),
   -- An unknown cost has no source and no estimate; a known one names the
   -- gateway's source, estimated only as 'estimate', and not_billed only at 0.
   CONSTRAINT lines_cost_state_check CHECK (
@@ -90,7 +92,7 @@ CREATE TABLE chat.lines (
     role <> 'user'
     OR (model IS NULL AND tokens = 0 AND input_tokens IS NULL AND output_tokens IS NULL
         AND cache_read IS NULL AND cache_write IS NULL AND reasoning IS NULL
-        AND cost_micro_usd IS NULL AND price_source IS NULL AND NOT estimated AND context_window IS NULL
+        AND cost_micro_usd IS NULL AND price_source IS NULL AND NOT estimated AND context_window IS NULL AND context_tokens IS NULL
         AND status = 'done' AND reply_to IS NULL AND attempts IS NULL)
   ),
   CONSTRAINT lines_assistant_model_check CHECK (
@@ -481,6 +483,8 @@ CREATE TABLE chat.runs (
   price_source text,
   estimated boolean NOT NULL DEFAULT false,
   context_window int,
+  -- The size of the last committed model call, null when its usage never arrived.
+  context_tokens integer,
   created_at timestamptz NOT NULL DEFAULT now(),
   finished_at timestamptz,
   CONSTRAINT runs_state_check CHECK (state IN ('running', 'waiting', 'done', 'failed', 'stopped')),
@@ -488,6 +492,7 @@ CREATE TABLE chat.runs (
   CONSTRAINT runs_tokens_check CHECK (tokens >= 0 AND input_tokens >= 0 AND output_tokens >= 0
     AND cache_read >= 0 AND cache_write >= 0 AND reasoning >= 0),
   CONSTRAINT runs_context_window_check CHECK (context_window IS NULL OR context_window > 0),
+  CONSTRAINT runs_context_tokens_check CHECK (context_tokens IS NULL OR context_tokens >= 0),
   CONSTRAINT runs_cost_check CHECK (cost_micro_usd >= 0),
   CONSTRAINT runs_finished_check CHECK ((state IN ('running', 'waiting')) = (finished_at IS NULL)),
   CONSTRAINT runs_history_check CHECK (state IN ('running', 'waiting') OR (history IS NULL AND claim IS NULL)),
@@ -586,7 +591,7 @@ CREATE POLICY runs_owner_update ON chat.runs
 
 GRANT SELECT, INSERT ON chat.runs TO upmo_app;
 GRANT UPDATE (state, round, claim, claim_round, round_seq, history, tokens, input_tokens, output_tokens, cost_micro_usd, cost_known, model,
-  cache_read, cache_write, reasoning, usage_arrived, price_source, estimated, context_window, created_at, finished_at)
+  cache_read, cache_write, reasoning, usage_arrived, price_source, estimated, context_window, context_tokens, created_at, finished_at)
   ON chat.runs TO upmo_app;
 
 -- A delta or a line announces itself to the stream hub of every brain
@@ -629,7 +634,7 @@ DECLARE rec record; reply_body text; fail_class text; failed_count bigint := 0;
 BEGIN
   FOR rec IN
     SELECT run.id AS run_id, run.chat_id, run.line_id, run.author_id, run.model, run.tokens,
-           run.usage_arrived, run.input_tokens, run.output_tokens, run.cache_read, run.cache_write, run.reasoning, run.context_window,
+           run.usage_arrived, run.input_tokens, run.output_tokens, run.cache_read, run.cache_write, run.reasoning, run.context_window, run.context_tokens,
            run.created_at AS run_created_at, hold.created_at AS hold_created_at,
            chat.object_type, chat.owner_user_id, chat.visibility, chat.visibility_team_id
     FROM chat.runs run JOIN chat.chats chat ON chat.id = run.chat_id
@@ -653,12 +658,12 @@ BEGIN
       SELECT COALESCE(string_agg(delta.body, '' ORDER BY delta.seq), '') INTO reply_body
       FROM chat.deltas delta WHERE delta.chat_id = rec.chat_id AND delta.line_id = rec.run_id AND delta.kind = 'text';
       INSERT INTO chat.lines (id, chat_id, seq, role, body, model, tokens,
-        input_tokens, output_tokens, cache_read, cache_write, reasoning, context_window, status, reply_to, attempts)
+        input_tokens, output_tokens, cache_read, cache_write, reasoning, context_window, context_tokens, status, reply_to, attempts)
       SELECT rec.run_id, rec.chat_id, COALESCE(max(line.seq), 0) + 1, 'assistant', left(reply_body, 64000),
         CASE WHEN rec.model <> '' THEN rec.model ELSE 'failed' END, rec.tokens,
         CASE WHEN rec.usage_arrived THEN rec.input_tokens END, CASE WHEN rec.usage_arrived THEN rec.output_tokens END,
         CASE WHEN rec.usage_arrived THEN rec.cache_read END, CASE WHEN rec.usage_arrived THEN rec.cache_write END,
-        CASE WHEN rec.usage_arrived THEN rec.reasoning END, rec.context_window, 'failed', rec.line_id,
+        CASE WHEN rec.usage_arrived THEN rec.reasoning END, rec.context_window, rec.context_tokens, 'failed', rec.line_id,
         jsonb_build_array(jsonb_build_object('model', CASE WHEN rec.model <> '' THEN rec.model ELSE 'failed' END, 'class', fail_class))
       FROM chat.lines line WHERE line.chat_id = rec.chat_id;
       DELETE FROM chat.deltas WHERE chat_id = rec.chat_id AND line_id = rec.run_id;
@@ -734,7 +739,7 @@ BEGIN
     RETURN 'fenced';
   END IF;
   INSERT INTO chat.lines (id, chat_id, seq, role, body, model, tokens,
-    input_tokens, output_tokens, cache_read, cache_write, reasoning, context_window, status, reply_to, attempts)
+    input_tokens, output_tokens, cache_read, cache_write, reasoning, context_window, context_tokens, status, reply_to, attempts)
   SELECT reply, in_chat, COALESCE(max(line.seq), 0) + 1, 'assistant',
          left(COALESCE((SELECT string_agg(delta.body, '' ORDER BY delta.seq)
                         FROM chat.deltas AS delta
@@ -743,7 +748,7 @@ BEGIN
          '', spent,
          CASE WHEN run_row.usage_arrived THEN run_row.input_tokens END, CASE WHEN run_row.usage_arrived THEN run_row.output_tokens END,
          CASE WHEN run_row.usage_arrived THEN run_row.cache_read END, CASE WHEN run_row.usage_arrived THEN run_row.cache_write END,
-         CASE WHEN run_row.usage_arrived THEN run_row.reasoning END, run_row.context_window, 'failed', asked,
+         CASE WHEN run_row.usage_arrived THEN run_row.reasoning END, run_row.context_window, run_row.context_tokens, 'failed', asked,
          jsonb_build_array(jsonb_build_object('model', '', 'class', why))
   FROM chat.lines AS line WHERE line.chat_id = in_chat;
   DELETE FROM chat.deltas WHERE chat_id = in_chat AND line_id = reply;
@@ -1324,7 +1329,7 @@ BEGIN
 
   INSERT INTO chat.lines (
     chat_id, seq, body, id, role, at, model, tokens, cost_micro_usd,
-    input_tokens, output_tokens, cache_read, cache_write, reasoning, price_source, estimated, context_window,
+    input_tokens, output_tokens, cache_read, cache_write, reasoning, price_source, estimated, context_window, context_tokens,
     status, reply_to, attempts, agent_id, route, pin_account_id, pin_model, author_id
   )
   SELECT
@@ -1345,6 +1350,7 @@ BEGIN
     s.price_source,
     s.estimated,
     s.context_window,
+    s.context_tokens,
     s.status,
     parent.new_id,
     -- The copy makes the caller the asker of every line, so limit facts go.

@@ -990,6 +990,10 @@ func TestHoldApproveAndDenyLifecycleRedactedAuthorOnlyViewAnd24hExpiry(t *testin
 	if err := r.owner.QueryRow(ctx, `SELECT state, reason FROM chat.holds WHERE chat_id = $1::uuid AND line_id = $2::uuid`, expireChat, expireJob.Args.ReplyID).Scan(&state, &reason); err != nil || state != "closed" || reason != "expired" {
 		t.Fatalf("expired hold = %s/%s: %v", state, reason, err)
 	}
+	expiredWant := `tokens=2 input_tokens=1 output_tokens=1 cache_read=0 cache_write=0 reasoning=0 cost_micro_usd=null cost_usd=null price_source=null estimated=false context_window absent context_tokens=2`
+	if got := detailOf(t, readLine(t, ownerMux, expireChat, expireJob.Args.ReplyID)); got != expiredWant {
+		t.Errorf("expired line =\n%s\nwant\n%s", got, expiredWant)
+	}
 	revokedChat := r.open()
 	if _, err := r.owner.Exec(ctx, `INSERT INTO identity.shares (object_type, object_id, user_id, level, granted_by) VALUES ('chat', $1::uuid, $2::uuid, 'editor', $3::uuid)`, revokedChat, otherUser, ownerUser); err != nil {
 		t.Fatal(err)
