@@ -342,7 +342,7 @@ func TestCreateAutomationToolSchema(t *testing.T) {
 	if err := json.Unmarshal(createAutomationTool.Schema, &schema); err != nil {
 		t.Fatal(err)
 	}
-	if string(schema.Properties["goal"]) != `{"type":"string","minLength":1,"maxLength":200}` || string(schema.Properties["name"]) != `{"type":"string","minLength":1,"maxLength":80}` || string(schema.Properties["kind"]) != `{"type":"string","enum":["cron","webhook"]}` {
+	if string(schema.Properties["goal"]) != `{"type":"string","minLength":1,"maxLength":200}` || string(schema.Properties["name"]) != `{"type":"string","minLength":1,"maxLength":80}` || string(schema.Properties["kind"]) != `{"type":"string","enum":["cron","once","webhook"]}` {
 		t.Fatalf("schema properties = %s", createAutomationTool.Schema)
 	}
 	if strings.Join(schema.Required, ",") != "goal,name,agent_id,kind,spec,budget_cents" {
@@ -354,6 +354,26 @@ func TestCreateAutomationToolSchema(t *testing.T) {
 type refusingStartTools struct {
 	ActionTools
 	t *testing.T
+}
+
+type recordingAutomationTools struct {
+	ActionTools
+	in AutomationInput
+}
+
+func (r *recordingAutomationTools) CreateAutomation(_ context.Context, _ Access, _ agentloop.AccessScope, in AutomationInput) (string, string, error) {
+	r.in = in
+	return "template", "automation", nil
+}
+
+func TestCreateAutomationAcceptsOnce(t *testing.T) {
+	tools := &recordingAutomationTools{}
+	w := &replyWorker{deps: ReplyDeps{Tools: tools}}
+	handler := directTools(w, Claim{}, &liveAccess{access: Access{UserID: "u"}})["create_automation"]
+	res, err := handler(context.Background(), nil, agentloop.ToolCall{ID: "c1", Name: "create_automation", Arguments: json.RawMessage(`{"goal":"Remind me","name":"Reminder","agent_id":"a","kind":"once","spec":"2026-12-30T09:00","budget_cents":1}`)})
+	if err != nil || res.IsError || tools.in.Kind != "once" || tools.in.Spec != "2026-12-30T09:00" {
+		t.Fatalf("once handler = result:%+v input:%+v error:%v", res, tools.in, err)
+	}
 }
 
 func (r refusingStartTools) StartTask(context.Context, Access, agentloop.AccessScope, StartTaskInput) (StartedTask, error) {
@@ -376,7 +396,7 @@ func TestCreateAutomationHandlerRefusesInvalidArguments(t *testing.T) {
 		{"name too long", `{"goal":"Daily","name":"` + strings.Repeat("n", 81) + `","agent_id":"a","kind":"cron","spec":"daily","budget_cents":1}`, "name must be between 1 and 80 characters"},
 		{"NUL in name", `{"goal":"Daily","name":"a\u0000b","agent_id":"a","kind":"cron","spec":"daily","budget_cents":1}`, "name and spec must not have a NUL character"},
 		{"NUL in spec", `{"goal":"Daily","name":"Daily","agent_id":"a","kind":"cron","spec":"a\u0000b","budget_cents":1}`, "name and spec must not have a NUL character"},
-		{"event kind", `{"goal":"Daily","name":"Daily","agent_id":"a","kind":"event","spec":"daily","budget_cents":1}`, "kind must be cron or webhook"},
+		{"event kind", `{"goal":"Daily","name":"Daily","agent_id":"a","kind":"event","spec":"daily","budget_cents":1}`, "kind must be cron, once, or webhook"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			res, err := handler(context.Background(), nil, agentloop.ToolCall{ID: "c1", Name: "create_automation", Arguments: json.RawMessage(tc.args)})

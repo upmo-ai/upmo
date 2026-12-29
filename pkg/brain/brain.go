@@ -738,6 +738,7 @@ func New(ctx context.Context, cfg Config, opts ...Option) (*App, error) {
 	// The reconcile resumes limit paused tasks, so it needs the enqueuer and RunnerReady too.
 	tasks.AddReconcileWorker(workers, sweepStore)
 	tasks.AddSweepWorker(workers, sweepStore)
+	tasks.AddScheduler(workers, tasks.Scheduler{Store: sweepStore, Gate: tasks.AutoGate{Registered: func() bool { return ideps.taskWorkerRegistered }, AgentUsable: agentUsable(members, agentStore)}, Logger: log})
 	// The task worker runs sandbox tools through the same TaskSandboxes the routes use.
 	boxes, err := taskSandboxes(internal, pool, log)
 	if err != nil {
@@ -820,7 +821,7 @@ func New(ctx context.Context, cfg Config, opts ...Option) (*App, error) {
 		fn(workers, deps)
 	}
 
-	periodic := []*river.PeriodicJob{chat.SweepPeriodic(), tasks.ReconcilePeriodic()}
+	periodic := []*river.PeriodicJob{chat.SweepPeriodic(), tasks.ReconcilePeriodic(), tasks.SchedulerPeriodic()}
 	for _, fn := range o.extraPeriodic {
 		periodic = append(periodic, fn(deps)...)
 	}
@@ -2037,6 +2038,12 @@ func (t chatActionTools) CreateAutomation(ctx context.Context, current chat.Acce
 	access.Allow = allow
 	zone, err := identity.PersonTimeZone(ctx, t.tasks.Pool, current.UserID)
 	if err != nil {
+		return "", "", err
+	}
+	if zone, err = tasks.TimeZone(zone); err != nil {
+		return "", "", err
+	}
+	if _, err := tasks.Trigger(in.Kind, in.Spec, zone); err != nil {
 		return "", "", err
 	}
 	templateID, err := tasks.SaveTemplate(ctx, t.tasks, access, "", tasks.Template{

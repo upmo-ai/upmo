@@ -5,6 +5,7 @@ package audit_test
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"io"
 	"log/slog"
 	"net/http"
@@ -14,6 +15,7 @@ import (
 	"time"
 
 	"github.com/jackc/pgx/v5"
+	"github.com/jackc/pgx/v5/pgconn"
 	"github.com/jackc/pgx/v5/pgxpool"
 	"github.com/riverqueue/river"
 
@@ -318,6 +320,37 @@ func TestAutomationFireSealsTheSystemCreate(t *testing.T) {
 	}
 	if rows := sealed(); len(rows) != 0 {
 		t.Fatalf("the reused fire sealed %v", actions(rows))
+	}
+}
+
+func TestRunnerAuditAllowsScheduledFireEventsOnly(t *testing.T) {
+	owner, _ := tasksRig(t)
+	ctx := audit.WithRunner(context.Background(), audit.CredentialRun)
+	runner := pgtest.Runner(t, owner)
+	tx, err := runner.Begin(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = tx.Rollback(ctx) }()
+	if err := audit.Record(ctx, tx, audit.Event{Action: audit.TaskCreate, Outcome: audit.Success, TargetID: "018f3b2c-7a10-7c4a-8e11-aaaaaaaaaaaa"}); err != nil {
+		t.Fatalf("runner task.create audit = %v", err)
+	}
+	if err := audit.Record(ctx, tx, audit.Event{Action: audit.TaskRun, Outcome: audit.Success, TargetID: "018f3b2c-7a10-7c4a-8e11-bbbbbbbbbbbb", Changes: audit.Changes{Values: map[string]audit.Change{"state": {To: "admitted"}}}}); err != nil {
+		t.Fatalf("runner admitted audit = %v", err)
+	}
+	if err := tx.Commit(ctx); err != nil {
+		t.Fatal(err)
+	}
+
+	denied, err := runner.Begin(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = denied.Rollback(ctx) }()
+	err = audit.Record(ctx, denied, audit.Event{Action: audit.TaskUpdate, Outcome: audit.Success, TargetID: "018f3b2c-7a10-7c4a-8e11-cccccccccccc"})
+	var pgErr *pgconn.PgError
+	if !errors.As(err, &pgErr) || pgErr.Code != "42501" {
+		t.Fatalf("runner task.update audit = %v, want 42501", err)
 	}
 }
 

@@ -1995,8 +1995,9 @@ CREATE TABLE tasks.automations (
   mode text NOT NULL DEFAULT 'off',
   failures int NOT NULL DEFAULT 0,
   reason text NOT NULL DEFAULT '',
+  scheduled_pending boolean NOT NULL DEFAULT false,
   CONSTRAINT automations_name_check CHECK (char_length(name) BETWEEN 1 AND 80),
-  CONSTRAINT automations_kind_check CHECK (kind IN ('cron', 'event', 'webhook', 'channel')),
+  CONSTRAINT automations_kind_check CHECK (kind IN ('cron', 'once', 'event', 'webhook', 'channel')),
   CONSTRAINT automations_spec_check CHECK (char_length(spec) BETWEEN 1 AND 200),
   CONSTRAINT automations_zone_check CHECK (char_length(time_zone) BETWEEN 1 AND 64),
   CONSTRAINT automations_key_check CHECK (key_hash IS NULL OR (kind = 'webhook' AND octet_length(key_hash) = 32)),
@@ -2020,6 +2021,7 @@ CREATE TABLE tasks.automation_fires (
   CONSTRAINT automation_fires_outcome_check CHECK (
     (outcome = 'opened' AND task_id IS NOT NULL AND reason = '')
     OR (outcome IN ('skipped', 'refused') AND task_id IS NULL AND char_length(reason) BETWEEN 1 AND 40)
+    OR (outcome = 'pending' AND task_id IS NULL AND reason = 'scheduled')
   )
 );
 
@@ -2093,7 +2095,7 @@ CREATE POLICY automation_fires_insert ON tasks.automation_fires
 CREATE POLICY tasks_runner_owned_insert ON tasks.tasks
   AS RESTRICTIVE
   FOR INSERT
-  TO upmo_app
+  TO upmo_app, upmo_runner
   WITH CHECK (
     (NOT runner_owned AND automation_id IS NULL) OR (
       runner_owned
@@ -2128,7 +2130,7 @@ CREATE POLICY tasks_runner_owned_insert ON tasks.tasks
             WHERE a.id = tasks.automation_id
               AND a.owner_user_id = NULLIF(current_setting('upmo.user_id', true), '')::uuid
               AND a.mode = 'on'
-              AND (tasks.tainted OR a.kind = 'cron')
+              AND (tasks.tainted OR a.kind IN ('cron', 'once'))
           )
         )
       )
@@ -2152,7 +2154,7 @@ $$;
 -- +goose StatementEnd
 
 REVOKE ALL ON FUNCTION tasks.automation_template(uuid) FROM PUBLIC;
-GRANT EXECUTE ON FUNCTION tasks.automation_template(uuid) TO upmo_app;
+GRANT EXECUTE ON FUNCTION tasks.automation_template(uuid) TO upmo_app, upmo_runner;
 
 -- +goose StatementBegin
 CREATE FUNCTION tasks.automation_uses(agents uuid[])
@@ -2219,6 +2221,7 @@ BEGIN
   END IF;
 
   IF NEW.mode = 'on' AND (TG_OP = 'INSERT' OR OLD.mode = 'off') THEN
+	-- The scheduler persists FirstDue(armed_at) before it fires; past once targets remain eligible for a missed result.
     IF NEW.owner_user_id IS DISTINCT FROM NULLIF(current_setting('upmo.user_id', true), '')::uuid
       OR ('task:view' = ANY (string_to_array(NULLIF(current_setting('upmo.allow', true), ''), ','))) IS NOT TRUE
       OR ('automation:view' = ANY (string_to_array(NULLIF(current_setting('upmo.allow', true), ''), ','))) IS NOT TRUE THEN
@@ -2287,9 +2290,9 @@ $$;
 -- +goose StatementEnd
 
 REVOKE ALL ON FUNCTION tasks.count_automation_fire(uuid, boolean) FROM PUBLIC;
-GRANT EXECUTE ON FUNCTION tasks.count_automation_fire(uuid, boolean) TO upmo_app;
+GRANT EXECUTE ON FUNCTION tasks.count_automation_fire(uuid, boolean) TO upmo_app, upmo_runner;
 
-GRANT SELECT (id, owner_user_id, template_id, name, kind, spec, time_zone, armed_at, next_fire_at, notify, mode, failures, reason) ON tasks.automations TO upmo_app;
+GRANT SELECT (id, owner_user_id, template_id, name, kind, spec, time_zone, armed_at, next_fire_at, notify, mode, failures, reason, scheduled_pending) ON tasks.automations TO upmo_app;
 GRANT INSERT (owner_user_id, template_id, name, kind, spec, time_zone, notify) ON tasks.automations TO upmo_app;
 GRANT UPDATE (mode, reason, owner_user_id) ON tasks.automations TO upmo_app;
 GRANT SELECT ON tasks.automation_fires TO upmo_app;
@@ -2441,7 +2444,7 @@ CREATE POLICY automations_owner_exists ON tasks.automations
 
 -- +goose StatementBegin
 CREATE FUNCTION tasks.automations_due(p_limit int)
-RETURNS TABLE (id uuid, owner_user_id uuid)
+RETURNS TABLE (id uuid, owner_user_id uuid, kind text, spec text, time_zone text, armed_at timestamptz, next_fire_at timestamptz)
 LANGUAGE plpgsql
 SECURITY DEFINER
 SET search_path = pg_catalog
@@ -2449,12 +2452,11 @@ AS $$
 BEGIN
   PERFORM pg_catalog.set_config('upmo.automations_due', 'on', true);
   RETURN QUERY
-  SELECT automation.id, automation.owner_user_id
+  SELECT automation.id, automation.owner_user_id, automation.kind, automation.spec, automation.time_zone, automation.armed_at, automation.next_fire_at
   FROM tasks.automations AS automation
-  WHERE automation.kind = 'cron'
-    AND automation.mode = 'on'
-    AND (automation.next_fire_at IS NULL OR automation.next_fire_at <= now())
-  ORDER BY automation.next_fire_at NULLS FIRST, automation.id
+  WHERE automation.kind IN ('cron', 'once')
+    AND ((automation.mode = 'on' AND (automation.next_fire_at IS NULL OR automation.next_fire_at <= now())) OR automation.scheduled_pending)
+  ORDER BY automation.scheduled_pending DESC, automation.next_fire_at NULLS FIRST, automation.id
   LIMIT GREATEST(p_limit, 0);
   PERFORM pg_catalog.set_config('upmo.automations_due', '', true);
 END;
@@ -2470,9 +2472,8 @@ CREATE POLICY automations_owner_due ON tasks.automations
     current_user = pg_catalog.pg_get_userbyid(
       (SELECT relowner FROM pg_catalog.pg_class WHERE oid = 'tasks.automations'::regclass))
     AND current_setting('upmo.automations_due', true) = 'on'
-    AND kind = 'cron'
-    AND mode = 'on'
-    AND (next_fire_at IS NULL OR next_fire_at <= now())
+    AND kind IN ('cron', 'once')
+    AND ((mode = 'on' AND (next_fire_at IS NULL OR next_fire_at <= now())) OR scheduled_pending)
   );
 
 -- A task event or a chat line announces itself to the stream hub of every
@@ -3112,8 +3113,12 @@ GRANT UPDATE (turn_seq, msg_seq, snoozes) ON tasks.runs TO upmo_runner;
 GRANT SELECT, INSERT, UPDATE (amount) ON tasks.settlements TO upmo_runner;
 GRANT SELECT, INSERT ON tasks.orphan_charges TO upmo_runner;
 GRANT SELECT, INSERT, UPDATE (history, updated_at) ON tasks.run_history TO upmo_runner;
-GRANT SELECT (id, owner_user_id, kind, spec, time_zone, mode, armed_at, next_fire_at) ON tasks.automations TO upmo_runner;
-GRANT UPDATE (next_fire_at) ON tasks.automations TO upmo_runner;
+GRANT SELECT (id, owner_user_id, kind, spec, time_zone, mode, armed_at, next_fire_at, reason, scheduled_pending) ON tasks.automations TO upmo_runner;
+GRANT UPDATE (next_fire_at, mode, scheduled_pending) ON tasks.automations TO upmo_runner;
+GRANT SELECT, INSERT (automation_id, dedup_key, task_id, outcome, reason), UPDATE (task_id, outcome, reason) ON tasks.automation_fires TO upmo_runner;
+GRANT INSERT (owner_user_id, visibility, goal, status, allow, automation_id, budget, runner_owned, agent_id, plan_approval, tainted) ON tasks.tasks TO upmo_runner;
+GRANT INSERT ON tasks.runs TO upmo_runner;
+GRANT INSERT ON tasks.run_events TO upmo_runner;
 
 CREATE POLICY tasks_runner_select ON tasks.tasks
   FOR SELECT TO upmo_runner
@@ -3140,6 +3145,18 @@ CREATE POLICY automations_runner_update ON tasks.automations
   FOR UPDATE TO upmo_runner
   USING (owner_user_id = NULLIF(current_setting('upmo.user_id', true), '')::uuid)
   WITH CHECK (owner_user_id = NULLIF(current_setting('upmo.user_id', true), '')::uuid);
+
+CREATE POLICY automation_fires_runner_select ON tasks.automation_fires
+  FOR SELECT TO upmo_runner USING (EXISTS (SELECT 1 FROM tasks.automations AS a WHERE a.id = automation_id AND a.owner_user_id = NULLIF(current_setting('upmo.user_id', true), '')::uuid));
+CREATE POLICY automation_fires_runner_insert ON tasks.automation_fires
+  FOR INSERT TO upmo_runner WITH CHECK (EXISTS (SELECT 1 FROM tasks.automations AS a WHERE a.id = automation_id AND a.owner_user_id = NULLIF(current_setting('upmo.user_id', true), '')::uuid));
+CREATE POLICY automation_fires_runner_update ON tasks.automation_fires
+  FOR UPDATE TO upmo_runner USING (EXISTS (SELECT 1 FROM tasks.automations AS a WHERE a.id = automation_id AND a.owner_user_id = NULLIF(current_setting('upmo.user_id', true), '')::uuid)) WITH CHECK (EXISTS (SELECT 1 FROM tasks.automations AS a WHERE a.id = automation_id AND a.owner_user_id = NULLIF(current_setting('upmo.user_id', true), '')::uuid));
+
+CREATE POLICY automation_fires_runner_own ON tasks.automation_fires
+  AS RESTRICTIVE FOR ALL TO upmo_runner
+  USING (EXISTS (SELECT 1 FROM tasks.automations AS a WHERE a.id = automation_id AND a.owner_user_id = NULLIF(current_setting('upmo.user_id', true), '')::uuid))
+  WITH CHECK (EXISTS (SELECT 1 FROM tasks.automations AS a WHERE a.id = automation_id AND a.owner_user_id = NULLIF(current_setting('upmo.user_id', true), '')::uuid));
 
 CREATE POLICY checks_runner_select ON tasks.checks
   FOR SELECT TO upmo_runner
@@ -3317,6 +3334,13 @@ CREATE POLICY runs_runner_update ON tasks.runs
       AND task.owner_user_id = NULLIF(current_setting('upmo.user_id', true), '')::uuid
   ));
 
+CREATE POLICY runs_runner_owner_only ON tasks.runs
+  AS RESTRICTIVE FOR ALL TO upmo_runner USING (EXISTS (SELECT 1 FROM tasks.tasks AS task WHERE task.id = task_id AND task.owner_user_id = NULLIF(current_setting('upmo.user_id', true), '')::uuid)) WITH CHECK (EXISTS (SELECT 1 FROM tasks.tasks AS task WHERE task.id = task_id AND task.owner_user_id = NULLIF(current_setting('upmo.user_id', true), '')::uuid));
+CREATE POLICY run_events_runner_owner_only ON tasks.run_events
+  AS RESTRICTIVE FOR ALL TO upmo_runner USING (EXISTS (SELECT 1 FROM tasks.runs AS run JOIN tasks.tasks AS task ON task.id = run.task_id WHERE run.id = run_id AND task.owner_user_id = NULLIF(current_setting('upmo.user_id', true), '')::uuid)) WITH CHECK (EXISTS (SELECT 1 FROM tasks.runs AS run JOIN tasks.tasks AS task ON task.id = run.task_id WHERE run.id = run_id AND task.owner_user_id = NULLIF(current_setting('upmo.user_id', true), '')::uuid));
+CREATE POLICY run_events_runner ON tasks.run_events
+  FOR INSERT TO upmo_runner WITH CHECK (EXISTS (SELECT 1 FROM tasks.runs AS run JOIN tasks.tasks AS task ON task.id = run.task_id WHERE run.id = run_id AND task.owner_user_id = NULLIF(current_setting('upmo.user_id', true), '')::uuid));
+
 CREATE POLICY settlements_runner_select ON tasks.settlements
   FOR SELECT TO upmo_runner
   USING (EXISTS (
@@ -3433,6 +3457,13 @@ DROP TRIGGER IF EXISTS task_events_stream_notify ON tasks.task_events;
 DROP FUNCTION IF EXISTS tasks.stream_notify();
 DROP POLICY IF EXISTS automation_fires_owner_sweep_delete ON tasks.automation_fires;
 DROP POLICY IF EXISTS automation_fires_owner_sweep_select ON tasks.automation_fires;
+DROP POLICY IF EXISTS automation_fires_runner_update ON tasks.automation_fires;
+DROP POLICY IF EXISTS automation_fires_runner_insert ON tasks.automation_fires;
+DROP POLICY IF EXISTS automation_fires_runner_select ON tasks.automation_fires;
+DROP POLICY IF EXISTS automation_fires_runner_own ON tasks.automation_fires;
+DROP POLICY IF EXISTS run_events_runner ON tasks.run_events;
+DROP POLICY IF EXISTS run_events_runner_owner_only ON tasks.run_events;
+DROP POLICY IF EXISTS runs_runner_owner_only ON tasks.runs;
 DROP POLICY IF EXISTS automations_runner_update ON tasks.automations;
 DROP POLICY IF EXISTS automations_runner_select ON tasks.automations;
 DROP POLICY IF EXISTS automations_runner_own ON tasks.automations;

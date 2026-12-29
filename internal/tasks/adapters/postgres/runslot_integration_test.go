@@ -545,34 +545,34 @@ func TestReleaseRunsAccessStatusRepeatAndFence(t *testing.T) {
 		}
 	})
 
-	t.Run("runner role audit policy allows ended and refuses admitted", func(t *testing.T) {
+	t.Run("runner role audit policy allows admitted queued and ended and refuses other states", func(t *testing.T) {
 		owner, _, _, run, _ := setupRunnerTask(t, domain.DefaultBudget, domain.Working)
 		asRole(t, owner, "upmo_runner", ownerAccess, false, func(tx pgx.Tx) {
+			for _, to := range []string{string(domain.RunAdmitted), string(domain.RunQueued), string(domain.RunEnded)} {
+				err := audit.Record(audit.WithRunner(ctx, audit.CredentialRun), tx, audit.Event{
+					Action:   audit.TaskRun,
+					Outcome:  audit.Success,
+					TargetID: run.ID,
+					Changes: audit.Changes{
+						Fields: []string{"state"},
+						Values: map[string]audit.Change{"state": {From: string(domain.RunQueued), To: to}},
+					},
+				})
+				if err != nil {
+					t.Fatalf("runner task.run -> %s err = %v, want nil", to, err)
+				}
+			}
 			err := audit.Record(audit.WithRunner(ctx, audit.CredentialRun), tx, audit.Event{
 				Action:   audit.TaskRun,
 				Outcome:  audit.Success,
 				TargetID: run.ID,
 				Changes: audit.Changes{
 					Fields: []string{"state"},
-					Values: map[string]audit.Change{"state": {From: string(domain.RunQueued), To: string(domain.RunAdmitted)}},
+					Values: map[string]audit.Change{"state": {From: string(domain.RunQueued), To: "canceled"}},
 				},
 			})
 			if sqlState(err) != "42501" {
-				t.Fatalf("runner task.run -> admitted err = %v (code %s), want 42501", err, sqlState(err))
-			}
-		})
-		asRole(t, owner, "upmo_runner", ownerAccess, false, func(tx pgx.Tx) {
-			err := audit.Record(audit.WithRunner(ctx, audit.CredentialRun), tx, audit.Event{
-				Action:   audit.TaskRun,
-				Outcome:  audit.Success,
-				TargetID: run.ID,
-				Changes: audit.Changes{
-					Fields: []string{"state"},
-					Values: map[string]audit.Change{"state": {From: string(domain.RunAdmitted), To: string(domain.RunEnded)}},
-				},
-			})
-			if err != nil {
-				t.Fatalf("runner task.run -> ended err = %v, want nil", err)
+				t.Fatalf("runner task.run -> canceled err = %v (code %s), want 42501", err, sqlState(err))
 			}
 		})
 	})

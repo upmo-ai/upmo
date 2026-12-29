@@ -80,7 +80,7 @@ func TestFiredTaskIsClaimed(t *testing.T) {
 	owner := up(t)
 	store, gate := automationFireStore(t, owner)
 	templateID := saveAutomationTemplate(t, store, "Claim this", 40)
-	automationID, err := app.SaveAutomation(context.Background(), store, ownerAccess, domain.NewAutomation{Name: "Claim", TemplateID: templateID, Kind: domain.KindCron, Spec: "daily", TimeZone: "UTC"})
+	automationID, err := app.SaveAutomation(context.Background(), store, ownerAccess, domain.NewAutomation{Name: "Claim", TemplateID: templateID, Kind: domain.KindCron, Spec: "0 9 * * *", TimeZone: "UTC"})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -111,7 +111,7 @@ func TestFireQueuesWhenSlotsAreFull(t *testing.T) {
 		}
 	}
 	templateID := saveAutomationTemplate(t, store, "Queue this", 40)
-	automationID, err := app.SaveAutomation(context.Background(), store, ownerAccess, domain.NewAutomation{Name: "Queue", TemplateID: templateID, Kind: domain.KindCron, Spec: "daily", TimeZone: "UTC"})
+	automationID, err := app.SaveAutomation(context.Background(), store, ownerAccess, domain.NewAutomation{Name: "Queue", TemplateID: templateID, Kind: domain.KindCron, Spec: "0 9 * * *", TimeZone: "UTC"})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -151,11 +151,15 @@ func TestAutomationTaskInsertPolicy(t *testing.T) {
 	ctx := context.Background()
 	createAutomation := func(access app.Access, kind string) string {
 		t.Helper()
+		spec := "0 9 * * *"
+		if kind == domain.KindOnce {
+			spec = "2026-12-30T09:00:00Z"
+		}
 		templateID, err := app.SaveTemplate(ctx, store, access, "", domain.Template{Goal: "Policy", AgentID: "018f3b2c-7a10-7c4a-8e11-aaaaaaaaaaaa", Budget: 40})
 		if err != nil {
 			t.Fatal(err)
 		}
-		id, err := app.SaveAutomation(ctx, store, access, domain.NewAutomation{Name: "Policy " + kind, TemplateID: templateID, Kind: kind, Spec: "daily", TimeZone: "UTC"})
+		id, err := app.SaveAutomation(ctx, store, access, domain.NewAutomation{Name: "Policy " + kind, TemplateID: templateID, Kind: kind, Spec: spec, TimeZone: "UTC"})
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -165,6 +169,7 @@ func TestAutomationTaskInsertPolicy(t *testing.T) {
 		return id
 	}
 	cronID := createAutomation(ownerAccess, domain.KindCron)
+	onceID := createAutomation(ownerAccess, domain.KindOnce)
 	webhookID := createAutomation(ownerAccess, domain.KindWebhook)
 	otherAccess := app.Access{UserID: otherUser, Allow: ownerAccess.Allow}
 	otherID := createAutomation(otherAccess, domain.KindCron)
@@ -202,6 +207,7 @@ func TestAutomationTaskInsertPolicy(t *testing.T) {
 		want         string
 	}{
 		{"valid automation", &cronID, true, false, nil, ownerAccess, ""},
+		{"valid once automation", &onceID, true, false, nil, ownerAccess, ""},
 		{"automation off", &offID, true, false, nil, ownerAccess, "42501"},
 		{"other owner", &otherID, true, false, nil, app.Access{UserID: ownerUser, Allow: ownerAccess.Allow + ",members:manage"}, "42501"},
 		{"not runner owned", &cronID, false, false, nil, ownerAccess, "42501"},
@@ -256,7 +262,7 @@ func TestFireKeepsTheTaintOfItsSource(t *testing.T) {
 	owner := up(t)
 	store, gate := automationFireStore(t, owner)
 	templateID := saveAutomationTemplate(t, store, "Source", 40)
-	automationID, err := app.SaveAutomation(context.Background(), store, ownerAccess, domain.NewAutomation{Name: "Source", TemplateID: templateID, Kind: domain.KindCron, Spec: "daily", TimeZone: "UTC"})
+	automationID, err := app.SaveAutomation(context.Background(), store, ownerAccess, domain.NewAutomation{Name: "Source", TemplateID: templateID, Kind: domain.KindCron, Spec: "0 9 * * *", TimeZone: "UTC"})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -298,7 +304,7 @@ func TestFireRefusesAnUnusableAgent(t *testing.T) {
 	owner := up(t)
 	store, _ := automationFireStore(t, owner)
 	templateID := saveAutomationTemplate(t, store, "Unusable agent", 40)
-	automationID, err := app.SaveAutomation(ctx, store, ownerAccess, domain.NewAutomation{Name: "Unusable", TemplateID: templateID, Kind: domain.KindCron, Spec: "daily", TimeZone: "UTC"})
+	automationID, err := app.SaveAutomation(ctx, store, ownerAccess, domain.NewAutomation{Name: "Unusable", TemplateID: templateID, Kind: domain.KindCron, Spec: "0 9 * * *", TimeZone: "UTC"})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -373,7 +379,7 @@ func TestFireWithoutARunnerWritesNothing(t *testing.T) {
 			owner := up(t)
 			store, gate := automationFireStore(t, owner)
 			templateID := saveAutomationTemplate(t, store, "No runner", 40)
-			automationID, err := app.SaveAutomation(ctx, store, ownerAccess, domain.NewAutomation{Name: "No runner", TemplateID: templateID, Kind: domain.KindCron, Spec: "daily", TimeZone: "UTC"})
+			automationID, err := app.SaveAutomation(ctx, store, ownerAccess, domain.NewAutomation{Name: "No runner", TemplateID: templateID, Kind: domain.KindCron, Spec: "0 9 * * *", TimeZone: "UTC"})
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -411,7 +417,7 @@ func TestFireRefusesAChangedAgent(t *testing.T) {
 			owner := up(t)
 			store, _ := automationFireStore(t, owner)
 			templateID := saveAutomationTemplate(t, store, "Changed agent", 40)
-			automationID, err := app.SaveAutomation(ctx, store, ownerAccess, domain.NewAutomation{Name: "Changed agent", TemplateID: templateID, Kind: domain.KindCron, Spec: "daily", TimeZone: "UTC"})
+			automationID, err := app.SaveAutomation(ctx, store, ownerAccess, domain.NewAutomation{Name: "Changed agent", TemplateID: templateID, Kind: domain.KindCron, Spec: "0 9 * * *", TimeZone: "UTC"})
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -463,7 +469,7 @@ func TestReplayAnswersBeforeTheGate(t *testing.T) {
 			owner := up(t)
 			store, gate := automationFireStore(t, owner)
 			templateID := saveAutomationTemplate(t, store, "Replay first", 40)
-			automationID, err := app.SaveAutomation(ctx, store, ownerAccess, domain.NewAutomation{Name: "Replay", TemplateID: templateID, Kind: domain.KindCron, Spec: "daily", TimeZone: "UTC"})
+			automationID, err := app.SaveAutomation(ctx, store, ownerAccess, domain.NewAutomation{Name: "Replay", TemplateID: templateID, Kind: domain.KindCron, Spec: "0 9 * * *", TimeZone: "UTC"})
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -491,7 +497,7 @@ func TestFireTakesTheAdmissionLockFirst(t *testing.T) {
 	owner := up(t)
 	store, gate := automationFireStore(t, owner)
 	templateID := saveAutomationTemplate(t, store, "Lock first", 40)
-	automationID, err := app.SaveAutomation(ctx, store, ownerAccess, domain.NewAutomation{Name: "Lock first", TemplateID: templateID, Kind: domain.KindCron, Spec: "daily", TimeZone: "UTC"})
+	automationID, err := app.SaveAutomation(ctx, store, ownerAccess, domain.NewAutomation{Name: "Lock first", TemplateID: templateID, Kind: domain.KindCron, Spec: "0 9 * * *", TimeZone: "UTC"})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -557,7 +563,7 @@ func TestFireRechecksLiveAccess(t *testing.T) {
 				owner := up(t)
 				store, _ := automationFireStore(t, owner)
 				templateID := saveAutomationTemplate(t, store, "Live access", 40)
-				automationID, err := app.SaveAutomation(ctx, store, ownerAccess, domain.NewAutomation{Name: "Live access", TemplateID: templateID, Kind: domain.KindCron, Spec: "daily", TimeZone: "UTC"})
+				automationID, err := app.SaveAutomation(ctx, store, ownerAccess, domain.NewAutomation{Name: "Live access", TemplateID: templateID, Kind: domain.KindCron, Spec: "0 9 * * *", TimeZone: "UTC"})
 				if err != nil {
 					t.Fatal(err)
 				}
@@ -592,7 +598,7 @@ func TestFireRollsBackWhenTheJobFails(t *testing.T) {
 	owner := up(t)
 	store, gate := automationFireStore(t, owner)
 	templateID := saveAutomationTemplate(t, store, "Job failure", 40)
-	automationID, err := app.SaveAutomation(ctx, store, ownerAccess, domain.NewAutomation{Name: "Job failure", TemplateID: templateID, Kind: domain.KindCron, Spec: "daily", TimeZone: "UTC"})
+	automationID, err := app.SaveAutomation(ctx, store, ownerAccess, domain.NewAutomation{Name: "Job failure", TemplateID: templateID, Kind: domain.KindCron, Spec: "0 9 * * *", TimeZone: "UTC"})
 	if err != nil {
 		t.Fatal(err)
 	}

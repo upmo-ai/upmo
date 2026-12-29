@@ -66,6 +66,8 @@ type (
 	RunJobArgs     = app.RunJobArgs
 	SweepJobArgs   = app.SweepJobArgs
 	FireSweepArgs  = postgres.FireSweepArgs
+	SchedulerArgs  = postgres.SchedulerArgs
+	Scheduler      = postgres.Scheduler
 	SettleJobArgs  = app.SettleJobArgs
 	TaskRunner     = app.TaskRunner
 	WakeBook       = app.WakeBook
@@ -119,6 +121,22 @@ func AddFireSweep(workers *river.Workers, owner *pgxpool.Pool) {
 	postgres.AddFireSweep(workers, owner)
 }
 
+// AddScheduler registers the durable automation scheduler worker.
+func AddScheduler(workers *river.Workers, scheduler Scheduler) {
+	postgres.AddScheduler(workers, scheduler)
+}
+
+// SchedulerPeriodic schedules the automation scheduler every minute.
+func SchedulerPeriodic() *river.PeriodicJob {
+	return postgres.SchedulerPeriodic()
+}
+
+// TimeZone validates an IANA zone name for a task automation.
+func TimeZone(zone string) (string, error) { return domain.TimeZone(zone) }
+
+// Trigger validates an automation trigger and schedule.
+func Trigger(kind, spec, zone string) (string, error) { return domain.Trigger(kind, spec, zone) }
+
 // FireSweepPeriodic schedules automation-fire retention daily.
 func FireSweepPeriodic() *river.PeriodicJob { return postgres.FireSweepPeriodic() }
 
@@ -155,6 +173,7 @@ const (
 )
 
 var (
+	ErrInput               = domain.ErrInput
 	ErrRunnerUnavailable   = app.ErrRunnerUnavailable
 	ErrAgentUnusable       = app.ErrAgentUnusable
 	ErrIdempotencyConflict = app.ErrIdempotencyConflict
