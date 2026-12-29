@@ -7,6 +7,7 @@ import (
 	"context"
 	"encoding/base64"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"log/slog"
@@ -23,11 +24,13 @@ import (
 	"github.com/riverqueue/river"
 
 	"github.com/upmo-ai/upmo/internal/agents"
+	"github.com/upmo-ai/upmo/internal/chat"
 	"github.com/upmo-ai/upmo/internal/gateway"
 	"github.com/upmo-ai/upmo/internal/gateway/domain"
 	"github.com/upmo-ai/upmo/internal/identity"
 	"github.com/upmo-ai/upmo/internal/platform/brainops"
 	"github.com/upmo-ai/upmo/internal/platform/svcsig"
+	"github.com/upmo-ai/upmo/internal/tasks"
 	taskpostgres "github.com/upmo-ai/upmo/internal/tasks/adapters/postgres"
 	taskapp "github.com/upmo-ai/upmo/internal/tasks/app"
 	taskdomain "github.com/upmo-ai/upmo/internal/tasks/domain"
@@ -476,6 +479,77 @@ func TestBrainSchedulesTaskReconcile(t *testing.T) {
 		}
 		if time.Now().After(deadline) {
 			t.Fatal("brain inserted no task_reconcile job within 10s")
+		}
+		time.Sleep(50 * time.Millisecond)
+	}
+}
+
+func TestCreateAutomationRejectsInvalidScheduleBeforeTemplate(t *testing.T) {
+	ctx := context.Background()
+	owner := pgtest.New(t)
+	if err := brainops.MigrateAll(ctx, owner); err != nil {
+		t.Fatal(err)
+	}
+	var userID string
+	if err := owner.QueryRow(ctx, `
+		INSERT INTO identity.users (email, email_hash, email_hash_key_id, name, role_id, joined_at)
+		SELECT 'schedule-input@example.test', sha256(convert_to('schedule-input@example.test', 'UTF8')), 'test', 'Schedule input', id, now()
+		FROM identity.roles WHERE key='owner'
+		RETURNING id::text`).Scan(&userID); err != nil {
+		t.Fatal(err)
+	}
+	tools := chatActionTools{
+		tasks:   tasks.NewStore(pgtest.App(t, owner), pgtest.Runner(t, owner), nil),
+		members: identity.Members(pgtest.App(t, owner), nil, "", nil, nil),
+	}
+	_, _, err := tools.CreateAutomation(ctx, chat.Access{UserID: userID}, chat.AccessScope{UserID: userID}, chat.AutomationInput{
+		Goal: "Invalid schedule", Name: "Invalid schedule", AgentID: "018f3b2c-7a10-7c4a-8e11-aaaaaaaaaaaa", Kind: "cron", Spec: "@daily", BudgetCents: 100,
+	})
+	if !errors.Is(err, tasks.ErrInput) {
+		t.Fatalf("CreateAutomation invalid cron = %v, want %v", err, tasks.ErrInput)
+	}
+	var templates int
+	if err := owner.QueryRow(ctx, `SELECT count(*) FROM tasks.templates`).Scan(&templates); err != nil {
+		t.Fatal(err)
+	}
+	if templates != 0 {
+		t.Fatalf("templates after invalid schedule = %d, want 0", templates)
+	}
+}
+
+func TestSchedulerPrivilegesAndPeriodic(t *testing.T) {
+	ctx := context.Background()
+	owner := pgtest.New(t)
+	if err := brainops.MigrateAll(ctx, owner); err != nil {
+		t.Fatal(err)
+	}
+	cfg := Config{
+		Env: "development", PublicURL: "http://localhost:5173", WebAuthnRPID: "localhost",
+		SessionIdle: identity.IdleTimeout, SessionMaxAge: identity.MaxAge, ShutdownTimeout: 2 * time.Second,
+	}
+	withWorker(t, owner, &cfg)
+	app, err := New(ctx, cfg, servingPools(t, owner), WithLogger(slog.New(slog.NewTextHandler(io.Discard, nil))))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer app.Close()
+
+	periodic := reflect.ValueOf(tasks.SchedulerPeriodic()).Elem()
+	opts := periodic.FieldByName("opts")
+	if opts.IsNil() || !opts.Elem().FieldByName("RunOnStart").Bool() {
+		t.Fatal("scheduler periodic job does not run on start")
+	}
+	deadline := time.Now().Add(10 * time.Second)
+	for {
+		var jobs int
+		if err := owner.QueryRow(ctx, `SELECT count(*) FROM platform.river_job WHERE kind='automation_scheduler'`).Scan(&jobs); err != nil {
+			t.Fatal(err)
+		}
+		if jobs >= 1 {
+			return
+		}
+		if time.Now().After(deadline) {
+			t.Fatal("brain inserted no automation_scheduler job within 10s")
 		}
 		time.Sleep(50 * time.Millisecond)
 	}

@@ -6,6 +6,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"io/fs"
 	"strings"
 	"testing"
 	"time"
@@ -16,6 +17,8 @@ import (
 	"github.com/upmo-ai/upmo/internal/tasks/adapters/postgres"
 	"github.com/upmo-ai/upmo/internal/tasks/app"
 	"github.com/upmo-ai/upmo/internal/tasks/domain"
+	"github.com/upmo-ai/upmo/internal/tasks"
+	"github.com/upmo-ai/upmo/internal/platform/migrate"
 	"github.com/upmo-ai/upmo/internal/testutil/pgtest"
 )
 
@@ -384,7 +387,7 @@ func TestAutomationDefinersUnderPlainOwner(t *testing.T) {
 		TemplateID: saveAutomationTemplate(t, store, "File the {{kind}}", 40),
 		Name:       "Plain breaker",
 		Kind:       domain.KindEvent,
-		Spec:       "daily",
+		Spec:       "0 9 * * *",
 		TimeZone:   "UTC",
 	})
 	if err != nil {
@@ -960,12 +963,16 @@ func rawOpenAutomationFire(t *testing.T, tx pgx.Tx, automationID, key string) {
 
 func saveSchemaAutomation(t *testing.T, store postgres.Store, name, kind string) string {
 	t.Helper()
+	spec := "0 9 * * *"
+	if kind == domain.KindOnce {
+		spec = "2026-12-30T09:00:00Z"
+	}
 	templateID := saveAutomationTemplate(t, store, "File the report", 40)
 	id, err := app.SaveAutomation(context.Background(), store, ownerAccess, domain.NewAutomation{
 		TemplateID: templateID,
 		Name:       name,
 		Kind:       kind,
-		Spec:       "daily",
+		Spec:       spec,
 		TimeZone:   "UTC",
 	})
 	if err != nil {
@@ -986,5 +993,153 @@ func schemaAppRefused(t *testing.T, pool *pgxpool.Pool, stmt, id string) {
 	}
 	if _, err := tx.Exec(context.Background(), stmt, id); sqlState(err) != "42501" {
 		t.Fatalf("%s = %v, want 42501", stmt, err)
+	}
+}
+
+func TestAutomationRunnerPolicies(t *testing.T) {
+	ctx := context.Background()
+	owner := up(t)
+	store := postgres.Store{Pool: pgtest.App(t, owner)}
+	cronID := saveSchemaAutomation(t, store, "Runner cron", domain.KindCron)
+	onceID := saveSchemaAutomation(t, store, "Runner once", domain.KindOnce)
+	otherAccess := app.Access{UserID: otherUser, Allow: ownerAccess.Allow}
+	otherTemplate, err := app.SaveTemplate(ctx, store, otherAccess, "", domain.Template{Goal: "Other", AgentID: "018f3b2c-7a10-7c4a-8e11-aaaaaaaaaaaa", Budget: 40})
+	if err != nil {
+		t.Fatal(err)
+	}
+	otherID, err := app.SaveAutomation(ctx, store, otherAccess, domain.NewAutomation{Name: "Runner other", TemplateID: otherTemplate, Kind: domain.KindCron, Spec: "0 9 * * *", TimeZone: "UTC"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := app.SetMode(ctx, store, ownerAccess, cronID, domain.ModeOn); err != nil {
+		t.Fatal(err)
+	}
+	if err := app.SetMode(ctx, store, ownerAccess, onceID, domain.ModeOn); err != nil {
+		t.Fatal(err)
+	}
+	if err := app.SetMode(ctx, store, otherAccess, otherID, domain.ModeOn); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := owner.Exec(ctx, `UPDATE tasks.automations SET next_fire_at=now()-interval '1 minute' WHERE id=$1::uuid`, cronID); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := pgtest.App(t, owner).Exec(ctx, `SELECT * FROM tasks.automations_due(1)`); sqlState(err) != "42501" {
+		t.Fatalf("app automations_due = %v, want 42501", err)
+	}
+	ownerTask, err := app.ApplyTransition(ctx, store, ownerAccess, "", domain.Input{Kind: domain.Open, Goal: "Owner run"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	otherTask, err := app.ApplyTransition(ctx, store, otherAccess, "", domain.Input{Kind: domain.Open, Goal: "Other run"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := owner.Exec(ctx, `UPDATE tasks.tasks SET visibility = 'everyone' WHERE id = $1::uuid`, otherTask.ID); err != nil {
+		t.Fatal(err)
+	}
+	var ownerRun, otherRun string
+	tx, err := owner.Begin(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = tx.Rollback(ctx) }()
+	if err := tx.QueryRow(ctx, `INSERT INTO tasks.runs (task_id, state) VALUES ($1::uuid, 'queued') RETURNING id::text`, ownerTask.ID).Scan(&ownerRun); err != nil {
+		t.Fatal(err)
+	}
+	if err := tx.QueryRow(ctx, `INSERT INTO tasks.runs (task_id, state) VALUES ($1::uuid, 'queued') RETURNING id::text`, otherTask.ID).Scan(&otherRun); err != nil {
+		t.Fatal(err)
+	}
+	for _, runID := range []string{ownerRun, otherRun} {
+		if _, err := tx.Exec(ctx, `INSERT INTO tasks.run_events (run_id, seq, from_state, to_state, input) VALUES ($1::uuid, 1, '', 'queued', 'admit')`, runID); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := tx.Commit(ctx); err != nil {
+		t.Fatal(err)
+	}
+	sharedAccess := ownerAccess
+	sharedAccess.SharedView = "{" + otherTask.ID + "}"
+	sharedAccess.SharedEdit = "{" + otherTask.ID + "}"
+	asRole(t, owner, "upmo_runner", sharedAccess, true, func(tx pgx.Tx) {
+		var due int
+		if err := tx.QueryRow(ctx, `SELECT count(*) FROM tasks.automations_due(1)`).Scan(&due); err != nil || due != 1 {
+			t.Fatalf("runner due = %d %v, want one without recursion", due, err)
+		}
+		var seenRuns, seenEvents int
+		if err := tx.QueryRow(ctx, `SELECT count(*) FROM tasks.runs WHERE id=$1::uuid`, otherRun).Scan(&seenRuns); err != nil || seenRuns != 0 {
+			t.Fatalf("runner sees other run = %d %v", seenRuns, err)
+		}
+		if err := tx.QueryRow(ctx, `SELECT count(*) FROM tasks.run_events WHERE run_id=$1::uuid`, otherRun).Scan(&seenEvents); err != nil || seenEvents != 0 {
+			t.Fatalf("runner sees other run events = %d %v", seenEvents, err)
+		}
+		if tag, err := tx.Exec(ctx, `UPDATE tasks.runs SET turn_seq = turn_seq + 1 WHERE id=$1::uuid`, otherRun); err != nil || tag.RowsAffected() != 0 {
+			t.Fatalf("runner updates other run = %d %v", tag.RowsAffected(), err)
+		}
+		var taskID string
+		err := tx.QueryRow(ctx, `
+			INSERT INTO tasks.tasks (owner_user_id, visibility, goal, status, allow, automation_id, budget, runner_owned, agent_id, plan_approval, tainted)
+			VALUES ($1::uuid, 'private', 'Once runner task', 'Planning', $2, $3::uuid, 40, true, $4::uuid, 'risky', false)
+			RETURNING id::text`, ownerUser, ownerAccess.Allow, onceID, "018f3b2c-7a10-7c4a-8e11-aaaaaaaaaaaa").Scan(&taskID)
+		if err != nil || taskID == "" {
+			t.Fatalf("runner inserts once task = %q %v", taskID, err)
+		}
+		if _, err := tx.Exec(ctx, `INSERT INTO tasks.task_events (task_id, seq, from_status, to_status, input, actor) VALUES ($1::uuid, 1, '', 'Planning', 'open', 'person')`, taskID); err != nil {
+			t.Fatalf("runner inserts once task event = %v", err)
+		}
+		var runID string
+		if err := tx.QueryRow(ctx, `INSERT INTO tasks.runs (task_id, state) VALUES ($1::uuid, 'queued') RETURNING id::text`, taskID).Scan(&runID); err != nil {
+			t.Fatalf("runner inserts once run = %v", err)
+		}
+		if _, err := tx.Exec(ctx, `INSERT INTO tasks.run_events (run_id, seq, from_state, to_state, input) VALUES ($1::uuid, 1, '', 'queued', 'admit')`, runID); err != nil {
+			t.Fatalf("runner inserts once run event = %v", err)
+		}
+	})
+	asRole(t, owner, "upmo_runner", ownerAccess, false, func(tx pgx.Tx) {
+		if _, err := tx.Exec(ctx, `INSERT INTO tasks.automation_fires (automation_id, dedup_key, outcome, reason) VALUES ($1::uuid, 'other-runner', 'pending', 'scheduled')`, otherID); sqlState(err) != "42501" {
+			t.Fatalf("runner inserts other fire = %v, want 42501", err)
+		}
+	})
+	asRole(t, owner, "upmo_runner", sharedAccess, false, func(tx pgx.Tx) {
+		if _, err := tx.Exec(ctx, `INSERT INTO tasks.runs (task_id, state) VALUES ($1::uuid, 'queued')`, otherTask.ID); sqlState(err) != "42501" {
+			t.Fatalf("runner inserts shared other-owner run = %v, want 42501", err)
+		}
+	})
+	asRole(t, owner, "upmo_runner", sharedAccess, false, func(tx pgx.Tx) {
+		if _, err := tx.Exec(ctx, `INSERT INTO tasks.run_events (run_id, seq, from_state, to_state, input) VALUES ($1::uuid, 2, 'queued', 'running', 'claim')`, otherRun); sqlState(err) != "42501" {
+			t.Fatalf("runner inserts shared other-owner run event = %v, want 42501", err)
+		}
+	})
+}
+
+func TestAutomationSchedulerDownDropsObjects(t *testing.T) {
+	ctx := context.Background()
+	raw, err := fs.ReadFile(tasks.Migrations(), "00001_tasks.sql")
+	if err != nil {
+		t.Fatal(err)
+	}
+	const marker = "-- +goose Down"
+	idx := strings.Index(string(raw), marker)
+	if idx < 0 {
+		t.Fatalf("missing %q", marker)
+	}
+	owner := up(t)
+	if _, err := owner.Exec(ctx, string(raw)[idx+len(marker):]); err != nil {
+		t.Fatalf("exec tasks Down SQL: %v", err)
+	}
+	var procs, triggers, policies int
+	if err := owner.QueryRow(ctx, `SELECT count(*) FROM pg_proc p JOIN pg_namespace n ON n.oid=p.pronamespace WHERE n.nspname='tasks' AND p.proname='automations_due'`).Scan(&procs); err != nil {
+		t.Fatal(err)
+	}
+	if err := owner.QueryRow(ctx, `SELECT count(*) FROM pg_trigger WHERE tgname='automations_arm'`).Scan(&triggers); err != nil {
+		t.Fatal(err)
+	}
+	if err := owner.QueryRow(ctx, `SELECT count(*) FROM pg_policies WHERE schemaname='tasks' AND policyname IN ('automations_owner_due', 'automations_runner_select', 'automations_runner_update', 'automations_runner_own', 'automation_fires_runner_select', 'automation_fires_runner_insert', 'automation_fires_runner_update', 'automation_fires_runner_own', 'runs_runner_owner_only', 'run_events_runner_owner_only', 'run_events_runner')`).Scan(&policies); err != nil {
+		t.Fatal(err)
+	}
+	if procs != 0 || triggers != 0 || policies != 0 {
+		t.Fatalf("scheduler objects after Down = procs:%d triggers:%d policies:%d", procs, triggers, policies)
+	}
+	if err := migrate.Up(ctx, owner, tasks.Schema, tasks.Migrations()); err != nil {
+		t.Fatalf("reapply tasks migrations: %v", err)
 	}
 }

@@ -10,6 +10,7 @@ import (
 
 const (
 	KindCron        = "cron"
+	KindOnce        = "once"
 	KindEvent       = "event"
 	KindWebhook     = "webhook"
 	KindChannel     = "channel"
@@ -19,10 +20,14 @@ const (
 	ReasonOwnerLeft = "owner_left"
 	ReasonBudget    = "budget"
 	// ReasonDailyLimit is the reason of a fire refused at MaxFiresPerDay.
-	ReasonDailyLimit = "daily_limit"
-	OutcomeOpened    = "opened"
-	OutcomeSkipped   = "skipped"
-	OutcomeRefused   = "refused"
+	ReasonDailyLimit   = "daily_limit"
+	ReasonMissed       = "missed"
+	ReasonPreviousOpen = "previous_open"
+	ReasonDisabled     = "disabled"
+	OutcomeOpened      = "opened"
+	OutcomeSkipped     = "skipped"
+	OutcomeRefused     = "refused"
+	OutcomePending     = "pending"
 	// BreakerLimit is the number of failed fires that turns an automation off.
 	BreakerLimit = 3
 	// SpecRunes is the longest trigger spec or dedup key.
@@ -85,15 +90,20 @@ func TimeZone(zone string) (string, error) {
 }
 
 // Trigger checks a trigger kind and returns the trimmed spec.
-func Trigger(kind, spec string) (string, error) {
+func Trigger(kind, spec, zone string) (string, error) {
 	switch kind {
-	case KindCron, KindEvent, KindWebhook, KindChannel:
+	case KindCron, KindOnce, KindEvent, KindWebhook, KindChannel:
 	default:
 		return "", ErrInput
 	}
 	spec = strings.TrimSpace(spec)
 	if spec == "" || utf8.RuneCountInString(spec) > SpecRunes || strings.ContainsRune(spec, 0) {
 		return "", ErrInput
+	}
+	if kind == KindCron || kind == KindOnce {
+		if _, err := ParseSchedule(kind, spec, zone); err != nil {
+			return "", err
+		}
 	}
 	return spec, nil
 }

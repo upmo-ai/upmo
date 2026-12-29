@@ -129,7 +129,7 @@ var (
 	createAutomationTool = agentloop.ToolDef{
 		Name:        "create_automation",
 		Description: "create a task template and a switched-off automation for the author",
-		Schema:      json.RawMessage(`{"type":"object","properties":{"goal":{"type":"string","minLength":1,"maxLength":200},"name":{"type":"string","minLength":1,"maxLength":80},"agent_id":{"type":"string"},"kind":{"type":"string","enum":["cron","webhook"]},"spec":{"type":"string","minLength":1,"maxLength":200},"budget_cents":{"type":"integer","minimum":1,"maximum":100000}},"required":["goal","name","agent_id","kind","spec","budget_cents"],"additionalProperties":false}`),
+		Schema:      json.RawMessage(`{"type":"object","properties":{"goal":{"type":"string","minLength":1,"maxLength":200},"name":{"type":"string","minLength":1,"maxLength":80},"agent_id":{"type":"string"},"kind":{"type":"string","enum":["cron","once","webhook"]},"spec":{"type":"string","minLength":1,"maxLength":200},"budget_cents":{"type":"integer","minimum":1,"maximum":100000}},"required":["goal","name","agent_id","kind","spec","budget_cents"],"additionalProperties":false}`),
 		Category:    agentloop.CategoryDirect,
 		Op:          agentloop.OpChange,
 	}
@@ -452,9 +452,9 @@ func directTools(w *replyWorker, claim Claim, live *liveAccess) map[string]agent
 				return agentloop.ToolResult{Output: err.Error(), IsError: true}, err
 			}
 			switch args.Kind {
-			case "cron", "webhook":
+			case "cron", "once", "webhook":
 			default:
-				err := errors.New("kind must be cron or webhook")
+				err := errors.New("kind must be cron, once, or webhook")
 				return agentloop.ToolResult{Output: err.Error(), IsError: true}, err
 			}
 			if args.Spec == "" || utf8.RuneCountInString(args.Spec) > maxAutoSpecRunes {

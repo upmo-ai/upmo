@@ -13,7 +13,7 @@ import (
 // Automations stores a trigger and fires it into a template.
 type Automations interface {
 	SaveAutomation(ctx context.Context, access Access, in domain.NewAutomation) (string, error)
-	FireAgent(ctx context.Context, access Access, automationID string) (string, error)
+	FireAgent(ctx context.Context, access Access, automationID string, runner bool) (string, error)
 	Fire(ctx context.Context, access Access, in FireInput) (string, bool, error)
 	SetMode(ctx context.Context, access Access, automationID, mode string) error
 	OwnerLeft(ctx context.Context, access Access, userID string) error
@@ -29,6 +29,7 @@ type FireInput struct {
 	AgentID      string
 	PlanApproval domain.PlanApproval
 	GateErr      error
+	Runner       bool
 }
 
 // SaveAutomation records a named trigger that points at a template. It starts off.
@@ -43,10 +44,10 @@ func SaveAutomation(ctx context.Context, book Automations, access Access, in dom
 	if in.Name, err = domain.AutomationName(in.Name); err != nil {
 		return "", err
 	}
-	if in.Spec, err = domain.Trigger(in.Kind, in.Spec); err != nil {
+	if in.TimeZone, err = domain.TimeZone(in.TimeZone); err != nil {
 		return "", err
 	}
-	if in.TimeZone, err = domain.TimeZone(in.TimeZone); err != nil {
+	if in.Spec, err = domain.Trigger(in.Kind, in.Spec, in.TimeZone); err != nil {
 		return "", err
 	}
 	return book.SaveAutomation(ctx, access, in)
@@ -73,11 +74,27 @@ func Fire(ctx context.Context, book Automations, gate AutoGate, access Access, a
 	for name, value := range values {
 		clean[name] = strings.TrimSpace(trustfence.NeutralizeSlot(value))
 	}
-	agentID, err := book.FireAgent(ctx, access, automationID)
+	agentID, err := book.FireAgent(ctx, access, automationID, false)
 	if err != nil {
 		return "", false, err
 	}
 	in := FireInput{AutomationID: automationID, Dedup: dedup, Values: clean, SourceTask: sourceTask, AgentID: agentID}
+	if agentID != "" {
+		in.PlanApproval, in.GateErr = gate.Check(ctx, access.UserID, agentID)
+	}
+	return book.Fire(ctx, access, in)
+}
+
+// FireScheduled completes a durable scheduler claim through the runner pool.
+func FireScheduled(ctx context.Context, book Automations, gate AutoGate, access Access, automationID, dedup string) (string, bool, error) {
+	if err := automationAccess(access); err != nil {
+		return "", false, err
+	}
+	agentID, err := book.FireAgent(ctx, access, automationID, true)
+	if err != nil {
+		return "", false, err
+	}
+	in := FireInput{AutomationID: automationID, Dedup: dedup, AgentID: agentID, Runner: true}
 	if agentID != "" {
 		in.PlanApproval, in.GateErr = gate.Check(ctx, access.UserID, agentID)
 	}

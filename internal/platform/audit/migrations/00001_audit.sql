@@ -198,12 +198,13 @@ CREATE POLICY pending_runner_insert ON audit.pending FOR INSERT TO upmo_runner W
   AND target_id <> ''
   AND (
     (action = 'task.settle' AND target_type = 'task')
+    OR (action = 'task.create' AND target_type = 'task' AND outcome = 'success' AND credential_type = 'run')
     OR (
       action = 'task.run'
       AND target_type = 'run'
       AND outcome = 'success'
       AND credential_type = 'run'
-      AND changes #>> '{values,state,to}' = 'ended'
+      AND changes #>> '{values,state,to}' IN ('admitted', 'queued', 'ended')
     )
   )
 );
@@ -231,6 +232,7 @@ CREATE TABLE audit.push_cursor (
 
 -- +goose Down
 
+DROP POLICY IF EXISTS pending_runner_insert ON audit.pending;
 DROP FUNCTION IF EXISTS audit.record_keys(text, text, text, jsonb);
 DROP TABLE IF EXISTS audit.push_cursor;
 DROP TABLE IF EXISTS audit.pending;
