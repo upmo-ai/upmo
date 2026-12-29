@@ -163,11 +163,14 @@ func (s Store) Fire(ctx context.Context, access app.Access, in app.FireInput) (s
 		var active bool
 		var allow []string
 		err = tx.QueryRow(ctx, `SELECT active, allow FROM identity.runner_access($1::uuid)`, access.UserID).Scan(&active, &allow)
-		if errors.Is(err, pgx.ErrNoRows) || !active || !hasPermission(strings.Join(allow, ","), "task:create") || !hasPermission(strings.Join(allow, ","), "task:edit") {
+		if errors.Is(err, pgx.ErrNoRows) {
 			return "", false, app.ErrAccess
 		}
 		if err != nil {
 			return "", false, err
+		}
+		if !active || !hasPermission(strings.Join(allow, ","), "task:create") || !hasPermission(strings.Join(allow, ","), "task:edit") {
+			return "", false, app.ErrAccess
 		}
 	} else if err := requireLiveAccessTx(ctx, tx, access.UserID, "task:create", "task:edit"); err != nil {
 		return "", false, err

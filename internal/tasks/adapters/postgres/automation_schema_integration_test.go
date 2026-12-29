@@ -1034,6 +1034,9 @@ func TestAutomationRunnerPolicies(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	if _, err := owner.Exec(ctx, `UPDATE tasks.tasks SET visibility = 'everyone' WHERE id = $1::uuid`, otherTask.ID); err != nil {
+		t.Fatal(err)
+	}
 	var ownerRun, otherRun string
 	tx, err := owner.Begin(ctx)
 	if err != nil {
@@ -1093,6 +1096,16 @@ func TestAutomationRunnerPolicies(t *testing.T) {
 			t.Fatalf("runner inserts other fire = %v, want 42501", err)
 		}
 	})
+	asRole(t, owner, "upmo_runner", ownerAccess, false, func(tx pgx.Tx) {
+		if _, err := tx.Exec(ctx, `INSERT INTO tasks.runs (task_id, state) VALUES ($1::uuid, 'queued')`, otherTask.ID); sqlState(err) != "42501" {
+			t.Fatalf("runner inserts shared other-owner run = %v, want 42501", err)
+		}
+	})
+	asRole(t, owner, "upmo_runner", ownerAccess, false, func(tx pgx.Tx) {
+		if _, err := tx.Exec(ctx, `INSERT INTO tasks.run_events (run_id, seq, from_state, to_state, input) VALUES ($1::uuid, 2, 'queued', 'running', 'claim')`, otherRun); sqlState(err) != "42501" {
+			t.Fatalf("runner inserts shared other-owner run event = %v, want 42501", err)
+		}
+	})
 }
 
 func TestAutomationSchedulerDownDropsObjects(t *testing.T) {
@@ -1117,7 +1130,7 @@ func TestAutomationSchedulerDownDropsObjects(t *testing.T) {
 	if err := owner.QueryRow(ctx, `SELECT count(*) FROM pg_trigger WHERE tgname='automations_arm'`).Scan(&triggers); err != nil {
 		t.Fatal(err)
 	}
-	if err := owner.QueryRow(ctx, `SELECT count(*) FROM pg_policies WHERE schemaname='tasks' AND policyname IN ('automations_owner_due', 'automations_runner_select', 'automations_runner_update', 'automations_runner_own', 'automation_fires_runner_select', 'automation_fires_runner_insert', 'automation_fires_runner_update', 'automation_fires_runner_own')`).Scan(&policies); err != nil {
+	if err := owner.QueryRow(ctx, `SELECT count(*) FROM pg_policies WHERE schemaname='tasks' AND policyname IN ('automations_owner_due', 'automations_runner_select', 'automations_runner_update', 'automations_runner_own', 'automation_fires_runner_select', 'automation_fires_runner_insert', 'automation_fires_runner_update', 'automation_fires_runner_own', 'runs_runner_owner_only', 'run_events_runner_owner_only', 'run_events_runner')`).Scan(&policies); err != nil {
 		t.Fatal(err)
 	}
 	if procs != 0 || triggers != 0 || policies != 0 {

@@ -61,11 +61,15 @@ func (s Scheduler) Tick(ctx context.Context) error {
 	return nil
 }
 
-func (s Scheduler) now() time.Time {
+func (s Scheduler) nowTx(ctx context.Context, tx pgx.Tx) (time.Time, error) {
 	if s.Now != nil {
-		return s.Now().UTC()
+		return s.Now().UTC(), nil
 	}
-	return time.Now().UTC()
+	var now time.Time
+	if err := tx.QueryRow(ctx, `SELECT now()`).Scan(&now); err != nil {
+		return time.Time{}, err
+	}
+	return now.UTC(), nil
 }
 
 func (s Scheduler) ClaimScheduled(ctx context.Context, due DueAutomation) error {
@@ -94,7 +98,10 @@ func (s Scheduler) ClaimScheduled(ctx context.Context, due DueAutomation) error 
 	if err != nil {
 		return fmt.Errorf("tasks: parse scheduled automation: %w", err)
 	}
-	now := s.now()
+	now, err := s.nowTx(ctx, tx)
+	if err != nil {
+		return err
+	}
 	first := next
 	if first == nil {
 		value, ok := schedule.FirstDue(*armed)
@@ -188,12 +195,18 @@ func (s Scheduler) FinalizeScheduled(ctx context.Context, due DueAutomation) err
 	if err := tx.Commit(ctx); err != nil {
 		return err
 	}
+	var firstErr error
 	for _, key := range keys {
 		if err := s.finalizeKey(ctx, due, key); err != nil {
-			return err
+			if s.Logger != nil {
+				s.Logger.Error("finalize scheduled key", "error", err, "automation", due.ID, "key", key)
+			}
+			if firstErr == nil {
+				firstErr = err
+			}
 		}
 	}
-	return nil
+	return firstErr
 }
 
 func (s Scheduler) finalizeKey(ctx context.Context, due DueAutomation, key string) error {
@@ -230,7 +243,10 @@ func (s Scheduler) finalizeKey(ctx context.Context, due DueAutomation, key strin
 	if mode != domain.ModeOn {
 		return s.finishLocked(ctx, tx, due.ID, key, kind, domain.OutcomeSkipped, domain.ReasonDisabled)
 	}
-	now := s.now()
+	now, err := s.nowTx(ctx, tx)
+	if err != nil {
+		return err
+	}
 	if at.After(now) {
 		return tx.Commit(ctx)
 	}
@@ -247,11 +263,14 @@ func (s Scheduler) finalizeKey(ctx context.Context, due DueAutomation, key strin
 	var active bool
 	var allow []string
 	err = tx.QueryRow(ctx, `SELECT active, allow FROM identity.runner_access($1::uuid)`, due.OwnerID).Scan(&active, &allow)
-	if errors.Is(err, pgx.ErrNoRows) || !active || !hasPermission(strings.Join(allow, ","), "task:create") || !hasPermission(strings.Join(allow, ","), "task:edit") {
+	if errors.Is(err, pgx.ErrNoRows) {
 		return s.finishLocked(ctx, tx, due.ID, key, kind, domain.OutcomeSkipped, domain.ReasonOwnerLeft)
 	}
 	if err != nil {
 		return err
+	}
+	if !active || !hasPermission(strings.Join(allow, ","), "task:create") || !hasPermission(strings.Join(allow, ","), "task:edit") {
+		return s.finishLocked(ctx, tx, due.ID, key, kind, domain.OutcomeSkipped, domain.ReasonOwnerLeft)
 	}
 	if err := tx.Commit(ctx); err != nil {
 		return err
@@ -287,6 +306,9 @@ func (s Scheduler) finish(ctx context.Context, due DueAutomation, key, outcome, 
 		return err
 	}
 	defer func() { _ = tx.Rollback(ctx) }()
+	if err := lockOwnerAdmission(ctx, tx, due.OwnerID); err != nil {
+		return err
+	}
 	var kind string
 	if err := tx.QueryRow(ctx, `SELECT kind FROM tasks.automations WHERE id=$1::uuid AND owner_user_id=$2::uuid FOR UPDATE`, due.ID, due.OwnerID).Scan(&kind); errors.Is(err, pgx.ErrNoRows) {
 		return tx.Commit(ctx)

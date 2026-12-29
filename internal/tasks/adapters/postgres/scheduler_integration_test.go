@@ -119,6 +119,14 @@ func TestSchedulerSkipsOldSlotsAndFiresRecentSlot(t *testing.T) {
 			t.Fatalf("%s = outcome:%q reason:%q err:%v; want %q/%q", want.key, outcome, reason, err, want.outcome, want.reason)
 		}
 	}
+	var nextFire time.Time
+	if err := owner.QueryRow(context.Background(), `SELECT next_fire_at FROM tasks.automations WHERE id = $1::uuid`, id).Scan(&nextFire); err != nil {
+		t.Fatal(err)
+	}
+	wantNext := time.Date(2026, time.January, 2, 12, 0, 0, 0, time.UTC)
+	if !nextFire.Equal(wantNext) {
+		t.Fatalf("next_fire_at = %s, want %s", nextFire, wantNext)
+	}
 }
 
 func TestSchedulerSkipsPreviousOpen(t *testing.T) {
@@ -130,8 +138,12 @@ func TestSchedulerSkipsPreviousOpen(t *testing.T) {
 	}
 	tickScheduler(t, store, gate, now)
 	var outcome, reason string
-	if err := owner.QueryRow(context.Background(), `SELECT outcome, reason FROM tasks.automation_fires WHERE automation_id = $1::uuid AND dedup_key = 'cron:2026-01-02T09:00:00Z'`, id).Scan(&outcome, &reason); err != nil || outcome != "skipped" || reason != "previous_open" {
-		t.Fatalf("previous open = outcome:%q reason:%q err:%v", outcome, reason, err)
+	var taskID *string
+	if err := owner.QueryRow(context.Background(), `SELECT outcome, reason, task_id::text FROM tasks.automation_fires WHERE automation_id = $1::uuid AND dedup_key = 'cron:2026-01-02T09:00:00Z'`, id).Scan(&outcome, &reason, &taskID); err != nil || outcome != "skipped" || reason != "previous_open" || taskID != nil {
+		t.Fatalf("previous open = outcome:%q reason:%q taskID:%v err:%v", outcome, reason, taskID, err)
+	}
+	if got := taskInt(t, owner, `SELECT count(*) FROM tasks.tasks WHERE automation_id = $1::uuid`, id); got != 1 {
+		t.Fatalf("tasks after previous_open skip = %d, want 1", got)
 	}
 }
 
@@ -158,6 +170,21 @@ func TestSchedulerOnceTerminalOutcomeTurnsOff(t *testing.T) {
 	if outcome != domain.OutcomeRefused || reason != domain.ReasonDailyLimit || mode != domain.ModeOff || next != nil {
 		t.Fatalf("once cap = %s/%s mode=%s next=%v", outcome, reason, mode, next)
 	}
+	t.Run("opened once turns off", func(t *testing.T) {
+		owner, store, gate, id := schedulerAutomationKind(t, domain.KindOnce, now.Format(time.RFC3339))
+		tickScheduler(t, store, gate, now)
+		var outcome, mode string
+		var next *time.Time
+		if err := owner.QueryRow(context.Background(), `SELECT outcome FROM tasks.automation_fires WHERE automation_id=$1::uuid AND dedup_key=$2`, id, "once:"+now.Format(time.RFC3339)).Scan(&outcome); err != nil {
+			t.Fatal(err)
+		}
+		if err := owner.QueryRow(context.Background(), `SELECT mode, next_fire_at FROM tasks.automations WHERE id=$1::uuid`, id).Scan(&mode, &next); err != nil {
+			t.Fatal(err)
+		}
+		if outcome != domain.OutcomeOpened || mode != domain.ModeOff || next != nil {
+			t.Fatalf("once opened = outcome:%s mode:%s next:%v", outcome, mode, next)
+		}
+	})
 }
 
 func TestSchedulerReplaysPendingClaim(t *testing.T) {
@@ -337,6 +364,25 @@ func TestSchedulerOwnerAccessFailureContinues(t *testing.T) {
 	}
 	if got := taskInt(t, owner, `SELECT count(*) FROM tasks.automation_fires WHERE automation_id=$1::uuid AND outcome='opened'`, otherID); got != 1 {
 		t.Fatalf("other owner opened fires = %d, want 1", got)
+	}
+}
+
+func TestSchedulerRunnerAccessErrorKeepsPending(t *testing.T) {
+	now := time.Now().UTC().Truncate(time.Second)
+	owner, store, gate, id := schedulerAutomationKind(t, domain.KindOnce, now.Format(time.RFC3339))
+	if _, err := owner.Exec(context.Background(), `REVOKE EXECUTE ON FUNCTION identity.runner_access(uuid) FROM upmo_runner`); err != nil {
+		t.Fatal(err)
+	}
+	tickScheduler(t, store, gate, now)
+	var outcome, reason, mode string
+	if err := owner.QueryRow(context.Background(), `SELECT outcome, reason FROM tasks.automation_fires WHERE automation_id=$1::uuid AND dedup_key=$2`, id, "once:"+now.Format(time.RFC3339)).Scan(&outcome, &reason); err != nil {
+		t.Fatal(err)
+	}
+	if err := owner.QueryRow(context.Background(), `SELECT mode FROM tasks.automations WHERE id=$1::uuid`, id).Scan(&mode); err != nil {
+		t.Fatal(err)
+	}
+	if outcome != domain.OutcomePending || reason != "scheduled" || mode != domain.ModeOn {
+		t.Fatalf("transient runner_access error = %s/%s mode=%s, want pending/scheduled mode=on", outcome, reason, mode)
 	}
 }
 

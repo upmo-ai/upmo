@@ -82,8 +82,16 @@ func TestOnceSchedule(t *testing.T) {
 	if !s.Target.Equal(want) || s.Words() != "Once on 2026-12-30 at 04:00 America/New_York" {
 		t.Fatalf("once = target:%s words:%q", s.Target, s.Words())
 	}
-	if _, err := ParseSchedule(KindOnce, "2026-12-30T09:00:00.9Z", "UTC"); !errors.Is(err, ErrInput) {
-		t.Fatalf("fractional RFC3339 = %v, want ErrInput", err)
+	for _, tc := range []struct{ spec, zone string }{
+		{"2026-12-30T09:00:00.9Z", "UTC"},
+		{"2026-12-30T09:00:00,9Z", "UTC"},
+		{"2026-12-30T9:00:00Z", "UTC"},
+		{"0000-01-01T00:00", "Asia/Tokyo"},
+		{"0000-01-01T00:00:00+14:00", "UTC"},
+	} {
+		if _, err := ParseSchedule(KindOnce, tc.spec, tc.zone); !errors.Is(err, ErrInput) {
+			t.Fatalf("ParseSchedule(once, %q, %q) = %v, want ErrInput", tc.spec, tc.zone, err)
+		}
 	}
 	gap := mustSchedule(t, KindOnce, "2026-03-08T02:30", "America/New_York")
 	if !gap.Target.Equal(time.Date(2026, time.March, 8, 7, 0, 0, 0, time.UTC)) {

@@ -44,12 +44,17 @@ func ParseSchedule(kind, spec, zone string) (Schedule, error) {
 			return Schedule{}, ErrInput
 		}
 	case KindOnce:
-		if strings.Contains(spec, ".") {
+		if strings.ContainsAny(spec, ".,") {
 			return Schedule{}, ErrInput
 		}
-		if parsed, parseErr := time.Parse(time.RFC3339, spec); parseErr == nil {
-			s.Target = parsed.UTC()
-			return s, nil
+		if len(spec) == len("2006-01-02T15:04:05Z") || len(spec) == len("2006-01-02T15:04:05-07:00") {
+			if parsed, parseErr := time.Parse(time.RFC3339, spec); parseErr == nil {
+				s.Target = parsed.UTC()
+				if year := s.Target.Year(); year < 1 || year > 9999 {
+					return Schedule{}, ErrInput
+				}
+				return s, nil
+			}
 		}
 		if len(spec) != len("2006-01-02T15:04") {
 			return Schedule{}, ErrInput
@@ -59,6 +64,9 @@ func ParseSchedule(kind, spec, zone string) (Schedule, error) {
 			return Schedule{}, ErrInput
 		}
 		s.Target = resolveWall(wall, loc)
+		if year := s.Target.UTC().Year(); year < 1 || year > 9999 {
+			return Schedule{}, ErrInput
+		}
 	default:
 		return Schedule{}, ErrInput
 	}
