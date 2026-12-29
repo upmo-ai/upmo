@@ -540,7 +540,7 @@ export function toChatLine(value: unknown): ChatLine {
     role,
     body: text(source, "body"),
     model,
-    tokens: whole(source, "tokens"),
+    tokens: nonNegativeWhole(source, "tokens"),
     cost_usd: cost,
     at: text(source, "at"),
   };

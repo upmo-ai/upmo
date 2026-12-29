@@ -1,7 +1,7 @@
 import { Anchor, Card, Popover, Progress, Stack, Text, ThemeIcon, Title, Tooltip, useMantineTheme } from "@mantine/core";
 import { useMediaQuery } from "@mantine/hooks";
 import { IconCheck, IconGitBranch, IconInfoCircle, IconLayoutSidebar, IconPencil, IconPlus, IconRefresh, IconSearch, IconServer, IconTrash } from "@tabler/icons-react";
-import { useQuery, useQueryClient } from "@tanstack/react-query";
+import { useQuery, useQueryClient, type QueryClient } from "@tanstack/react-query";
 import { Link } from "@tanstack/react-router";
 import { Fragment, useCallback, useEffect, useLayoutEffect, useRef, useState, type ChangeEvent } from "react";
 import { Button, ChatMessage, ChatThread, Composer, CopyButton, IconButton, Input, StatusAlert, Wordmark } from "@upmo-ai/components";
@@ -15,6 +15,7 @@ import {
   chatShareQueryKey,
   chatsQueryKey,
   gatewayRoutesQueryKey,
+  meQueryKey,
   providerPricingQueryKey,
   providersQueryKey,
   sessionQueryKey,
@@ -262,6 +263,20 @@ function ReplyMeta({ line }: { line: ChatLine }) {
   );
 }
 
+// Keep the per-chat seen-reply baseline on the QueryClient so navigating away
+// from Chat while a reply is pending and returning after it lands still sees
+// the new reply and refreshes limits and the chat list.
+const seenRepliesByClient = new WeakMap<QueryClient, Map<string, ReadonlySet<string>>>();
+
+function seenRepliesFor(queryClient: QueryClient): Map<string, ReadonlySet<string>> {
+  let map = seenRepliesByClient.get(queryClient);
+  if (!map) {
+    map = new Map();
+    seenRepliesByClient.set(queryClient, map);
+  }
+  return map;
+}
+
 const heldNote = (held: number) => (held > 0 ? <span>{`${formatMicroUsd(held)} is held for calls in progress`}</span> : null);
 
 /**
@@ -272,7 +287,12 @@ const heldNote = (held: number) => (held > 0 ? <span>{`${formatMicroUsd(held)} i
  */
 function ChatHeaderMeters({ lines, pin, pinUnread }: { lines: readonly ChatLine[]; pin: ChatPicks["pin"]; pinUnread: boolean }) {
   const api = useApi();
-  const limits = useQuery({ queryKey: usageLimitsQueryKey(), queryFn: () => api.usageLimits() });
+  const me = useQuery({ queryKey: meQueryKey(), queryFn: () => api.me.current() });
+  const limits = useQuery({
+    queryKey: [...usageLimitsQueryKey(), me.data?.memberId ?? "", me.data?.view ?? ""],
+    queryFn: () => api.usageLimits(),
+    enabled: me.isSuccess,
+  });
   const pricing = useQuery({
     queryKey: providerPricingQueryKey(pin?.account_id ?? "", pin?.model ?? ""),
     queryFn: () => api.providers.pricing(pin?.account_id ?? "", pin?.model ?? ""),
@@ -434,9 +454,6 @@ export function ChatPage() {
   // line was sent. Only a reply that comes after that line is read out, in the
   // chat it belongs to.
   const awaited = useRef(new Map<string, string | undefined>());
-  // The replies already seen in each chat, so a new one is told from those the
-  // chat opened with. A chat made in this session starts with none seen.
-  const seenReplies = useRef(new Map<string, ReadonlySet<string>>());
 
   const collapse = useCallback(() => {
     focusAfter.current = "toggle";
@@ -729,7 +746,7 @@ export function ChatPage() {
     {
       shown: true,
       onSuccess: (created) => {
-        seenReplies.current.set(created.id, new Set());
+        seenRepliesFor(queryClient).set(created.id, new Set());
         setSelectedId(created.id);
         dismissDrawer();
       },
@@ -740,7 +757,7 @@ export function ChatPage() {
   const create = useWrite(() => api.chats.create(), [chatsQueryKey()], {
     shown: true,
     onSuccess: (created) => {
-      seenReplies.current.set(created.id, new Set());
+      seenRepliesFor(queryClient).set(created.id, new Set());
       setSelectedId(created.id);
       dismissDrawer();
     },
@@ -788,8 +805,9 @@ export function ChatPage() {
     const replies = lines
       .filter((line) => line.role === "assistant")
       .map((line) => ({ key: line.status === "pending" ? `pending:${line.id}` : line.id, stored: line.status !== "pending" }));
-    const seen = seenReplies.current.get(activeId);
-    seenReplies.current.set(activeId, new Set([...(seen ?? []), ...replies.map((reply) => reply.key)]));
+    const seenReplies = seenRepliesFor(queryClient);
+    const seen = seenReplies.get(activeId);
+    seenReplies.set(activeId, new Set([...(seen ?? []), ...replies.map((reply) => reply.key)]));
     if (!seen) return;
     const fresh = replies.filter((reply) => !seen.has(reply.key));
     if (fresh.length > 0) void queryClient.invalidateQueries({ queryKey: usageLimitsQueryKey() });

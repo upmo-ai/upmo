@@ -411,6 +411,7 @@ function renderChat() {
       <App history={history} client={createBrainApi()} />
     </AppProviders>,
   );
+  return history;
 }
 
 function log() {
@@ -817,6 +818,58 @@ describe("UPM-550 limits follow the replies", () => {
     chats[1].lines = [stored("u2", "user", "Summarize the prices"), stored("r2", "assistant", "Here they are.", { status: "done", reply_to: "u2" })];
     expect(await within(log()).findByText("Here they are.")).toBeTruthy();
     expect(await used(90)).toBeTruthy();
+    await waitFor(() => expect(reads("/api/chats")).toBeGreaterThan(lists));
+  });
+
+  it("UPM-550 4.d a send completed by polling reads the chat list and limits again", async () => {
+    const { month, chats, calls, reads } = spendingBrain();
+    renderChat();
+    expect(await used(80)).toBeTruthy();
+
+    // The stream stays closed, so the page polls after sending.
+    month.held = 5;
+    await sendLine("And the venue?");
+    await waitFor(() => expect(sentTo(calls, `/api/chats/${askedId}`)).toHaveLength(1));
+    expect(await screen.findByText("US$5.00 is held for calls in progress")).toBeTruthy();
+
+    month.held = 0;
+    month.spent = 90;
+    const lists = reads("/api/chats");
+    const limitsBefore = reads("/api/usage/limits");
+    chats[0].lines = [...chats[0].lines, stored("r1", "assistant", "By polling.", { status: "done", reply_to: "u1" })];
+    expect(await within(log()).findByText("By polling.")).toBeTruthy();
+    expect(await used(90)).toBeTruthy();
+    expect(screen.queryByText(/is held for calls in progress/)).toBeNull();
+    expect(reads("/api/usage/limits")).toBeGreaterThan(limitsBefore);
+    await waitFor(() => expect(reads("/api/chats")).toBeGreaterThan(lists));
+  });
+
+  it("UPM-550 4.d leaving chat while a reply is pending and returning after it lands refreshes limits and the chat list", async () => {
+    const { month, chats, calls, reads } = spendingBrain();
+    const history = renderChat();
+    await openStream();
+    expect(await used(80)).toBeTruthy();
+
+    month.held = 5;
+    await sendLine("And the venue?");
+    await waitFor(() => expect(sentTo(calls, `/api/chats/${askedId}`)).toHaveLength(1));
+    expect(await screen.findByText("US$5.00 is held for calls in progress")).toBeTruthy();
+
+    // Leave Chat while the reply is pending, then complete it before returning.
+    history.push("/usage");
+    await waitFor(() => expect(screen.queryByRole("log", { name: "Messages" })).toBeNull());
+    month.held = 0;
+    month.spent = 90;
+    chats[0].lines = [...chats[0].lines, stored("r1", "assistant", "Landed while away.", { status: "done", reply_to: "u1" })];
+    const lists = reads("/api/chats");
+    const limitsBefore = reads("/api/usage/limits");
+
+    history.push("/chat");
+    await openStream();
+    expect(await within(await screen.findByRole("log", { name: "Messages" })).findByText("Landed while away.")).toBeTruthy();
+    expect(await used(90)).toBeTruthy();
+    expect(screen.queryByText(/is held for calls in progress/)).toBeNull();
+    expect(reads("/api/usage/limits")).toBeGreaterThan(limitsBefore);
     await waitFor(() => expect(reads("/api/chats")).toBeGreaterThan(lists));
   });
 

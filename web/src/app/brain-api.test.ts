@@ -574,6 +574,7 @@ describe("UPM-550 reply detail", () => {
 
   it("UPM-550 2.a refuses a count, window or cost that is negative, fractional, unsafe or not a number", () => {
     for (const key of [
+      "tokens",
       "input_tokens",
       "output_tokens",
       "cache_read",

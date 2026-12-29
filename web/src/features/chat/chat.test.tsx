@@ -2418,4 +2418,18 @@ describe("UPM-550 header meters", () => {
       cleanup();
     }
   });
+
+  it("UPM-550 4.c clears cached workspace figures when switching from admin to member in one session", async () => {
+    const own = { workspace_limit_micro_usd: 200_000_000, workspace_spent_micro_usd: 160_000_000, workspace_held_micro_usd: 0, workspace_band: "80%" as const };
+    const history = renderChat("/chat", await meterClient([contextReply], { own, view: "admin" }));
+    await waitFor(() => expect(workspaceMeter()?.textContent).toBe("Workspace: US$160.00 / US$200.00 (80%)"));
+
+    history.push("/admin");
+    fireEvent.click(await screen.findByRole("button", { name: "Member" }));
+    await waitFor(() => expect(screen.getByRole("button", { name: "Member" }).getAttribute("aria-pressed")).toBe("true"));
+
+    history.push("/chat");
+    await waitFor(() => expect(workspaceMeter()?.textContent).toBe("Workspace monthly limit warning"));
+    expect(workspaceMeter()?.outerHTML).not.toMatch(/\$|%|160|200/);
+  });
 });

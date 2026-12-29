@@ -155,8 +155,8 @@ async function withWorkspaceSpend(period, userId, check) {
   await db.connect();
   const spendRow = "kind = 'workspace' AND subject_id IS NULL AND period_start = $1::date";
   const limitRows = "((kind = 'workspace' AND subject_id IS NULL) OR (kind = 'person' AND subject_id = $1::uuid))";
-  const spendBefore = await db.query(`SELECT to_jsonb(s) AS row FROM gateway.usage_spend AS s WHERE ${spendRow}`, [period]);
-  const limitsBefore = await db.query(`SELECT to_jsonb(l) AS row FROM gateway.usage_limits AS l WHERE ${limitRows}`, [userId]);
+  const spendBefore = await db.query(`SELECT to_jsonb(s)::text AS row FROM gateway.usage_spend AS s WHERE ${spendRow}`, [period]);
+  const limitsBefore = await db.query(`SELECT to_jsonb(l)::text AS row FROM gateway.usage_limits AS l WHERE ${limitRows}`, [userId]);
   const clear = async () => {
     await db.query(`DELETE FROM gateway.usage_spend WHERE ${spendRow}`, [period]);
     await db.query(`DELETE FROM gateway.usage_limits WHERE ${limitRows}`, [userId]);
@@ -193,12 +193,12 @@ async function withWorkspaceSpend(period, userId, check) {
       await inOneStep(async () => {
         for (const { row } of spendBefore.rows) {
           await db.query("INSERT INTO gateway.usage_spend SELECT * FROM jsonb_populate_record(NULL::gateway.usage_spend, $1::jsonb)", [
-            JSON.stringify(row),
+            row,
           ]);
         }
         for (const { row } of limitsBefore.rows) {
           await db.query("INSERT INTO gateway.usage_limits SELECT * FROM jsonb_populate_record(NULL::gateway.usage_limits, $1::jsonb)", [
-            JSON.stringify(row),
+            row,
           ]);
         }
       });
