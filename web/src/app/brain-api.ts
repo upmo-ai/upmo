@@ -534,7 +534,7 @@ export function toChatLine(value: unknown): ChatLine {
   const model = source.model;
   if (model !== null && typeof model !== "string") throw new Error("The brain sent no model.");
   const cost = source.cost_usd;
-  if (cost !== null && !(typeof cost === "number" && cost >= 0)) throw new Error("The brain sent no cost_usd.");
+  if (cost !== null && !(typeof cost === "number" && Number.isFinite(cost) && cost >= 0)) throw new Error("The brain sent no cost_usd.");
   const parsed: ChatLine = {
     id: text(source, "id"),
     role,

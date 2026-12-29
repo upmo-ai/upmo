@@ -588,6 +588,9 @@ describe("UPM-550 reply detail", () => {
         expect(() => toChatLine({ ...detailed, [key]: bad }), `${key} ${String(bad)}`).toThrow(`The brain sent no ${key}.`);
       }
     }
+    for (const bad of [-1, Number.POSITIVE_INFINITY, Number.NaN, "5"]) {
+      expect(() => toChatLine({ ...detailed, cost_usd: bad }), `cost_usd ${String(bad)}`).toThrow("The brain sent no cost_usd.");
+    }
   });
 
   it("UPM-550 2.a reads each price source and refuses any other", () => {

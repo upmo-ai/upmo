@@ -136,6 +136,7 @@ describe("UPM-550 reply cost", () => {
     expect(formatExactMicroUsd(17)).toBe("US$0.000017");
     expect(formatExactMicroUsd(3100)).toBe("US$0.0031");
     expect(formatExactMicroUsd(0)).toBe("US$0.00");
+    expect(formatExactMicroUsd(8_589_934_592_000_001)).toBe("US$8,589,934,592.000001");
   });
 
   it("UPM-550 1.c uses cost_usd only without a micro cost, and never makes an unknown cost zero", () => {

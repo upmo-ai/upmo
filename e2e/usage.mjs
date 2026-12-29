@@ -153,12 +153,12 @@ async function memberLink(page) {
 async function withWorkspaceSpend(period, userId, check) {
   const db = new Client({ connectionString: databaseUrl });
   await db.connect();
-  const spendRow = "kind = 'workspace' AND subject_id IS NULL AND period_start = $1::date";
+  const spendRows = "((kind = 'workspace' AND subject_id IS NULL) OR (kind = 'person' AND subject_id = $2::uuid)) AND period_start = $1::date";
   const limitRows = "((kind = 'workspace' AND subject_id IS NULL) OR (kind = 'person' AND subject_id = $1::uuid))";
-  const spendBefore = await db.query(`SELECT to_jsonb(s)::text AS row FROM gateway.usage_spend AS s WHERE ${spendRow}`, [period]);
+  const spendBefore = await db.query(`SELECT to_jsonb(s)::text AS row FROM gateway.usage_spend AS s WHERE ${spendRows}`, [period, userId]);
   const limitsBefore = await db.query(`SELECT to_jsonb(l)::text AS row FROM gateway.usage_limits AS l WHERE ${limitRows}`, [userId]);
   const clear = async () => {
-    await db.query(`DELETE FROM gateway.usage_spend WHERE ${spendRow}`, [period]);
+    await db.query(`DELETE FROM gateway.usage_spend WHERE ${spendRows}`, [period, userId]);
     await db.query(`DELETE FROM gateway.usage_limits WHERE ${limitRows}`, [userId]);
   };
   const inOneStep = async (write) => {
@@ -173,12 +173,18 @@ async function withWorkspaceSpend(period, userId, check) {
     }
   };
   try {
-    await check((spent, held, personLimit) =>
+    await check((spent, held, personLimit, personSpent = 0, personHeld = 0) =>
       inOneStep(async () => {
         await db.query(
           "INSERT INTO gateway.usage_spend (kind, period_start, spent_micro_usd, held_micro_usd) VALUES ('workspace', $1::date, $2, $3)",
           [period, spent, held],
         );
+        if (personSpent > 0 || personHeld > 0) {
+          await db.query(
+            "INSERT INTO gateway.usage_spend (kind, subject_id, period_start, spent_micro_usd, held_micro_usd) VALUES ('person', $1::uuid, $2::date, $3, $4)",
+            [userId, period, personSpent, personHeld],
+          );
+        }
         await db.query("INSERT INTO gateway.usage_limits (kind, amount_micro_usd) VALUES ('workspace', 100000000)");
         if (personLimit !== null) {
           await db.query("INSERT INTO gateway.usage_limits (kind, subject_id, amount_micro_usd) VALUES ('person', $1::uuid, $2)", [
@@ -359,8 +365,8 @@ try {
     throw new Error("a limit bar was drawn with no limit set");
   }
 
-  // UPM-550 5.a: the chat header warns at exactly 80% of the workspace's limit
-  // and shows a person who may view usage its figures.
+  // UPM-550 4.a & 5.a: the chat header warns at exactly 80% of the workspace's
+  // and person's limits, includes holds, and floors below 100% until reached.
   await withWorkspaceSpend(limits.period_start, me.user_id, async (seed) => {
     await seed(79_999_999, 0, 0);
     const below = await workspaceMeter(page);
@@ -369,6 +375,22 @@ try {
     const near = await workspaceMeter(page);
     if (near !== "Workspace: US$80.00 / US$100.00 (80%)") {
       throw new Error(`UPM-550: at 80% the workspace meter read ${JSON.stringify(near)}`);
+    }
+    for (const [personSpent, personHeld, want] of [
+      [80_000_000, 0, "80% of your monthly limit used"],
+      [95_000_000, 0, "95% of your monthly limit used"],
+      [99_600_000, 0, "99% of your monthly limit used"],
+      [79_000_000, 1_000_000, "80% of your monthly limit used US$1.00 is held for calls in progress"],
+      [100_000_000, 0, "Monthly limit reached"],
+    ]) {
+      await seed(0, 0, 100_000_000, personSpent, personHeld);
+      await page.goto(pageUrl("/chat"), { waitUntil: "domcontentloaded", timeout: 30_000 });
+      const ownGroup = page.getByRole("group", { name: "Your monthly limit" });
+      await ownGroup.waitFor({ timeout: 30_000 });
+      const got = (await ownGroup.innerText()).replace(/\s+/g, " ").trim();
+      if (got !== want) {
+        throw new Error(`UPM-550 4.a (${personSpent}/${personHeld}): own meter read ${JSON.stringify(got)}, want ${JSON.stringify(want)}`);
+      }
     }
   });
   await page.goto(pageUrl("/usage"), { waitUntil: "domcontentloaded", timeout: 30_000 });

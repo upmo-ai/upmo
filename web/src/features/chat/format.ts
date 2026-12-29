@@ -66,16 +66,18 @@ export function formatCost(value: number | null): string {
   return cost.format(value);
 }
 
-const exactCost = new Intl.NumberFormat("en-GB", {
+const wholeDollars = new Intl.NumberFormat("en-GB", {
   style: "currency",
   currency: "USD",
-  minimumFractionDigits: 2,
-  maximumFractionDigits: 6,
+  maximumFractionDigits: 0,
 });
 
 /** A cost to the micro-dollar, for the reply's detail only. */
 export function formatExactMicroUsd(micro: number): string {
-  return exactCost.format(micro / 1_000_000);
+  const dollars = Math.floor(micro / 1_000_000);
+  const frac = String(micro % 1_000_000).padStart(6, "0").replace(/0+$/, "");
+  const padded = frac.length < 2 ? frac.padEnd(2, "0") : frac;
+  return `${wholeDollars.format(dollars)}.${padded}`;
 }
 
 /** A reply's cost in its short form. cost_usd stands in only where the exact cost is missing. */
