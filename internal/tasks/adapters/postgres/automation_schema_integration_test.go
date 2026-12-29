@@ -1057,7 +1057,10 @@ func TestAutomationRunnerPolicies(t *testing.T) {
 	if err := tx.Commit(ctx); err != nil {
 		t.Fatal(err)
 	}
-	asRole(t, owner, "upmo_runner", ownerAccess, true, func(tx pgx.Tx) {
+	sharedAccess := ownerAccess
+	sharedAccess.SharedView = "{" + otherTask.ID + "}"
+	sharedAccess.SharedEdit = "{" + otherTask.ID + "}"
+	asRole(t, owner, "upmo_runner", sharedAccess, true, func(tx pgx.Tx) {
 		var due int
 		if err := tx.QueryRow(ctx, `SELECT count(*) FROM tasks.automations_due(1)`).Scan(&due); err != nil || due != 1 {
 			t.Fatalf("runner due = %d %v, want one without recursion", due, err)
@@ -1096,12 +1099,12 @@ func TestAutomationRunnerPolicies(t *testing.T) {
 			t.Fatalf("runner inserts other fire = %v, want 42501", err)
 		}
 	})
-	asRole(t, owner, "upmo_runner", ownerAccess, false, func(tx pgx.Tx) {
+	asRole(t, owner, "upmo_runner", sharedAccess, false, func(tx pgx.Tx) {
 		if _, err := tx.Exec(ctx, `INSERT INTO tasks.runs (task_id, state) VALUES ($1::uuid, 'queued')`, otherTask.ID); sqlState(err) != "42501" {
 			t.Fatalf("runner inserts shared other-owner run = %v, want 42501", err)
 		}
 	})
-	asRole(t, owner, "upmo_runner", ownerAccess, false, func(tx pgx.Tx) {
+	asRole(t, owner, "upmo_runner", sharedAccess, false, func(tx pgx.Tx) {
 		if _, err := tx.Exec(ctx, `INSERT INTO tasks.run_events (run_id, seq, from_state, to_state, input) VALUES ($1::uuid, 2, 'queued', 'running', 'claim')`, otherRun); sqlState(err) != "42501" {
 			t.Fatalf("runner inserts shared other-owner run event = %v, want 42501", err)
 		}

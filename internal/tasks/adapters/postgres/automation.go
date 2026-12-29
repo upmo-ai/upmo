@@ -141,6 +141,9 @@ func (s Store) Fire(ctx context.Context, access app.Access, in app.FireInput) (s
 			if err := tx.Commit(ctx); err != nil {
 				return "", false, err
 			}
+			if outcome == domain.OutcomePending {
+				return "", false, app.ErrBusy
+			}
 			if existing == nil {
 				return "", true, domain.NotOpened{Outcome: outcome, Reason: reason}
 			}
