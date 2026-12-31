@@ -342,8 +342,8 @@ func TestMigrateCommandAppliesAllSchemasAndAgents(t *testing.T) {
 		},
 		"chat.lines": {
 			Table:  []string{"INSERT", "SELECT"},
-			Select: []string{"agent_id", "at", "attachments", "attempts", "author_id", "body", "body_tsv", "cache_read", "cache_write", "chat_id", "context_tokens", "context_window", "cost_micro_usd", "duration_ms", "estimated", "feed_id", "id", "input_tokens", "model", "output_tokens", "pin_account_id", "pin_model", "price_source", "reasoning", "reply_to", "role", "route", "seq", "status", "tokens"},
-			Insert: []string{"agent_id", "at", "attachments", "attempts", "author_id", "body", "body_tsv", "cache_read", "cache_write", "chat_id", "context_tokens", "context_window", "cost_micro_usd", "duration_ms", "estimated", "feed_id", "id", "input_tokens", "model", "output_tokens", "pin_account_id", "pin_model", "price_source", "reasoning", "reply_to", "role", "route", "seq", "status", "tokens"},
+			Select: []string{"agent_id", "at", "attachments", "attempts", "author_id", "body", "body_tsv", "cache_read", "cache_write", "chat_id", "citations", "context_tokens", "context_window", "cost_micro_usd", "duration_ms", "estimated", "feed_id", "id", "input_tokens", "model", "output_tokens", "pin_account_id", "pin_model", "price_source", "reasoning", "reply_to", "role", "route", "seq", "status", "tokens"},
+			Insert: []string{"agent_id", "at", "attachments", "attempts", "author_id", "body", "body_tsv", "cache_read", "cache_write", "chat_id", "citations", "context_tokens", "context_window", "cost_micro_usd", "duration_ms", "estimated", "feed_id", "id", "input_tokens", "model", "output_tokens", "pin_account_id", "pin_model", "price_source", "reasoning", "reply_to", "role", "route", "seq", "status", "tokens"},
 		},
 		"chat.runs": {
 			Table:  []string{"INSERT", "SELECT"},
@@ -617,9 +617,10 @@ func TestMigrateCommandAppliesAllSchemasAndAgents(t *testing.T) {
 			Insert: []string{"automation_id", "dedup_key", "outcome", "reason", "task_id"},
 		},
 		"tasks.automations": {
+			Table:  []string{"DELETE"},
 			Select: []string{"armed_at", "failures", "id", "kind", "mode", "name", "next_fire_at", "notify", "owner_user_id", "reason", "scheduled_pending", "spec", "template_id", "time_zone"},
 			Insert: []string{"kind", "name", "notify", "owner_user_id", "spec", "template_id", "time_zone"},
-			Update: []string{"mode", "owner_user_id", "reason"},
+			Update: []string{"kind", "mode", "name", "notify", "owner_user_id", "reason", "spec", "time_zone"},
 		},
 		"tasks.chat_events": {
 			Table:  []string{"SELECT"},
@@ -695,6 +696,11 @@ func TestMigrateCommandAppliesAllSchemasAndAgents(t *testing.T) {
 
 	gotPrivs := grantMap(t, owner, "upmo_app", wantSchemas)
 	compareGrantMap(t, "upmo_app", gotPrivs, wantPrivs)
+	// A fire outcome changes only through a definer, never a direct update.
+	var fireUpdate bool
+	if err := owner.QueryRow(ctx, `SELECT has_any_column_privilege('upmo_app', 'tasks.automation_fires', 'UPDATE')`).Scan(&fireUpdate); err != nil || fireUpdate {
+		t.Fatalf("upmo_app UPDATE on tasks.automation_fires = %t, %v, want false", fireUpdate, err)
+	}
 	// The spend limit notice markers are the worker's alone.
 	for _, role := range []string{"upmo_app", "upmo_gateway"} {
 		var granted bool
@@ -734,6 +740,20 @@ func TestMigrateCommandAppliesAllSchemasAndAgents(t *testing.T) {
 	}
 	if !branchAppExec || branchPublicExec {
 		t.Fatalf("chat.branch_chat EXECUTE: upmo_app=%t PUBLIC=%t, want true/false", branchAppExec, branchPublicExec)
+	}
+	var stripAppExec, stripPublicExec bool
+	if err := owner.QueryRow(ctx, `
+		SELECT has_function_privilege('upmo_app', p.oid, 'EXECUTE'),
+		       EXISTS (
+		         SELECT 1 FROM pg_catalog.aclexplode(COALESCE(p.proacl, pg_catalog.acldefault('f', p.proowner))) AS acl
+		         WHERE acl.grantee = 0 AND acl.privilege_type = 'EXECUTE'
+		       )
+		FROM pg_catalog.pg_proc AS p
+		WHERE p.oid = 'chat.strip_unread_citations(text)'::regprocedure`).Scan(&stripAppExec, &stripPublicExec); err != nil {
+		t.Fatal(err)
+	}
+	if stripAppExec || stripPublicExec {
+		t.Fatalf("chat.strip_unread_citations EXECUTE: upmo_app=%t PUBLIC=%t, want false/false", stripAppExec, stripPublicExec)
 	}
 	var releaseAppExec, releaseRunnerExec, releasePublicExec, releasePublicACL, releaseDefiner, releasePinned bool
 	if err := owner.QueryRow(ctx, `
@@ -784,6 +804,8 @@ func TestMigrateCommandAppliesAllSchemasAndAgents(t *testing.T) {
 		{"tasks.automation_template(uuid)", true, true},
 		{"tasks.count_automation_fire(uuid, boolean)", true, true},
 		{"tasks.automations_due(integer)", false, true},
+		{"tasks.reassign_automation(uuid, uuid)", true, false},
+		{"tasks.cancel_pending_fires(uuid, text)", true, false},
 	} {
 		var appExec, runnerExec, publicExec, publicACL, definer, pinned bool
 		if err := owner.QueryRow(ctx, `
@@ -806,6 +828,7 @@ func TestMigrateCommandAppliesAllSchemasAndAgents(t *testing.T) {
 			t.Errorf("%s: app=%t runner=%t public=%t public_acl=%t definer=%t pinned=%t", want.fn, appExec, runnerExec, publicExec, publicACL, definer, pinned)
 		}
 	}
+	automationCatalog(t, owner)
 	for _, fn := range []string{
 		"runtime.fill_task_sandbox(uuid, text, timestamptz, bytea)",
 		"runtime.drop_task_sandbox_claim(uuid, bytea)",
@@ -832,6 +855,63 @@ func TestMigrateCommandAppliesAllSchemasAndAgents(t *testing.T) {
 		if !appExec || runnerExec || publicExec || publicACL || !definer || !pinned {
 			t.Fatalf("%s: upmo_app=%t upmo_runner=%t public=%t public_acl=%t prosecdef=%t search_path=%t, want true/false/false/false/true/true",
 				fn, appExec, runnerExec, publicExec, publicACL, definer, pinned)
+		}
+	}
+}
+
+// automationCatalog checks the triggers of tasks.automations and the policies
+// the automation routes need as Postgres stores them: timing, columns,
+// command, roles and both expressions.
+func automationCatalog(t *testing.T, owner *pgxpool.Pool) {
+	t.Helper()
+	ctx := context.Background()
+	for name, want := range map[string]string{
+		"tasks_own_template":        "CREATE TRIGGER tasks_own_template BEFORE INSERT ON tasks.automations FOR EACH ROW EXECUTE FUNCTION tasks.own_template()",
+		"tasks_own_template_update": "CREATE TRIGGER tasks_own_template_update AFTER UPDATE OF template_id, owner_user_id ON tasks.automations FOR EACH ROW EXECUTE FUNCTION tasks.own_template()",
+		"automations_arm":           "CREATE TRIGGER automations_arm BEFORE INSERT OR UPDATE ON tasks.automations FOR EACH ROW EXECUTE FUNCTION tasks.arm_automation()",
+	} {
+		var def, enabled string
+		if err := owner.QueryRow(ctx, `
+			SELECT pg_get_triggerdef(oid), tgenabled::text
+			FROM pg_catalog.pg_trigger
+			WHERE tgrelid = 'tasks.automations'::regclass AND tgname = $1`, name).Scan(&def, &enabled); err != nil {
+			t.Errorf("trigger %s: %v", name, err)
+		} else if def != want || enabled != "O" {
+			t.Errorf("trigger %s = %s enabled %s, want %s enabled O", name, def, enabled, want)
+		}
+	}
+
+	type policy struct{ kind, cmd, roles, using, check string }
+	// A policy that admits the table owner only while a definer holds setting on.
+	ownerOnly := func(table, setting string) policy {
+		scope := `((CURRENT_USER = pg_get_userbyid(( SELECT pg_class.relowner FROM pg_class WHERE (pg_class.oid = ('` + table + `'::regclass)::oid)))) AND (current_setting('` + setting + `'::text, true) = 'on'::text))`
+		return policy{"PERMISSIVE", "ALL", "{public}", scope, scope}
+	}
+	holds := func(name string) string {
+		return `('` + name + `'::text = ANY (string_to_array(NULLIF(current_setting('upmo.allow'::text, true), ''::text), ','::text)))`
+	}
+	for name, want := range map[string]policy{
+		"tasks.automations/automations_delete": {"PERMISSIVE", "DELETE", "{upmo_app}",
+			`((owner_user_id = (NULLIF(current_setting('upmo.user_id'::text, true), ''::text))::uuid) AND ` +
+				holds("task:view") + ` AND ` + holds("automation:view") + ` AND ` + holds("task:delete") + ` AND ` + holds("automation:delete") + `)`, ""},
+		"tasks.automations/automations_owner_cancel":                   ownerOnly("tasks.automations", "upmo.automation_cancel"),
+		"tasks.automation_fires/automation_fires_owner_cancel":         ownerOnly("tasks.automation_fires", "upmo.automation_cancel"),
+		"tasks.automations/automations_owner_reassign":                 ownerOnly("tasks.automations", "upmo.automation_reassign"),
+		"tasks.templates/templates_owner_reassign":                     ownerOnly("tasks.templates", "upmo.automation_reassign"),
+		"tasks.template_steps/template_steps_owner_reassign":           ownerOnly("tasks.template_steps", "upmo.automation_reassign"),
+		"tasks.template_deliveries/template_deliveries_owner_reassign": ownerOnly("tasks.template_deliveries", "upmo.automation_reassign"),
+		"tasks.automation_fires/automation_fires_owner_reassign":       ownerOnly("tasks.automation_fires", "upmo.automation_reassign"),
+	} {
+		var got policy
+		if err := owner.QueryRow(ctx, `
+			SELECT permissive, cmd, roles::text,
+			       regexp_replace(COALESCE(qual, ''), '\s+', ' ', 'g'),
+			       regexp_replace(COALESCE(with_check, ''), '\s+', ' ', 'g')
+			FROM pg_catalog.pg_policies
+			WHERE schemaname || '.' || tablename || '/' || policyname = $1`, name).Scan(&got.kind, &got.cmd, &got.roles, &got.using, &got.check); err != nil {
+			t.Errorf("policy %s: %v", name, err)
+		} else if got != want {
+			t.Errorf("policy %s =\n%+v\nwant\n%+v", name, got, want)
 		}
 	}
 }
