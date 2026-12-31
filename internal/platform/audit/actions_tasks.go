@@ -27,6 +27,19 @@ const (
 	TaskSettle Action = "task.settle"
 	// TaskFindingAccept accepts one review finding as the task owner.
 	TaskFindingAccept Action = "task.finding_accept"
+	// AutomationCreate stores a new automation, with a new template or the
+	// caller's own one, or a duplicate.
+	AutomationCreate Action = "automation.create"
+	// AutomationUpdate edits an automation and its template.
+	AutomationUpdate Action = "automation.update"
+	// AutomationMode switches an automation on or off.
+	AutomationMode Action = "automation.mode"
+	// AutomationRun is a person's run now of an automation.
+	AutomationRun Action = "automation.run"
+	// AutomationDelete removes an automation and its fires.
+	AutomationDelete Action = "automation.delete"
+	// AutomationReassign gives an automation to another person.
+	AutomationReassign Action = "automation.reassign"
 )
 
 func init() {
@@ -41,4 +54,10 @@ func init() {
 	register(ApprovalDeny, "approval", classAPIActivity, activityUnknown, "state")
 	register(TaskSettle, "task", classAPIActivity, activityUnknown, "amount", "spent", "paused", "claim_token", "mode")
 	register(TaskFindingAccept, "task", classAPIActivity, activityUnknown, "seq", "state", "status")
+	register(AutomationCreate, "automation", classAPIActivity, activityUnknown, "kind", "notify", "mode", "template_id")
+	register(AutomationUpdate, "automation", classAPIActivity, activityUnknown, "kind", "notify", "budget")
+	register(AutomationMode, "automation", classAPIActivity, activityUnknown, "mode")
+	register(AutomationRun, "automation", classAPIActivity, activityUnknown, "task_id")
+	register(AutomationDelete, "automation", classAPIActivity, activityUnknown)
+	register(AutomationReassign, "automation", classAPIActivity, activityUnknown, "owner_user_id", "mode")
 }
