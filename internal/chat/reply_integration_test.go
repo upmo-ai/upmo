@@ -1712,6 +1712,7 @@ func TestFailReply_UPM252_WorksForAnOwnerThatIsNeitherSuperuserNorBypassRLS(t *t
 		`ALTER TABLE chat.deltas OWNER TO ` + role,
 		`ALTER TABLE chat.runs OWNER TO ` + role,
 		`ALTER FUNCTION chat.fail_reply(uuid, int, uuid, text) OWNER TO ` + role,
+		`ALTER FUNCTION chat.strip_unread_citations(text) OWNER TO ` + role,
 		`GRANT USAGE ON SCHEMA chat, identity, platform TO ` + role,
 		`GRANT EXECUTE ON FUNCTION identity.may(text, text, uuid, text, uuid, uuid) TO ` + role,
 		`GRANT SELECT ON platform.river_job TO ` + role,
