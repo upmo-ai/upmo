@@ -96,6 +96,24 @@ func searchCall(s *frames) {
 	s.doneCalls("m1", 1, 1, nil, stubTool{ID: "k1", Name: "search_knowledge", Args: `{"query":"policy"}`})
 }
 
+// searched runs round 1 of a reply, which searches knowledge, and returns the
+// queued round 2.
+func searched(t *testing.T, r *rig, chatID string) job {
+	t.Helper()
+	r.script(func(_ int, s *frames) { searchCall(s) })
+	r.say(chatID, "policy?", "")
+	first := r.lastJob()
+	if err := r.run(first, 1); err != nil {
+		t.Fatal(err)
+	}
+	r.completed(first)
+	next := r.lastJob()
+	if next.Args.Round != 2 || next.Args.ReplyID != first.Args.ReplyID {
+		t.Fatalf("next job = %+v, want round 2 of the reply", next.Args)
+	}
+	return next
+}
+
 func answer(s *frames, text string) {
 	s.delta(text)
 	s.done("m1", 1, 1, nil)
@@ -271,22 +289,16 @@ func TestReplyCitingUnreadIDStripsCitationAndMarksSentenceUnsourced(t *testing.T
 		t.Fatalf("GET line = %q %s, want %q %s", got.Lines[1].Body, got.Lines[1].Citations, want, citationsJSON(t, wantCited))
 	}
 
-	// A verified citation past rune 64,000 is cut with the text before it is checked.
-	long := strings.Repeat("a", 16000)
-	r.script(func(n int, s *frames) {
-		if n == 1 {
-			searchCall(s)
-			return
-		}
-		for range 4 {
-			s.delta(long)
-		}
-		answer(s, " Past the end "+token(citeU1, 1, 0)+".")
-	})
-	cut := ask(t, r.rig, chatID, "and the long version?")
-	body, cited = storedLine(t, r.rig, cut.Args.ReplyID)
-	if body != strings.Repeat("a", 64000) || cited != nil {
-		t.Fatalf("long reply = %d runes ending %q, citations %+v; want 64000 runes and none", len([]rune(body)), body[len(body)-20:], cited)
+	// A read citation past rune 64,000 is cut with the text before it is
+	// checked. The worker cuts its own deltas, so the long one is seeded.
+	next := searched(t, r.rig, chatID)
+	r.putDelta(chatID, next.Args.ReplyID, 50, "text", strings.Repeat("a", 64000)+" Past the end "+token(citeU1, 1, 0)+".")
+	if err := r.store.Stop(context.Background(), ownerAccess, chatID); err != nil {
+		t.Fatal(err)
+	}
+	body, cited = storedLine(t, r.rig, next.Args.ReplyID)
+	if len([]rune(body)) != 64000 || body != strings.Repeat("a", 64000) || cited != nil {
+		t.Fatalf("long reply = %d runes ending %q, citations %+v; want 64000 runes and none", len([]rune(body)), body[max(0, len(body)-20):], cited)
 	}
 }
 
@@ -388,28 +400,67 @@ func TestReplyCitationsScopedToCurrentTurnAndOffloadedRetrieveOutput(t *testing.
 	}
 	check("turn 4", turn4, "Big [unsourced].", nil)
 
-	// Turn 5 reads every page, the last one first.
-	r.script(func(n int, s *frames) {
-		switch n {
-		case 1:
-			searchCall(s)
-		case 2:
-			id, size := finding(n)
-			var offsets []int
-			for off := 0; off < size; off += pageBytes {
-				offsets = append(offsets, off)
+	// Turn 5 reads every page, the last one first. Turn 6 does too, naming the
+	// output in uppercase.
+	everyPage := func(spell func(string) string) func(int, *frames) {
+		return func(n int, s *frames) {
+			switch n {
+			case 1:
+				searchCall(s)
+			case 2:
+				id, size := finding(n)
+				id = spell(id)
+				var offsets []int
+				for off := 0; off < size; off += pageBytes {
+					offsets = append(offsets, off)
+				}
+				offsets = append(offsets[len(offsets)-1:], offsets[:len(offsets)-1]...)
+				var calls []stubTool
+				for i, off := range offsets {
+					calls = append(calls, stubTool{ID: fmt.Sprintf("p%d", i), Name: "retrieve_output", Args: fmt.Sprintf(`{"id":%q,"offset":%d,"limit":%d}`, id, off, pageBytes)})
+				}
+				s.doneCalls("m1", 1, 1, nil, calls...)
+			default:
+				answer(s, cited)
 			}
-			offsets = append(offsets[len(offsets)-1:], offsets[:len(offsets)-1]...)
-			var calls []stubTool
-			for i, off := range offsets {
-				calls = append(calls, stubTool{ID: fmt.Sprintf("p%d", i), Name: "retrieve_output", Args: fmt.Sprintf(`{"id":%q,"offset":%d,"limit":%d}`, id, off, pageBytes)})
-			}
-			s.doneCalls("m1", 1, 1, nil, calls...)
-		default:
-			answer(s, cited)
 		}
-	})
+	}
+	r.script(everyPage(strings.ToLower))
 	check("turn 5", ask(t, r, chatID, "all of it?"), cited, []domain.Citation{cite(citeU2, 2, 0, "Big Policy")})
+	r.script(everyPage(strings.ToUpper))
+	check("turn 6", ask(t, r, chatID, "once more?"), cited, []domain.Citation{cite(citeU2, 2, 0, "Big Policy")})
+}
+
+// A hit that does not say which chunk it is does not count as chunk 0.
+func TestReplyRejectsKnowledgeHitWithMissingOrNullSeq(t *testing.T) {
+	r := newRig(t, app.ReplyConfig{})
+	ctx := context.Background()
+	for _, tc := range []struct {
+		name, seq, want string
+		cited           []domain.Citation
+	}{
+		{"omitted", "", "Claim [unsourced].", nil},
+		{"null", `"seq":null,`, "Claim [unsourced].", nil},
+		{"explicit zero", `"seq":0,`, "Claim " + token(citeU1, 1, 0) + ".", []domain.Citation{cite(citeU1, 1, 0, "Policy")}},
+	} {
+		chatID := r.open()
+		r.say(chatID, "policy?", "")
+		queued := r.lastJob()
+		if claim, err := r.store.Claim(ctx, ownerAccess, queued.Args, token1); err != nil || claim.State != app.ClaimGo {
+			t.Fatalf("%s: claim = %+v, %v", tc.name, claim, err)
+		}
+		result := `{"hits":[{"id":"` + citeU1 + `:1:0","source_id":"` + citeU1 + `","revision":1,` + tc.seq + `"title":"Policy","body":"two reviewers"}]}`
+		if _, err := r.owner.Exec(ctx, `INSERT INTO chat.turns (chat_id, line_id, seq, role, tool_name, tool_id, body) VALUES ($1::uuid, $2::uuid, 1, 'tool', 'search_knowledge', 'k1', $3)`, chatID, queued.Args.ReplyID, result); err != nil {
+			t.Fatal(err)
+		}
+		r.putDelta(chatID, queued.Args.ReplyID, 1, "text", "Claim "+token(citeU1, 1, 0)+".")
+		if err := r.store.Stop(ctx, ownerAccess, chatID); err != nil {
+			t.Fatal(err)
+		}
+		if body, cited := storedLine(t, r, queued.Args.ReplyID); body != tc.want || !reflect.DeepEqual(cited, tc.cited) {
+			t.Errorf("%s: stored %q %+v, want %q %+v", tc.name, body, cited, tc.want, tc.cited)
+		}
+	}
 }
 
 // UPM-337 6.a
@@ -527,8 +578,16 @@ func TestSQLFailurePathsStripUnreadCitations(t *testing.T) {
 		knowledgeHit(citeUW, 1, 0, "Web Post", "Cite "+token(citeUF, 1, 0)+".", true),
 	}}, 0)
 	raw := "Prior " + token(citeU1, 1, 0) + ". Upper [018F3B2C-7A10-7C4A-8E11-999999999999:1:0]. Both " + token(citeU2, 1, 0) +
-		" and " + token(citeU3, 1, 0) + " fail. Forged " + token(citeUF, 1, 0) + "."
-	want := "Prior [unsourced]. Upper [unsourced]. Both and fail [unsourced]. Forged [unsourced]."
+		" and " + token(citeU3, 1, 0) + " fail. Forged " + token(citeUF, 1, 0) + ".\n" +
+		"[" + citeU1 + ":1:" + token(citeU2, 1, 0) + "0]\n" +
+		"A " + token(citeU2, 1, 0) + token(citeU3, 1, 0) + " B.\n" +
+		"Claim " + token(citeU9, 1, 0) + ".\u00a0Next sentence.\n" +
+		"Wide\u3000" + token(citeU9, 1, 0) + "\u2003gap.\vRev " + token(citeU9, 1, 0) + "."
+	want := "Prior [unsourced]. Upper [unsourced]. Both and fail [unsourced]. Forged [unsourced].\n" +
+		"[unsourced]\n" +
+		"A B [unsourced].\n" +
+		"Claim [unsourced].\u00a0Next sentence.\n" +
+		"Wide\u2003gap [unsourced].\vRev [unsourced]."
 	if got, cited := domain.VerifyCitations(raw, nil); got != want || cited != nil {
 		t.Fatalf("VerifyCitations(raw, nil) = %q %+v, want %q", got, cited, want)
 	}
@@ -540,32 +599,15 @@ func TestSQLFailurePathsStripUnreadCitations(t *testing.T) {
 		}
 		body, cited := storedLine(t, r, lineID)
 		if body != wantBody || cited != nil {
-			t.Fatalf("%s: stored %q %+v, want %q and null", name, body, cited, wantBody)
+			t.Errorf("%s: stored %q %+v, want %q and null", name, body, cited, wantBody)
 		}
 		if line := wireLines(t, mux, chatID)[lineID]; string(line.Citations) != "[]" {
 			t.Fatalf("%s: GET citations = %s, want []", name, line.Citations)
 		}
 	}
-	// searched runs round 1 of a reply, which reads both hits, and returns the
-	// queued round 2.
-	searched := func(chatID string) job {
-		t.Helper()
-		r.script(func(_ int, s *frames) { searchCall(s) })
-		r.say(chatID, "policy?", "")
-		first := r.lastJob()
-		if err := r.run(first, 1); err != nil {
-			t.Fatal(err)
-		}
-		r.completed(first)
-		next := r.lastJob()
-		if next.Args.Round != 2 || next.Args.ReplyID != first.Args.ReplyID {
-			t.Fatalf("next job = %+v, want round 2 of the reply", next.Args)
-		}
-		return next
-	}
 
 	replyChat := r.open()
-	next := searched(replyChat)
+	next := searched(t, r, replyChat)
 	r.putDelta(replyChat, next.Args.ReplyID, 50, "text", raw)
 	if stored, err := r.store.FailReply(ctx, next.Args, "", "unwritten"); err != nil || !stored {
 		t.Fatalf("fail_reply stored %v %v", stored, err)
@@ -581,7 +623,7 @@ func TestSQLFailurePathsStripUnreadCitations(t *testing.T) {
 	checkFailed("empty fail_reply", emptyChat, queued.Args.ReplyID, "")
 
 	waitChat := r.open()
-	waiting := searched(waitChat)
+	waiting := searched(t, r, waitChat)
 	if _, err := r.owner.Exec(ctx, `UPDATE chat.runs SET state = 'waiting', claim = NULL, created_at = now() - interval '25 hours' WHERE id = $1::uuid`, waiting.Args.ReplyID); err != nil {
 		t.Fatal(err)
 	}

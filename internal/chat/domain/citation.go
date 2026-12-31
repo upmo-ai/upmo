@@ -5,6 +5,8 @@ import (
 	"sort"
 	"strconv"
 	"strings"
+	"unicode"
+	"unicode/utf8"
 )
 
 // Citation is one knowledge chunk a reply cites inline as [source:revision:seq].
@@ -59,41 +61,35 @@ type verifier struct {
 }
 
 // sentence checks the citations of one sentence without its terminal
-// punctuation. A dropped token takes the blanks before it when a blank, a
-// punctuation mark or the end follows it.
+// punctuation. Only a token text itself holds can be kept: the text between
+// kept tokens is stripped on its own, so what a drop joins is never a citation.
 func (v *verifier) sentence(content string) string {
-	found := citationToken.FindAllStringSubmatchIndex(content, -1)
-	if len(found) == 0 {
-		return content
-	}
 	var b strings.Builder
 	last, dropped := 0, false
-	for _, m := range found {
+	strip := func(gap string, atSentenceEnd bool) {
+		out := stripTokens(gap, atSentenceEnd)
+		dropped = dropped || out != gap
+		b.WriteString(out)
+	}
+	for _, m := range citationToken.FindAllStringSubmatchIndex(content, -1) {
 		key := strings.ToLower(content[m[2]:m[3]]) + ":" + content[m[4]:m[5]] + ":" + content[m[6]:m[7]]
 		c, ok := v.allowed[key]
-		if ok && canonical(content[m[4]:m[5]], content[m[6]:m[7]]) {
-			b.WriteString(content[last:m[0]])
-			b.WriteString("[" + key + "]")
-			if !v.seen[key] {
-				v.seen[key] = true
-				v.cited = append(v.cited, c)
-			}
-		} else {
-			dropped = true
-			keep := content[last:m[0]]
-			if m[1] == len(content) || strings.IndexByte(" \t,.;:!?)", content[m[1]]) >= 0 {
-				keep = strings.TrimRight(keep, " \t")
-			}
-			b.WriteString(keep)
+		if !ok || !canonical(content[m[4]:m[5]], content[m[6]:m[7]]) {
+			continue
+		}
+		strip(content[last:m[0]], false)
+		b.WriteString("[" + key + "]")
+		if !v.seen[key] {
+			v.seen[key] = true
+			v.cited = append(v.cited, c)
 		}
 		last = m[1]
 	}
-	b.WriteString(content[last:])
-	out := b.String()
+	strip(content[last:], true)
 	if !dropped {
-		return out
+		return b.String()
 	}
-	out = strings.Trim(out, " \t")
+	out := strings.TrimFunc(b.String(), isInlineBlank)
 	switch {
 	case strings.Contains(out, UnsourcedMark):
 		return out
@@ -101,6 +97,33 @@ func (v *verifier) sentence(content string) string {
 		return UnsourcedMark
 	default:
 		return out + " " + UnsourcedMark
+	}
+}
+
+// stripTokens drops every citation token of gap, and every token a drop joins.
+// A token followed by a blank, a punctuation mark or the sentence's end goes
+// with the blanks before it. The others go alone, once none of those is left.
+func stripTokens(gap string, atSentenceEnd bool) string {
+	for {
+		found := citationToken.FindAllStringIndex(gap, -1)
+		if len(found) == 0 {
+			return gap
+		}
+		var b strings.Builder
+		last := 0
+		for _, m := range found {
+			next, _ := utf8.DecodeRuneInString(gap[m[1]:])
+			if m[1] == len(gap) && atSentenceEnd || m[1] < len(gap) && (isInlineBlank(next) || strings.ContainsRune(",.;:!?)", next)) {
+				b.WriteString(strings.TrimRightFunc(gap[last:m[0]], isInlineBlank))
+				last = m[1]
+			}
+		}
+		if last == 0 {
+			gap = citationToken.ReplaceAllLiteralString(gap, "")
+			continue
+		}
+		b.WriteString(gap[last:])
+		gap = b.String()
 	}
 }
 
@@ -115,21 +138,18 @@ func canonical(rev, seq string) bool {
 	return revErr == nil && seqErr == nil
 }
 
-func isBlank(c byte) bool {
-	return c == ' ' || c == '\t' || c == '\r' || c == '\f' || c == '\v'
-}
+// isInlineBlank holds for the blanks within a line. ws_class and ws_chars in
+// chat.strip_unread_citations list the same runes.
+func isInlineBlank(r rune) bool { return r != '\n' && unicode.IsSpace(r) }
 
 func isTerminal(c byte) bool { return c == '.' || c == '!' || c == '?' }
 
 // nextSentence splits the first sentence off a line: its leading blanks, its
 // content, and the run of . ! ? that ends it before a blank or the line's end.
 func nextSentence(line string) (lead, content, term, rest string) {
-	i := 0
-	for i < len(line) && isBlank(line[i]) {
-		i++
-	}
-	lead, line = line[:i], line[i:]
-	for i = 0; i < len(line); {
+	content = strings.TrimLeftFunc(line, isInlineBlank)
+	lead, line = line[:len(line)-len(content)], content
+	for i := 0; i < len(line); {
 		if !isTerminal(line[i]) {
 			i++
 			continue
@@ -138,7 +158,7 @@ func nextSentence(line string) (lead, content, term, rest string) {
 		for j < len(line) && isTerminal(line[j]) {
 			j++
 		}
-		if j == len(line) || isBlank(line[j]) {
+		if next, _ := utf8.DecodeRuneInString(line[j:]); j == len(line) || isInlineBlank(next) {
 			return lead, line[:i], line[i:j], line[j:]
 		}
 		i = j

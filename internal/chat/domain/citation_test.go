@@ -71,11 +71,24 @@ func TestVerifyCitationsSentenceBoundaryEdgeCases(t *testing.T) {
 		{"uppercase", "Policy [018F3B2C-7A10-7C4A-8E11-111111111111:1:0].", "Policy " + kept + ".", []string{citeU1 + ":1:0"}},
 		{"malformed numbers", "Zero rev [" + citeU1 + ":0:0]. Padded [" + citeU1 + ":1:00]. Padded rev [" + citeU1 + ":01:0].", "Zero rev [unsourced]. Padded [unsourced]. Padded rev [unsourced].", []string{}},
 		{"non-uuid brackets", "See [1], [notes], and [not-a-uuid:1:0].", "See [1], [notes], and [not-a-uuid:1:0].", []string{}},
+		{"nested forgery of a read chunk", "Real " + kept + " fake [" + citeU1 + ":1:[" + u2 + ":1:0]0].", "Real " + kept + " fake [unsourced].", []string{citeU1 + ":1:0"}},
+		{"adjacent unread", "A [" + u2 + ":1:0][" + u3 + ":1:0] B.", "A B [unsourced].", []string{}},
+		{"unread before kept", "See [" + citeU9 + ":1:0]" + kept + ".", "See " + kept + " [unsourced].", []string{citeU1 + ":1:0"}},
+		{"unread after kept", "See " + kept + "[" + citeU9 + ":1:0][" + u2 + ":1:0].", "See " + kept + " [unsourced].", []string{citeU1 + ":1:0"}},
+		{"no-break space", "Claim [" + citeU9 + ":1:0].\u00a0Next sentence.", "Claim [unsourced].\u00a0Next sentence.", []string{}},
 	} {
 		got, cited := VerifyCitations(tc.in, allowed)
 		if got != tc.want || !reflect.DeepEqual(citedIDs(cited), tc.cited) {
 			t.Errorf("%s: cleaned = %q cited = %v, want %q %v", tc.name, got, citedIDs(cited), tc.want, tc.cited)
 		}
+	}
+}
+
+// Dropping the inner token must not leave the outer one behind.
+func TestVerifyCitationsNestedForgeryWithNothingRead(t *testing.T) {
+	got, cited := VerifyCitations("["+citeU1+":1:[018f3b2c-7a10-7c4a-8e11-222222222222:1:0]0]", nil)
+	if got != "[unsourced]" || len(cited) != 0 {
+		t.Fatalf("cleaned = %q cited = %v, want [unsourced] and none", got, cited)
 	}
 }
 

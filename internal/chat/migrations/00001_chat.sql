@@ -640,9 +640,14 @@ SET search_path = pg_catalog
 AS $$
 DECLARE
   tok constant text := '\[[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}:[0-9]+:[0-9]+\]';
+  -- The blanks of isInlineBlank in the domain, whatever LC_CTYPE is: as a regex
+  -- class body, and spelled out for btrim, which has no ranges.
+  ws_class constant text := E' \t\r\f\v\u0085\u00a0\u1680\u2000-\u200a\u2028\u2029\u202f\u205f\u3000';
+  ws_chars constant text := E' \t\r\f\v\u0085\u00a0\u1680\u2000\u2001\u2002\u2003\u2004\u2005\u2006\u2007\u2008\u2009\u200a\u2028\u2029\u202f\u205f\u3000';
   line text;
   part text[];
   content text;
+  next text;
   cleaned text;
   lines text[] := '{}';
 BEGIN
@@ -652,12 +657,20 @@ BEGIN
   FOREACH line IN ARRAY pg_catalog.string_to_array(body, E'\n') LOOP
     cleaned := '';
     FOR part IN SELECT m FROM pg_catalog.regexp_matches(line,
-        '([ \t\r\f\v]*)((?:[^.!?]|[.!?]+(?=[^.!? \t\r\f\v]))*)([.!?]*)', 'g') AS m LOOP
+        '([' || ws_class || ']*)((?:[^.!?]|[.!?]+(?=[^.!?' || ws_class || ']))*)([.!?]*)', 'g') AS m LOOP
       content := part[2];
       IF content ~ tok THEN
-        -- A token takes the blanks before it when a blank, a mark or the end follows.
-        content := pg_catalog.regexp_replace(content, '[ \t]*' || tok || '(?=[ \t,.;:!?)]|$)', '', 'g');
-        content := pg_catalog.btrim(pg_catalog.regexp_replace(content, tok, '', 'g'), E' \t');
+        -- A token takes the blanks before it when a blank, a mark or the end
+        -- follows. The others go alone. Repeat, as a drop can join a new token.
+        WHILE content ~ tok LOOP
+          next := pg_catalog.regexp_replace(content, '[' || ws_class || ']*' || tok || '(?=[' || ws_class || ',.;:!?)]|$)', '', 'g');
+          IF next <> content THEN
+            content := next;
+          ELSE
+            content := pg_catalog.regexp_replace(content, tok, '', 'g');
+          END IF;
+        END LOOP;
+        content := pg_catalog.btrim(content, ws_chars);
         IF pg_catalog.strpos(content, '[unsourced]') = 0 THEN
           content := CASE WHEN content = '' THEN '[unsourced]' ELSE content || ' [unsourced]' END;
         END IF;

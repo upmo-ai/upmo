@@ -1017,16 +1017,20 @@ func readCitationsTx(ctx context.Context, tx pgx.Tx, chatID, runID string) (map[
 				var args struct {
 					ID string `json:"id"`
 				}
-				if call.Name == "retrieve_output" && json.Unmarshal(call.Arguments, &args) == nil {
-					retrieves[call.ID] = args.ID
+				if call.Name != "retrieve_output" || json.Unmarshal(call.Arguments, &args) != nil {
+					continue
+				}
+				if id, err := uuid.Parse(args.ID); err == nil {
+					retrieves[call.ID] = id.String()
 				}
 			}
 		case role != "tool" || isError:
 		case toolName == "search_knowledge" && !isOffloaded:
 			addHits(allowed, body)
 		case toolName == "search_knowledge":
-			if id, ok := strings.CutPrefix(body, "retrieve_output:"); ok {
-				offloaded = append(offloaded, id)
+			ref, ok := strings.CutPrefix(body, "retrieve_output:")
+			if id, err := uuid.Parse(ref); ok && err == nil {
+				offloaded = append(offloaded, id.String())
 			}
 		case toolName == "retrieve_output":
 			if id, ok := retrieves[toolID]; ok {
@@ -1039,7 +1043,7 @@ func readCitationsTx(ctx context.Context, tx pgx.Tx, chatID, runID string) (map[
 	}
 	rows.Close()
 	for _, id := range offloaded {
-		if _, err := uuid.Parse(id); err != nil || len(pages[id]) == 0 {
+		if len(pages[id]) == 0 {
 			continue
 		}
 		var output string
@@ -1085,18 +1089,27 @@ func outputRead(output string, pages []string) bool {
 }
 
 // addHits adds the well-formed hits of a search_knowledge result. A result
-// that does not parse adds nothing.
+// that does not parse adds nothing, nor does a hit without a revision or seq.
 func addHits(allowed map[string]domain.Citation, body string) {
-	var result agentloop.KnowledgeResult
+	var result struct {
+		Hits []struct {
+			ID        string `json:"id"`
+			SourceID  string `json:"source_id"`
+			Revision  *int   `json:"revision"`
+			Seq       *int   `json:"seq"`
+			Title     string `json:"title"`
+			Untrusted bool   `json:"untrusted"`
+		} `json:"hits"`
+	}
 	if json.Unmarshal([]byte(body), &result) != nil {
 		return
 	}
 	for _, hit := range result.Hits {
 		source, err := uuid.Parse(hit.SourceID)
-		if err != nil || hit.Revision < 1 || hit.Seq < 0 {
+		if err != nil || hit.Revision == nil || hit.Seq == nil || *hit.Revision < 1 || *hit.Seq < 0 {
 			continue
 		}
-		id := domain.FormatCitationID(source.String(), hit.Revision, hit.Seq)
+		id := domain.FormatCitationID(source.String(), *hit.Revision, *hit.Seq)
 		if !strings.EqualFold(hit.ID, id) {
 			continue
 		}
@@ -1107,7 +1120,7 @@ func addHits(allowed map[string]domain.Citation, body string) {
 				continue
 			}
 		}
-		allowed[id] = domain.Citation{ID: id, SourceID: source.String(), Revision: hit.Revision, Seq: hit.Seq, Title: title}
+		allowed[id] = domain.Citation{ID: id, SourceID: source.String(), Revision: *hit.Revision, Seq: *hit.Seq, Title: title}
 	}
 }
 
