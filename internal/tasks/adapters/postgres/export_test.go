@@ -20,3 +20,8 @@ func RecordUpdateSQL() string { return recordUpdateSQL }
 func AdmitExistingRunTx(ctx context.Context, tx pgx.Tx, enqueuer jobs.Enqueuer, callerUUID uuid.UUID, hasTask bool, taskUUID, runUUID uuid.UUID) (app.Run, error) {
 	return admitExistingRun(ctx, tx, enqueuer, callerUUID, hasTask, taskUUID, runUUID)
 }
+
+// FinalizeKeyForTest exposes finalizeKey so a test can finalize a stale claim.
+func (s Scheduler) FinalizeKeyForTest(ctx context.Context, due DueAutomation, key string) error {
+	return s.finalizeKey(ctx, due, key)
+}
