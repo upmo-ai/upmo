@@ -117,6 +117,8 @@ type Line struct {
 	ReplyTo       *string
 	Attempts      []domain.Attempt
 	Attachments   []domain.Attachment
+	// Citations, on an assistant line, are the knowledge chunks it cites.
+	Citations []domain.Citation
 	// Picks are set on a user line, each only when the person made it.
 	Route      *string
 	PinAccount *string
