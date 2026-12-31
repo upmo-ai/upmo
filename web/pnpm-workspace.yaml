@@ -17,4 +17,4 @@ updateNotifier: false
 overrides:
   dompurify: 3.5.0
   qs: 6.17.2
-  minimatch: 11.0.19
+  minimatch: 11.0.31
