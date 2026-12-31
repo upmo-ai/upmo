@@ -549,16 +549,18 @@ func (s Store) Read(ctx context.Context, access app.Access, chatID string) (app.
 		return app.Chat{}, fmt.Errorf("chat: lines: %w", err)
 	}
 	rows.Close()
-	var privateUnshared bool
-	if err := tx.QueryRow(ctx, `SELECT visibility = 'private' AND NOT EXISTS (SELECT 1 FROM identity.shares WHERE object_type = 'chat' AND object_id = chat.chats.id) FROM chat.chats WHERE id = $1::uuid`, chatID).Scan(&privateUnshared); err != nil {
-		return app.Chat{}, err
-	}
-	turns, err := turnsForChatTx(ctx, tx, chatID, access.UserID, privateUnshared)
-	if err != nil {
-		return app.Chat{}, err
-	}
-	for i := range lines {
-		lines[i].Turns = turns[lines[i].ID]
+	if slices.ContainsFunc(lines, func(line app.Line) bool { return line.Role == "assistant" }) {
+		turns, err := turnsForChatTx(ctx, tx, chatID, access.UserID, nil)
+		if err != nil {
+			var pgErr *pgconn.PgError
+			if errors.As(err, &pgErr) && pgErr.Code == "42501" {
+				return app.Chat{}, app.ErrAccess
+			}
+			return app.Chat{}, err
+		}
+		for i := range lines {
+			lines[i].Turns = turns[lines[i].ID]
+		}
 	}
 	var hold app.Hold
 	var calls [][]byte
@@ -588,14 +590,26 @@ func (s Store) Read(ctx context.Context, access app.Access, chatID string) (app.
 	return chat, nil
 }
 
-func turnsForChatTx(ctx context.Context, tx pgx.Tx, chatID, viewerUserID string, isPrivateUnshared bool) (map[string][]app.Turn, error) {
+func turnsForChatTx(ctx context.Context, tx pgx.Tx, chatID, viewerUserID string, replyID *string) (map[string][]app.Turn, error) {
+	// RLS also returns zero turns for a viewer who has lost access.
+	var isPrivateUnshared bool
+	err := tx.QueryRow(ctx, `
+		SELECT visibility = 'private' AND NOT EXISTS (
+			SELECT 1 FROM identity.shares WHERE object_type = 'chat' AND object_id = chat.chats.id
+		) FROM chat.chats WHERE id = $1::uuid`, chatID).Scan(&isPrivateUnshared)
+	if errors.Is(err, pgx.ErrNoRows) {
+		return nil, app.ErrGone
+	}
+	if err != nil {
+		return nil, err
+	}
 	rows, err := tx.Query(ctx, `
 		SELECT COALESCE(line_id::text, ''), seq, role, body, tool_calls, tool_name, tool_id, is_error, offloaded, tainted, private_read, author_id::text
-		FROM chat.turns WHERE chat_id = $1::uuid
+		FROM chat.turns WHERE chat_id = $1::uuid AND ($2::uuid IS NULL OR line_id = $2)
 		UNION ALL
 		SELECT COALESCE(line_id::text, ''), seq, role, ''::text, NULL::jsonb, tool_name, tool_id, is_error, offloaded, tainted, true, NULL::text
-		FROM chat.redacted_turn_metadata($1::uuid)
-		ORDER BY seq`, chatID)
+		FROM chat.redacted_turn_metadata($1::uuid) WHERE $2::uuid IS NULL OR line_id = $2
+		ORDER BY seq`, chatID, replyID)
 	if err != nil {
 		return nil, err
 	}
@@ -612,6 +626,7 @@ func turnsForChatTx(ctx context.Context, tx pgx.Tx, chatID, viewerUserID string,
 		}
 		turn.ToolCalls = calls
 		if privateRead && (authorID == nil || *authorID != viewerUserID || !isPrivateUnshared) {
+			turn.Redacted = true
 			turn.Body = ""
 			turn.ToolCalls = nil
 		}

@@ -80,6 +80,20 @@ func visible(ctx context.Context, tx pgx.Tx, chatID string) error {
 	return nil
 }
 
+// LineTurns reads one reply under the recipient's access, including on replay.
+func (s Store) LineTurns(ctx context.Context, access app.Access, chatID, lineID string) ([]app.Turn, error) {
+	tx, err := s.beginWith(ctx, access, pgx.TxOptions{IsoLevel: pgx.RepeatableRead, AccessMode: pgx.ReadOnly})
+	if err != nil {
+		return nil, err
+	}
+	defer func() { _ = tx.Rollback(ctx) }()
+	turns, err := turnsForChatTx(ctx, tx, chatID, access.UserID, &lineID)
+	if err != nil {
+		return nil, err
+	}
+	return turns[lineID], tx.Commit(ctx)
+}
+
 // Tail returns what a chat gained after the stream id after ("" for from the
 // start): its deltas and lines in id order, at most limit. It runs in one
 // transaction under row security. A line's id is its feed id, made when the

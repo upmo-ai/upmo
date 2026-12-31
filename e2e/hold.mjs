@@ -149,6 +149,20 @@ try {
   }
   const chatId = denies[0].chat;
   const firstHold = denies[0].hold;
+  const rows = log.locator(".chat-tool-row");
+  async function checkRows(statuses) {
+    await rows.nth(statuses.length - 1).waitFor({ timeout: 15_000 });
+    const actual = await rows.locator(".chat-tool-status").allTextContents();
+    if (actual.join(",") !== statuses.join(",") || (await rows.count()) !== statuses.length) {
+      throw new Error(`tool statuses: ${actual}, expected ${statuses}`);
+    }
+    if ((await rows.getByText("open_task", { exact: true }).count()) !== statuses.length ||
+        (await log.textContent()).includes("awaiting approval")) {
+      throw new Error("expected open_task rows without a pending placeholder");
+    }
+  }
+  await checkRows(["Blocked", "Error"]);
+  await rows.first().getByText("Needed approval", { exact: true }).waitFor();
 
   // 5. Ask again: a new hold, its checkbox unticked; tick it and approve.
   await write("Open it after all");
@@ -227,6 +241,8 @@ try {
     throw new Error(`step 8: ${decisions("approve").length} approve posts, want 2`);
   }
 
+  // 9. Only real results follow the approval requests.
+  await checkRows(["Blocked", "Error", "Blocked", "Done", "Done"]);
   console.log("hold: card, deny, passkey approve and allow for this chat ok");
 } catch (err) {
   if (page) {

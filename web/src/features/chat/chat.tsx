@@ -51,6 +51,7 @@ import {
   type CostState,
 } from "./format";
 import { HoldAnnouncer, HoldCard } from "./hold-card";
+import { ToolRows } from "./tool-rows";
 import {
   AUTO,
   chatPicks,
@@ -1237,6 +1238,7 @@ export function ChatPage() {
                   copyable={false}
                   className="chat-reply-message"
                 >
+                  <ToolRows turns={line.turns} />
                   <MarkdownView source={line.body} />
                   <div className="upmo-chat-msg__meta chat-reply-meta">
                     <ReplyMeta line={line} />

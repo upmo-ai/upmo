@@ -44,8 +44,12 @@ func NewChatCatalog(initial, discoverable []agentloop.ToolDef) (*agentloop.ToolC
 // catalog offers the core tools, open_lesson when the reply has an agent,
 // private search tools when private, and in-process Upmo action tools when wired.
 func catalog(agent *Agent, private bool, hasMemory, hasKnowledge, hasTools bool) (*agentloop.ToolCatalog, error) {
+	return NewChatCatalog(chatToolDefs(agent != nil, private, hasMemory, hasKnowledge, hasTools), nil)
+}
+
+func chatToolDefs(hasAgent, private, hasMemory, hasKnowledge, hasTools bool) []agentloop.ToolDef {
 	var defs []agentloop.ToolDef
-	if agent != nil {
+	if hasAgent {
 		defs = append(defs, openLessonTool)
 	}
 	if private && hasMemory {
@@ -60,7 +64,7 @@ func catalog(agent *Agent, private bool, hasMemory, hasKnowledge, hasTools bool)
 			defs = append(defs, saveMemoryTool)
 		}
 	}
-	return NewChatCatalog(defs, nil)
+	return defs
 }
 
 // timedExecutor bounds one tool call and enforces the chat tool boundary.
