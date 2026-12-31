@@ -3,9 +3,14 @@ package httpapi
 import (
 	"encoding/json"
 	"errors"
+	"io"
 	"net/http"
+	"strconv"
 	"time"
 
+	"github.com/google/uuid"
+
+	"github.com/upmo-ai/upmo/internal/platform/audit"
 	"github.com/upmo-ai/upmo/internal/tasks/app"
 	"github.com/upmo-ai/upmo/internal/tasks/domain"
 )
@@ -16,6 +21,9 @@ const maxAutomationBody = 64 << 10
 
 // nextRunsShown is how many upcoming runs an automation view lists.
 const nextRunsShown = 3
+
+// defaultRunsLimit is how many fires a runs read returns without a limit.
+const defaultRunsLimit = 50
 
 // automationJSON is one automation. Template is null on another person's
 // automation, which a manager sees as metadata only. The webhook key never
@@ -77,12 +85,60 @@ type updateAutomationRequest struct {
 	Budget     *int64    `json:"budget"`
 }
 
+type automationModeRequest struct {
+	Mode string `json:"mode"`
+}
+
+// runAutomationRequest fills the {{slots}} of the template goal.
+type runAutomationRequest struct {
+	Values map[string]string `json:"values"`
+}
+
+type runAutomationJSON struct {
+	TaskID string `json:"task_id"`
+	Reused bool   `json:"reused"`
+}
+
+type reassignAutomationRequest struct {
+	OwnerUserID string `json:"owner_user_id"`
+}
+
+// automationRunJSON is one fire. The task fields are null when it opened none.
+type automationRunJSON struct {
+	DedupKey      string     `json:"dedup_key"`
+	FiredAt       time.Time  `json:"fired_at"`
+	Outcome       string     `json:"outcome"`
+	Reason        string     `json:"reason"`
+	TaskID        *string    `json:"task_id"`
+	TaskStatus    *string    `json:"task_status"`
+	SpentMicroUSD *int64     `json:"spent_micro_usd"`
+	TaskUpdatedAt *time.Time `json:"task_updated_at"`
+}
+
+// automationDraftJSON prefills the create form. Its fields are the create
+// request's.
+type automationDraftJSON struct {
+	Name       string   `json:"name"`
+	Goal       string   `json:"goal"`
+	AgentID    *string  `json:"agent_id"`
+	Budget     int64    `json:"budget"`
+	Outline    []string `json:"outline"`
+	Deliveries []string `json:"deliveries"`
+	TimeZone   string   `json:"time_zone"`
+}
+
 func (h Handler) mountAutomations(mux *http.ServeMux, wrap func(http.Handler) http.Handler) {
 	mux.Handle("GET /api/automations", wrap(http.HandlerFunc(h.listAutomations)))
 	mux.Handle("POST /api/automations", wrap(http.HandlerFunc(h.createAutomation)))
 	mux.Handle("GET /api/automations/{id}", wrap(http.HandlerFunc(h.getAutomation)))
 	mux.Handle("PATCH /api/automations/{id}", wrap(http.HandlerFunc(h.updateAutomation)))
 	mux.Handle("DELETE /api/automations/{id}", wrap(http.HandlerFunc(h.deleteAutomation)))
+	mux.Handle("POST /api/automations/{id}/mode", wrap(http.HandlerFunc(h.setAutomationMode)))
+	mux.Handle("POST /api/automations/{id}/run", wrap(http.HandlerFunc(h.runAutomation)))
+	mux.Handle("POST /api/automations/{id}/duplicate", wrap(http.HandlerFunc(h.duplicateAutomation)))
+	mux.Handle("GET /api/automations/{id}/runs", wrap(http.HandlerFunc(h.automationRuns)))
+	mux.Handle("POST /api/automations/{id}/reassign", wrap(http.HandlerFunc(h.reassignAutomation)))
+	mux.Handle("POST /api/tasks/{id}/automate", wrap(http.HandlerFunc(h.automateTask)))
 }
 
 // automationPerson is person with AutomationAccess, which keeps the
@@ -210,6 +266,135 @@ func (h Handler) deleteAutomation(w http.ResponseWriter, r *http.Request) {
 	w.WriteHeader(http.StatusNoContent)
 }
 
+func (h Handler) setAutomationMode(w http.ResponseWriter, r *http.Request) {
+	access, ok := h.automationPerson(w, r)
+	if !ok {
+		return
+	}
+	var in automationModeRequest
+	if !decodeAutomation(w, r, &in) {
+		return
+	}
+	// The store asks for it after the owner check, and only to switch on.
+	steppedUp := in.Mode == domain.ModeOn && h.StepUp != nil && h.StepUp(r)
+	view, err := app.SetAutomationMode(r.Context(), h.Automations, access, r.PathValue("id"), in.Mode, steppedUp)
+	if refuseAutomation(w, err) {
+		return
+	}
+	writeJSON(w, http.StatusOK, h.automationBody(view))
+}
+
+// runAutomation opens a task now. The body is optional. An Idempotency-Key
+// makes a repeat answer the task the first call opened.
+func (h Handler) runAutomation(w http.ResponseWriter, r *http.Request) {
+	access, ok := h.automationPerson(w, r)
+	if !ok {
+		return
+	}
+	var in runAutomationRequest
+	if err := json.NewDecoder(http.MaxBytesReader(w, r.Body, maxAutomationBody)).Decode(&in); err != nil && !errors.Is(err, io.EOF) {
+		writeError(w, http.StatusBadRequest, "the automation input was refused")
+		return
+	}
+	key := uuid.Must(uuid.NewV7()).String()
+	if raw := r.Header.Get("Idempotency-Key"); raw != "" {
+		var errMsg string
+		if key, errMsg = parseIdempotencyKey(raw); errMsg != "" {
+			writeError(w, http.StatusBadRequest, errMsg)
+			return
+		}
+	}
+	gate := app.AutoGate{Registered: h.TaskWorkerRegistered, AgentUsable: h.AgentUsable}
+	taskID, reused, err := app.RunAutomation(r.Context(), h.Automations, gate, access, r.PathValue("id"), "manual:"+key, in.Values)
+	if refuseAutomation(w, err) {
+		return
+	}
+	status := http.StatusCreated
+	if reused {
+		audit.NoChange(r.Context())
+		status = http.StatusOK
+	}
+	writeJSON(w, status, runAutomationJSON{TaskID: taskID, Reused: reused})
+}
+
+func (h Handler) duplicateAutomation(w http.ResponseWriter, r *http.Request) {
+	access, ok := h.automationPerson(w, r)
+	if !ok {
+		return
+	}
+	view, err := app.DuplicateAutomation(r.Context(), h.Automations, access, r.PathValue("id"))
+	if refuseAutomation(w, err) {
+		return
+	}
+	writeJSON(w, http.StatusCreated, h.automationBody(view))
+}
+
+func (h Handler) automationRuns(w http.ResponseWriter, r *http.Request) {
+	access, ok := h.automationPerson(w, r)
+	if !ok {
+		return
+	}
+	limit := defaultRunsLimit
+	if raw := r.URL.Query().Get("limit"); raw != "" {
+		var err error
+		if limit, err = strconv.Atoi(raw); err != nil {
+			writeError(w, http.StatusBadRequest, "the automation input was refused")
+			return
+		}
+	}
+	runs, err := app.ListAutomationRuns(r.Context(), h.Automations, access, r.PathValue("id"), limit)
+	if refuseAutomation(w, err) {
+		return
+	}
+	body := make([]automationRunJSON, 0, len(runs))
+	for _, run := range runs {
+		run.FiredAt = run.FiredAt.UTC()
+		if run.TaskUpdatedAt != nil {
+			*run.TaskUpdatedAt = run.TaskUpdatedAt.UTC()
+		}
+		body = append(body, automationRunJSON(run))
+	}
+	writeJSON(w, http.StatusOK, body)
+}
+
+func (h Handler) reassignAutomation(w http.ResponseWriter, r *http.Request) {
+	access, ok := h.automationPerson(w, r)
+	if !ok {
+		return
+	}
+	var in reassignAutomationRequest
+	if !decodeAutomation(w, r, &in) {
+		return
+	}
+	view, err := app.ReassignAutomation(r.Context(), h.Automations, access, r.PathValue("id"), in.OwnerUserID)
+	if refuseAutomation(w, err) {
+		return
+	}
+	writeJSON(w, http.StatusOK, h.automationBody(view))
+}
+
+// automateTask answers a new automation prefilled from a Done task. It reads
+// the task with the task access, shares included, and writes nothing.
+func (h Handler) automateTask(w http.ResponseWriter, r *http.Request) {
+	access, ok := h.person(w, r)
+	if !ok {
+		return
+	}
+	draft, err := app.DraftAutomation(r.Context(), h.View, access, r.PathValue("id"))
+	if refuse(w, err) {
+		return
+	}
+	if h.PersonTimeZone == nil {
+		writeError(w, http.StatusInternalServerError, "task")
+		return
+	}
+	if draft.TimeZone, err = h.PersonTimeZone(r.Context(), access.UserID); err != nil {
+		writeError(w, http.StatusInternalServerError, "task")
+		return
+	}
+	writeJSON(w, http.StatusOK, automationDraftJSON(draft))
+}
+
 func decodeAutomation(w http.ResponseWriter, r *http.Request, into any) bool {
 	if json.NewDecoder(http.MaxBytesReader(w, r.Body, maxAutomationBody)).Decode(into) != nil {
 		writeError(w, http.StatusBadRequest, "the automation input was refused")
@@ -277,7 +462,13 @@ func refuseAutomation(w http.ResponseWriter, err error) bool {
 	if err == nil {
 		return false
 	}
+	// The one outcome a run now stores without a task is the daily limit.
+	var notOpened domain.NotOpened
 	switch {
+	case errors.As(err, &notOpened):
+		writeError(w, http.StatusTooManyRequests, "the automation reached its daily limit")
+	case errors.Is(err, app.ErrBusy):
+		writeError(w, http.StatusConflict, "the automation is busy, try again")
 	case errors.Is(err, app.ErrGone):
 		writeError(w, http.StatusNotFound, "no such automation")
 	case errors.Is(err, app.ErrStepUp):

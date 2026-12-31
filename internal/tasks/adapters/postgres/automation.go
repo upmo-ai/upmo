@@ -408,9 +408,16 @@ func (s Store) OwnerLeft(ctx context.Context, access app.Access, userID string) 
 // counters and owner_left, and a new owner gets a copy of the template and no
 // fire history.
 func (s Store) Reassign(ctx context.Context, access app.Access, automationID, userID string) error {
+	_, err := s.ReassignAutomation(ctx, access, automationID, userID)
+	return err
+}
+
+// ReassignAutomation is Reassign that returns the automation as it now is. A
+// caller who is not the new owner gets metadata only.
+func (s Store) ReassignAutomation(ctx context.Context, access app.Access, automationID, userID string) (app.AutomationView, error) {
 	tx, err := s.begin(ctx, access)
 	if err != nil {
-		return err
+		return app.AutomationView{}, err
 	}
 	defer func() { _ = tx.Rollback(ctx) }()
 
@@ -420,11 +427,11 @@ func (s Store) Reassign(ctx context.Context, access app.Access, automationID, us
 		msg := err.Error()
 		switch {
 		case strings.Contains(msg, "tasks: inactive owner"):
-			return app.ErrInactiveOwner
+			return app.AutomationView{}, app.ErrInactiveOwner
 		case strings.Contains(msg, "tasks: busy"):
-			return app.ErrBusy
+			return app.AutomationView{}, app.ErrBusy
 		default:
-			return automationWriteErr(err)
+			return app.AutomationView{}, automationWriteErr(err)
 		}
 	}
 	if err := audit.Record(ctx, tx, audit.Event{
@@ -435,9 +442,16 @@ func (s Store) Reassign(ctx context.Context, access app.Access, automationID, us
 			"owner_user_id": {From: previous, To: userID}, "mode": {To: domain.ModeOff},
 		}},
 	}); err != nil {
-		return err
+		return app.AutomationView{}, err
 	}
-	return tx.Commit(ctx)
+	view, err := ownedAutomationTx(ctx, tx, userID, automationID)
+	if err != nil {
+		return app.AutomationView{}, err
+	}
+	if view.OwnerUserID != access.UserID {
+		view.Template = nil
+	}
+	return view, tx.Commit(ctx)
 }
 
 func (s Store) trip(ctx context.Context, tx pgx.Tx, automationID string, pending bool, dedup, kind string, cause error) (string, bool, error) {
@@ -621,8 +635,12 @@ func fillTemplateLists(ctx context.Context, tx pgx.Tx, views []app.AutomationVie
 }
 
 func ownAutomationTx(ctx context.Context, tx pgx.Tx, access app.Access, id string) (app.AutomationView, error) {
+	return ownedAutomationTx(ctx, tx, access.UserID, id)
+}
+
+func ownedAutomationTx(ctx context.Context, tx pgx.Tx, ownerID, id string) (app.AutomationView, error) {
 	view, err := scanAutomationView(tx.QueryRow(ctx, automationViewSQL+`
-		WHERE a.id = $1::uuid AND a.owner_user_id = $2::uuid`, id, access.UserID))
+		WHERE a.id = $1::uuid AND a.owner_user_id = $2::uuid`, id, ownerID))
 	if errors.Is(err, pgx.ErrNoRows) {
 		return app.AutomationView{}, app.ErrGone
 	}

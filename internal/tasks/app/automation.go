@@ -5,6 +5,7 @@ import (
 	"errors"
 	"strings"
 	"time"
+	"unicode/utf8"
 
 	"github.com/google/uuid"
 
@@ -275,6 +276,7 @@ type AutomationBook interface {
 	DeleteAutomation(ctx context.Context, access Access, id string) error
 	DuplicateAutomation(ctx context.Context, access Access, id string) (AutomationView, error)
 	ListAutomationRuns(ctx context.Context, access Access, id string, limit int) ([]AutomationRun, error)
+	ReassignAutomation(ctx context.Context, access Access, id, userID string) (AutomationView, error)
 }
 
 // AgentUsable reports whether a person may run an agent.
@@ -431,6 +433,55 @@ func ListAutomationRuns(ctx context.Context, book AutomationBook, access Access,
 		return nil, domain.ErrInput
 	}
 	return book.ListAutomationRuns(ctx, access, id, limit)
+}
+
+// RunAutomation is a person's run now of one of their own automations. The
+// bool is true when the dedup key already opened the task.
+func RunAutomation(ctx context.Context, book AutomationBook, gate AutoGate, access Access, id, dedup string, values map[string]string) (string, bool, error) {
+	if err := automationRoute(access, id, "task:create", "task:view", "task:edit", "automation:view", "automation:edit"); err != nil {
+		return "", false, err
+	}
+	return FireManual(ctx, book, gate, access, id, dedup, values)
+}
+
+// ReassignAutomation is Reassign that also returns the automation, without its
+// template unless the caller is the new owner.
+func ReassignAutomation(ctx context.Context, book AutomationBook, access Access, id, userID string) (AutomationView, error) {
+	if err := automationRoute(access, id, "members:manage"); err != nil {
+		return AutomationView{}, err
+	}
+	if _, err := uuid.Parse(userID); err != nil {
+		return AutomationView{}, ErrTask
+	}
+	return book.ReassignAutomation(ctx, access, id, userID)
+}
+
+// DraftAutomation prefills a new automation from a Done task the caller can
+// see. It writes nothing.
+func DraftAutomation(ctx context.Context, view Viewer, access Access, taskID string) (AutomationDraft, error) {
+	task, err := ViewTask(ctx, view, access, taskID)
+	if err != nil {
+		return AutomationDraft{}, err
+	}
+	if task.Status != domain.ShownDone {
+		return AutomationDraft{}, ErrNotRunnable
+	}
+	draft := AutomationDraft{Name: strings.TrimSpace(task.Title), Goal: task.Title, Budget: task.BudgetMicroUSD, Outline: []string{}, Deliveries: []string{}}
+	if utf8.RuneCountInString(draft.Name) > domain.NameRunes {
+		draft.Name = string([]rune(draft.Name)[:domain.NameRunes])
+	}
+	if task.AgentID != "" {
+		draft.AgentID = &task.AgentID
+	}
+	if draft.Budget <= 0 {
+		draft.Budget = domain.DefaultBudget
+	}
+	if task.Plan != nil {
+		for _, unit := range task.Plan.Units[:min(len(task.Plan.Units), domain.TemplateOutlineCap)] {
+			draft.Outline = append(draft.Outline, unit.Title)
+		}
+	}
+	return draft, nil
 }
 
 func automationRoute(access Access, id string, names ...string) error {

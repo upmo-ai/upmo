@@ -460,3 +460,58 @@ func TestIdentityServiceFreshUsesStepUp(t *testing.T) {
 		}
 	}
 }
+
+// UPM-346 5.a: switching an automation on and raising the budget of one that
+// is on need a fresh passkey sign-in. Every other change does not.
+func TestStepUpAutomations(t *testing.T) {
+	e := newStepUpEnv(t)
+	agent := e.text(t, `INSERT INTO agents.agents (owner_user_id, name, slug) VALUES ($1::uuid, 'Helper', 'helper') RETURNING id::text`, e.ada)
+	made := e.call(http.MethodPost, "/api/automations", `{"name":"Morning digest","kind":"cron","spec":"0 9 * * 1-5","goal":"Summarize open items","agent_id":"`+agent+`","budget":2000000}`)
+	if made.Code != http.StatusCreated {
+		t.Fatalf("create = %d %s", made.Code, made.Body.String())
+	}
+	var item struct {
+		ID string `json:"id"`
+	}
+	if err := json.Unmarshal(made.Body.Bytes(), &item); err != nil {
+		t.Fatal(err)
+	}
+	path := "/api/automations/" + item.ID
+	state := func() string {
+		return e.text(t, `SELECT concat_ws('|', a.name, a.mode, t.budget) FROM tasks.automations AS a JOIN tasks.templates AS t ON t.id = a.template_id WHERE a.id = $1::uuid`, item.ID)
+	}
+
+	for _, change := range []struct{ name, method, path, body, before, after string }{
+		{"switch on", http.MethodPost, path + "/mode", `{"mode":"on"}`, "Morning digest|off|2000000", "Morning digest|on|2000000"},
+		{"raise", http.MethodPatch, path, `{"budget":3000000}`, "Morning digest|on|2000000", "Morning digest|on|3000000"},
+	} {
+		e.as(t, "passkey", stepUpPast)
+		refusedStepUp(t, "stale "+change.name, e.call(change.method, change.path, change.body))
+		e.as(t, "password", stepUpTen)
+		refusedStepUp(t, "password "+change.name, e.call(change.method, change.path, change.body))
+		if got := state(); got != change.before {
+			t.Fatalf("after refused %s = %s, want %s", change.name, got, change.before)
+		}
+		e.as(t, "passkey", stepUpTen)
+		if rec := e.call(change.method, change.path, change.body); rec.Code != http.StatusOK {
+			t.Fatalf("fresh %s = %d %s", change.name, rec.Code, rec.Body.String())
+		}
+		if got := state(); got != change.after {
+			t.Fatalf("after fresh %s = %s, want %s", change.name, got, change.after)
+		}
+	}
+
+	e.as(t, "passkey", stepUpPast)
+	for _, change := range []struct{ name, method, path, body, after string }{
+		{"rename", http.MethodPatch, path, `{"name":"Evening digest"}`, "Evening digest|on|3000000"},
+		{"lower", http.MethodPatch, path, `{"budget":1000000}`, "Evening digest|on|1000000"},
+		{"switch off", http.MethodPost, path + "/mode", `{"mode":"off"}`, "Evening digest|off|1000000"},
+	} {
+		if rec := e.call(change.method, change.path, change.body); rec.Code != http.StatusOK {
+			t.Fatalf("stale %s = %d %s, want 200", change.name, rec.Code, rec.Body.String())
+		}
+		if got := state(); got != change.after {
+			t.Fatalf("after stale %s = %s, want %s", change.name, got, change.after)
+		}
+	}
+}

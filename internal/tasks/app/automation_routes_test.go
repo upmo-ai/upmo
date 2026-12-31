@@ -66,6 +66,10 @@ func TestAutomationRoutesNeedEveryName(t *testing.T) {
 			_, err := DuplicateAutomation(ctx, b, a, routeAutomationID)
 			return err
 		}},
+		{"reassign", []string{"members:manage"}, func(b AutomationBook, a Access) error {
+			_, err := ReassignAutomation(ctx, b, a, routeAutomationID, userID)
+			return err
+		}},
 		{"runs", []string{"task:view", "automation:view"}, func(b AutomationBook, a Access) error {
 			_, err := ListAutomationRuns(ctx, b, a, routeAutomationID, 50)
 			return err
@@ -180,4 +184,9 @@ func (f *fakeAutomationBook) DuplicateAutomation(context.Context, Access, string
 func (f *fakeAutomationBook) ListAutomationRuns(context.Context, Access, string, int) ([]AutomationRun, error) {
 	f.calls++
 	return nil, nil
+}
+
+func (f *fakeAutomationBook) ReassignAutomation(context.Context, Access, string, string) (AutomationView, error) {
+	f.calls++
+	return AutomationView{}, nil
 }
