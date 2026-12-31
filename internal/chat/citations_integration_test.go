@@ -431,17 +431,23 @@ func TestReplyCitationsScopedToCurrentTurnAndOffloadedRetrieveOutput(t *testing.
 	check("turn 6", ask(t, r, chatID, "once more?"), cited, []domain.Citation{cite(citeU2, 2, 0, "Big Policy")})
 }
 
-// A hit that does not say which chunk it is does not count as chunk 0.
+// A hit that does not say which chunk it is does not count as chunk 0, nor does
+// one that spells its source in another form (UPM-337 9.a).
 func TestReplyRejectsKnowledgeHitWithMissingOrNullSeq(t *testing.T) {
 	r := newRig(t, app.ReplyConfig{})
 	ctx := context.Background()
 	for _, tc := range []struct {
-		name, seq, want string
-		cited           []domain.Citation
+		name, source, seq, want string
+		cited                   []domain.Citation
 	}{
-		{"omitted", "", "Claim [unsourced].", nil},
-		{"null", `"seq":null,`, "Claim [unsourced].", nil},
-		{"explicit zero", `"seq":0,`, "Claim " + token(citeU1, 1, 0) + ".", []domain.Citation{cite(citeU1, 1, 0, "Policy")}},
+		{"omitted", citeU1, "", "Claim [unsourced].", nil},
+		{"null", citeU1, `"seq":null,`, "Claim [unsourced].", nil},
+		{"wrapped source", "x" + citeU1 + "y", `"seq":0,`, "Claim [unsourced].", nil},
+		{"braced source", "{" + citeU1 + "}", `"seq":0,`, "Claim [unsourced].", nil},
+		{"urn source", "urn:uuid:" + citeU1, `"seq":0,`, "Claim [unsourced].", nil},
+		{"bare hex source", strings.ReplaceAll(citeU1, "-", ""), `"seq":0,`, "Claim [unsourced].", nil},
+		{"uppercase source", strings.ToUpper(citeU1), `"seq":0,`, "Claim " + token(citeU1, 1, 0) + ".", []domain.Citation{cite(citeU1, 1, 0, "Policy")}},
+		{"explicit zero", citeU1, `"seq":0,`, "Claim " + token(citeU1, 1, 0) + ".", []domain.Citation{cite(citeU1, 1, 0, "Policy")}},
 	} {
 		chatID := r.open()
 		r.say(chatID, "policy?", "")
@@ -449,7 +455,7 @@ func TestReplyRejectsKnowledgeHitWithMissingOrNullSeq(t *testing.T) {
 		if claim, err := r.store.Claim(ctx, ownerAccess, queued.Args, token1); err != nil || claim.State != app.ClaimGo {
 			t.Fatalf("%s: claim = %+v, %v", tc.name, claim, err)
 		}
-		result := `{"hits":[{"id":"` + citeU1 + `:1:0","source_id":"` + citeU1 + `","revision":1,` + tc.seq + `"title":"Policy","body":"two reviewers"}]}`
+		result := `{"hits":[{"id":"` + citeU1 + `:1:0","source_id":"` + tc.source + `","revision":1,` + tc.seq + `"title":"Policy","body":"two reviewers"}]}`
 		if _, err := r.owner.Exec(ctx, `INSERT INTO chat.turns (chat_id, line_id, seq, role, tool_name, tool_id, body) VALUES ($1::uuid, $2::uuid, 1, 'tool', 'search_knowledge', 'k1', $3)`, chatID, queued.Args.ReplyID, result); err != nil {
 			t.Fatal(err)
 		}
@@ -518,6 +524,10 @@ func TestStoppedReplyVerifiesCitations(t *testing.T) {
 	if body != wantBody || !reflect.DeepEqual(cited, wantCited) {
 		t.Fatalf("stopped line = %q %+v, want %q %+v", body, cited, wantBody, wantCited)
 	}
+	var status string
+	if err := r.owner.QueryRow(ctx, `SELECT status FROM chat.lines WHERE id = $1::uuid`, first.Args.ReplyID).Scan(&status); err != nil || status != "stopped" {
+		t.Fatalf("status = %q, %v", status, err)
+	}
 	if line := wireLines(t, mux, chatID)[first.Args.ReplyID]; string(line.Citations) != citationsJSON(t, wantCited) {
 		t.Fatalf("GET citations = %s", line.Citations)
 	}
@@ -530,7 +540,6 @@ func TestStoppedReplyVerifiesCitations(t *testing.T) {
 		t.Fatalf("claim = %+v, %v", claim, err)
 	}
 	stop(empty)
-	var status string
 	if err := r.owner.QueryRow(ctx, `SELECT status FROM chat.lines WHERE id = $1::uuid`, queued.Args.ReplyID).Scan(&status); err != nil || status != "stopped" {
 		t.Fatalf("status = %q, %v", status, err)
 	}
@@ -582,12 +591,20 @@ func TestSQLFailurePathsStripUnreadCitations(t *testing.T) {
 		"[" + citeU1 + ":1:" + token(citeU2, 1, 0) + "0]\n" +
 		"A " + token(citeU2, 1, 0) + token(citeU3, 1, 0) + " B.\n" +
 		"Claim " + token(citeU9, 1, 0) + ".\u00a0Next sentence.\n" +
-		"Wide\u3000" + token(citeU9, 1, 0) + "\u2003gap.\vRev " + token(citeU9, 1, 0) + "."
+		"Wide\u3000" + token(citeU9, 1, 0) + "\u2003gap.\vRev " + token(citeU9, 1, 0) + ".\n" +
+		"Claim [unsourced] continues " + token(citeU9, 1, 0) + ".\n" +
+		"Claim " + token(citeU9, 1, 0) + " [unsourced] [unsourced].\n" +
+		"Kept [unsourced] [unsourced]. Drop " + token(citeU9, 1, 0) + ".\n" +
+		"Claim [" + citeU2 + ":1:[unsourced]0] and " + token(citeU9, 1, 0) + "."
 	want := "Prior [unsourced]. Upper [unsourced]. Both and fail [unsourced]. Forged [unsourced].\n" +
 		"[unsourced]\n" +
 		"A B [unsourced].\n" +
 		"Claim [unsourced].\u00a0Next sentence.\n" +
-		"Wide\u2003gap [unsourced].\vRev [unsourced]."
+		"Wide\u2003gap [unsourced].\vRev [unsourced].\n" +
+		"Claim continues [unsourced].\n" +
+		"Claim [unsourced].\n" +
+		"Kept [unsourced] [unsourced]. Drop [unsourced].\n" +
+		"Claim and [unsourced]."
 	if got, cited := domain.VerifyCitations(raw, nil); got != want || cited != nil {
 		t.Fatalf("VerifyCitations(raw, nil) = %q %+v, want %q", got, cited, want)
 	}
@@ -633,4 +650,26 @@ func TestSQLFailurePathsStripUnreadCitations(t *testing.T) {
 		t.Fatalf("fail_waiting_runs = %d, %v", failed, err)
 	}
 	checkFailed("fail_waiting_runs", waitChat, waiting.Args.ReplyID, want)
+
+	// UPM-337 11.a
+	for _, tc := range []struct{ name, in, want string }{
+		{"nested", strings.Repeat("["+citeU1+":1:", 1520) + strings.Repeat("0]", 1600), strings.Repeat("0]", 80) + " [unsourced]"},
+		{"adjacent", strings.Repeat("a", 33) + strings.Repeat(token(citeU9, 1, 0), 1523) + ".", strings.Repeat("a", 33) + " [unsourced]."},
+	} {
+		t.Run("hostile "+tc.name, func(t *testing.T) {
+			var got string
+			start := time.Now()
+			if err := r.owner.QueryRow(ctx, `SELECT chat.strip_unread_citations($1)`, tc.in).Scan(&got); err != nil {
+				t.Fatal(err)
+			}
+			took := time.Since(start)
+			t.Logf("took %v", took)
+			if fromGo, _ := domain.VerifyCitations(tc.in, nil); got != tc.want || fromGo != tc.want {
+				t.Errorf("SQL = %.80q (%d bytes), Go = %.80q (%d bytes), want %.80q (%d bytes)", got, len(got), fromGo, len(fromGo), tc.want, len(tc.want))
+			}
+			if took >= 1500*time.Millisecond {
+				t.Errorf("took %v, want under 1.5s", took)
+			}
+		})
+	}
 }

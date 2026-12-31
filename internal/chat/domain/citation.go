@@ -63,68 +63,79 @@ type verifier struct {
 // sentence checks the citations of one sentence without its terminal
 // punctuation. Only a token text itself holds can be kept: the text between
 // kept tokens is stripped on its own, so what a drop joins is never a citation.
+// A sentence that loses none stays as it is, marks included.
 func (v *verifier) sentence(content string) string {
-	var b strings.Builder
-	last, dropped := 0, false
-	strip := func(gap string, atSentenceEnd bool) {
-		out := stripTokens(gap, atSentenceEnd)
-		dropped = dropped || out != gap
-		b.WriteString(out)
-	}
-	for _, m := range citationToken.FindAllStringSubmatchIndex(content, -1) {
+	found := citationToken.FindAllStringSubmatchIndex(content, -1)
+	var kept [][]int
+	var keys []string
+	for _, m := range found {
 		key := strings.ToLower(content[m[2]:m[3]]) + ":" + content[m[4]:m[5]] + ":" + content[m[6]:m[7]]
 		c, ok := v.allowed[key]
 		if !ok || !canonical(content[m[4]:m[5]], content[m[6]:m[7]]) {
 			continue
 		}
-		strip(content[last:m[0]], false)
-		b.WriteString("[" + key + "]")
+		kept, keys = append(kept, m), append(keys, key)
 		if !v.seen[key] {
 			v.seen[key] = true
 			v.cited = append(v.cited, c)
 		}
+	}
+	dropped := len(kept) < len(found)
+	var b strings.Builder
+	write := func(gap string, atSentenceEnd bool) {
+		if dropped {
+			gap = stripTokens(gap, atSentenceEnd)
+		}
+		b.WriteString(gap)
+	}
+	last := 0
+	for i, m := range kept {
+		write(content[last:m[0]], false)
+		b.WriteString("[" + keys[i] + "]")
 		last = m[1]
 	}
-	strip(content[last:], true)
+	write(content[last:], true)
 	if !dropped {
 		return b.String()
 	}
 	out := strings.TrimFunc(b.String(), isInlineBlank)
-	switch {
-	case strings.Contains(out, UnsourcedMark):
-		return out
-	case out == "":
+	if out == "" {
 		return UnsourcedMark
-	default:
-		return out + " " + UnsourcedMark
 	}
+	return out + " " + UnsourcedMark
 }
 
-// stripTokens drops every citation token of gap, and every token a drop joins.
-// A token followed by a blank, a punctuation mark or the sentence's end goes
-// with the blanks before it. The others go alone, once none of those is left.
+// stripTokens drops every citation token and UnsourcedMark of gap, and every
+// one a drop joins. A mark goes with the blanks before it, and so does a token
+// that a blank, a punctuation mark or the sentence's end then follows. It
+// reads gap once, from its end, so what follows a token is already final.
 func stripTokens(gap string, atSentenceEnd bool) string {
-	for {
-		found := citationToken.FindAllStringIndex(gap, -1)
-		if len(found) == 0 {
-			return gap
+	out := make([]byte, len(gap))
+	start := len(gap) // out[start:] is the text kept so far
+	var closing []int // each ] in it with no [ before it
+	for i := len(gap) - 1; i >= 0; i-- {
+		start--
+		out[start] = gap[i]
+		if gap[i] == ']' {
+			closing = append(closing, start)
 		}
-		var b strings.Builder
-		last := 0
-		for _, m := range found {
-			next, _ := utf8.DecodeRuneInString(gap[m[1]:])
-			if m[1] == len(gap) && atSentenceEnd || m[1] < len(gap) && (isInlineBlank(next) || strings.ContainsRune(",.;:!?)", next)) {
-				b.WriteString(strings.TrimRightFunc(gap[last:m[0]], isInlineBlank))
-				last = m[1]
-			}
-		}
-		if last == 0 {
-			gap = citationToken.ReplaceAllLiteralString(gap, "")
+		if gap[i] != '[' || len(closing) == 0 {
 			continue
 		}
-		b.WriteString(gap[last:])
-		gap = b.String()
+		end := closing[len(closing)-1] + 1
+		mark := string(out[start:end]) == UnsourcedMark
+		if !mark && !citationToken.Match(out[start:end]) {
+			closing = closing[:0] // a token holds no [ of its own
+			continue
+		}
+		closing = closing[:len(closing)-1]
+		start = end
+		next, _ := utf8.DecodeRune(out[start:])
+		if mark || start == len(out) && atSentenceEnd || start < len(out) && (isInlineBlank(next) || strings.ContainsRune(",.;:!?)", next)) {
+			i = len(strings.TrimRightFunc(gap[:i], isInlineBlank))
+		}
 	}
+	return string(out[start:])
 }
 
 // canonical holds for a revision of 1 or more and a seq of 0 or more, both

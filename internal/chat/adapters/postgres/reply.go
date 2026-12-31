@@ -1089,7 +1089,8 @@ func outputRead(output string, pages []string) bool {
 }
 
 // addHits adds the well-formed hits of a search_knowledge result. A result
-// that does not parse adds nothing, nor does a hit without a revision or seq.
+// that does not parse adds nothing, nor does a hit without a revision or seq,
+// or with a source id that is not in the canonical spelling.
 func addHits(allowed map[string]domain.Citation, body string) {
 	var result struct {
 		Hits []struct {
@@ -1106,7 +1107,8 @@ func addHits(allowed map[string]domain.Citation, body string) {
 	}
 	for _, hit := range result.Hits {
 		source, err := uuid.Parse(hit.SourceID)
-		if err != nil || hit.Revision == nil || hit.Seq == nil || *hit.Revision < 1 || *hit.Seq < 0 {
+		// Parse also takes the urn, braced and bare hex spellings.
+		if err != nil || !strings.EqualFold(hit.SourceID, source.String()) || hit.Revision == nil || hit.Seq == nil || *hit.Revision < 1 || *hit.Seq < 0 {
 			continue
 		}
 		id := domain.FormatCitationID(source.String(), *hit.Revision, *hit.Seq)

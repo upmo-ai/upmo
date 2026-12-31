@@ -641,13 +641,18 @@ AS $$
 DECLARE
   tok constant text := '\[[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}:[0-9]+:[0-9]+\]';
   -- The blanks of isInlineBlank in the domain, whatever LC_CTYPE is: as a regex
-  -- class body, and spelled out for btrim, which has no ranges.
+  -- class body, and spelled out for the trims, which have no ranges.
   ws_class constant text := E' \t\r\f\v\u0085\u00a0\u1680\u2000-\u200a\u2028\u2029\u202f\u205f\u3000';
   ws_chars constant text := E' \t\r\f\v\u0085\u00a0\u1680\u2000\u2001\u2002\u2003\u2004\u2005\u2006\u2007\u2008\u2009\u200a\u2028\u2029\u202f\u205f\u3000';
   line text;
   part text[];
   content text;
-  next text;
+  chunks text[];
+  chunk text;
+  total int;
+  kept int;
+  past int;
+  take_blanks boolean;
   cleaned text;
   lines text[] := '{}';
 BEGIN
@@ -660,20 +665,43 @@ BEGIN
         '([' || ws_class || ']*)((?:[^.!?]|[.!?]+(?=[^.!?' || ws_class || ']))*)([.!?]*)', 'g') AS m LOOP
       content := part[2];
       IF content ~ tok THEN
-        -- A token takes the blanks before it when a blank, a mark or the end
-        -- follows. The others go alone. Repeat, as a drop can join a new token.
-        WHILE content ~ tok LOOP
-          next := pg_catalog.regexp_replace(content, '[' || ws_class || ']*' || tok || '(?=[' || ws_class || ',.;:!?)]|$)', '', 'g');
-          IF next <> content THEN
-            content := next;
+        -- Drop every token and mark, and every one a drop joins. A mark takes
+        -- the blanks before it, and so does a token that a blank, a punctuation
+        -- mark or the end then follows. One pass over the chunks from the last,
+        -- each cut before a [ and after a ]; chunks[kept..] is the text kept.
+        chunks := ARRAY(SELECT m[1] FROM pg_catalog.regexp_matches(content, '\[[^\[\]]*\]?|[^\[\]]+\]?|\]', 'g') AS m);
+        total := pg_catalog.cardinality(chunks);
+        kept := total + 1;
+        take_blanks := false;
+        FOR i IN REVERSE total..1 LOOP
+          chunk := chunks[i];
+          IF take_blanks THEN
+            chunk := pg_catalog.rtrim(chunk, ws_chars);
+            take_blanks := false;
+            CONTINUE WHEN chunk = '';
+          END IF;
+          IF pg_catalog.left(chunk, 1) = '[' AND pg_catalog.right(chunk, 1) <> ']' THEN
+            -- Join it with the text up to the next ], unless a [ comes first.
+            past := kept;
+            WHILE past <= total AND pg_catalog.left(chunks[past], 1) <> '[' LOOP
+              past := past + 1;
+              EXIT WHEN pg_catalog.right(chunks[past - 1], 1) = ']';
+            END LOOP;
+            IF past > kept THEN
+              chunk := chunk || (SELECT pg_catalog.string_agg(chunks[k], '' ORDER BY k) FROM pg_catalog.generate_series(kept, past - 1) AS k);
+              kept := past;
+            END IF;
+          END IF;
+          IF chunk = '[unsourced]' OR chunk ~ tok THEN
+            take_blanks := chunk = '[unsourced]' OR kept > total
+              OR pg_catalog.strpos(ws_chars || ',.;:!?)', pg_catalog.left(chunks[kept], 1)) > 0;
           ELSE
-            content := pg_catalog.regexp_replace(content, tok, '', 'g');
+            kept := kept - 1;
+            chunks[kept] := chunk;
           END IF;
         END LOOP;
-        content := pg_catalog.btrim(content, ws_chars);
-        IF pg_catalog.strpos(content, '[unsourced]') = 0 THEN
-          content := CASE WHEN content = '' THEN '[unsourced]' ELSE content || ' [unsourced]' END;
-        END IF;
+        content := pg_catalog.btrim(pg_catalog.array_to_string(chunks[kept:total], ''), ws_chars);
+        content := CASE WHEN content = '' THEN '[unsourced]' ELSE content || ' [unsourced]' END;
       END IF;
       cleaned := cleaned || part[1] || content || part[3];
     END LOOP;

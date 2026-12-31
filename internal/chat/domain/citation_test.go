@@ -2,7 +2,10 @@ package domain
 
 import (
 	"reflect"
+	"strings"
 	"testing"
+	"time"
+	"unicode/utf8"
 )
 
 const (
@@ -75,6 +78,10 @@ func TestVerifyCitationsSentenceBoundaryEdgeCases(t *testing.T) {
 		{"adjacent unread", "A [" + u2 + ":1:0][" + u3 + ":1:0] B.", "A B [unsourced].", []string{}},
 		{"unread before kept", "See [" + citeU9 + ":1:0]" + kept + ".", "See " + kept + " [unsourced].", []string{citeU1 + ":1:0"}},
 		{"unread after kept", "See " + kept + "[" + citeU9 + ":1:0][" + u2 + ":1:0].", "See " + kept + " [unsourced].", []string{citeU1 + ":1:0"}},
+		{"marked before the drop", "Claim [unsourced] continues [" + citeU9 + ":1:0].", "Claim continues [unsourced].", []string{}},
+		{"marked twice", "Claim [" + citeU9 + ":1:0] [unsourced] [unsourced].", "Claim [unsourced].", []string{}},
+		{"marks of an unaffected sentence", "Kept [unsourced] [unsourced]. Drop [" + citeU9 + ":1:0].", "Kept [unsourced] [unsourced]. Drop [unsourced].", []string{}},
+		{"token joined by a dropped mark", "Claim [" + u2 + ":1:[unsourced]0] and [" + citeU9 + ":1:0].", "Claim and [unsourced].", []string{}},
 		{"no-break space", "Claim [" + citeU9 + ":1:0].\u00a0Next sentence.", "Claim [unsourced].\u00a0Next sentence.", []string{}},
 	} {
 		got, cited := VerifyCitations(tc.in, allowed)
@@ -89,6 +96,28 @@ func TestVerifyCitationsNestedForgeryWithNothingRead(t *testing.T) {
 	got, cited := VerifyCitations("["+citeU1+":1:[018f3b2c-7a10-7c4a-8e11-222222222222:1:0]0]", nil)
 	if got != "[unsourced]" || len(cited) != 0 {
 		t.Fatalf("cleaned = %q cited = %v, want [unsourced] and none", got, cited)
+	}
+}
+
+// UPM-337 11.a
+func TestVerifyCitationsHostileInputIsLinear(t *testing.T) {
+	for _, tc := range []struct{ name, in, want string }{
+		{"nested", strings.Repeat("["+citeU1+":1:", 1520) + strings.Repeat("0]", 1600), strings.Repeat("0]", 80) + " [unsourced]"},
+		{"adjacent", strings.Repeat("a", 33) + strings.Repeat("["+citeU9+":1:0]", 1523) + ".", strings.Repeat("a", 33) + " [unsourced]."},
+	} {
+		if n := utf8.RuneCountInString(tc.in); n != 64000 {
+			t.Fatalf("%s: input = %d runes, want 64000", tc.name, n)
+		}
+		start := time.Now()
+		got, cited := VerifyCitations(tc.in, nil)
+		took := time.Since(start)
+		t.Logf("%s: %v", tc.name, took)
+		if got != tc.want || len(cited) != 0 {
+			t.Errorf("%s: cleaned = %.80q (%d bytes) cited = %d, want %.80q (%d bytes) and none", tc.name, got, len(got), len(cited), tc.want, len(tc.want))
+		}
+		if took >= 200*time.Millisecond {
+			t.Errorf("%s: took %v, want under 200ms", tc.name, took)
+		}
 	}
 }
 
