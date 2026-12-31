@@ -19,6 +19,8 @@ import (
 	"github.com/upmo-ai/upmo/internal/platform/audit"
 )
 
+const a1Citations = `[{"id":"018f3b2c-7a10-7c4a-8e11-111111111111:1:0","source_id":"018f3b2c-7a10-7c4a-8e11-111111111111","revision":1,"seq":0,"title":"Policy"}]`
+
 func TestBranchSharedViewOnlyChatPropagatesTaintAndSummaryRules(t *testing.T) {
 	r := newRig(t, app.ReplyConfig{})
 	ctx := context.Background()
@@ -55,10 +57,14 @@ func TestBranchSharedViewOnlyChatPropagatesTaintAndSummaryRules(t *testing.T) {
 				RETURNING id::text`, chatID, seq, body, ownerUser, pinAccount, pinModel, pinAgent).Scan(&id)
 			userLine = id
 		} else {
+			var citations any
+			if seq == 2 {
+				citations = a1Citations
+			}
 			err = r.owner.QueryRow(ctx, `
-				INSERT INTO chat.lines (chat_id, seq, role, body, model, status, reply_to)
-				VALUES ($1::uuid, $2, 'assistant', $3, 'm1', 'done', $4::uuid)
-				RETURNING id::text`, chatID, seq, body, userLine).Scan(&id)
+				INSERT INTO chat.lines (chat_id, seq, role, body, model, status, reply_to, citations)
+				VALUES ($1::uuid, $2, 'assistant', $3, 'm1', 'done', $4::uuid, $5::jsonb)
+				RETURNING id::text`, chatID, seq, body, userLine, citations).Scan(&id)
 		}
 		if err != nil {
 			t.Fatal(err)
@@ -99,6 +105,51 @@ func TestBranchSharedViewOnlyChatPropagatesTaintAndSummaryRules(t *testing.T) {
 		t.Fatalf("last_activity = %s, want %s", summary.LastActivity, seq6At.UTC())
 	}
 	assertBranch(t, r, summary.ID, otherUser, true, true, "sum1..4", 4, []string{"u1", "a1", "u2", "a2", "u3", "a3"}, ids)
+	// UPM-337 7.a: the cloned a1 keeps its citations; user lines have none.
+	cloned := map[string]*string{}
+	rows, err := r.owner.Query(ctx, `SELECT body, citations::text FROM chat.lines WHERE chat_id = $1::uuid`, summary.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for rows.Next() {
+		var body string
+		var citations *string
+		if err := rows.Scan(&body, &citations); err != nil {
+			t.Fatal(err)
+		}
+		cloned[body] = citations
+	}
+	rows.Close()
+	var source string
+	if err := r.owner.QueryRow(ctx, `SELECT citations::text FROM chat.lines WHERE id = $1::uuid`, ids[2]).Scan(&source); err != nil {
+		t.Fatal(err)
+	}
+	if got := cloned["a1"]; got == nil || *got != source {
+		t.Fatalf("cloned a1 citations = %v, want %s", got, source)
+	}
+	for _, body := range []string{"u1", "u2", "u3", "a2", "a3"} {
+		if got := cloned[body]; got != nil {
+			t.Fatalf("cloned %s citations = %s, want null", body, *got)
+		}
+	}
+	wire := map[string]string{}
+	for _, line := range wireLines(t, r.httpMux(viewer), summary.ID) {
+		wire[line.Body] = string(line.Citations)
+	}
+	for _, body := range bodies[:6] {
+		if _, ok := wire[body]; !ok || len(wire) != 6 {
+			t.Fatalf("GET branched lines = %v, want exactly %v", wire, bodies[:6])
+		}
+	}
+	for body, got := range wire {
+		want := "[]"
+		if body == "a1" {
+			want = a1Citations
+		}
+		if got != want {
+			t.Fatalf("GET branched %s citations = %s, want %s", body, got, want)
+		}
+	}
 
 	second := postBranch(t, r.httpMux(viewer), chatID, ids[2], false)
 	if second.Code != http.StatusCreated {
