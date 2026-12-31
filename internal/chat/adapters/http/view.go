@@ -77,6 +77,8 @@ type lineJSON struct {
 	ReplyTo     *string          `json:"reply_to"`
 	Attempts    []attemptJSON    `json:"attempts"`
 	Attachments []attachmentJSON `json:"attachments,omitempty"`
+	// Citations are the knowledge chunks the line cites, [] when none.
+	Citations []citationJSON `json:"citations"`
 	// Route, Pin and AgentID, on a user line, are the picks it was sent with;
 	// each is null when the person made no pick.
 	Route   *string  `json:"route"`
@@ -93,6 +95,15 @@ type attachmentJSON struct {
 	Mime      string `json:"mime"`
 	SizeBytes int    `json:"size_bytes"`
 	SHA256    string `json:"sha256,omitempty"`
+}
+
+// citationJSON is one knowledge chunk a line cites as [id].
+type citationJSON struct {
+	ID       string `json:"id"`
+	SourceID string `json:"source_id"`
+	Revision int    `json:"revision"`
+	Seq      int    `json:"seq"`
+	Title    string `json:"title"`
 }
 
 // pinJSON is the model a user line was pinned to. The account is left out
@@ -153,6 +164,10 @@ func lineBody(line app.Line) lineJSON {
 	for _, attempt := range line.Attempts {
 		attempts = append(attempts, attemptJSON{Model: attempt.Model, Reason: domain.Reason(attempt.Class), Limit: attempt.Limit, ResetsOn: attempt.ResetsOn})
 	}
+	citations := make([]citationJSON, 0, len(line.Citations))
+	for _, c := range line.Citations {
+		citations = append(citations, citationJSON{ID: c.ID, SourceID: c.SourceID, Revision: c.Revision, Seq: c.Seq, Title: c.Title})
+	}
 	var pin *pinJSON
 	if line.PinModel != nil {
 		pin = &pinJSON{Model: *line.PinModel}
@@ -202,6 +217,7 @@ func lineBody(line app.Line) lineJSON {
 		ReplyTo:       line.ReplyTo,
 		Attempts:      attempts,
 		Attachments:   attachments,
+		Citations:     citations,
 		Route:         line.Route,
 		Pin:           pin,
 		AgentID:       line.AgentID,

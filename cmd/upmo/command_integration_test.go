@@ -342,8 +342,8 @@ func TestMigrateCommandAppliesAllSchemasAndAgents(t *testing.T) {
 		},
 		"chat.lines": {
 			Table:  []string{"INSERT", "SELECT"},
-			Select: []string{"agent_id", "at", "attachments", "attempts", "author_id", "body", "body_tsv", "cache_read", "cache_write", "chat_id", "context_tokens", "context_window", "cost_micro_usd", "duration_ms", "estimated", "feed_id", "id", "input_tokens", "model", "output_tokens", "pin_account_id", "pin_model", "price_source", "reasoning", "reply_to", "role", "route", "seq", "status", "tokens"},
-			Insert: []string{"agent_id", "at", "attachments", "attempts", "author_id", "body", "body_tsv", "cache_read", "cache_write", "chat_id", "context_tokens", "context_window", "cost_micro_usd", "duration_ms", "estimated", "feed_id", "id", "input_tokens", "model", "output_tokens", "pin_account_id", "pin_model", "price_source", "reasoning", "reply_to", "role", "route", "seq", "status", "tokens"},
+			Select: []string{"agent_id", "at", "attachments", "attempts", "author_id", "body", "body_tsv", "cache_read", "cache_write", "chat_id", "citations", "context_tokens", "context_window", "cost_micro_usd", "duration_ms", "estimated", "feed_id", "id", "input_tokens", "model", "output_tokens", "pin_account_id", "pin_model", "price_source", "reasoning", "reply_to", "role", "route", "seq", "status", "tokens"},
+			Insert: []string{"agent_id", "at", "attachments", "attempts", "author_id", "body", "body_tsv", "cache_read", "cache_write", "chat_id", "citations", "context_tokens", "context_window", "cost_micro_usd", "duration_ms", "estimated", "feed_id", "id", "input_tokens", "model", "output_tokens", "pin_account_id", "pin_model", "price_source", "reasoning", "reply_to", "role", "route", "seq", "status", "tokens"},
 		},
 		"chat.runs": {
 			Table:  []string{"INSERT", "SELECT"},
@@ -740,6 +740,20 @@ func TestMigrateCommandAppliesAllSchemasAndAgents(t *testing.T) {
 	}
 	if !branchAppExec || branchPublicExec {
 		t.Fatalf("chat.branch_chat EXECUTE: upmo_app=%t PUBLIC=%t, want true/false", branchAppExec, branchPublicExec)
+	}
+	var stripAppExec, stripPublicExec bool
+	if err := owner.QueryRow(ctx, `
+		SELECT has_function_privilege('upmo_app', p.oid, 'EXECUTE'),
+		       EXISTS (
+		         SELECT 1 FROM pg_catalog.aclexplode(COALESCE(p.proacl, pg_catalog.acldefault('f', p.proowner))) AS acl
+		         WHERE acl.grantee = 0 AND acl.privilege_type = 'EXECUTE'
+		       )
+		FROM pg_catalog.pg_proc AS p
+		WHERE p.oid = 'chat.strip_unread_citations(text)'::regprocedure`).Scan(&stripAppExec, &stripPublicExec); err != nil {
+		t.Fatal(err)
+	}
+	if stripAppExec || stripPublicExec {
+		t.Fatalf("chat.strip_unread_citations EXECUTE: upmo_app=%t PUBLIC=%t, want false/false", stripAppExec, stripPublicExec)
 	}
 	var releaseAppExec, releaseRunnerExec, releasePublicExec, releasePublicACL, releaseDefiner, releasePinned bool
 	if err := owner.QueryRow(ctx, `
