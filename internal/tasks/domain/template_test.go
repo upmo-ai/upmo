@@ -243,3 +243,21 @@ func repeatedStrings(value string, count int) []string {
 	}
 	return values
 }
+
+func TestNormalizeRefusesNUL(t *testing.T) {
+	for _, test := range []struct {
+		name   string
+		change func(*Template)
+		want   error
+	}{
+		{"goal", func(in *Template) { in.Goal = "File\x00 it" }, ErrGoal},
+		{"outline", func(in *Template) { in.Outline = []string{"Gather", "Wri\x00te"} }, ErrOutline},
+		{"delivery", func(in *Template) { in.Deliveries = []string{"digest\x00.md"} }, ErrDelivery},
+	} {
+		in := validTemplate()
+		test.change(&in)
+		if _, _, err := Normalize(in); !errors.Is(err, test.want) {
+			t.Errorf("%s with a NUL = %v, want %v", test.name, err, test.want)
+		}
+	}
+}

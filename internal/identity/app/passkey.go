@@ -414,6 +414,12 @@ func (p Passkeys) StepUp(ctx context.Context, session Session) (bool, error) {
 	return stepUp(ctx, p.Store, session, p.now())
 }
 
+// Fresh reports whether the session's sign-in is still inside the step-up
+// window now. It is the part of StepUp that needs no database.
+func (p Passkeys) Fresh(session Session) bool {
+	return domain.Fresh(session.SignedIn, p.now())
+}
+
 // passkeyLister reads a person's passkeys, for the step-up rule.
 type passkeyLister interface {
 	ListPasskeys(ctx context.Context, user domain.UserID) ([]PasskeyRecord, error)
