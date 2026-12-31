@@ -976,10 +976,31 @@ func buildHandler(
 		Stream:       streams,
 		Metrics:      reg,
 		StepUp:       stepUp,
+		Fresh: func(r *http.Request) bool {
+			person, ok := identity.SessionFrom(r.Context())
+			return ok && ideps.identity.Fresh(identity.Session{SignedIn: person.SignedIn})
+		},
 		TaskWorkerRegistered: func() bool {
 			return ideps.taskWorkerRegistered
 		},
 		AgentUsable: agentUsable(members, ideps.agents),
+		Automations: taskBook,
+		// The automation routes need the automation and members names that
+		// TaskAllow strips, so they resolve the full allow list.
+		AutomationAccess: func(r *http.Request) (tasks.Access, bool) {
+			person, ok := identity.SessionFrom(r.Context())
+			if !ok {
+				return tasks.Access{}, false
+			}
+			allow, err := members.EffectiveAllow(r.Context(), person.UserID)
+			if err != nil {
+				return tasks.Access{UserID: person.UserID.String()}, true
+			}
+			return tasks.Access{UserID: person.UserID.String(), Allow: allow}, true
+		},
+		PersonTimeZone: func(ctx context.Context, userID string) (string, error) {
+			return identity.PersonTimeZone(ctx, pool, userID)
+		},
 		Access: func(r *http.Request) (tasks.Access, bool) {
 			person, ok := identity.SessionFrom(r.Context())
 			if !ok {
