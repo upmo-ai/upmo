@@ -1,0 +1,113 @@
+package domain
+
+import (
+	"reflect"
+	"testing"
+)
+
+const (
+	citeU1 = "018f3b2c-7a10-7c4a-8e11-111111111111"
+	citeU9 = "018f3b2c-7a10-7c4a-8e11-999999999999"
+)
+
+func allowedOf(title string, ids ...[3]any) map[string]Citation {
+	allowed := map[string]Citation{}
+	for _, id := range ids {
+		c := Citation{SourceID: id[0].(string), Revision: id[1].(int), Seq: id[2].(int), Title: title}
+		c.ID = FormatCitationID(c.SourceID, c.Revision, c.Seq)
+		allowed[c.ID] = c
+	}
+	return allowed
+}
+
+func citedIDs(cited []Citation) []string {
+	ids := []string{}
+	for _, c := range cited {
+		ids = append(ids, c.ID)
+	}
+	return ids
+}
+
+// UPM-337 2.a
+func TestVerifyCitationsRejectsWrongRevisionOrSeq(t *testing.T) {
+	allowed := allowedOf("Policy", [3]any{citeU1, 2, 4})
+	got, cited := VerifyCitations("Old rev ["+citeU1+":1:4]. Wrong seq ["+citeU1+":2:5].", allowed)
+	if want := "Old rev [unsourced]. Wrong seq [unsourced]."; got != want || len(cited) != 0 {
+		t.Fatalf("cleaned = %q cited = %v, want %q and none", got, cited, want)
+	}
+}
+
+// UPM-337 3.a
+func TestVerifyCitationsDropsUnreadAndMarksSentenceUnsourced(t *testing.T) {
+	allowed := allowedOf("Review Policy", [3]any{citeU1, 1, 0})
+	got, cited := VerifyCitations("The policy requires two reviewers ["+citeU1+":1:0]. Backups run hourly ["+citeU9+":1:0].", allowed)
+	if want := "The policy requires two reviewers [" + citeU1 + ":1:0]. Backups run hourly [unsourced]."; got != want {
+		t.Fatalf("cleaned = %q, want %q", got, want)
+	}
+	want := []Citation{{ID: citeU1 + ":1:0", SourceID: citeU1, Revision: 1, Seq: 0, Title: "Review Policy"}}
+	if !reflect.DeepEqual(cited, want) {
+		t.Fatalf("cited = %+v, want %+v", cited, want)
+	}
+}
+
+// UPM-337 3.b
+func TestVerifyCitationsSentenceBoundaryEdgeCases(t *testing.T) {
+	const (
+		u2 = "018f3b2c-7a10-7c4a-8e11-222222222222"
+		u3 = "018f3b2c-7a10-7c4a-8e11-333333333333"
+	)
+	allowed := allowedOf("Policy", [3]any{citeU1, 1, 0})
+	kept := "[" + citeU1 + ":1:0]"
+	for _, tc := range []struct {
+		name, in, want string
+		cited          []string
+	}{
+		{"empty", "", "", []string{}},
+		{"mixed", "See " + kept + " and [" + citeU9 + ":1:0].", "See " + kept + " and [unsourced].", []string{citeU1 + ":1:0"}},
+		{"two invalid", "Both [" + u2 + ":1:0] and [" + u3 + ":1:0] fail.", "Both and fail [unsourced].", []string{}},
+		{"newline split", "- Item A [" + citeU9 + ":1:0]\n- Item B " + kept, "- Item A [unsourced]\n- Item B " + kept, []string{citeU1 + ":1:0"}},
+		{"only a citation", "[" + citeU9 + ":1:0]", "[unsourced]", []string{}},
+		{"already marked", "Claim [" + citeU9 + ":1:0] [unsourced].", "Claim [unsourced].", []string{}},
+		{"uppercase", "Policy [018F3B2C-7A10-7C4A-8E11-111111111111:1:0].", "Policy " + kept + ".", []string{citeU1 + ":1:0"}},
+		{"malformed numbers", "Zero rev [" + citeU1 + ":0:0]. Padded [" + citeU1 + ":1:00]. Padded rev [" + citeU1 + ":01:0].", "Zero rev [unsourced]. Padded [unsourced]. Padded rev [unsourced].", []string{}},
+		{"non-uuid brackets", "See [1], [notes], and [not-a-uuid:1:0].", "See [1], [notes], and [not-a-uuid:1:0].", []string{}},
+	} {
+		got, cited := VerifyCitations(tc.in, allowed)
+		if got != tc.want || !reflect.DeepEqual(citedIDs(cited), tc.cited) {
+			t.Errorf("%s: cleaned = %q cited = %v, want %q %v", tc.name, got, citedIDs(cited), tc.want, tc.cited)
+		}
+	}
+}
+
+// UPM-337 4.a
+func TestVerifyCitationsFiveReadTwoCitedListsOnlyTwoInOrder(t *testing.T) {
+	allowed := allowedOf("Handbook", [3]any{citeU1, 1, 0}, [3]any{citeU1, 1, 1}, [3]any{citeU1, 1, 2}, [3]any{citeU1, 1, 3}, [3]any{citeU1, 1, 4})
+	in := "First [" + citeU1 + ":1:3]. Second [" + citeU1 + ":1:1]. Again [" + citeU1 + ":1:3]."
+	got, cited := VerifyCitations(in, allowed)
+	if got != in {
+		t.Fatalf("cleaned = %q, want it unchanged", got)
+	}
+	if want := []string{citeU1 + ":1:3", citeU1 + ":1:1"}; !reflect.DeepEqual(citedIDs(cited), want) {
+		t.Fatalf("cited = %v, want %v", citedIDs(cited), want)
+	}
+}
+
+// UPM-337 5.a
+func TestBytesCoveredPagingIntervals(t *testing.T) {
+	for _, tc := range []struct {
+		name   string
+		ranges []ByteRange
+		want   bool
+	}{
+		{"empty", nil, false},
+		{"partial", []ByteRange{{0, 60}}, false},
+		{"gap", []ByteRange{{0, 40}, {50, 100}}, false},
+		{"out of order", []ByteRange{{50, 100}, {0, 50}}, true},
+		{"overlapping", []ByteRange{{0, 60}, {40, 100}}, true},
+		{"single shot", []ByteRange{{0, 100}}, true},
+	} {
+		if got := BytesCovered(tc.ranges, 100); got != tc.want {
+			t.Errorf("%s: covered = %v, want %v", tc.name, got, tc.want)
+		}
+	}
+}

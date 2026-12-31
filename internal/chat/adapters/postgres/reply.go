@@ -5,7 +5,11 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"regexp"
+	"strconv"
+	"strings"
 	"time"
+	"unicode/utf8"
 
 	"github.com/google/uuid"
 	"github.com/jackc/pgx/v5"
@@ -15,6 +19,7 @@ import (
 	"github.com/upmo-ai/upmo/internal/gateway"
 	"github.com/upmo-ai/upmo/internal/platform/agentloop"
 	"github.com/upmo-ai/upmo/internal/platform/audit"
+	"github.com/upmo-ai/upmo/internal/platform/trustfence"
 )
 
 // LoadImages reads prompt image bytes under the chat's current view access.
@@ -759,13 +764,17 @@ func (s Store) Stop(ctx context.Context, access app.Access, chatID string) error
 	if err != nil {
 		return err
 	}
+	text, citations, err := verifyReplyCitationsTx(ctx, tx, chatID, runID, text)
+	if err != nil {
+		return err
+	}
 	if _, err := tx.Exec(ctx, `
-		INSERT INTO chat.lines (id, chat_id, seq, role, body, model, tokens, `+lineUsageColumns+`, duration_ms, status, reply_to)
+		INSERT INTO chat.lines (id, chat_id, seq, role, body, model, tokens, `+lineUsageColumns+`, duration_ms, status, reply_to, citations)
 		SELECT run.id, run.chat_id, (SELECT COALESCE(max(seq), 0) + 1 FROM chat.lines WHERE chat_id = run.chat_id),
 		       'assistant', left($2, 64000), CASE WHEN run.model <> '' THEN run.model ELSE 'stopped' END, run.tokens,
 		       `+runUsage("true")+`,
-		       GREATEST(0, (EXTRACT(EPOCH FROM (now() - run.created_at)) * 1000)::bigint), 'stopped', run.line_id
-		FROM chat.runs AS run WHERE run.id = $1::uuid`, runID, text); err != nil {
+		       GREATEST(0, (EXTRACT(EPOCH FROM (now() - run.created_at)) * 1000)::bigint), 'stopped', run.line_id, NULLIF($3, '')::jsonb
+		FROM chat.runs AS run WHERE run.id = $1::uuid`, runID, text, citations); err != nil {
 		return writeErr(err)
 	}
 	if _, err := tx.Exec(ctx, `DELETE FROM chat.deltas WHERE chat_id = $1::uuid AND line_id = $2::uuid`, chatID, runID); err != nil {
@@ -940,19 +949,185 @@ func runUsage(keepCost string) string {
 	       ` + known + ` AND run.estimated, run.context_window, run.context_tokens`
 }
 
+// verifyReplyCitationsTx cuts the text of a reply to the longest line and
+// keeps only the citations of chunks its run read. citations is the JSON of
+// the cited chunks, "" when there are none.
+func verifyReplyCitationsTx(ctx context.Context, tx pgx.Tx, chatID, runID, text string) (string, string, error) {
+	text = truncateRunes(text, domain.ReplyRunes)
+	if text == "" {
+		return "", "", nil
+	}
+	allowed, err := readCitationsTx(ctx, tx, chatID, runID)
+	if err != nil {
+		return "", "", err
+	}
+	cleaned, cited := domain.VerifyCitations(text, allowed)
+	if len(cited) == 0 {
+		return cleaned, "", nil
+	}
+	raw, err := json.Marshal(cited)
+	if err != nil {
+		return "", "", err
+	}
+	return cleaned, string(raw), nil
+}
+
+func truncateRunes(text string, runes int) string {
+	if utf8.RuneCountInString(text) <= runes {
+		return text
+	}
+	return string([]rune(text)[:runes])
+}
+
+// pageFooter ends a retrieve_output page that is not the whole output.
+var pageFooter = regexp.MustCompile(`\n\[total_bytes=([0-9]+) next_offset=([0-9]+)\]$`)
+
+// readCitationsTx collects the chunks the run read, keyed by citation id:
+// the hits of its search_knowledge results, and of an offloaded result only
+// once successful retrieve_output pages of the run covered every byte. It
+// reads under the caller's row security, so a turn it cannot see adds nothing.
+func readCitationsTx(ctx context.Context, tx pgx.Tx, chatID, runID string) (map[string]domain.Citation, error) {
+	rows, err := tx.Query(ctx, `
+		SELECT role, body, tool_calls, tool_name, tool_id, is_error, offloaded
+		FROM chat.turns
+		WHERE chat_id = $1::uuid AND line_id = $2::uuid AND role IN ('assistant', 'tool')
+		ORDER BY seq`, chatID, runID)
+	if err != nil {
+		return nil, fmt.Errorf("chat: read citations: %w", err)
+	}
+	defer rows.Close()
+	allowed := map[string]domain.Citation{}
+	retrieves := map[string]string{} // retrieve_output call id -> output id
+	pages := map[string][]string{}   // output id -> pages read
+	var offloaded []string
+	for rows.Next() {
+		var role, body, toolName, toolID string
+		var toolCalls []byte
+		var isError, isOffloaded bool
+		if err := rows.Scan(&role, &body, &toolCalls, &toolName, &toolID, &isError, &isOffloaded); err != nil {
+			return nil, fmt.Errorf("chat: read citations: %w", err)
+		}
+		switch {
+		case role == "assistant" && toolCalls != nil:
+			var calls []agentloop.ToolCall
+			if json.Unmarshal(toolCalls, &calls) != nil {
+				continue
+			}
+			for _, call := range calls {
+				var args struct {
+					ID string `json:"id"`
+				}
+				if call.Name == "retrieve_output" && json.Unmarshal(call.Arguments, &args) == nil {
+					retrieves[call.ID] = args.ID
+				}
+			}
+		case role != "tool" || isError:
+		case toolName == "search_knowledge" && !isOffloaded:
+			addHits(allowed, body)
+		case toolName == "search_knowledge":
+			if id, ok := strings.CutPrefix(body, "retrieve_output:"); ok {
+				offloaded = append(offloaded, id)
+			}
+		case toolName == "retrieve_output":
+			if id, ok := retrieves[toolID]; ok {
+				pages[id] = append(pages[id], body)
+			}
+		}
+	}
+	if err := rows.Err(); err != nil {
+		return nil, fmt.Errorf("chat: read citations: %w", err)
+	}
+	rows.Close()
+	for _, id := range offloaded {
+		if _, err := uuid.Parse(id); err != nil || len(pages[id]) == 0 {
+			continue
+		}
+		var output string
+		err := tx.QueryRow(ctx, `
+			SELECT body FROM chat.findings
+			WHERE id = $1::uuid AND chat_id = $2::uuid AND line_id = $3::uuid
+			  AND kind = 'tool_output' AND title = 'search_knowledge'`, id, chatID, runID).Scan(&output)
+		if errors.Is(err, pgx.ErrNoRows) {
+			continue
+		}
+		if err != nil {
+			return nil, fmt.Errorf("chat: read citations: %w", err)
+		}
+		if outputRead(output, pages[id]) {
+			addHits(allowed, output)
+		}
+	}
+	return allowed, nil
+}
+
+// outputRead reports whether pages, retrieve_output answers for output,
+// together hold every byte of it.
+func outputRead(output string, pages []string) bool {
+	var read []domain.ByteRange
+	for _, page := range pages {
+		if page == output {
+			return true
+		}
+		m := pageFooter.FindStringSubmatch(page)
+		if m == nil {
+			continue
+		}
+		total, totalErr := strconv.Atoi(m[1])
+		end, endErr := strconv.Atoi(m[2])
+		text := strings.TrimSuffix(page, m[0])
+		start := end - len(text)
+		if totalErr != nil || endErr != nil || total != len(output) || start < 0 || end > len(output) || output[start:end] != text {
+			continue
+		}
+		read = append(read, domain.ByteRange{Start: start, End: end})
+	}
+	return domain.BytesCovered(read, len(output))
+}
+
+// addHits adds the well-formed hits of a search_knowledge result. A result
+// that does not parse adds nothing.
+func addHits(allowed map[string]domain.Citation, body string) {
+	var result agentloop.KnowledgeResult
+	if json.Unmarshal([]byte(body), &result) != nil {
+		return
+	}
+	for _, hit := range result.Hits {
+		source, err := uuid.Parse(hit.SourceID)
+		if err != nil || hit.Revision < 1 || hit.Seq < 0 {
+			continue
+		}
+		id := domain.FormatCitationID(source.String(), hit.Revision, hit.Seq)
+		if !strings.EqualFold(hit.ID, id) {
+			continue
+		}
+		title := hit.Title
+		if hit.Untrusted {
+			// Display text only: the title never goes back into a prompt.
+			if title, err = trustfence.Open(trustfence.TagUntrust, hit.Title); err != nil {
+				continue
+			}
+		}
+		allowed[id] = domain.Citation{ID: id, SourceID: source.String(), Revision: hit.Revision, Seq: hit.Seq, Title: title}
+	}
+}
+
 // doneLineTx stores the done line of a reply and ends its run.
 func doneLineTx(ctx context.Context, tx pgx.Tx, chatID, runID string, tail app.Pending) error {
 	text, err := replyTextTx(ctx, tx, chatID, runID, tail)
 	if err != nil {
 		return err
 	}
+	text, citations, err := verifyReplyCitationsTx(ctx, tx, chatID, runID, text)
+	if err != nil {
+		return err
+	}
 	if _, err := tx.Exec(ctx, `
-		INSERT INTO chat.lines (id, chat_id, seq, role, body, model, tokens, `+lineUsageColumns+`, duration_ms, status, reply_to)
+		INSERT INTO chat.lines (id, chat_id, seq, role, body, model, tokens, `+lineUsageColumns+`, duration_ms, status, reply_to, citations)
 		SELECT run.id, run.chat_id, (SELECT COALESCE(max(seq), 0) + 1 FROM chat.lines WHERE chat_id = run.chat_id),
 		       'assistant', left($2, 64000), run.model, run.tokens,
 		       `+runUsage("true")+`,
-		       GREATEST(0, (EXTRACT(EPOCH FROM (now() - run.created_at)) * 1000)::bigint), 'done', run.line_id
-		FROM chat.runs AS run WHERE run.id = $1::uuid`, runID, text); err != nil {
+		       GREATEST(0, (EXTRACT(EPOCH FROM (now() - run.created_at)) * 1000)::bigint), 'done', run.line_id, NULLIF($3, '')::jsonb
+		FROM chat.runs AS run WHERE run.id = $1::uuid`, runID, text, citations); err != nil {
 		return writeErr(err)
 	}
 	if _, err := tx.Exec(ctx, `DELETE FROM chat.deltas WHERE chat_id = $1::uuid AND line_id = $2::uuid`, chatID, runID); err != nil {
@@ -972,17 +1147,21 @@ func failRunTx(ctx context.Context, tx pgx.Tx, chatID, runID string, end app.Rep
 	if err != nil {
 		return err
 	}
+	text, citations, err := verifyReplyCitationsTx(ctx, tx, chatID, runID, text)
+	if err != nil {
+		return err
+	}
 	attempts, err := json.Marshal(append([]domain.Attempt{}, end.Attempts...))
 	if err != nil {
 		return err
 	}
 	if _, err := tx.Exec(ctx, `
-		INSERT INTO chat.lines (id, chat_id, seq, role, body, model, tokens, `+lineUsageColumns+`, duration_ms, status, reply_to, attempts)
+		INSERT INTO chat.lines (id, chat_id, seq, role, body, model, tokens, `+lineUsageColumns+`, duration_ms, status, reply_to, attempts, citations)
 		SELECT run.id, run.chat_id, (SELECT COALESCE(max(seq), 0) + 1 FROM chat.lines WHERE chat_id = run.chat_id),
 		       'assistant', left($2, 64000), $3, run.tokens,
 		       `+runUsage("$4")+`,
-		       GREATEST(0, (EXTRACT(EPOCH FROM (now() - run.created_at)) * 1000)::bigint), 'failed', run.line_id, $5::jsonb
-		FROM chat.runs AS run WHERE run.id = $1::uuid`, runID, text, end.Model, keepCost, attempts); err != nil {
+		       GREATEST(0, (EXTRACT(EPOCH FROM (now() - run.created_at)) * 1000)::bigint), 'failed', run.line_id, $5::jsonb, NULLIF($6, '')::jsonb
+		FROM chat.runs AS run WHERE run.id = $1::uuid`, runID, text, end.Model, keepCost, attempts, citations); err != nil {
 		return writeErr(err)
 	}
 	if _, err := tx.Exec(ctx, `DELETE FROM chat.deltas WHERE chat_id = $1::uuid AND line_id = $2::uuid`, chatID, runID); err != nil {

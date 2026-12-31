@@ -55,6 +55,8 @@ CREATE TABLE chat.lines (
   pin_model text,
   author_id uuid,
   attachments jsonb,
+  -- The knowledge chunks a reply cites, verified against what its run read.
+  citations jsonb,
   body_tsv tsvector GENERATED ALWAYS AS (to_tsvector('english', left(body, 64000))) STORED,
   PRIMARY KEY (chat_id, seq),
   CONSTRAINT lines_seq_check CHECK (seq > 0),
@@ -93,7 +95,7 @@ CREATE TABLE chat.lines (
     OR (model IS NULL AND tokens = 0 AND input_tokens IS NULL AND output_tokens IS NULL
         AND cache_read IS NULL AND cache_write IS NULL AND reasoning IS NULL
         AND cost_micro_usd IS NULL AND price_source IS NULL AND NOT estimated AND context_window IS NULL AND context_tokens IS NULL
-        AND status = 'done' AND reply_to IS NULL AND attempts IS NULL)
+        AND status = 'done' AND reply_to IS NULL AND attempts IS NULL AND citations IS NULL)
   ),
   CONSTRAINT lines_assistant_model_check CHECK (
     role <> 'assistant'
@@ -116,7 +118,9 @@ CREATE TABLE chat.lines (
       AND jsonb_typeof(attachments) = 'array'
       AND jsonb_array_length(attachments) <= 10
     )
-  )
+  ),
+  -- Shape only: lines_user_bare_check keeps citations off user lines.
+  CONSTRAINT lines_citations_check CHECK (citations IS NULL OR jsonb_typeof(citations) = 'array')
 );
 
 CREATE INDEX lines_reply_to_idx ON chat.lines (reply_to) WHERE reply_to IS NOT NULL;
@@ -623,6 +627,51 @@ CREATE TRIGGER chat_lines_stream_notify
   FOR EACH ROW
   EXECUTE FUNCTION chat.stream_notify();
 
+-- chat.strip_unread_citations is domain.VerifyCitations with nothing read: the
+-- failure paths below have no record of what the run read, so every UUID
+-- citation goes and its sentence is marked [unsourced] once. A sentence ends at
+-- a newline or at a run of . ! ? before a blank or the line's end.
+-- +goose StatementBegin
+CREATE FUNCTION chat.strip_unread_citations(body text)
+RETURNS text
+LANGUAGE plpgsql
+IMMUTABLE
+SET search_path = pg_catalog
+AS $$
+DECLARE
+  tok constant text := '\[[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}:[0-9]+:[0-9]+\]';
+  line text;
+  part text[];
+  content text;
+  cleaned text;
+  lines text[] := '{}';
+BEGIN
+  IF body IS NULL OR body !~ tok THEN
+    RETURN body;
+  END IF;
+  FOREACH line IN ARRAY pg_catalog.string_to_array(body, E'\n') LOOP
+    cleaned := '';
+    FOR part IN SELECT m FROM pg_catalog.regexp_matches(line,
+        '([ \t\r\f\v]*)((?:[^.!?]|[.!?]+(?=[^.!? \t\r\f\v]))*)([.!?]*)', 'g') AS m LOOP
+      content := part[2];
+      IF content ~ tok THEN
+        -- A token takes the blanks before it when a blank, a mark or the end follows.
+        content := pg_catalog.regexp_replace(content, '[ \t]*' || tok || '(?=[ \t,.;:!?)]|$)', '', 'g');
+        content := pg_catalog.btrim(pg_catalog.regexp_replace(content, tok, '', 'g'), E' \t');
+        IF pg_catalog.strpos(content, '[unsourced]') = 0 THEN
+          content := CASE WHEN content = '' THEN '[unsourced]' ELSE content || ' [unsourced]' END;
+        END IF;
+      END IF;
+      cleaned := cleaned || part[1] || content || part[3];
+    END LOOP;
+    lines := lines || cleaned;
+  END LOOP;
+  RETURN pg_catalog.array_to_string(lines, E'\n');
+END;
+$$;
+-- +goose StatementEnd
+REVOKE ALL ON FUNCTION chat.strip_unread_citations(text) FROM PUBLIC;
+
 -- +goose StatementBegin
 CREATE FUNCTION chat.fail_waiting_runs(target_chat_id uuid DEFAULT NULL)
 RETURNS bigint
@@ -659,7 +708,7 @@ BEGIN
       FROM chat.deltas delta WHERE delta.chat_id = rec.chat_id AND delta.line_id = rec.run_id AND delta.kind = 'text';
       INSERT INTO chat.lines (id, chat_id, seq, role, body, model, tokens,
         input_tokens, output_tokens, cache_read, cache_write, reasoning, context_window, context_tokens, status, reply_to, attempts)
-      SELECT rec.run_id, rec.chat_id, COALESCE(max(line.seq), 0) + 1, 'assistant', left(reply_body, 64000),
+      SELECT rec.run_id, rec.chat_id, COALESCE(max(line.seq), 0) + 1, 'assistant', chat.strip_unread_citations(left(reply_body, 64000)),
         CASE WHEN rec.model <> '' THEN rec.model ELSE 'failed' END, rec.tokens,
         CASE WHEN rec.usage_arrived THEN rec.input_tokens END, CASE WHEN rec.usage_arrived THEN rec.output_tokens END,
         CASE WHEN rec.usage_arrived THEN rec.cache_read END, CASE WHEN rec.usage_arrived THEN rec.cache_write END,
@@ -741,10 +790,10 @@ BEGIN
   INSERT INTO chat.lines (id, chat_id, seq, role, body, model, tokens,
     input_tokens, output_tokens, cache_read, cache_write, reasoning, context_window, context_tokens, status, reply_to, attempts)
   SELECT reply, in_chat, COALESCE(max(line.seq), 0) + 1, 'assistant',
-         left(COALESCE((SELECT string_agg(delta.body, '' ORDER BY delta.seq)
+         chat.strip_unread_citations(left(COALESCE((SELECT string_agg(delta.body, '' ORDER BY delta.seq)
                         FROM chat.deltas AS delta
                         WHERE delta.chat_id = in_chat AND delta.line_id = reply
-                          AND delta.kind = 'text'), ''), 64000),
+                          AND delta.kind = 'text'), ''), 64000)),
          '', spent,
          CASE WHEN run_row.usage_arrived THEN run_row.input_tokens END, CASE WHEN run_row.usage_arrived THEN run_row.output_tokens END,
          CASE WHEN run_row.usage_arrived THEN run_row.cache_read END, CASE WHEN run_row.usage_arrived THEN run_row.cache_write END,
@@ -1330,7 +1379,7 @@ BEGIN
   INSERT INTO chat.lines (
     chat_id, seq, body, id, role, at, model, tokens, cost_micro_usd,
     input_tokens, output_tokens, cache_read, cache_write, reasoning, price_source, estimated, context_window, context_tokens,
-    status, reply_to, attempts, agent_id, route, pin_account_id, pin_model, author_id
+    status, reply_to, attempts, agent_id, route, pin_account_id, pin_model, author_id, citations
   )
   SELECT
     new_chat_id,
@@ -1362,7 +1411,8 @@ BEGIN
     CASE WHEN s.role = 'user' THEN s.route END,
     CASE WHEN s.role = 'user' AND s.author_id = caller THEN s.pin_account_id END,
     CASE WHEN s.role = 'user' AND s.author_id = caller THEN s.pin_model END,
-    CASE WHEN s.role = 'user' THEN caller END
+    CASE WHEN s.role = 'user' THEN caller END,
+    s.citations
   FROM tmp_branch_lines AS s
   LEFT JOIN tmp_branch_lines AS parent ON parent.id = s.reply_to
   ORDER BY s.new_seq;
@@ -1413,6 +1463,7 @@ DROP TABLE IF EXISTS chat.holds;
 DROP FUNCTION IF EXISTS chat.redacted_turn_metadata(uuid);
 DROP TABLE IF EXISTS chat.turns;
 DROP FUNCTION IF EXISTS chat.fail_reply(uuid, int, uuid, text);
+DROP FUNCTION IF EXISTS chat.strip_unread_citations(text);
 DROP FUNCTION IF EXISTS chat.sweep_deltas();
 DROP TRIGGER IF EXISTS chat_lines_stream_notify ON chat.lines;
 DROP TRIGGER IF EXISTS chat_deltas_stream_notify ON chat.deltas;
