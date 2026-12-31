@@ -35,7 +35,7 @@ var (
 // Normalize trims a template and returns the slot names in the order they appear in the goal.
 func Normalize(in Template) (Template, []string, error) {
 	in.Goal = strings.TrimSpace(in.Goal)
-	if in.Goal == "" || utf8.RuneCountInString(in.Goal) > TemplateGoalRunes {
+	if in.Goal == "" || utf8.RuneCountInString(in.Goal) > TemplateGoalRunes || strings.ContainsRune(in.Goal, 0) {
 		return Template{}, nil, ErrGoal
 	}
 
@@ -55,7 +55,7 @@ func Normalize(in Template) (Template, []string, error) {
 	outline := make([]string, len(in.Outline))
 	for i, title := range in.Outline {
 		title = strings.TrimSpace(title)
-		if title == "" || utf8.RuneCountInString(title) > TemplateTitleRunes {
+		if title == "" || utf8.RuneCountInString(title) > TemplateTitleRunes || strings.ContainsRune(title, 0) {
 			return Template{}, nil, ErrOutline
 		}
 		outline[i] = title
@@ -68,7 +68,7 @@ func Normalize(in Template) (Template, []string, error) {
 	deliveries := make([]string, len(in.Deliveries))
 	for i, target := range in.Deliveries {
 		target = strings.TrimSpace(target)
-		if target == "" || utf8.RuneCountInString(target) > TemplateTargetRunes {
+		if target == "" || utf8.RuneCountInString(target) > TemplateTargetRunes || strings.ContainsRune(target, 0) {
 			return Template{}, nil, ErrDelivery
 		}
 		deliveries[i] = target
