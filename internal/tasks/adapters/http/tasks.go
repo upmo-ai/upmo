@@ -93,6 +93,15 @@ type Handler struct {
 	// AgentUsable checks whether the caller may use agentID and returns the
 	// agent's plan approval preference. Nil refuses auto_run with 503.
 	AgentUsable func(ctx context.Context, userID, agentID string) (domain.PlanApproval, bool, error)
+	// Automations keeps the automations behind /api/automations. Nil answers
+	// an error for those routes.
+	Automations app.AutomationBook
+	// AutomationAccess resolves the person behind r with the full allow list,
+	// automation and members names included, which Access strips. Nil refuses.
+	AutomationAccess func(r *http.Request) (app.Access, bool)
+	// PersonTimeZone is the person's own zone, else the workspace's: a new
+	// automation's default. Nil answers an error when the zone is omitted.
+	PersonTimeZone func(ctx context.Context, userID string) (string, error)
 }
 
 // Mount registers the task routes. guard runs first.
@@ -118,6 +127,7 @@ func (h Handler) Mount(mux *http.ServeMux, guard func(http.Handler) http.Handler
 	mux.Handle("GET /api/approvals", wrap(http.HandlerFunc(h.approvals)))
 	mux.Handle("POST /api/approvals/{id}/approve", wrap(http.HandlerFunc(h.approve)))
 	mux.Handle("POST /api/approvals/{id}/deny", wrap(http.HandlerFunc(h.deny)))
+	h.mountAutomations(mux, wrap)
 }
 
 func (h Handler) progress(w http.ResponseWriter, r *http.Request) {

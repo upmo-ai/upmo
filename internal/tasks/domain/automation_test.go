@@ -66,3 +66,38 @@ func TestAutomationName(t *testing.T) {
 		t.Fatalf("longest name = %q %v", got, err)
 	}
 }
+
+func TestNotifyAcceptsTheThreeChoices(t *testing.T) {
+	for _, in := range []struct{ raw, want string }{
+		{"every", NotifyEvery}, {" report ", NotifyReport}, {"failures", NotifyFailures},
+	} {
+		if got, err := Notify(in.raw); err != nil || got != in.want {
+			t.Fatalf("Notify(%q) = %q %v, want %q", in.raw, got, err, in.want)
+		}
+	}
+	for _, raw := range []string{"", "none", "Every"} {
+		if _, err := Notify(raw); !errors.Is(err, ErrInput) {
+			t.Fatalf("Notify(%q) error = %v, want %v", raw, err, ErrInput)
+		}
+	}
+}
+
+func TestTriggerHTTPRefusesConnectorKinds(t *testing.T) {
+	for _, in := range []struct{ kind, spec, want string }{
+		{KindCron, " 0 9 * * 1-5 ", "0 9 * * 1-5"},
+		{KindOnce, "2030-01-02T09:00:00Z", "2030-01-02T09:00:00Z"},
+		{KindWebhook, "hook", "hook"},
+	} {
+		if got, err := TriggerHTTP(in.kind, in.spec, "UTC"); err != nil || got != in.want {
+			t.Fatalf("TriggerHTTP(%s) = %q %v, want %q", in.kind, got, err, in.want)
+		}
+	}
+	for _, kind := range []string{KindEvent, KindChannel, "manual"} {
+		if _, err := TriggerHTTP(kind, "daily", "UTC"); !errors.Is(err, ErrInput) {
+			t.Fatalf("TriggerHTTP(%s) error = %v, want %v", kind, err, ErrInput)
+		}
+	}
+	if _, err := TriggerHTTP(KindCron, "*/5 * * * *", "UTC"); err == nil {
+		t.Fatal("TriggerHTTP accepted a five-minute cron")
+	}
+}

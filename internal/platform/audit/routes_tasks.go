@@ -11,5 +11,8 @@ func taskRoutes() []entry {
 		{pattern: "PUT /api/tasks/{id}/share", route: Route{Action: TaskShare}},
 		{pattern: "POST /api/approvals/{id}/approve", route: Route{Action: ApprovalApprove}},
 		{pattern: "POST /api/approvals/{id}/deny", route: Route{Action: ApprovalDeny}},
+		{pattern: "POST /api/automations", route: Route{Action: AutomationCreate}},
+		{pattern: "PATCH /api/automations/{id}", route: Route{Action: AutomationUpdate}},
+		{pattern: "DELETE /api/automations/{id}", route: Route{Action: AutomationDelete}},
 	}
 }

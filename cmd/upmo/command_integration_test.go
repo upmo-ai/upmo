@@ -617,9 +617,10 @@ func TestMigrateCommandAppliesAllSchemasAndAgents(t *testing.T) {
 			Insert: []string{"automation_id", "dedup_key", "outcome", "reason", "task_id"},
 		},
 		"tasks.automations": {
+			Table:  []string{"DELETE"},
 			Select: []string{"armed_at", "failures", "id", "kind", "mode", "name", "next_fire_at", "notify", "owner_user_id", "reason", "scheduled_pending", "spec", "template_id", "time_zone"},
 			Insert: []string{"kind", "name", "notify", "owner_user_id", "spec", "template_id", "time_zone"},
-			Update: []string{"mode", "owner_user_id", "reason"},
+			Update: []string{"kind", "mode", "name", "notify", "owner_user_id", "reason", "spec", "time_zone"},
 		},
 		"tasks.chat_events": {
 			Table:  []string{"SELECT"},
@@ -695,6 +696,11 @@ func TestMigrateCommandAppliesAllSchemasAndAgents(t *testing.T) {
 
 	gotPrivs := grantMap(t, owner, "upmo_app", wantSchemas)
 	compareGrantMap(t, "upmo_app", gotPrivs, wantPrivs)
+	// A fire outcome changes only through a definer, never a direct update.
+	var fireUpdate bool
+	if err := owner.QueryRow(ctx, `SELECT has_any_column_privilege('upmo_app', 'tasks.automation_fires', 'UPDATE')`).Scan(&fireUpdate); err != nil || fireUpdate {
+		t.Fatalf("upmo_app UPDATE on tasks.automation_fires = %t, %v, want false", fireUpdate, err)
+	}
 	// The spend limit notice markers are the worker's alone.
 	for _, role := range []string{"upmo_app", "upmo_gateway"} {
 		var granted bool
@@ -784,6 +790,8 @@ func TestMigrateCommandAppliesAllSchemasAndAgents(t *testing.T) {
 		{"tasks.automation_template(uuid)", true, true},
 		{"tasks.count_automation_fire(uuid, boolean)", true, true},
 		{"tasks.automations_due(integer)", false, true},
+		{"tasks.reassign_automation(uuid, uuid)", true, false},
+		{"tasks.cancel_pending_fires(uuid, text)", true, false},
 	} {
 		var appExec, runnerExec, publicExec, publicACL, definer, pinned bool
 		if err := owner.QueryRow(ctx, `

@@ -127,10 +127,7 @@ func TestOnLimitCannotBeBypassed(t *testing.T) {
 		t.Fatalf("mode after refused updates = %q, want off", mode)
 	}
 	for n := 0; n < domain.MaxOn; n++ {
-		otherID := saveSchemaAutomation(t, store, fmt.Sprintf("Other %d", n), domain.KindCron)
-		if _, err := owner.Exec(context.Background(), `UPDATE tasks.automations SET owner_user_id = $2::uuid WHERE id = $1::uuid`, otherID, otherUser); err != nil {
-			t.Fatal(err)
-		}
+		otherID := saveSchemaAutomationFor(t, store, app.Access{UserID: otherUser, Allow: ownerAccess.Allow}, fmt.Sprintf("Other %d", n), domain.KindCron)
 		if err := app.SetMode(context.Background(), store, app.Access{UserID: otherUser, Allow: ownerAccess.Allow}, otherID, domain.ModeOn); err != nil {
 			t.Fatal(err)
 		}
@@ -582,14 +579,17 @@ func TestArmClearsNextFire(t *testing.T) {
 		if _, err := owner.Exec(context.Background(), `UPDATE tasks.automations SET next_fire_at = now() WHERE id = $1::uuid`, id); err != nil {
 			t.Fatal(err)
 		}
+		// Only the owner holding both edit names may change the schedule.
 		var rearmed bool
-		if err := owner.QueryRow(context.Background(), `
-			WITH before AS (SELECT armed_at FROM tasks.automations WHERE id = $1::uuid)
-			UPDATE tasks.automations AS a SET `+change+` FROM before
-			WHERE a.id = $1::uuid
-			RETURNING a.armed_at > before.armed_at AND a.next_fire_at IS NULL AND a.mode = 'on'`, id).Scan(&rearmed); err != nil {
-			t.Fatal(err)
-		}
+		asRole(t, owner, "upmo_app", ownerAccess, true, func(tx pgx.Tx) {
+			if err := tx.QueryRow(context.Background(), `
+				WITH before AS (SELECT armed_at FROM tasks.automations WHERE id = $1::uuid)
+				UPDATE tasks.automations AS a SET `+change+` FROM before
+				WHERE a.id = $1::uuid
+				RETURNING a.armed_at > before.armed_at AND a.next_fire_at IS NULL AND a.mode = 'on'`, id).Scan(&rearmed); err != nil {
+				t.Fatal(err)
+			}
+		})
 		if !rearmed {
 			t.Fatalf("%s while on did not re-arm and clear next fire", change)
 		}
@@ -671,10 +671,7 @@ func TestAutomationsDue(t *testing.T) {
 	if _, err := pgtest.App(t, owner).Exec(context.Background(), `SELECT * FROM tasks.automations_due(1)`); sqlState(err) != "42501" {
 		t.Fatalf("app automations_due = %v, want 42501", err)
 	}
-	otherID := saveSchemaAutomation(t, store, "Other runner", domain.KindCron)
-	if _, err := owner.Exec(context.Background(), `UPDATE tasks.automations SET owner_user_id = $2::uuid WHERE id = $1::uuid`, otherID, otherUser); err != nil {
-		t.Fatal(err)
-	}
+	otherID := saveSchemaAutomationFor(t, store, app.Access{UserID: otherUser, Allow: ownerAccess.Allow}, "Other runner", domain.KindCron)
 	otherTx, err := runner.Begin(context.Background())
 	if err != nil {
 		t.Fatal(err)
@@ -963,12 +960,25 @@ func rawOpenAutomationFire(t *testing.T, tx pgx.Tx, automationID, key string) {
 
 func saveSchemaAutomation(t *testing.T, store postgres.Store, name, kind string) string {
 	t.Helper()
+	return saveSchemaAutomationFor(t, store, ownerAccess, name, kind)
+}
+
+// saveSchemaAutomationFor saves an automation and its own template as access.
+func saveSchemaAutomationFor(t *testing.T, store postgres.Store, access app.Access, name, kind string) string {
+	t.Helper()
 	spec := "0 9 * * *"
 	if kind == domain.KindOnce {
 		spec = "2026-12-30T09:00:00Z"
 	}
-	templateID := saveAutomationTemplate(t, store, "File the report", 40)
-	id, err := app.SaveAutomation(context.Background(), store, ownerAccess, domain.NewAutomation{
+	templateID, err := app.SaveTemplate(context.Background(), store, access, "", domain.Template{
+		Goal:    "File the report",
+		AgentID: "018f3b2c-7a10-7c4a-8e11-aaaaaaaaaaaa",
+		Budget:  40,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	id, err := app.SaveAutomation(context.Background(), store, access, domain.NewAutomation{
 		TemplateID: templateID,
 		Name:       name,
 		Kind:       kind,
@@ -1139,7 +1149,668 @@ func TestAutomationSchedulerDownDropsObjects(t *testing.T) {
 	if procs != 0 || triggers != 0 || policies != 0 {
 		t.Fatalf("scheduler objects after Down = procs:%d triggers:%d policies:%d", procs, triggers, policies)
 	}
+	var routeProcs, routeTriggers, routePolicies int
+	if err := owner.QueryRow(ctx, `SELECT count(*) FROM pg_proc p JOIN pg_namespace n ON n.oid=p.pronamespace WHERE n.nspname='tasks' AND p.proname IN ('reassign_automation', 'cancel_pending_fires', 'arm_automation', 'own_template')`).Scan(&routeProcs); err != nil {
+		t.Fatal(err)
+	}
+	if err := owner.QueryRow(ctx, `SELECT count(*) FROM pg_trigger WHERE tgname IN ('tasks_own_template', 'tasks_own_template_update')`).Scan(&routeTriggers); err != nil {
+		t.Fatal(err)
+	}
+	if err := owner.QueryRow(ctx, `SELECT count(*) FROM pg_policies WHERE schemaname='tasks' AND policyname IN ('automations_delete', 'automations_owner_cancel', 'automation_fires_owner_cancel', 'automations_owner_reassign', 'templates_owner_reassign', 'template_steps_owner_reassign', 'template_deliveries_owner_reassign', 'automation_fires_owner_reassign')`).Scan(&routePolicies); err != nil {
+		t.Fatal(err)
+	}
+	if routeProcs != 0 || routeTriggers != 0 || routePolicies != 0 {
+		t.Fatalf("automation route objects after Down = procs:%d triggers:%d policies:%d", routeProcs, routeTriggers, routePolicies)
+	}
 	if err := migrate.Up(ctx, owner, tasks.Schema, tasks.Migrations()); err != nil {
 		t.Fatalf("reapply tasks migrations: %v", err)
 	}
+}
+
+const schemaAgent = "018f3b2c-7a10-7c4a-8e11-aaaaaaaaaaaa"
+
+// Example 4.b, database side: only the owner holding both edit names changes
+// what an automation does, and only a manager's reassign clears owner_left.
+func TestManagerCannotEditOtherOwnerFields(t *testing.T) {
+	ctx := context.Background()
+	owner := up(t)
+	store := postgres.Store{Pool: pgtest.App(t, owner)}
+	id := saveSchemaAutomation(t, store, "Owner fields", domain.KindCron)
+	before := automationFields(t, owner, id)
+
+	// The manager holds every other name, so only the owner guard refuses.
+	manager := app.Access{UserID: adminUser, Allow: ownerAccess.Allow + ",task:delete,automation:delete,members:manage"}
+	for _, change := range []string{
+		`name = 'Renamed'`,
+		`notify = 'report'`,
+		`kind = 'webhook'`,
+		`spec = '0 10 * * *'`,
+		`time_zone = 'Europe/Berlin'`,
+		`owner_user_id = '` + adminUser + `'::uuid`,
+		`reason = 'breaker'`,
+		`mode = 'on'`,
+		`key_hash = decode(repeat('00', 32), 'hex')`,
+	} {
+		asRole(t, owner, "upmo_app", manager, false, func(tx pgx.Tx) {
+			if _, err := tx.Exec(ctx, `UPDATE tasks.automations SET `+change+` WHERE id = $1::uuid`, id); sqlState(err) != "42501" {
+				t.Errorf("manager sets %s = %v, want 42501", change, err)
+			}
+		})
+	}
+	if got := automationFields(t, owner, id); got != before {
+		t.Fatalf("automation after refused manager edits = %s, want %s", got, before)
+	}
+
+	// A manager on its own automation still needs automation:edit.
+	managerOwn := saveSchemaAutomationFor(t, store, app.Access{UserID: adminUser, Allow: ownerAccess.Allow}, "Manager own", domain.KindCron)
+	noEdit := app.Access{UserID: adminUser, Allow: "task:create,task:view,task:edit,task:delete,automation:create,automation:view,automation:delete,members:manage"}
+	for _, change := range []string{`name = 'Renamed'`, `spec = '0 10 * * *'`} {
+		asRole(t, owner, "upmo_app", noEdit, false, func(tx pgx.Tx) {
+			if _, err := tx.Exec(ctx, `UPDATE tasks.automations SET `+change+` WHERE id = $1::uuid`, managerOwn); sqlState(err) != "42501" {
+				t.Errorf("manager without automation:edit sets %s = %v, want 42501", change, err)
+			}
+		})
+	}
+
+	// The owner may still edit its own fields.
+	asRole(t, owner, "upmo_app", ownerAccess, false, func(tx pgx.Tx) {
+		if _, err := tx.Exec(ctx, `UPDATE tasks.automations SET name = 'Owner rename', notify = 'report' WHERE id = $1::uuid`, id); err != nil {
+			t.Errorf("owner edit = %v", err)
+		}
+	})
+
+	// A restored owner cannot clear owner_left and then switch on.
+	left := saveSchemaAutomation(t, store, "Restored owner", domain.KindCron)
+	if err := app.OwnerLeft(ctx, store, ownerAccess, ownerUser); err != nil {
+		t.Fatal(err)
+	}
+	asRole(t, owner, "upmo_app", ownerAccess, false, func(tx pgx.Tx) {
+		if _, err := tx.Exec(ctx, `UPDATE tasks.automations SET reason = '' WHERE id = $1::uuid`, left); sqlState(err) != "42501" {
+			t.Errorf("restored owner clears owner_left = %v, want 42501", err)
+		}
+	})
+	asRole(t, owner, "upmo_app", ownerAccess, false, func(tx pgx.Tx) {
+		if _, err := tx.Exec(ctx, `UPDATE tasks.automations SET mode = 'on' WHERE id = $1::uuid`, left); sqlState(err) != "23514" {
+			t.Errorf("restored owner switch on = %v, want 23514", err)
+		}
+	})
+	if _, mode, reason := automationState(t, owner, left); mode != domain.ModeOff || reason != domain.ReasonOwnerLeft {
+		t.Fatalf("restored owner row = %s %q, want off owner_left", mode, reason)
+	}
+
+	// tasks.cancel_pending_fires needs the owner and all four names.
+	cancelID := saveSchemaAutomationFor(t, store, app.Access{UserID: otherUser, Allow: ownerAccess.Allow}, "Cancel guard", domain.KindCron)
+	setScheduledPending(t, owner, cancelID, "cron:2026-01-05T09:00:00Z", nil)
+	full := []string{"task:view", "automation:view", "task:edit", "automation:edit"}
+	for _, missing := range full {
+		allow := []string{"task:create", "automation:create", "task:delete", "automation:delete"}
+		for _, name := range full {
+			if name != missing {
+				allow = append(allow, name)
+			}
+		}
+		asRole(t, owner, "upmo_app", app.Access{UserID: otherUser, Allow: strings.Join(allow, ",")}, false, func(tx pgx.Tx) {
+			if _, err := tx.Exec(ctx, `SELECT tasks.cancel_pending_fires($1::uuid, 'rescheduled')`, cancelID); sqlState(err) != "42501" {
+				t.Errorf("cancel without %s = %v, want 42501", missing, err)
+			}
+		})
+	}
+	asRole(t, owner, "upmo_app", app.Access{UserID: ownerUser, Allow: strings.Join(full, ",") + ",members:manage"}, false, func(tx pgx.Tx) {
+		if _, err := tx.Exec(ctx, `SELECT tasks.cancel_pending_fires($1::uuid, 'disabled')`, cancelID); sqlState(err) != "42501" {
+			t.Errorf("cancel by another owner = %v, want 42501", err)
+		}
+	})
+	asRole(t, owner, "upmo_app", app.Access{UserID: otherUser, Allow: strings.Join(full, ",")}, false, func(tx pgx.Tx) {
+		if _, err := tx.Exec(ctx, `SELECT tasks.cancel_pending_fires($1::uuid, 'breaker')`, cancelID); err == nil || !strings.Contains(err.Error(), "tasks: cancel reason") {
+			t.Errorf("cancel with a foreign reason = %v, want tasks: cancel reason", err)
+		}
+	})
+	asRole(t, owner, "upmo_runner", app.Access{UserID: otherUser, Allow: strings.Join(full, ",")}, false, func(tx pgx.Tx) {
+		if _, err := tx.Exec(ctx, `SELECT tasks.cancel_pending_fires($1::uuid, 'disabled')`, cancelID); sqlState(err) != "42501" {
+			t.Errorf("runner cancel = %v, want 42501", err)
+		}
+	})
+	// upmo_app never writes a fire outcome directly.
+	asRole(t, owner, "upmo_app", app.Access{UserID: otherUser, Allow: strings.Join(full, ",")}, false, func(tx pgx.Tx) {
+		if _, err := tx.Exec(ctx, `UPDATE tasks.automation_fires SET outcome = 'skipped', reason = 'disabled' WHERE automation_id = $1::uuid`, cancelID); sqlState(err) != "42501" {
+			t.Errorf("app fire update = %v, want 42501", err)
+		}
+	})
+	if got := fireState(t, owner, cancelID, "cron:2026-01-05T09:00:00Z"); got != "pending/scheduled" {
+		t.Fatalf("fire after refused cancels = %s, want pending/scheduled", got)
+	}
+	asRole(t, owner, "upmo_app", app.Access{UserID: otherUser, Allow: strings.Join(full, ",")}, true, func(tx pgx.Tx) {
+		if _, err := tx.Exec(ctx, `SELECT tasks.cancel_pending_fires($1::uuid, 'disabled')`, cancelID); err != nil {
+			t.Fatalf("owner cancel = %v", err)
+		}
+	})
+	if got := fireState(t, owner, cancelID, "cron:2026-01-05T09:00:00Z"); got != "skipped/disabled" {
+		t.Fatalf("fire after owner cancel = %s, want skipped/disabled", got)
+	}
+	if taskBool(t, owner, `SELECT scheduled_pending FROM tasks.automations WHERE id = $1::uuid`, cancelID) {
+		t.Fatal("scheduled_pending after owner cancel = true")
+	}
+}
+
+// Example 6.a, database side, under a table owner that is neither a superuser
+// nor BYPASSRLS, so FORCE ROW LEVEL SECURITY binds the definers.
+func TestReassignDefinerEnforcesForcedRLSAndActiveTarget(t *testing.T) {
+	ctx := context.Background()
+	owner := up(t)
+	store := postgres.Store{Pool: pgtest.App(t, owner), Runner: pgtest.Runner(t, owner)}
+	plainAutomationOwner(t, owner, "tasks_reassign_owner")
+	const (
+		disabledUser = "018f3b2c-7a10-7c4a-8e11-555555555555"
+		invitedUser  = "018f3b2c-7a10-7c4a-8e11-666666666666"
+		unknownUser  = "018f3b2c-7a10-7c4a-8e11-777777777777"
+	)
+	if _, err := owner.Exec(ctx, `
+		INSERT INTO identity.users (id, email, email_hash, email_hash_key_id, name, role_id, joined_at, disabled_at)
+		SELECT people.id, people.email, people.email_hash, 'test', people.name, role.id, people.joined, people.disabled
+		FROM (VALUES
+			($1::uuid, 'disabled@example.test', decode(repeat('55', 32), 'hex'), 'Disabled', now(), now()),
+			($2::uuid, 'invited@example.test', decode(repeat('66', 32), 'hex'), 'Invited', NULL::timestamptz, NULL::timestamptz)
+		) AS people(id, email, email_hash, name, joined, disabled)
+		JOIN identity.roles AS role ON role.key = 'member'`, disabledUser, invitedUser); err != nil {
+		t.Fatal(err)
+	}
+	manager := app.Access{UserID: adminUser, Allow: "members:manage"}
+
+	// Alice's switched-on webhook with a key, a two-step template and one opened fire.
+	templateID, err := app.SaveTemplate(ctx, store, ownerAccess, "", domain.Template{Goal: "File the report", AgentID: schemaAgent, Outline: []string{"Gather", "Write"}, Deliveries: []string{"digest.md"}, Budget: 40})
+	if err != nil {
+		t.Fatal(err)
+	}
+	id, err := app.SaveAutomation(ctx, store, ownerAccess, domain.NewAutomation{TemplateID: templateID, Name: "Hooked", Kind: domain.KindWebhook, Spec: "hook", TimeZone: "UTC"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := owner.Exec(ctx, `UPDATE tasks.automations SET key_hash = sha256('old-secret'::bytea) WHERE id = $1::uuid`, id); err != nil {
+		t.Fatal(err)
+	}
+	if err := app.SetMode(ctx, store, ownerAccess, id, domain.ModeOn); err != nil {
+		t.Fatal(err)
+	}
+	firstTask := seedOpenedFire(t, owner, store, id, "K1")
+
+	// The definer refuses a caller without members:manage, holding every other name.
+	asRole(t, owner, "upmo_app", app.Access{UserID: adminUser, Allow: ownerAccess.Allow + ",task:delete,automation:delete"}, false, func(tx pgx.Tx) {
+		if _, err := tx.Exec(ctx, `SELECT tasks.reassign_automation($1::uuid, $2::uuid)`, id, otherUser); sqlState(err) != "42501" {
+			t.Errorf("reassign without members:manage = %v, want 42501", err)
+		}
+	})
+	asRole(t, owner, "upmo_runner", manager, false, func(tx pgx.Tx) {
+		if _, err := tx.Exec(ctx, `SELECT tasks.reassign_automation($1::uuid, $2::uuid)`, id, otherUser); sqlState(err) != "42501" {
+			t.Errorf("runner reassign = %v, want 42501", err)
+		}
+	})
+	for _, target := range []string{disabledUser, invitedUser, unknownUser} {
+		if err := app.Reassign(ctx, store, manager, id, target); !errors.Is(err, app.ErrInactiveOwner) {
+			t.Errorf("reassign to %s = %v, want %v", target, err, app.ErrInactiveOwner)
+		}
+	}
+	if got := taskText(t, owner, `SELECT owner_user_id::text || '/' || mode FROM tasks.automations WHERE id = $1::uuid`, id); got != ownerUser+"/on" {
+		t.Fatalf("automation after refused reassigns = %s", got)
+	}
+
+	if err := app.Reassign(ctx, store, manager, id, otherUser); err != nil {
+		t.Fatal(err)
+	}
+	var newOwner, newTemplate, mode, reason string
+	var keyNull, armedNull, pending bool
+	var failures int
+	if err := owner.QueryRow(ctx, `SELECT owner_user_id::text, template_id::text, mode, reason, key_hash IS NULL, armed_at IS NULL, scheduled_pending, failures FROM tasks.automations WHERE id = $1::uuid`, id).Scan(&newOwner, &newTemplate, &mode, &reason, &keyNull, &armedNull, &pending, &failures); err != nil {
+		t.Fatal(err)
+	}
+	if newOwner != otherUser || newTemplate == templateID || mode != domain.ModeOff || reason != "" || !keyNull || !armedNull || pending || failures != 0 {
+		t.Fatalf("reassigned = owner:%s template:%s mode:%s reason:%q key null:%t armed null:%t pending:%t failures:%d", newOwner, newTemplate, mode, reason, keyNull, armedNull, pending, failures)
+	}
+	if got := templateCopy(t, owner, newTemplate); got != otherUser+"|File the report|"+schemaAgent+"|40|Gather,Write|digest.md" {
+		t.Fatalf("copied template = %s", got)
+	}
+	if got := templateCopy(t, owner, templateID); got != ownerUser+"|File the report|"+schemaAgent+"|40|Gather,Write|digest.md" {
+		t.Fatalf("original template = %s", got)
+	}
+	if got := taskInt(t, owner, `SELECT count(*) FROM tasks.automation_fires WHERE automation_id = $1::uuid`, id); got != 0 {
+		t.Fatalf("fires after reassign = %d, want 0", got)
+	}
+	if got := taskText(t, owner, `SELECT owner_user_id::text FROM tasks.tasks WHERE id = $1::uuid`, firstTask); got != ownerUser {
+		t.Fatalf("old fired task owner = %s, want %s", got, ownerUser)
+	}
+	if got := taskInt(t, owner, `SELECT count(*) FROM audit.pending WHERE action = 'automation.reassign' AND target_id = $1`, id); got != 1 {
+		t.Fatalf("reassign audit rows = %d, want 1", got)
+	}
+
+	// Same owner on owner_left: the reason and the key clear, the template and the history stay.
+	sameTemplate, err := app.SaveTemplate(ctx, store, ownerAccess, "", domain.Template{Goal: "File the report", AgentID: schemaAgent, Budget: 40})
+	if err != nil {
+		t.Fatal(err)
+	}
+	same, err := app.SaveAutomation(ctx, store, ownerAccess, domain.NewAutomation{TemplateID: sameTemplate, Name: "Same owner", Kind: domain.KindWebhook, Spec: "hook", TimeZone: "UTC"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := owner.Exec(ctx, `UPDATE tasks.automations SET key_hash = sha256('same-secret'::bytea) WHERE id = $1::uuid`, same); err != nil {
+		t.Fatal(err)
+	}
+	if err := app.SetMode(ctx, store, ownerAccess, same, domain.ModeOn); err != nil {
+		t.Fatal(err)
+	}
+	seedOpenedFire(t, owner, store, same, "kept")
+	if _, err := owner.Exec(ctx, `INSERT INTO tasks.automation_fires (automation_id, dedup_key, outcome, reason) VALUES ($1::uuid, 'claimed', 'pending', 'scheduled')`, same); err != nil {
+		t.Fatal(err)
+	}
+	if err := app.OwnerLeft(ctx, store, ownerAccess, ownerUser); err != nil {
+		t.Fatal(err)
+	}
+	if err := app.Reassign(ctx, store, manager, same, ownerUser); err != nil {
+		t.Fatal(err)
+	}
+	if got := taskText(t, owner, `SELECT owner_user_id::text || '|' || template_id::text || '|' || mode || '|' || reason || '|' || (key_hash IS NULL)::text FROM tasks.automations WHERE id = $1::uuid`, same); got != ownerUser+"|"+sameTemplate+"|off||true" {
+		t.Fatalf("same-owner reassign = %s", got)
+	}
+	if got := fireState(t, owner, same, "kept"); got != "opened/" {
+		t.Fatalf("kept fire = %s, want opened/", got)
+	}
+	if got := fireState(t, owner, same, "claimed"); got != "skipped/disabled" {
+		t.Fatalf("claimed fire = %s, want skipped/disabled", got)
+	}
+
+	// Disabling the target conflicts with the reassign's FOR SHARE: either
+	// order leaves no automation reassigned to a person disabled first.
+	pgtest.BothOrders(t, map[string]func(*testing.T){
+		"child-first": func(t *testing.T) { raceReassignDisable(t, owner, store, true) },
+		"end-first":   func(t *testing.T) { raceReassignDisable(t, owner, store, false) },
+	})
+	// An edit and a reassign both lock the template first, so neither order deadlocks.
+	pgtest.BothOrders(t, map[string]func(*testing.T){
+		"child-first": func(t *testing.T) { raceReassignEdit(t, owner, store, true) },
+		"end-first":   func(t *testing.T) { raceReassignEdit(t, owner, store, false) },
+	})
+}
+
+// raceReassignDisable races identity.member_disable's FOR NO KEY UPDATE on the
+// target person against the reassign's FOR SHARE.
+func raceReassignDisable(t *testing.T, owner *pgxpool.Pool, store postgres.Store, disableFirst bool) {
+	ctx := context.Background()
+	target := "018f3b2c-7a10-7c4a-8e11-88888888888" + map[bool]string{true: "1", false: "2"}[disableFirst]
+	if _, err := owner.Exec(ctx, `
+		INSERT INTO identity.users (id, email, email_hash, email_hash_key_id, name, role_id, joined_at)
+		SELECT $1::uuid, $2, sha256(convert_to($2, 'UTF8')), 'test', 'Target', role.id, now()
+		FROM identity.roles AS role WHERE role.key = 'member'`, target, target+"@example.test"); err != nil {
+		t.Fatal(err)
+	}
+	id := saveSchemaAutomation(t, store, "Disable race", domain.KindCron)
+	manager := app.Access{UserID: adminUser, Allow: "members:manage"}
+	if disableFirst {
+		tx, err := owner.Begin(ctx)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer func() { _ = tx.Rollback(ctx) }()
+		if _, err := tx.Exec(ctx, `SELECT 1 FROM identity.users WHERE id = $1::uuid FOR NO KEY UPDATE`, target); err != nil {
+			t.Fatal(err)
+		}
+		pid := automationPID(t, tx)
+		done := make(chan error, 1)
+		go func() { done <- app.Reassign(ctx, store, manager, id, target) }()
+		waitAutomationBlocked(t, owner, pid)
+		if _, err := tx.Exec(ctx, `UPDATE identity.users SET disabled_at = now() WHERE id = $1::uuid`, target); err != nil {
+			t.Fatal(err)
+		}
+		if err := tx.Commit(ctx); err != nil {
+			t.Fatal(err)
+		}
+		if err := <-done; !errors.Is(err, app.ErrInactiveOwner) {
+			t.Fatalf("reassign after disable = %v, want %v", err, app.ErrInactiveOwner)
+		}
+		if got := taskText(t, owner, `SELECT owner_user_id::text FROM tasks.automations WHERE id = $1::uuid`, id); got != ownerUser {
+			t.Fatalf("owner after refused reassign = %s, want %s", got, ownerUser)
+		}
+		return
+	}
+	tx := appTx(t, store.Pool, manager)
+	defer func() { _ = tx.Rollback(ctx) }()
+	if _, err := tx.Exec(ctx, `SELECT tasks.reassign_automation($1::uuid, $2::uuid)`, id, target); err != nil {
+		t.Fatal(err)
+	}
+	pid := automationPID(t, tx)
+	done := make(chan error, 1)
+	go func() {
+		_, err := owner.Exec(ctx, `UPDATE identity.users SET disabled_at = now() WHERE id = $1::uuid`, target)
+		done <- err
+	}()
+	waitAutomationBlocked(t, owner, pid)
+	if err := tx.Commit(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if err := <-done; err != nil {
+		t.Fatal(err)
+	}
+	// The reassign committed while the person was active; the disable came after it.
+	if got := taskText(t, owner, `SELECT owner_user_id::text || '/' || mode FROM tasks.automations WHERE id = $1::uuid`, id); got != target+"/off" {
+		t.Fatalf("automation after reassign then disable = %s", got)
+	}
+}
+
+// raceReassignEdit races an edit's template-first locks against the reassign.
+func raceReassignEdit(t *testing.T, owner *pgxpool.Pool, store postgres.Store, editFirst bool) {
+	ctx := context.Background()
+	id := saveSchemaAutomation(t, store, "Edit race", domain.KindCron)
+	manager := app.Access{UserID: adminUser, Allow: "members:manage"}
+	templateID := taskText(t, owner, `SELECT template_id::text FROM tasks.automations WHERE id = $1::uuid`, id)
+	if editFirst {
+		// The edit's lock order: the template, then every automation on it.
+		tx := appTx(t, store.Pool, ownerAccess)
+		defer func() { _ = tx.Rollback(ctx) }()
+		if _, err := tx.Exec(ctx, `SELECT 1 FROM tasks.templates WHERE id = $1::uuid FOR UPDATE`, templateID); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := tx.Exec(ctx, `SELECT 1 FROM tasks.automations WHERE template_id = $1::uuid AND owner_user_id = $2::uuid ORDER BY id FOR UPDATE`, templateID, ownerUser); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := tx.Exec(ctx, `UPDATE tasks.templates SET budget = 41 WHERE id = $1::uuid`, templateID); err != nil {
+			t.Fatal(err)
+		}
+		pid := automationPID(t, tx)
+		done := make(chan error, 1)
+		go func() { done <- app.Reassign(ctx, store, manager, id, otherUser) }()
+		waitAutomationBlocked(t, owner, pid)
+		if err := tx.Commit(ctx); err != nil {
+			t.Fatal(err)
+		}
+		if err := <-done; err != nil {
+			t.Fatalf("reassign after edit = %v", err)
+		}
+		newTemplate := taskText(t, owner, `SELECT template_id::text FROM tasks.automations WHERE id = $1::uuid`, id)
+		if got := taskInt(t, owner, `SELECT budget FROM tasks.templates WHERE id = $1::uuid`, newTemplate); got != 41 {
+			t.Fatalf("copied budget = %d, want the committed edit 41", got)
+		}
+		return
+	}
+	tx := appTx(t, store.Pool, manager)
+	defer func() { _ = tx.Rollback(ctx) }()
+	if _, err := tx.Exec(ctx, `SELECT tasks.reassign_automation($1::uuid, $2::uuid)`, id, otherUser); err != nil {
+		t.Fatal(err)
+	}
+	pid := automationPID(t, tx)
+	budget := int64(41)
+	done := make(chan error, 1)
+	go func() {
+		_, err := store.UpdateAutomation(ctx, ownerAccess, id, app.UpdateAutomationInput{Budget: &budget}, true)
+		done <- err
+	}()
+	waitAutomationBlocked(t, owner, pid)
+	if err := tx.Commit(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if err := <-done; !errors.Is(err, app.ErrGone) {
+		t.Fatalf("edit after reassign = %v, want %v", err, app.ErrGone)
+	}
+	if got := taskInt(t, owner, `SELECT budget FROM tasks.templates WHERE id = $1::uuid`, templateID); got != 40 {
+		t.Fatalf("old template budget after refused edit = %d, want 40", got)
+	}
+}
+
+// Example 8.a, database side: an edit, a switch-off and a reassign each end
+// the scheduler's pending claim, and a late finalize opens nothing.
+func TestPendingClaimsCanceledOnEditAndReassign(t *testing.T) {
+	ctx := context.Background()
+	owner := up(t)
+	store, gate := automationFireStore(t, owner)
+	scheduler := postgres.Scheduler{Store: store, Gate: gate}
+	stale := time.Now().UTC().Add(-2 * time.Hour).Truncate(time.Minute)
+	staleKey := "cron:" + stale.Format(time.RFC3339)
+	claimed := func(name string) string {
+		t.Helper()
+		id := saveSchemaAutomation(t, store, name, domain.KindCron)
+		if err := app.SetMode(ctx, store, ownerAccess, id, domain.ModeOn); err != nil {
+			t.Fatal(err)
+		}
+		next := time.Now().UTC().Add(time.Hour)
+		setScheduledPending(t, owner, id, staleKey, &next)
+		return id
+	}
+	pendingOf := func(id string) bool {
+		t.Helper()
+		return taskBool(t, owner, `SELECT scheduled_pending FROM tasks.automations WHERE id = $1::uuid`, id)
+	}
+	opened := func(id string) int64 {
+		t.Helper()
+		return taskInt(t, owner, `SELECT count(*) FROM tasks.tasks WHERE automation_id = $1::uuid`, id)
+	}
+
+	// A new schedule ends the claim and stays on.
+	rescheduled := claimed("Rescheduled")
+	spec := "0 10 * * *"
+	if _, err := store.UpdateAutomation(ctx, ownerAccess, rescheduled, app.UpdateAutomationInput{Spec: &spec}, false); err != nil {
+		t.Fatal(err)
+	}
+	if got := fireState(t, owner, rescheduled, staleKey); got != "skipped/rescheduled" || pendingOf(rescheduled) {
+		t.Fatalf("rescheduled claim = %s pending:%t, want skipped/rescheduled and false", got, pendingOf(rescheduled))
+	}
+	if _, mode, _ := automationState(t, owner, rescheduled); mode != domain.ModeOn {
+		t.Fatalf("rescheduled mode = %s, want on", mode)
+	}
+
+	// cron to once: the stale cron claim's finalize must not switch the once off.
+	toOnce := claimed("To once")
+	once, target := domain.KindOnce, time.Now().UTC().Add(48*time.Hour).Truncate(time.Minute).Format(time.RFC3339)
+	if _, err := store.UpdateAutomation(ctx, ownerAccess, toOnce, app.UpdateAutomationInput{Kind: &once, Spec: &target}, false); err != nil {
+		t.Fatal(err)
+	}
+	if err := scheduler.FinalizeKeyForTest(ctx, postgres.DueAutomation{ID: toOnce, OwnerID: ownerUser}, staleKey); err != nil {
+		t.Fatal(err)
+	}
+	if _, mode, _ := automationState(t, owner, toOnce); mode != domain.ModeOn || opened(toOnce) != 0 {
+		t.Fatalf("once after stale finalize = %s with %d tasks, want on and 0", mode, opened(toOnce))
+	}
+	if got := fireState(t, owner, toOnce, staleKey); got != "skipped/rescheduled" {
+		t.Fatalf("stale claim after finalize = %s, want skipped/rescheduled", got)
+	}
+
+	// cron to webhook and back: the claim ends, and leaving webhook drops the key.
+	hook := claimed("To webhook")
+	webhook, hookSpec := domain.KindWebhook, "hook"
+	if _, err := store.UpdateAutomation(ctx, ownerAccess, hook, app.UpdateAutomationInput{Kind: &webhook, Spec: &hookSpec}, false); err != nil {
+		t.Fatal(err)
+	}
+	if got := fireState(t, owner, hook, staleKey); got != "skipped/rescheduled" || pendingOf(hook) {
+		t.Fatalf("webhook claim = %s pending:%t", got, pendingOf(hook))
+	}
+	if _, err := owner.Exec(ctx, `UPDATE tasks.automations SET key_hash = sha256('hook-secret'::bytea) WHERE id = $1::uuid`, hook); err != nil {
+		t.Fatal(err)
+	}
+	cron, cronSpec := domain.KindCron, "0 9 * * *"
+	if _, err := store.UpdateAutomation(ctx, ownerAccess, hook, app.UpdateAutomationInput{Kind: &cron, Spec: &cronSpec}, false); err != nil {
+		t.Fatal(err)
+	}
+	if taskBool(t, owner, `SELECT key_hash IS NOT NULL FROM tasks.automations WHERE id = $1::uuid`, hook) {
+		t.Fatal("key_hash kept after webhook to cron")
+	}
+
+	// Switching off ends the claim; switching on again does not revive it.
+	off := claimed("Switched off")
+	if _, err := store.SetAutomationMode(ctx, ownerAccess, off, domain.ModeOff, false); err != nil {
+		t.Fatal(err)
+	}
+	if got := fireState(t, owner, off, staleKey); got != "skipped/disabled" || pendingOf(off) {
+		t.Fatalf("switched-off claim = %s pending:%t", got, pendingOf(off))
+	}
+	if _, err := store.SetAutomationMode(ctx, ownerAccess, off, domain.ModeOn, true); err != nil {
+		t.Fatal(err)
+	}
+	if err := scheduler.FinalizeKeyForTest(ctx, postgres.DueAutomation{ID: off, OwnerID: ownerUser}, staleKey); err != nil {
+		t.Fatal(err)
+	}
+	if got := fireState(t, owner, off, staleKey); got != "skipped/disabled" || pendingOf(off) || opened(off) != 0 {
+		t.Fatalf("re-enabled claim = %s pending:%t tasks:%d", got, pendingOf(off), opened(off))
+	}
+
+	// A reassign drops the claim with the history; a late finalize opens nothing.
+	moved := claimed("Moved")
+	if err := app.Reassign(ctx, store, app.Access{UserID: adminUser, Allow: "members:manage"}, moved, otherUser); err != nil {
+		t.Fatal(err)
+	}
+	if pendingOf(moved) || taskInt(t, owner, `SELECT count(*) FROM tasks.automation_fires WHERE automation_id = $1::uuid`, moved) != 0 {
+		t.Fatal("reassign kept the pending claim")
+	}
+	for _, who := range []string{ownerUser, otherUser} {
+		if err := scheduler.FinalizeScheduled(ctx, postgres.DueAutomation{ID: moved, OwnerID: who}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if opened(moved) != 0 {
+		t.Fatalf("late finalize after reassign opened %d tasks", opened(moved))
+	}
+
+	// A runner fire whose claim is gone or settled is a no-op.
+	gone := claimed("Claim gone")
+	if _, err := owner.Exec(ctx, `DELETE FROM tasks.automation_fires WHERE automation_id = $1::uuid`, gone); err != nil {
+		t.Fatal(err)
+	}
+	settled := claimed("Claim settled")
+	if _, err := owner.Exec(ctx, `UPDATE tasks.automation_fires SET outcome = 'skipped', reason = 'rescheduled' WHERE automation_id = $1::uuid`, settled); err != nil {
+		t.Fatal(err)
+	}
+	for _, id := range []string{gone, settled} {
+		_, _, err := store.Fire(ctx, ownerAccess, app.FireInput{AutomationID: id, Dedup: staleKey, AgentID: schemaAgent, Runner: true})
+		var notOpened domain.NotOpened
+		if !errors.As(err, &notOpened) || notOpened != (domain.NotOpened{Outcome: domain.OutcomeSkipped, Reason: domain.ReasonDisabled}) {
+			t.Fatalf("runner fire without a pending claim = %v, want skipped disabled", err)
+		}
+		if opened(id) != 0 {
+			t.Fatalf("runner fire without a pending claim opened %d tasks", opened(id))
+		}
+	}
+}
+
+// A bad slot on a manual run is the caller's mistake: it never counts toward
+// the breaker, and only a manual run records automation.run.
+func TestFireManualBadSlotDoesNotTrip(t *testing.T) {
+	ctx := context.Background()
+	owner := up(t)
+	store, gate := automationFireStore(t, owner)
+	templateID := saveAutomationTemplate(t, store, "Report for {{region}}", 40)
+	id, err := app.SaveAutomation(ctx, store, ownerAccess, domain.NewAutomation{TemplateID: templateID, Name: "Regional", Kind: domain.KindCron, Spec: "0 9 * * *", TimeZone: "UTC"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := app.SetMode(ctx, store, ownerAccess, id, domain.ModeOn); err != nil {
+		t.Fatal(err)
+	}
+	for n, values := range []map[string]string{nil, {"region": ""}, {"region": "  "}} {
+		if _, _, err := app.FireManual(ctx, store, gate, ownerAccess, id, fmt.Sprintf("manual:%d", n), values); !errors.Is(err, domain.ErrSlot) {
+			t.Fatalf("manual fire %d = %v, want %v", n, err, domain.ErrSlot)
+		}
+	}
+	if failures, mode, _ := automationState(t, owner, id); failures != 0 || mode != domain.ModeOn {
+		t.Fatalf("after bad manual slots = failures:%d mode:%s, want 0 on", failures, mode)
+	}
+	taskID, reused, err := app.FireManual(ctx, store, gate, ownerAccess, id, "manual:ok", map[string]string{"region": "EMEA"})
+	if err != nil || reused {
+		t.Fatalf("manual fire = %s %t %v", taskID, reused, err)
+	}
+	if got := taskText(t, owner, `SELECT goal FROM tasks.tasks WHERE id = $1::uuid`, taskID); got != "Report for EMEA" {
+		t.Fatalf("manual goal = %q", got)
+	}
+	if got := taskInt(t, owner, `SELECT count(*) FROM audit.pending WHERE action = 'automation.run' AND target_id = $1`, id); got != 1 {
+		t.Fatalf("automation.run rows after a manual run = %d, want 1", got)
+	}
+	if _, _, err := app.Fire(ctx, store, gate, ownerAccess, id, "event:ok", map[string]string{"region": "APAC"}, ""); err != nil {
+		t.Fatal(err)
+	}
+	if got := taskInt(t, owner, `SELECT count(*) FROM audit.pending WHERE action = 'automation.run' AND target_id = $1`, id); got != 1 {
+		t.Fatalf("automation.run rows after a plain fire = %d, want 1", got)
+	}
+	// The plain fire keeps its breaker contract.
+	if _, _, err := app.Fire(ctx, store, gate, ownerAccess, id, "event:bad", nil, ""); !errors.Is(err, domain.ErrSlot) {
+		t.Fatalf("plain bad slot = %v", err)
+	}
+	if failures, _, _ := automationState(t, owner, id); failures != 1 {
+		t.Fatalf("plain bad slot failures = %d, want 1", failures)
+	}
+}
+
+// plainAutomationOwner hands the automation tables and definers to a role
+// that is neither a superuser nor BYPASSRLS, so FORCE binds them.
+func plainAutomationOwner(t *testing.T, owner *pgxpool.Pool, role string) {
+	t.Helper()
+	ctx := context.Background()
+	if _, err := owner.Exec(ctx, `DROP ROLE IF EXISTS `+role); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := owner.Exec(ctx, `CREATE ROLE `+role+` NOSUPERUSER NOBYPASSRLS NOLOGIN`); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() {
+		for _, stmt := range []string{`REASSIGN OWNED BY ` + role + ` TO CURRENT_USER`, `DROP OWNED BY ` + role, `DROP ROLE ` + role} {
+			_, _ = owner.Exec(context.Background(), stmt)
+		}
+	})
+	for _, stmt := range []string{
+		`ALTER TABLE tasks.automations OWNER TO ` + role,
+		`ALTER TABLE tasks.automation_fires OWNER TO ` + role,
+		`ALTER TABLE tasks.templates OWNER TO ` + role,
+		`ALTER TABLE tasks.template_steps OWNER TO ` + role,
+		`ALTER TABLE tasks.template_deliveries OWNER TO ` + role,
+		`ALTER FUNCTION tasks.reassign_automation(uuid, uuid) OWNER TO ` + role,
+		`ALTER FUNCTION tasks.cancel_pending_fires(uuid, text) OWNER TO ` + role,
+		`GRANT USAGE ON SCHEMA tasks, identity TO ` + role,
+		`GRANT SELECT, UPDATE ON identity.users TO ` + role,
+	} {
+		if _, err := owner.Exec(ctx, stmt); err != nil {
+			t.Fatalf("%s: %v", stmt, err)
+		}
+	}
+}
+
+func appTx(t *testing.T, pool *pgxpool.Pool, access app.Access) pgx.Tx {
+	t.Helper()
+	tx, err := pool.Begin(context.Background())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := tx.Exec(context.Background(), `SELECT set_config('upmo.user_id', $1, true), set_config('upmo.allow', $2, true)`, access.UserID, access.Allow); err != nil {
+		_ = tx.Rollback(context.Background())
+		t.Fatal(err)
+	}
+	return tx
+}
+
+// seedOpenedFire opens a task for the automation's owner and records it as an opened fire.
+func seedOpenedFire(t *testing.T, owner *pgxpool.Pool, store postgres.Store, automationID, key string) string {
+	t.Helper()
+	task, err := app.ApplyTransition(context.Background(), store, ownerAccess, "", domain.Input{Kind: domain.Open, Goal: "Fired " + key})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := owner.Exec(context.Background(), `INSERT INTO tasks.automation_fires (automation_id, dedup_key, task_id, outcome) VALUES ($1::uuid, $2, $3::uuid, 'opened')`, automationID, key, task.ID); err != nil {
+		t.Fatal(err)
+	}
+	return task.ID
+}
+
+func fireState(t *testing.T, owner *pgxpool.Pool, automationID, key string) string {
+	t.Helper()
+	var state string
+	if err := owner.QueryRow(context.Background(), `SELECT outcome || '/' || reason FROM tasks.automation_fires WHERE automation_id = $1::uuid AND dedup_key = $2`, automationID, key).Scan(&state); err != nil {
+		t.Fatal(err)
+	}
+	return state
+}
+
+func automationFields(t *testing.T, owner *pgxpool.Pool, id string) string {
+	t.Helper()
+	return taskText(t, owner, `SELECT concat_ws('|', owner_user_id, template_id, name, kind, spec, time_zone, notify, mode, reason, key_hash IS NULL) FROM tasks.automations WHERE id = $1::uuid`, id)
+}
+
+// templateCopy is a template as owner|goal|agent|budget|steps|deliveries.
+func templateCopy(t *testing.T, owner *pgxpool.Pool, id string) string {
+	t.Helper()
+	return taskText(t, owner, `
+		SELECT concat_ws('|', template.owner_user_id, template.goal, template.agent_id, template.budget,
+			(SELECT string_agg(title, ',' ORDER BY seq) FROM tasks.template_steps WHERE template_id = template.id),
+			(SELECT string_agg(target, ',' ORDER BY seq) FROM tasks.template_deliveries WHERE template_id = template.id))
+		FROM tasks.templates AS template WHERE template.id = $1::uuid`, id)
 }

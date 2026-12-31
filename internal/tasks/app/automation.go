@@ -2,7 +2,9 @@ package app
 
 import (
 	"context"
+	"errors"
 	"strings"
+	"time"
 
 	"github.com/google/uuid"
 
@@ -30,6 +32,11 @@ type FireInput struct {
 	PlanApproval domain.PlanApproval
 	GateErr      error
 	Runner       bool
+	// Manual is a person's run now: the store records automation.run for it.
+	Manual bool
+	// NoTripOnSlot answers a bad slot value as the caller's mistake, without
+	// counting a failed fire toward the breaker.
+	NoTripOnSlot bool
 }
 
 // SaveAutomation records a named trigger that points at a template. It starts off.
@@ -55,19 +62,38 @@ func SaveAutomation(ctx context.Context, book Automations, access Access, in dom
 
 // Fire opens one task from the template. The same dedup key returns the existing task.
 func Fire(ctx context.Context, book Automations, gate AutoGate, access Access, automationID, dedup string, values map[string]string, sourceTask string) (string, bool, error) {
-	if err := automationAccess(access); err != nil {
-		return "", false, err
-	}
-	if _, err := uuid.Parse(automationID); err != nil {
-		return "", false, ErrTask
-	}
-	dedup, err := domain.DedupKey(dedup)
+	in, err := fireInput(ctx, book, gate, access, automationID, dedup, values, sourceTask)
 	if err != nil {
 		return "", false, err
 	}
+	return book.Fire(ctx, access, in)
+}
+
+// FireManual is Fire for a person's run now: a bad slot value is refused
+// without tripping the breaker, and the run is audited as automation.run.
+func FireManual(ctx context.Context, book Automations, gate AutoGate, access Access, automationID, dedup string, values map[string]string) (string, bool, error) {
+	in, err := fireInput(ctx, book, gate, access, automationID, dedup, values, "")
+	if err != nil {
+		return "", false, err
+	}
+	in.Manual, in.NoTripOnSlot = true, true
+	return book.Fire(ctx, access, in)
+}
+
+func fireInput(ctx context.Context, book Automations, gate AutoGate, access Access, automationID, dedup string, values map[string]string, sourceTask string) (FireInput, error) {
+	if err := automationAccess(access); err != nil {
+		return FireInput{}, err
+	}
+	if _, err := uuid.Parse(automationID); err != nil {
+		return FireInput{}, ErrTask
+	}
+	dedup, err := domain.DedupKey(dedup)
+	if err != nil {
+		return FireInput{}, err
+	}
 	if sourceTask != "" {
 		if _, err := uuid.Parse(sourceTask); err != nil {
-			return "", false, ErrTask
+			return FireInput{}, ErrTask
 		}
 	}
 	clean := make(map[string]string, len(values))
@@ -76,13 +102,13 @@ func Fire(ctx context.Context, book Automations, gate AutoGate, access Access, a
 	}
 	agentID, err := book.FireAgent(ctx, access, automationID, false)
 	if err != nil {
-		return "", false, err
+		return FireInput{}, err
 	}
 	in := FireInput{AutomationID: automationID, Dedup: dedup, Values: clean, SourceTask: sourceTask, AgentID: agentID}
 	if agentID != "" {
 		in.PlanApproval, in.GateErr = gate.Check(ctx, access.UserID, agentID)
 	}
-	return book.Fire(ctx, access, in)
+	return in, nil
 }
 
 // FireScheduled completes a durable scheduler claim through the runner pool.
@@ -160,4 +186,296 @@ func holds(list, name string) bool {
 		}
 	}
 	return false
+}
+
+var (
+	// ErrStepUp is a change that needs a fresh sign-in: switching an
+	// automation on, or raising the budget of a template an automation that
+	// is on runs.
+	ErrStepUp = errors.New("tasks: step up")
+	// ErrInactiveOwner is a reassign to a person who has not joined or is disabled.
+	ErrInactiveOwner = errors.New("tasks: inactive owner")
+)
+
+// AutomationView is one automation as its reader may see it. Template is nil
+// on a row a manager sees of another person: metadata only.
+type AutomationView struct {
+	ID          string
+	OwnerUserID string
+	TemplateID  string
+	Name        string
+	Kind        string
+	Spec        string
+	TimeZone    string
+	Notify      string
+	Mode        string
+	Reason      string
+	Failures    int
+	Template    *domain.Template
+}
+
+// AutomationRun is one fire of an automation, with its task when the reader
+// may see one.
+type AutomationRun struct {
+	DedupKey      string
+	FiredAt       time.Time
+	Outcome       string
+	Reason        string
+	TaskID        *string
+	TaskStatus    *string
+	SpentMicroUSD *int64
+	TaskUpdatedAt *time.Time
+}
+
+// AutomationDraft prefills a new automation from a finished task. It writes nothing.
+type AutomationDraft struct {
+	Name       string
+	Goal       string
+	AgentID    *string
+	Budget     int64
+	Outline    []string
+	Deliveries []string
+	TimeZone   string
+}
+
+// CreateAutomationInput is a new automation. An empty TemplateID writes
+// Template as a new private template in the same transaction.
+type CreateAutomationInput struct {
+	TemplateID string
+	Name       string
+	Kind       string
+	Spec       string
+	TimeZone   string
+	Notify     string
+	Template   domain.Template
+}
+
+// UpdateAutomationInput is an edit. A nil field keeps its saved value.
+type UpdateAutomationInput struct {
+	Name       *string
+	Kind       *string
+	Spec       *string
+	TimeZone   *string
+	Notify     *string
+	Goal       *string
+	AgentID    *string
+	Outline    *[]string
+	Deliveries *[]string
+	Budget     *int64
+}
+
+// AutomationBook keeps automations for the automation routes, under row security.
+type AutomationBook interface {
+	Automations
+	ListAutomations(ctx context.Context, access Access) ([]AutomationView, error)
+	GetAutomation(ctx context.Context, access Access, id string) (AutomationView, error)
+	CreateAutomation(ctx context.Context, access Access, in CreateAutomationInput) (AutomationView, error)
+	UpdateAutomation(ctx context.Context, access Access, id string, in UpdateAutomationInput, steppedUp bool) (AutomationView, error)
+	SetAutomationMode(ctx context.Context, access Access, id, mode string, steppedUp bool) (AutomationView, error)
+	DeleteAutomation(ctx context.Context, access Access, id string) error
+	DuplicateAutomation(ctx context.Context, access Access, id string) (AutomationView, error)
+	ListAutomationRuns(ctx context.Context, access Access, id string, limit int) ([]AutomationRun, error)
+}
+
+// AgentUsable reports whether a person may run an agent.
+type AgentUsable func(ctx context.Context, userID, agentID string) (domain.PlanApproval, bool, error)
+
+// MaxRunsLimit is the most fires one runs read returns.
+const MaxRunsLimit = 100
+
+// ListAutomations returns the caller's automations, or every automation for a
+// manager, under row security.
+func ListAutomations(ctx context.Context, book AutomationBook, access Access) ([]AutomationView, error) {
+	if err := automationAccess(access); err != nil {
+		return nil, err
+	}
+	return book.ListAutomations(ctx, access)
+}
+
+// GetAutomation returns one of the caller's own automations.
+func GetAutomation(ctx context.Context, book AutomationBook, access Access, id string) (AutomationView, error) {
+	if err := automationRoute(access, id, "task:view", "automation:view"); err != nil {
+		return AutomationView{}, err
+	}
+	return book.GetAutomation(ctx, access, id)
+}
+
+// CreateAutomation checks a new automation and stores it off. automation:create
+// is the database's to refuse, inside the transaction that also writes the
+// template.
+func CreateAutomation(ctx context.Context, book AutomationBook, access Access, in CreateAutomationInput, usable AgentUsable) (AutomationView, error) {
+	if err := automationAccess(access); err != nil {
+		return AutomationView{}, err
+	}
+	if !holdsAll(access.Allow, "task:create", "task:view", "automation:view") {
+		return AutomationView{}, ErrAccess
+	}
+	var err error
+	if in.Name, err = domain.AutomationName(in.Name); err != nil {
+		return AutomationView{}, err
+	}
+	if in.TimeZone, err = domain.TimeZone(in.TimeZone); err != nil {
+		return AutomationView{}, err
+	}
+	if in.Spec, err = domain.TriggerHTTP(in.Kind, in.Spec, in.TimeZone); err != nil {
+		return AutomationView{}, err
+	}
+	if in.Notify == "" {
+		in.Notify = domain.NotifyEvery
+	}
+	if in.Notify, err = domain.Notify(in.Notify); err != nil {
+		return AutomationView{}, err
+	}
+	if in.TemplateID != "" {
+		if _, err := uuid.Parse(in.TemplateID); err != nil {
+			return AutomationView{}, ErrTask
+		}
+		return book.CreateAutomation(ctx, access, in)
+	}
+	if in.Template, err = checkTemplate(in.Template); err != nil {
+		return AutomationView{}, err
+	}
+	if err := agentUsable(ctx, usable, access, in.Template.AgentID); err != nil {
+		return AutomationView{}, err
+	}
+	return book.CreateAutomation(ctx, access, in)
+}
+
+// UpdateAutomation checks each given field and edits one of the caller's own
+// automations. The book checks the merged values under its locks.
+func UpdateAutomation(ctx context.Context, book AutomationBook, access Access, id string, in UpdateAutomationInput, steppedUp bool, usable AgentUsable) (AutomationView, error) {
+	if err := automationRoute(access, id, "task:view", "task:edit", "automation:view", "automation:edit"); err != nil {
+		return AutomationView{}, err
+	}
+	if in.Name != nil {
+		name, err := domain.AutomationName(*in.Name)
+		if err != nil {
+			return AutomationView{}, err
+		}
+		in.Name = &name
+	}
+	if in.TimeZone != nil {
+		zone, err := domain.TimeZone(*in.TimeZone)
+		if err != nil {
+			return AutomationView{}, err
+		}
+		in.TimeZone = &zone
+	}
+	if in.Kind != nil {
+		switch *in.Kind {
+		case domain.KindCron, domain.KindOnce, domain.KindWebhook:
+		default:
+			return AutomationView{}, domain.ErrInput
+		}
+	}
+	if in.Notify != nil {
+		notify, err := domain.Notify(*in.Notify)
+		if err != nil {
+			return AutomationView{}, err
+		}
+		in.Notify = &notify
+	}
+	if in.Budget != nil && (*in.Budget < 1 || *in.Budget > domain.TemplateBudgetMax) {
+		return AutomationView{}, domain.ErrBudget
+	}
+	if in.AgentID != nil {
+		agent := strings.TrimSpace(*in.AgentID)
+		if _, err := uuid.Parse(agent); err != nil {
+			return AutomationView{}, domain.ErrAgent
+		}
+		if err := agentUsable(ctx, usable, access, agent); err != nil {
+			return AutomationView{}, err
+		}
+		in.AgentID = &agent
+	}
+	return book.UpdateAutomation(ctx, access, id, in, steppedUp)
+}
+
+// SetAutomationMode switches one of the caller's own automations on or off.
+// On needs steppedUp; the book checks it after the owner, so another person
+// learns nothing.
+func SetAutomationMode(ctx context.Context, book AutomationBook, access Access, id, mode string, steppedUp bool) (AutomationView, error) {
+	if err := automationRoute(access, id, "task:view", "task:edit", "automation:view", "automation:edit"); err != nil {
+		return AutomationView{}, err
+	}
+	if mode != domain.ModeOn && mode != domain.ModeOff {
+		return AutomationView{}, domain.ErrInput
+	}
+	return book.SetAutomationMode(ctx, access, id, mode, steppedUp)
+}
+
+// DeleteAutomation removes one of the caller's own automations and its fires.
+// Its tasks and its template stay. It needs the delete names, not the edit names.
+func DeleteAutomation(ctx context.Context, book AutomationBook, access Access, id string) error {
+	if err := automationRoute(access, id, "task:view", "task:delete", "automation:view", "automation:delete"); err != nil {
+		return err
+	}
+	return book.DeleteAutomation(ctx, access, id)
+}
+
+// DuplicateAutomation copies one of the caller's own automations, with its
+// template, into a new automation that starts off.
+func DuplicateAutomation(ctx context.Context, book AutomationBook, access Access, id string) (AutomationView, error) {
+	if err := automationRoute(access, id, "task:create", "task:view", "automation:create", "automation:view"); err != nil {
+		return AutomationView{}, err
+	}
+	return book.DuplicateAutomation(ctx, access, id)
+}
+
+// ListAutomationRuns returns the newest fires of one of the caller's own automations.
+func ListAutomationRuns(ctx context.Context, book AutomationBook, access Access, id string, limit int) ([]AutomationRun, error) {
+	if err := automationRoute(access, id, "task:view", "automation:view"); err != nil {
+		return nil, err
+	}
+	if limit < 1 || limit > MaxRunsLimit {
+		return nil, domain.ErrInput
+	}
+	return book.ListAutomationRuns(ctx, access, id, limit)
+}
+
+func automationRoute(access Access, id string, names ...string) error {
+	if err := automationAccess(access); err != nil {
+		return err
+	}
+	if !holdsAll(access.Allow, names...) {
+		return ErrAccess
+	}
+	if _, err := uuid.Parse(id); err != nil {
+		return ErrTask
+	}
+	return nil
+}
+
+func holdsAll(list string, names ...string) bool {
+	for _, name := range names {
+		if !holds(list, name) {
+			return false
+		}
+	}
+	return true
+}
+
+func checkTemplate(in domain.Template) (domain.Template, error) {
+	normalized, _, err := domain.Normalize(in)
+	if err != nil {
+		return domain.Template{}, err
+	}
+	if _, err := uuid.Parse(normalized.AgentID); err != nil {
+		return domain.Template{}, domain.ErrAgent
+	}
+	return normalized, nil
+}
+
+func agentUsable(ctx context.Context, usable AgentUsable, access Access, agentID string) error {
+	if usable == nil {
+		return ErrRunnerUnavailable
+	}
+	_, ok, err := usable(ctx, access.UserID, agentID)
+	if err != nil {
+		return ErrRunnerUnavailable
+	}
+	if !ok {
+		return ErrAgentUnusable
+	}
+	return nil
 }

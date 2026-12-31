@@ -2207,6 +2207,13 @@ CREATE TRIGGER tasks_own_template
   FOR EACH ROW
   EXECUTE FUNCTION tasks.own_template();
 
+-- An update checks the template after row security, so a refused update
+-- reports row security first.
+CREATE TRIGGER tasks_own_template_update
+  AFTER UPDATE OF template_id, owner_user_id ON tasks.automations
+  FOR EACH ROW
+  EXECUTE FUNCTION tasks.own_template();
+
 -- +goose StatementBegin
 CREATE FUNCTION tasks.arm_automation()
 RETURNS trigger
@@ -2215,9 +2222,36 @@ SET search_path = pg_catalog
 AS $$
 DECLARE
   v_on int;
+  v_user uuid := NULLIF(current_setting('upmo.user_id', true), '')::uuid;
+  v_allow text[] := string_to_array(NULLIF(current_setting('upmo.allow', true), ''), ',');
+  -- tasks.reassign_automation runs as the table owner with this setting on.
+  v_reassign boolean := current_user = pg_catalog.pg_get_userbyid(
+      (SELECT relowner FROM pg_catalog.pg_class WHERE oid = 'tasks.automations'::regclass))
+    AND current_setting('upmo.automation_reassign', true) = 'on';
 BEGIN
+  IF TG_OP = 'UPDATE' AND NOT v_reassign THEN
+    -- Only the owner, holding both edit names, changes what an automation does.
+    IF (NEW.name, NEW.kind, NEW.spec, NEW.time_zone, NEW.notify, NEW.template_id, NEW.owner_user_id)
+        IS DISTINCT FROM (OLD.name, OLD.kind, OLD.spec, OLD.time_zone, OLD.notify, OLD.template_id, OLD.owner_user_id)
+      AND (OLD.owner_user_id IS DISTINCT FROM v_user
+        OR ('task:edit' = ANY (v_allow)) IS NOT TRUE
+        OR ('automation:edit' = ANY (v_allow)) IS NOT TRUE) THEN
+      RAISE EXCEPTION 'tasks: automation owner' USING ERRCODE = '42501';
+    END IF;
+    -- Anyone else may only mark that the owner left.
+    IF NEW.reason IS DISTINCT FROM OLD.reason AND NEW.reason <> 'owner_left'
+      AND OLD.owner_user_id IS DISTINCT FROM v_user THEN
+      RAISE EXCEPTION 'tasks: automation owner' USING ERRCODE = '42501';
+    END IF;
+  END IF;
+
   IF TG_OP = 'UPDATE' AND NEW.owner_user_id IS DISTINCT FROM OLD.owner_user_id THEN
     NEW.mode := 'off';
+  END IF;
+  -- A webhook key never outlives its owner or its webhook.
+  IF TG_OP = 'UPDATE' AND (NEW.owner_user_id IS DISTINCT FROM OLD.owner_user_id
+      OR (OLD.kind = 'webhook' AND NEW.kind <> 'webhook')) THEN
+    NEW.key_hash := NULL;
   END IF;
 
   IF NEW.mode = 'on' AND (TG_OP = 'INSERT' OR OLD.mode = 'off') THEN
@@ -2255,13 +2289,18 @@ BEGIN
     NEW.armed_at := now();
     NEW.next_fire_at := NULL;
   END IF;
+
+  -- Only a manager's reassign clears owner_left.
+  IF TG_OP = 'UPDATE' AND NOT v_reassign AND OLD.reason = 'owner_left' AND NEW.reason IS DISTINCT FROM 'owner_left' THEN
+    RAISE EXCEPTION 'tasks: automation owner left' USING ERRCODE = '42501';
+  END IF;
   RETURN NEW;
 END;
 $$;
 -- +goose StatementEnd
 
 CREATE TRIGGER automations_arm
-  BEFORE INSERT OR UPDATE OF mode, kind, spec, time_zone, owner_user_id ON tasks.automations
+  BEFORE INSERT OR UPDATE ON tasks.automations
   FOR EACH ROW
   EXECUTE FUNCTION tasks.arm_automation();
 
@@ -2294,9 +2333,247 @@ GRANT EXECUTE ON FUNCTION tasks.count_automation_fire(uuid, boolean) TO upmo_app
 
 GRANT SELECT (id, owner_user_id, template_id, name, kind, spec, time_zone, armed_at, next_fire_at, notify, mode, failures, reason, scheduled_pending) ON tasks.automations TO upmo_app;
 GRANT INSERT (owner_user_id, template_id, name, kind, spec, time_zone, notify) ON tasks.automations TO upmo_app;
-GRANT UPDATE (mode, reason, owner_user_id) ON tasks.automations TO upmo_app;
+GRANT UPDATE (name, kind, spec, time_zone, notify, mode, reason, owner_user_id) ON tasks.automations TO upmo_app;
+GRANT DELETE ON tasks.automations TO upmo_app;
 GRANT SELECT ON tasks.automation_fires TO upmo_app;
 GRANT INSERT (automation_id, dedup_key, task_id, outcome, reason) ON tasks.automation_fires TO upmo_app;
+
+-- Deleting an automation needs the delete names, not the edit names. Its
+-- fires go with it; its tasks and its template stay.
+CREATE POLICY automations_delete ON tasks.automations
+  FOR DELETE TO upmo_app
+  USING (
+    owner_user_id = NULLIF(current_setting('upmo.user_id', true), '')::uuid
+    AND 'task:view' = ANY (string_to_array(NULLIF(current_setting('upmo.allow', true), ''), ','))
+    AND 'automation:view' = ANY (string_to_array(NULLIF(current_setting('upmo.allow', true), ''), ','))
+    AND 'task:delete' = ANY (string_to_array(NULLIF(current_setting('upmo.allow', true), ''), ','))
+    AND 'automation:delete' = ANY (string_to_array(NULLIF(current_setting('upmo.allow', true), ''), ','))
+  );
+
+-- tasks.cancel_pending_fires drops the scheduler's pending claims of one
+-- automation when its owner reschedules or switches it off, so a late
+-- finalize opens nothing. upmo_app holds no UPDATE on tasks.automation_fires;
+-- the function writes them as the table owner, which the two policies below
+-- admit only while upmo.automation_cancel is on inside the function.
+-- +goose StatementBegin
+CREATE FUNCTION tasks.cancel_pending_fires(p_id uuid, p_reason text)
+RETURNS void
+LANGUAGE plpgsql
+VOLATILE
+SECURITY DEFINER
+SET search_path = pg_catalog
+AS $$
+DECLARE
+  v_user uuid := NULLIF(current_setting('upmo.user_id', true), '')::uuid;
+  v_allow text[] := string_to_array(NULLIF(current_setting('upmo.allow', true), ''), ',');
+  v_owner uuid;
+BEGIN
+  IF p_reason IS NULL OR p_reason NOT IN ('rescheduled', 'disabled') THEN
+    RAISE EXCEPTION 'tasks: cancel reason';
+  END IF;
+  IF ('task:view' = ANY (v_allow)) IS NOT TRUE
+    OR ('automation:view' = ANY (v_allow)) IS NOT TRUE
+    OR ('task:edit' = ANY (v_allow)) IS NOT TRUE
+    OR ('automation:edit' = ANY (v_allow)) IS NOT TRUE THEN
+    RAISE EXCEPTION 'tasks: automation owner' USING ERRCODE = '42501';
+  END IF;
+  PERFORM pg_catalog.set_config('upmo.automation_cancel', 'on', true);
+  SELECT owner_user_id INTO v_owner FROM tasks.automations WHERE id = p_id FOR UPDATE;
+  IF v_user IS NULL OR v_owner IS DISTINCT FROM v_user THEN
+    PERFORM pg_catalog.set_config('upmo.automation_cancel', '', true);
+    RAISE EXCEPTION 'tasks: automation owner' USING ERRCODE = '42501';
+  END IF;
+  UPDATE tasks.automation_fires
+  SET outcome = 'skipped', reason = p_reason
+  WHERE automation_id = p_id AND outcome = 'pending';
+  UPDATE tasks.automations SET scheduled_pending = false WHERE id = p_id;
+  PERFORM pg_catalog.set_config('upmo.automation_cancel', '', true);
+END;
+$$;
+-- +goose StatementEnd
+
+REVOKE ALL ON FUNCTION tasks.cancel_pending_fires(uuid, text) FROM PUBLIC;
+GRANT EXECUTE ON FUNCTION tasks.cancel_pending_fires(uuid, text) TO upmo_app;
+
+CREATE POLICY automations_owner_cancel ON tasks.automations
+  FOR ALL
+  USING (
+    current_user = pg_catalog.pg_get_userbyid(
+      (SELECT relowner FROM pg_catalog.pg_class WHERE oid = 'tasks.automations'::regclass))
+    AND current_setting('upmo.automation_cancel', true) = 'on'
+  )
+  WITH CHECK (
+    current_user = pg_catalog.pg_get_userbyid(
+      (SELECT relowner FROM pg_catalog.pg_class WHERE oid = 'tasks.automations'::regclass))
+    AND current_setting('upmo.automation_cancel', true) = 'on'
+  );
+
+CREATE POLICY automation_fires_owner_cancel ON tasks.automation_fires
+  FOR ALL
+  USING (
+    current_user = pg_catalog.pg_get_userbyid(
+      (SELECT relowner FROM pg_catalog.pg_class WHERE oid = 'tasks.automation_fires'::regclass))
+    AND current_setting('upmo.automation_cancel', true) = 'on'
+  )
+  WITH CHECK (
+    current_user = pg_catalog.pg_get_userbyid(
+      (SELECT relowner FROM pg_catalog.pg_class WHERE oid = 'tasks.automation_fires'::regclass))
+    AND current_setting('upmo.automation_cancel', true) = 'on'
+  );
+
+-- tasks.reassign_automation gives an automation to another active person. A
+-- members:manage holder calls it. It switches the automation off, clears the
+-- webhook key, the counters and owner_left, and for a new owner copies the
+-- template with its steps and deliveries and drops the fire history, so the
+-- new owner inherits no dedup key and sees no fire of the old owner. The same
+-- owner keeps the template and the history; only the pending claims end.
+-- Lock order: the person FOR SHARE (against identity.member_disable), then
+-- the template, then the automation, the same template-first order as an
+-- edit. It runs as the table owner, which the policies below admit only while
+-- upmo.automation_reassign is on inside the function. It returns the
+-- previous owner.
+-- +goose StatementBegin
+CREATE FUNCTION tasks.reassign_automation(p_id uuid, p_owner uuid)
+RETURNS uuid
+LANGUAGE plpgsql
+VOLATILE
+SECURITY DEFINER
+SET search_path = pg_catalog
+AS $$
+DECLARE
+  v_allow text[] := string_to_array(NULLIF(current_setting('upmo.allow', true), ''), ',');
+  v_joined timestamptz;
+  v_disabled timestamptz;
+  v_tpl uuid;
+  v_check uuid;
+  v_old uuid;
+  v_new_tpl uuid;
+BEGIN
+  IF ('members:manage' = ANY (v_allow)) IS NOT TRUE THEN
+    RAISE EXCEPTION 'tasks: reassign' USING ERRCODE = '42501';
+  END IF;
+  SELECT joined_at, disabled_at INTO v_joined, v_disabled
+  FROM identity.users
+  WHERE id = p_owner
+  FOR SHARE;
+  IF NOT FOUND OR v_joined IS NULL OR v_disabled IS NOT NULL THEN
+    RAISE EXCEPTION 'tasks: inactive owner';
+  END IF;
+  PERFORM pg_catalog.set_config('upmo.automation_reassign', 'on', true);
+  SELECT template_id INTO v_tpl FROM tasks.automations WHERE id = p_id;
+  IF NOT FOUND THEN
+    PERFORM pg_catalog.set_config('upmo.automation_reassign', '', true);
+    RAISE EXCEPTION 'tasks: automation gone';
+  END IF;
+  PERFORM 1 FROM tasks.templates WHERE id = v_tpl FOR UPDATE;
+  SELECT template_id, owner_user_id INTO v_check, v_old FROM tasks.automations WHERE id = p_id FOR UPDATE;
+  IF NOT FOUND THEN
+    PERFORM pg_catalog.set_config('upmo.automation_reassign', '', true);
+    RAISE EXCEPTION 'tasks: automation gone';
+  END IF;
+  IF v_check IS DISTINCT FROM v_tpl THEN
+    PERFORM pg_catalog.set_config('upmo.automation_reassign', '', true);
+    RAISE EXCEPTION 'tasks: busy';
+  END IF;
+  IF p_owner <> v_old THEN
+    INSERT INTO tasks.templates (owner_user_id, goal, agent_id, budget)
+    SELECT p_owner, goal, agent_id, budget FROM tasks.templates WHERE id = v_tpl
+    RETURNING id INTO v_new_tpl;
+    INSERT INTO tasks.template_steps (template_id, seq, title)
+    SELECT v_new_tpl, seq, title FROM tasks.template_steps WHERE template_id = v_tpl;
+    INSERT INTO tasks.template_deliveries (template_id, seq, target)
+    SELECT v_new_tpl, seq, target FROM tasks.template_deliveries WHERE template_id = v_tpl;
+    DELETE FROM tasks.automation_fires WHERE automation_id = p_id;
+  ELSE
+    v_new_tpl := v_tpl;
+    UPDATE tasks.automation_fires
+    SET outcome = 'skipped', reason = 'disabled'
+    WHERE automation_id = p_id AND outcome = 'pending';
+  END IF;
+  UPDATE tasks.automations
+  SET owner_user_id = p_owner,
+      template_id = v_new_tpl,
+      mode = 'off',
+      armed_at = NULL,
+      next_fire_at = NULL,
+      key_hash = NULL,
+      scheduled_pending = false,
+      failures = 0,
+      reason = CASE WHEN reason = 'owner_left' THEN '' ELSE reason END
+  WHERE id = p_id;
+  PERFORM pg_catalog.set_config('upmo.automation_reassign', '', true);
+  RETURN v_old;
+END;
+$$;
+-- +goose StatementEnd
+
+REVOKE ALL ON FUNCTION tasks.reassign_automation(uuid, uuid) FROM PUBLIC;
+GRANT EXECUTE ON FUNCTION tasks.reassign_automation(uuid, uuid) TO upmo_app;
+
+CREATE POLICY automations_owner_reassign ON tasks.automations
+  FOR ALL
+  USING (
+    current_user = pg_catalog.pg_get_userbyid(
+      (SELECT relowner FROM pg_catalog.pg_class WHERE oid = 'tasks.automations'::regclass))
+    AND current_setting('upmo.automation_reassign', true) = 'on'
+  )
+  WITH CHECK (
+    current_user = pg_catalog.pg_get_userbyid(
+      (SELECT relowner FROM pg_catalog.pg_class WHERE oid = 'tasks.automations'::regclass))
+    AND current_setting('upmo.automation_reassign', true) = 'on'
+  );
+
+CREATE POLICY templates_owner_reassign ON tasks.templates
+  FOR ALL
+  USING (
+    current_user = pg_catalog.pg_get_userbyid(
+      (SELECT relowner FROM pg_catalog.pg_class WHERE oid = 'tasks.templates'::regclass))
+    AND current_setting('upmo.automation_reassign', true) = 'on'
+  )
+  WITH CHECK (
+    current_user = pg_catalog.pg_get_userbyid(
+      (SELECT relowner FROM pg_catalog.pg_class WHERE oid = 'tasks.templates'::regclass))
+    AND current_setting('upmo.automation_reassign', true) = 'on'
+  );
+
+CREATE POLICY template_steps_owner_reassign ON tasks.template_steps
+  FOR ALL
+  USING (
+    current_user = pg_catalog.pg_get_userbyid(
+      (SELECT relowner FROM pg_catalog.pg_class WHERE oid = 'tasks.template_steps'::regclass))
+    AND current_setting('upmo.automation_reassign', true) = 'on'
+  )
+  WITH CHECK (
+    current_user = pg_catalog.pg_get_userbyid(
+      (SELECT relowner FROM pg_catalog.pg_class WHERE oid = 'tasks.template_steps'::regclass))
+    AND current_setting('upmo.automation_reassign', true) = 'on'
+  );
+
+CREATE POLICY template_deliveries_owner_reassign ON tasks.template_deliveries
+  FOR ALL
+  USING (
+    current_user = pg_catalog.pg_get_userbyid(
+      (SELECT relowner FROM pg_catalog.pg_class WHERE oid = 'tasks.template_deliveries'::regclass))
+    AND current_setting('upmo.automation_reassign', true) = 'on'
+  )
+  WITH CHECK (
+    current_user = pg_catalog.pg_get_userbyid(
+      (SELECT relowner FROM pg_catalog.pg_class WHERE oid = 'tasks.template_deliveries'::regclass))
+    AND current_setting('upmo.automation_reassign', true) = 'on'
+  );
+
+CREATE POLICY automation_fires_owner_reassign ON tasks.automation_fires
+  FOR ALL
+  USING (
+    current_user = pg_catalog.pg_get_userbyid(
+      (SELECT relowner FROM pg_catalog.pg_class WHERE oid = 'tasks.automation_fires'::regclass))
+    AND current_setting('upmo.automation_reassign', true) = 'on'
+  )
+  WITH CHECK (
+    current_user = pg_catalog.pg_get_userbyid(
+      (SELECT relowner FROM pg_catalog.pg_class WHERE oid = 'tasks.automation_fires'::regclass))
+    AND current_setting('upmo.automation_reassign', true) = 'on'
+  );
 
 CREATE POLICY automation_fires_owner_sweep_select ON tasks.automation_fires
   FOR SELECT
@@ -3476,6 +3753,17 @@ DROP POLICY IF EXISTS tasks_owner_escrow_select ON tasks.tasks;
 DROP POLICY IF EXISTS tasks_owner_escrow_update ON tasks.tasks;
 DROP POLICY IF EXISTS chat_events_owner_budget_select ON tasks.chat_events;
 DROP POLICY IF EXISTS chat_events_owner_budget_insert ON tasks.chat_events;
+DROP POLICY IF EXISTS automation_fires_owner_reassign ON tasks.automation_fires;
+DROP POLICY IF EXISTS template_deliveries_owner_reassign ON tasks.template_deliveries;
+DROP POLICY IF EXISTS template_steps_owner_reassign ON tasks.template_steps;
+DROP POLICY IF EXISTS templates_owner_reassign ON tasks.templates;
+DROP POLICY IF EXISTS automations_owner_reassign ON tasks.automations;
+DROP FUNCTION IF EXISTS tasks.reassign_automation(uuid, uuid);
+DROP POLICY IF EXISTS automation_fires_owner_cancel ON tasks.automation_fires;
+DROP POLICY IF EXISTS automations_owner_cancel ON tasks.automations;
+DROP FUNCTION IF EXISTS tasks.cancel_pending_fires(uuid, text);
+DROP POLICY IF EXISTS automations_delete ON tasks.automations;
+DROP TRIGGER IF EXISTS tasks_own_template_update ON tasks.automations;
 DROP TRIGGER IF EXISTS automations_arm ON tasks.automations;
 DROP FUNCTION IF EXISTS tasks.arm_automation();
 DROP FUNCTION IF EXISTS tasks.count_automation_fire(uuid, boolean);
