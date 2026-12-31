@@ -867,7 +867,7 @@ func lineColumnsFor(viewer string) string {
 	END FROM identity.users AS person WHERE person.id = line.author_id),
 	line.model, line.tokens, line.input_tokens, line.output_tokens, line.duration_ms, line.cost_micro_usd, line.at,
 	line.cache_read, line.cache_write, line.reasoning, line.price_source, line.estimated, line.context_window, line.context_tokens,
-	line.status, line.reply_to::text, line.attempts, line.attachments,
+	line.status, line.reply_to::text, line.attempts, line.attachments, line.citations,
 	line.route,
 	CASE WHEN line.author_id = ` + viewer + ` THEN line.pin_account_id::text END,
 	line.pin_model,
@@ -888,12 +888,12 @@ const superseded = `line.role = 'assistant' AND line.status IN ('failed', 'stopp
 func scanLine(rows pgx.Rows, lead ...any) (app.Line, error) {
 	var line app.Line
 	var attempts []byte
-	var attachments []byte
+	var attachments, citations []byte
 	dest := append(lead, &line.ID, &line.Seq, &line.Role, &line.Body,
 		&line.AuthorID, &line.AuthorName, &line.AuthorAvatar,
 		&line.Model, &line.Tokens, &line.InputTokens, &line.OutputTokens, &line.DurationMS, &line.CostMicroUSD, &line.At,
 		&line.CacheRead, &line.CacheWrite, &line.Reasoning, &line.PriceSource, &line.Estimated, &line.ContextWindow, &line.ContextTokens,
-		&line.Status, &line.ReplyTo, &attempts, &attachments, &line.Route, &line.PinAccount, &line.PinModel, &line.AgentID, &line.Pending, &line.AskerID)
+		&line.Status, &line.ReplyTo, &attempts, &attachments, &citations, &line.Route, &line.PinAccount, &line.PinModel, &line.AgentID, &line.Pending, &line.AskerID)
 	if err := rows.Scan(dest...); err != nil {
 		return app.Line{}, fmt.Errorf("chat: line: %w", err)
 	}
@@ -905,6 +905,11 @@ func scanLine(rows pgx.Rows, lead ...any) (app.Line, error) {
 	if attachments != nil {
 		if err := json.Unmarshal(attachments, &line.Attachments); err != nil {
 			return app.Line{}, fmt.Errorf("chat: line attachments: %w", err)
+		}
+	}
+	if citations != nil {
+		if err := json.Unmarshal(citations, &line.Citations); err != nil {
+			return app.Line{}, fmt.Errorf("chat: line citations: %w", err)
 		}
 	}
 	return line, nil

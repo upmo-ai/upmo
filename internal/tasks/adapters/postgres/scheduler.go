@@ -234,6 +234,15 @@ func (s Scheduler) finalizeKey(ctx context.Context, due DueAutomation, key strin
 	if err != nil {
 		return err
 	}
+	// An edit, a switch-off or a reassign may have ended the claim since it
+	// was read; then there is nothing left to finish.
+	var claimed bool
+	if err := tx.QueryRow(ctx, `SELECT EXISTS(SELECT 1 FROM tasks.automation_fires WHERE automation_id=$1::uuid AND dedup_key=$2 AND outcome='pending' AND reason='scheduled')`, due.ID, key).Scan(&claimed); err != nil {
+		return err
+	}
+	if !claimed {
+		return tx.Commit(ctx)
+	}
 	if reason == domain.ReasonOwnerLeft {
 		return s.finishLocked(ctx, tx, due.ID, key, kind, domain.OutcomeSkipped, domain.ReasonOwnerLeft)
 	}
@@ -293,10 +302,15 @@ func (s Scheduler) finalizeKey(ctx context.Context, due DueAutomation, key strin
 }
 
 func (s Scheduler) finishLocked(ctx context.Context, tx pgx.Tx, automationID, key, kind, outcome, reason string) error {
-	if _, err := tx.Exec(ctx, `UPDATE tasks.automation_fires SET outcome=$3, reason=$4 WHERE automation_id=$1::uuid AND dedup_key=$2 AND outcome='pending'`, automationID, key, outcome, reason); err != nil {
+	tag, err := tx.Exec(ctx, `UPDATE tasks.automation_fires SET outcome=$3, reason=$4 WHERE automation_id=$1::uuid AND dedup_key=$2 AND outcome='pending'`, automationID, key, outcome, reason)
+	if err != nil {
 		return err
 	}
-	_, err := tx.Exec(ctx, `UPDATE tasks.automations SET mode=CASE WHEN $2='once' THEN 'off' ELSE mode END, scheduled_pending=EXISTS(SELECT 1 FROM tasks.automation_fires WHERE automation_id=$1::uuid AND outcome='pending') WHERE id=$1::uuid`, automationID, kind)
+	// The claim was already ended: leave the automation, a once included, as it is.
+	if tag.RowsAffected() == 0 {
+		return tx.Commit(ctx)
+	}
+	_, err = tx.Exec(ctx, `UPDATE tasks.automations SET mode=CASE WHEN $2='once' THEN 'off' ELSE mode END, scheduled_pending=EXISTS(SELECT 1 FROM tasks.automation_fires WHERE automation_id=$1::uuid AND outcome='pending') WHERE id=$1::uuid`, automationID, kind)
 	return errOrCommit(ctx, tx, err)
 }
 
