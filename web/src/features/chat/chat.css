@@ -482,6 +482,42 @@
   font-size: 13px;
 }
 
+.chat-citation,
+.chat-unsourced {
+  padding: 1px var(--space-1);
+  border-radius: var(--radius-sm);
+  background: var(--surface-selected);
+  color: var(--ink);
+  font-size: 0.875em;
+  font-weight: 600;
+}
+
+.chat-unsourced {
+  background: var(--warning-soft);
+}
+
+.chat-sources {
+  margin-top: var(--space-3);
+  font-size: 13px;
+  overflow-wrap: anywhere;
+}
+
+.chat-sources h3 {
+  margin: 0;
+  font-size: inherit;
+}
+
+.chat-sources ol {
+  margin: var(--space-1) 0 0;
+  padding-left: var(--space-5);
+}
+
+.chat-sources li:target,
+.chat-citation:focus-visible {
+  outline: 2px solid var(--focus);
+  outline-offset: 2px;
+}
+
 .chat-tool-row {
   margin-bottom: var(--space-2);
   padding: var(--space-2) var(--space-3);

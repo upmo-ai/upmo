@@ -396,6 +396,47 @@ function ChatAuthorAvatar({ avatarUrl, name }: { avatarUrl?: string | null; name
   );
 }
 
+const replyMarker = /(\[(?:unsourced|[a-fA-F0-9-]{36}:\d+:\d+)\])/g;
+
+function citationNumbers(line: ChatLine) {
+  return new Map(line.citations?.map(({ id }, index) => [`[${id}]`, index + 1]));
+}
+
+function ReplyBody({ line }: { line: ChatLine }) {
+  const numbers = citationNumbers(line);
+  const sourceId = (n: number) => `chat-source-${line.id}-${n}`;
+  const renderText = (text: string) => text.split(replyMarker).map((part, i) => {
+    if (i % 2 === 0) return part;
+    if (part === "[unsourced]") return <span key={i} className="chat-unsourced">{part}</span>;
+    const n = numbers.get(part.toLowerCase());
+    return n ? <a key={i} className="chat-citation" href={`#${sourceId(n)}`}>[{n}]</a> : part;
+  });
+  return (
+    <>
+      <ToolRows turns={line.turns} />
+      {line.status === "failed" ? (
+        <StatusAlert tone="critical">{renderText(line.body)}</StatusAlert>
+      ) : line.status === "stopped" && !line.body ? (
+        <span>Reply stopped.</span>
+      ) : (
+        <MarkdownView source={line.body} renderText={renderText} />
+      )}
+      {line.citations?.length ? (
+        <div className="chat-sources">
+          <h3>Sources</h3>
+          <ol>
+            {line.citations.map((citation, index) => (
+              <li key={citation.id} id={sourceId(index + 1)} tabIndex={-1}>
+                {citation.title} · Revision {citation.revision} · Chunk {citation.seq}
+              </li>
+            ))}
+          </ol>
+        </div>
+      ) : null}
+    </>
+  );
+}
+
 export function ChatPage() {
   const api = useApi();
   const queryClient = useQueryClient();
@@ -794,7 +835,11 @@ export function ChatPage() {
     if (activeId === undefined || !awaited.current.has(activeId)) return;
     if (last?.role !== "assistant" || last.status === "pending" || last.id === awaited.current.get(activeId)) return;
     awaited.current.delete(activeId);
-    setAnnouncement(last.body);
+    const numbers = citationNumbers(last);
+    setAnnouncement(last.body.replace(replyMarker, (marker) => {
+      const n = numbers.get(marker.toLowerCase());
+      return n ? `[${n}]` : marker;
+    }));
   }, [lines, activeId]);
 
   // A reply that is new to the open chat, however it got here (the stream, a
@@ -1153,25 +1198,24 @@ export function ChatPage() {
                   </ChatMessage>
                 );
               }
-              if (line.status === "stopped") {
-                const text = line.body === "" ? "Reply stopped." : line.body;
+              if (line.role === "assistant" && line.status === "stopped") {
                 return (
                   <Fragment key={line.id}>
-                    <ChatMessage role="assistant" content={text} copyable={false}>
-                      {line.body ? <MarkdownView source={line.body} /> : undefined}
+                    <ChatMessage role="assistant" content={line.body} copyable={false}>
+                      <ReplyBody line={line} />
                     </ChatMessage>
                     {lineActions(line)}
                   </Fragment>
                 );
               }
-              if (line.status === "failed") {
+              if (line.role === "assistant" && line.status === "failed") {
                 const limit = stoppedAtLimit(line.attempts);
                 // The limit says itself; the models tried before it keep the tried line.
                 const tried = limit ? line.attempts?.slice(0, -1) : line.attempts;
                 return (
                   <ChatMessage key={line.id} role="assistant" copyable={false}>
                     <div className="chat-failed">
-                      <StatusAlert tone="critical">{line.body}</StatusAlert>
+                      <ReplyBody line={line} />
                       {tried?.length ? <Text className="chat-attempts">{attemptsText(tried)}</Text> : null}
                       {limit ? <LimitStop limit={limit} /> : null}
                       {lineActions(line)}
@@ -1238,8 +1282,7 @@ export function ChatPage() {
                   copyable={false}
                   className="chat-reply-message"
                 >
-                  <ToolRows turns={line.turns} />
-                  <MarkdownView source={line.body} />
+                  <ReplyBody line={line} />
                   <div className="upmo-chat-msg__meta chat-reply-meta">
                     <ReplyMeta line={line} />
                     {line.body ? <CopyButton value={line.body} label="Copy reply" copiedLabel="Copied" size={15} /> : null}

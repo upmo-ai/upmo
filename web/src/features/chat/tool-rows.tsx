@@ -5,7 +5,7 @@ import type { ChatTurn } from "./types";
 function ToolRow({ turn }: { turn: ChatTurn }) {
   const [open, setOpen] = useState(false);
   const blocked = turn.role === "blocked";
-  const status = blocked ? "Blocked" : turn.is_error ? "Error" : "Done";
+  const status = blocked ? "Blocked" : turn.role === "simulated" ? "Reused earlier result" : turn.is_error ? "Error" : "Done";
   const action = turn.output_hidden ? turn.tool_name : turn.action;
   const output = turn.output_hidden ? "Output hidden" : turn.output;
   return (
@@ -28,5 +28,5 @@ function ToolRow({ turn }: { turn: ChatTurn }) {
 }
 
 export function ToolRows({ turns }: { turns?: ChatTurn[] }) {
-  return turns?.map((turn) => turn.role === "simulated" ? null : <ToolRow key={turn.seq} turn={turn} />);
+  return turns?.map((turn) => <ToolRow key={turn.seq} turn={turn} />);
 }

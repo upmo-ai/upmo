@@ -547,6 +547,12 @@ try {
 
   // Another chat shows its own lines, and keeps the layout guarantees. Its
   // assistant line has no cost, which reads Unknown and never zero.
+  const probes = [];
+  await context.route("https://probe.invalid/**", (route) => {
+    probes.push(route.request().url());
+    return route.abort();
+  });
+  const tabs = context.pages().length;
   await openChat(page, pricesTitle);
   await messageLog(page).getByText("Prices are stable to the year end; lead times are the open question.").waitFor();
   await messageLog(page).getByText("llama3.3:70b · 58 tokens · Unknown").waitFor();
@@ -560,6 +566,30 @@ try {
     "State: Unknown",
   ]);
   await expectComposerOnScreen(page, "UPM-201 after opening another chat");
+
+  // UPM-317 reply activity and sources
+  const pricesReply = messageLog(page).locator(".upmo-chat-msg--assistant").filter({ hasText: "I read the price lists first." });
+  const activity = pricesReply.locator(".chat-tool-row");
+  const toggle = activity.getByRole("button");
+  for (const text of ["list_tasks", "read list_tasks (limit=2)", "Done"]) {
+    await toggle.getByText(text, { exact: true }).waitFor();
+  }
+  if ((await toggle.getAttribute("aria-expanded")) !== "false" || (await activity.textContent()).includes("Two tasks")) {
+    throw new Error("UPM-317 activity starts open");
+  }
+  await toggle.press("Enter");
+  await activity.getByText("read list_tasks(limit=2)", { exact: true }).waitFor();
+  await activity.getByText("Two tasks", { exact: true }).waitFor();
+  await pricesReply.getByText("[unsourced]", { exact: true }).waitFor();
+  await pricesReply.getByText(/pixel/).waitFor();
+  const item = pricesReply.getByRole("listitem").filter({ hasText: /^Price list · Revision 2 · Chunk 0$/ });
+  await item.waitFor();
+  const fragment = "#" + (await item.getAttribute("id"));
+  await pricesReply.getByRole("link", { name: "[1]", exact: true }).press("Enter");
+  await until("UPM-317 source fragment", async () => ({ ok: new URL(page.url()).hash === fragment && await item.isVisible() }));
+  if (probes.length || context.pages().length !== tabs || await page.evaluate(() => document.documentElement.scrollWidth > innerWidth)) {
+    throw new Error(`UPM-317 remote loads, new tab or overflow: ${JSON.stringify(probes)}`);
+  }
 
   // A new chat is created with a POST, takes the line, names itself from it
   // and moves to the top of the list, and the stored line survives a reload.

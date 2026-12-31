@@ -131,7 +131,16 @@ function fixtures(now: Date): StoredChat[] {
         {
           id: "update-2",
           role: "assistant",
-          body: "Here is a draft: the onboarding copy shipped, support cover is set for the holiday week, and the release date is the one open question for Monday.",
+          body: "Here is a draft: the onboarding copy shipped, support cover is set for the holiday week, and the release date is the one open question for Monday. [01990000-0000-7000-8000-0000000000ab:2:0] [unsourced]",
+          turns: [{
+            seq: 2, role: "tool", tool_name: "list_tasks", action: "read list_tasks (limit=2)",
+            preview: "read list_tasks(limit=2)", output: "Two tasks", output_hidden: false,
+            offloaded: false, is_error: false, reason: "", tainted: false,
+          }],
+          citations: [{
+            id: "01990000-0000-7000-8000-0000000000ab:2:0", source_id: "01990000-0000-7000-8000-0000000000ab",
+            revision: 2, seq: 0, title: "Price list",
+          }],
           model: stubModel,
           tokens: 76,
           cost_usd: 0.0009,

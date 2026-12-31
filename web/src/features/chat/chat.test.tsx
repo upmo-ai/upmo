@@ -7,7 +7,7 @@ import { BrainError, type ApiClient, type Chat, type ChatSummary, type ModelPric
 import { createStubApi } from "../../test/stub-api";
 import { toChatLine } from "../../app/brain-api";
 import { AppProviders } from "../../theme";
-import type { ChatAttempt, ChatLine } from "./types";
+import type { ChatAttempt, ChatLine, ChatTurn } from "./types";
 
 // A reply that lands at once, so most tests do not wait for the stub's delay.
 const quick = () => createStubApi({ replyDelayMs: 0 });
@@ -55,6 +55,15 @@ async function type(text: string) {
 
 const replyTimeout = { timeout: 4000 };
 
+const sourceId = "01990000-0000-7000-8000-0000000000ab";
+const price = { id: sourceId + ":2:0", source_id: sourceId, revision: 2, seq: 0, title: "Price list" };
+const marker = `[${price.id}]`;
+const listTasks: ChatTurn = {
+  seq: 2, role: "tool", tool_name: "list_tasks", action: "read list_tasks (limit=2)",
+  preview: "read list_tasks(limit=2)", output: "Two tasks", output_hidden: false,
+  offloaded: false, is_error: false, reason: "", tainted: false,
+};
+
 describe("Chat page", () => {
   beforeEach(() => {
     localStorage.clear();
@@ -63,6 +72,110 @@ describe("Chat page", () => {
   afterEach(() => {
     cleanup();
     vi.restoreAllMocks();
+  });
+
+  it("UPM-317 shows each result and blocked reason on its reply", async () => {
+    const error = { ...listTasks, action: "read list_tasks (limit=5)", preview: "read list_tasks(limit=5)", output: "blocked: policy", is_error: true };
+    const reused = {
+      ...listTasks, role: "simulated" as const, tool_name: "open_task", action: 'change open_task (goal="Plan")',
+      preview: 'change open_task(goal="Plan")', output: "planned",
+    };
+    const blocked = { ...error, role: "blocked" as const, output: "", reason: "policy", tainted: true };
+    const hidden = {
+      ...listTasks, tool_name: "search_memory", action: "ARG317", preview: "ARG317", output_hidden: true,
+      output: "BODY317", reason: "WHY317",
+    };
+    const turns: ChatTurn[] = [
+      listTasks, error, reused, blocked, { ...reused, is_error: true, output: "prior error" },
+      { ...blocked, tool_name: "open_task", action: 'change open_task (goal="Bug")', preview: 'change open_task(goal="Bug")', reason: "Needed approval", tainted: false },
+      { ...blocked, reason: "not allowed", tainted: false },
+      { ...listTasks, offloaded: true, output: "Output stored separately" },
+      { ...listTasks, output: "" }, hidden, { ...hidden, role: "simulated", offloaded: true },
+      { ...hidden, role: "blocked", is_error: true, tainted: true },
+    ];
+    renderChat("/chat", await meterClient([{ turns: turns.map((turn, i) => ({ ...turn, seq: i + 2 })) }]));
+    await screen.findByRole("button", { name: "Copy reply" });
+    const rows = [...messageLog().querySelectorAll<HTMLElement>(".chat-tool-row")];
+    const statuses = ["Done", "Error", "Reused earlier result", "Blocked", "Reused earlier result", "Blocked",
+      "Blocked", "Done", "Done", "Done", "Reused earlier result", "Blocked"];
+    expect(rows).toHaveLength(turns.length);
+    const closed = rows.map((row, i) => {
+      const turn = turns[i]!;
+      const button = within(row).getByRole("button", { expanded: false });
+      expect(button.textContent).toBe(turn.tool_name + (turn.output_hidden ? "" : turn.action) + statuses[i]);
+      const text = button.textContent +
+        (turn.role === "blocked" ? turn.output_hidden ? "Reason hidden" : turn.reason : "") +
+        (turn.tainted ? "This chat had read untrusted content" : "");
+      expect(row.textContent).toBe(text);
+      return text;
+    });
+    const buttons = rows.map((row) => within(row).getByRole("button"));
+    expect(messageLog().textContent).not.toMatch(/Simulated|BODY317|ARG317|WHY317/);
+    fireEvent.click(buttons[0]!);
+    expect(rows[0]!.textContent).toBe(buttons[0]!.textContent + "read list_tasks(limit=2)Two tasks");
+    expect(messageLog().textContent).not.toMatch(/blocked: policy|planned|prior error|Output stored separately|Output hidden/);
+    buttons.slice(1).forEach((button) => fireEvent.click(button));
+    const outputs = ["Two tasks", "blocked: policy", "planned", "", "prior error", "", "", "Output stored separately", "", "Output hidden", "Output hidden", ""];
+    rows.forEach((row, i) => {
+      const turn = turns[i]!;
+      const preview = turn.output_hidden ? "" : turn.preview;
+      expect(row.textContent).toBe(closed[i]! + preview + outputs[i]);
+    });
+    expect(messageLog().textContent).not.toMatch(/BODY317|ARG317|WHY317/);
+  });
+
+  it("UPM-317 links verified markers within one reply", async () => {
+    const terms = { ...price, id: sourceId + ":2:3", seq: 3, title: "Terms" };
+    const unmatched = `[${sourceId}:2:8] [${sourceId}:02:0]`;
+    renderChat("/chat", await meterClient([
+      { id: "r1", reply_to: null, citations: [price, terms], body: `**[${terms.id}]** ${marker} ${marker} ${unmatched} [unsourced]` },
+      { id: "r2", citations: [price], body: `- ${marker.toUpperCase()}\n\n\`${marker}\`\n\n\`\`\`\n${marker}\n\`\`\`\n\n[doc](https://probe.invalid/${marker})` },
+      { id: "r3", reply_to: null, body: marker + " [unsourced]" },
+    ]));
+    await screen.findAllByRole("button", { name: "Copy reply" });
+    const [first, second, third] = messageLog().querySelectorAll<HTMLElement>(".chat-reply-message");
+    const pills = (node: HTMLElement) => [...node.querySelectorAll('a[href^="#"]')].map((a) => [a.textContent, a.getAttribute("href")]);
+    expect(pills(first!)).toEqual([["[2]", "#chat-source-r1-2"], ["[1]", "#chat-source-r1-1"], ["[1]", "#chat-source-r1-1"]]);
+    expect(first!.querySelector("strong a")?.textContent).toBe("[2]");
+    expect(first!.textContent).toContain(unmatched);
+    expect(within(first!).getByRole("heading", { name: "Sources" })).toBeTruthy();
+    expect([...first!.querySelectorAll("ol > li")].map((item) => [item.id, item.textContent])).toEqual([
+      ["chat-source-r1-1", "Price list · Revision 2 · Chunk 0"], ["chat-source-r1-2", "Terms · Revision 2 · Chunk 3"],
+    ]);
+    expect(pills(second!)).toEqual([["[1]", "#chat-source-r2-1"]]);
+    expect([...second!.querySelectorAll("code")].map((code) => code.textContent)).toEqual([marker, marker]);
+    expect(second!.querySelector('a[target="_blank"]')?.getAttribute("href")).toBe("https://probe.invalid/" + marker);
+    expect(pills(third!)).toEqual([]);
+    expect(third!.textContent).toContain(marker);
+    expect(within(third!).queryByRole("heading", { name: "Sources" })).toBeNull();
+    for (const reply of [first!, third!]) {
+      expect(reply.querySelector(".chat-unsourced")?.textContent).toBe("[unsourced]");
+      expect(reply.querySelector(".chat-unsourced")?.closest("a")).toBeNull();
+    }
+  });
+
+  it("UPM-317 loads no remote resources in a chat reply", async () => {
+    const title = "<img src=https://probe.invalid/t>";
+    const output = "**raw** [x](https://probe.invalid/x)";
+    const body = "![pixel](https://probe.invalid/p) [bad](javascript:alert(1)) [good](https://probe.invalid/doc) " +
+      "<img src=x> <svg onload=alert(1)> <iframe src=x> <script>alert(1)</script> <object data=x> <embed src=x> " +
+      marker + " [unsourced]";
+    renderChat("/chat", await meterClient([{ id: "r1", body, turns: [{ ...listTasks, output }], citations: [{ ...price, title }] }]));
+    fireEvent.click(await screen.findByRole("button", { name: /list_tasks/ }));
+    const reply = messageLog().querySelector<HTMLElement>(".chat-reply-message .upmo-chat-msg__text")!;
+    expect(reply.textContent).toContain("pixel bad good");
+    expect(within(reply).getByText(output)).toBeTruthy();
+    expect(reply.textContent).toContain(title + " · Revision 2 · Chunk 0");
+    const unsafe = reply.querySelectorAll("img, svg, iframe, script, object, embed");
+    expect([...unsafe].filter((node) => !node.closest(".chat-reply-meta"))).toEqual([]);
+    const links = [...reply.querySelectorAll("a")];
+    const hrefs = links.map((a) => a.getAttribute("href")!);
+    expect(hrefs.some((href) => /^javascript:/i.test(href.replace(/\s/g, "")))).toBe(false);
+    expect(hrefs).toEqual(["https://probe.invalid/doc", "#chat-source-r1-1"]);
+    const good = within(reply).getByRole("link", { name: /good/ });
+    expect(good.getAttribute("target")).toBe("_blank");
+    expect(good.getAttribute("rel")).toBe("noopener noreferrer nofollow");
+    expect(good.getAttribute("referrerpolicy")).toBe("no-referrer");
   });
 
   it("renders the chat list, current chat and composer", async () => {

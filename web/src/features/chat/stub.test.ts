@@ -56,6 +56,16 @@ describe("UPM-201 chat stub", () => {
     read.lines.length = 0;
 
     expect((await chats.get(first.id)).lines.length).toBeGreaterThan(0);
+
+    const update = async () => (await chats.get("team-update")).lines.find((line) => line.id === "update-2");
+    const reply = await update();
+    expect(reply?.body).toMatch(/ \[01990000-0000-7000-8000-0000000000ab:2:0\] \[unsourced\]$/);
+    const turn = reply?.turns?.[0];
+    const citation = reply?.citations?.[0];
+    if (!turn || !citation) throw new Error("missing activity or citation");
+    turn.output = "changed";
+    citation.title = "changed";
+    expect(await update()).toMatchObject({ turns: [{ output: "Two tasks" }], citations: [{ title: "Price list" }] });
   });
 
   it("UPM-201 refuses a chat that does not exist", async () => {

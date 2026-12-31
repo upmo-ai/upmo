@@ -9,6 +9,7 @@ import (
 	"errors"
 	"net/http"
 	"net/http/httptest"
+	"reflect"
 	"strings"
 	"testing"
 	"time"
@@ -475,10 +476,10 @@ func TestRetryDoneReplyConsultsActionLogAndSupersedesOldDoneLine(t *testing.T) {
 		WHERE chat_id = $1::uuid AND tool_name = 'open_task' AND state = 'done'`, chatID).Scan(&doneLogs); err != nil || doneLogs != 1 {
 		t.Fatalf("done action logs after retry = %d (%v), want 1", doneLogs, err)
 	}
-	var simulated int
+	var simulated, simulatedSeq int
 	if err := r.owner.QueryRow(ctx, `
-		SELECT count(*) FROM chat.turns
-		WHERE chat_id = $1::uuid AND role = 'simulated' AND tool_name = 'open_task'`, chatID).Scan(&simulated); err != nil || simulated != 1 {
+		SELECT count(*), min(seq) FROM chat.turns
+		WHERE chat_id = $1::uuid AND role = 'simulated' AND tool_name = 'open_task'`, chatID).Scan(&simulated, &simulatedSeq); err != nil || simulated != 1 {
 		t.Fatalf("simulated turns = %d (%v), want 1", simulated, err)
 	}
 	got, err := app.Read(ctx, r.store, ownerFull, chatID)
@@ -491,6 +492,22 @@ func TestRetryDoneReplyConsultsActionLogAndSupersedesOldDoneLine(t *testing.T) {
 	kept := r.lines(chatID)
 	if len(kept) != 3 || kept[1].Body != "created" || kept[1].Status != "done" || kept[2].Body != "again" || kept[2].Status != "done" {
 		t.Fatalf("stored lines after retry = %+v", kept)
+	}
+	rec := httptest.NewRecorder()
+	r.httpMux(ownerFull).ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/api/chats/"+chatID, nil))
+	var detail struct {
+		Lines []struct {
+			ID    string
+			Turns []any
+		}
+	}
+	if err := json.Unmarshal(rec.Body.Bytes(), &detail); err != nil || rec.Code != http.StatusOK || len(detail.Lines) != 2 {
+		t.Fatalf("GET after retry = %d %s (%v)", rec.Code, rec.Body.String(), err)
+	}
+	want := turnRow(simulatedSeq, "simulated", "open_task", cached.Output)
+	want["action"], want["preview"] = `change open_task (goal="Bug")`, `change open_task(goal="Bug")`
+	if reply := detail.Lines[1]; reply.ID != kept[2].ID || !reflect.DeepEqual(reply.Turns, []any{want}) {
+		t.Fatalf("GET retry = %+v, want %s with only %v", reply, kept[2].ID, want)
 	}
 	last := r.stub.seen()
 	saw := false

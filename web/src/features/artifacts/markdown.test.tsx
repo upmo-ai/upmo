@@ -28,6 +28,11 @@ afterEach(() => {
 });
 
 describe("markdown sanitizer", () => {
+  it("UPM-317 leaves markers plain outside chat replies", () => {
+    const source = "[01990000-0000-7000-8000-0000000000ab:2:0] [unsourced]";
+    expect(html(source)).toContain(`<p>${source}</p>`);
+  });
+
   it("UPM-74 shows a script payload as text and emits no markup from it", () => {
     const out = html(payload);
     expect(out).not.toMatch(/<script/i);
