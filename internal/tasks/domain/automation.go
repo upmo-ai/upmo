@@ -24,10 +24,15 @@ const (
 	ReasonMissed       = "missed"
 	ReasonPreviousOpen = "previous_open"
 	ReasonDisabled     = "disabled"
-	OutcomeOpened      = "opened"
-	OutcomeSkipped     = "skipped"
-	OutcomeRefused     = "refused"
-	OutcomePending     = "pending"
+	// ReasonRescheduled is a pending claim an edit of the schedule ended.
+	ReasonRescheduled = "rescheduled"
+	NotifyEvery       = "every"
+	NotifyReport      = "report"
+	NotifyFailures    = "failures"
+	OutcomeOpened     = "opened"
+	OutcomeSkipped    = "skipped"
+	OutcomeRefused    = "refused"
+	OutcomePending    = "pending"
 	// BreakerLimit is the number of failed fires that turns an automation off.
 	BreakerLimit = 3
 	// SpecRunes is the longest trigger spec or dedup key.
@@ -108,6 +113,27 @@ func Trigger(kind, spec, zone string) (string, error) {
 	return spec, nil
 }
 
+// TriggerHTTP is Trigger for the kinds a person may pick over HTTP: event and
+// channel belong to Connectors.
+func TriggerHTTP(kind, spec, zone string) (string, error) {
+	switch kind {
+	case KindCron, KindOnce, KindWebhook:
+		return Trigger(kind, spec, zone)
+	default:
+		return "", ErrInput
+	}
+}
+
+// Notify trims and checks when an automation tells its owner about a run.
+func Notify(notify string) (string, error) {
+	switch notify = strings.TrimSpace(notify); notify {
+	case NotifyEvery, NotifyReport, NotifyFailures:
+		return notify, nil
+	default:
+		return "", ErrInput
+	}
+}
+
 // DedupKey trims the key that makes one fire distinct.
 func DedupKey(key string) (string, error) {
 	key = strings.TrimSpace(key)
@@ -127,7 +153,7 @@ func Fill(goal string, values map[string]string) (string, error) {
 	}
 	for _, name := range names {
 		value := strings.TrimSpace(values[name])
-		if value == "" || utf8.RuneCountInString(value) > SpecRunes || strings.Contains(value, "{{") {
+		if value == "" || utf8.RuneCountInString(value) > SpecRunes || strings.Contains(value, "{{") || strings.ContainsRune(value, 0) {
 			return "", ErrSlot
 		}
 		goal = strings.ReplaceAll(goal, "{{"+name+"}}", value)
