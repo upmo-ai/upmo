@@ -38,8 +38,8 @@ importers:
         specifier: 5.108.4
         version: 5.108.4(@types/react@19.3.4)(react@19.3.1)
       '@tanstack/react-router':
-        specifier: 1.171.0
-        version: 1.171.0(@types/react@19.3.4)(react-dom@19.3.1(react@19.3.1))(react@19.3.1)
+        specifier: 1.172.1
+        version: 1.172.1(@types/react@19.3.4)(react-dom@19.3.1(react@19.3.1))(react@19.3.1)
       '@upmo-ai/brand':
         specifier: ^2.0.0
         version: 2.2.0
@@ -814,8 +814,8 @@ packages:
   '@tabler/icons@3.59.0':
     resolution: {integrity: sha512-NKtHK6GgS2Q6ZwG7PuWyW4omrB57EgxfU202OM6SH6HYff176egrf9k990Q9Ccz7FODPfEMMaA+iPqN6jNiM+w==}
 
-  '@tanstack/history@1.162.5':
-    resolution: {integrity: sha512-w1+YvwmTkwt5n8yUqEH3IWZ9DsmorCZW/EQ3KYHnqEgIkOZpH54NvW6/Epq3Dzb8H0ifIeYX8PExvrNLIH5FIA==}
+  '@tanstack/history@1.162.6':
+    resolution: {integrity: sha512-2OhfbIrTd4op25wMunjAIqdBpTzcI5aBMy95x+5XdRJdtqKcP2/M/A0ODKmcfCz7GriNsOX24UYt2zK3qJY+0A==}
     engines: {node: '>=20.19'}
 
   '@tanstack/query-core@5.108.4':
@@ -830,8 +830,8 @@ packages:
       '@types/react':
         optional: true
 
-  '@tanstack/react-router@1.171.0':
-    resolution: {integrity: sha512-CkJnK1pIOis7IPka5CL5YwaLTQTf5Tcgw1yJq0xUBNIOrd2zLY9G/SV8X72yQmuT8MzhensCroGPxDyKTjkc8g==}
+  '@tanstack/react-router@1.172.1':
+    resolution: {integrity: sha512-cRY0gMcz/FgmlETzTMcQwG0UDRSo3Ujdct0mmFxYly3qJ7BVLXsLTd8NBEmO+SwfziS1qXcVKlMEIQShD9FpuA==}
     engines: {node: '>=20.19'}
     peerDependencies:
       react: '>=18.0.0 || >=19.0.0'
@@ -847,8 +847,8 @@ packages:
       '@types/react':
         optional: true
 
-  '@tanstack/router-core@1.172.0':
-    resolution: {integrity: sha512-FtYbpkQYB3EK2TMe2gu/4vz5FM1YCSWmLj8f41+sx6I3RGk/KelZ2ZfmXrTtqkRvz5GG+/gQerAMe2CdzAD0Cg==}
+  '@tanstack/router-core@1.173.1':
+    resolution: {integrity: sha512-uJQOdhqgIXGNFr2Z3f6GrW4vOPIqjiPKokn8oHXN3rERsedCHUxUDUkKYC26T73yC6+ZN3MAgUgZBGvMIF0jng==}
     engines: {node: '>=20.19'}
 
   '@tanstack/store@0.11.3':
@@ -1751,14 +1751,14 @@ packages:
     engines: {node: '>=10'}
     hasBin: true
 
-  seroval-plugins@1.7.2:
-    resolution: {integrity: sha512-ud8kMCGLHmGkW9YtVDluJtqTukSx/4YBqtmPAvAz/HxbIwhwMeZU52imxeyZ1zoAXtqBDiaLwSasbnK9DptrDg==}
+  seroval-plugins@1.9.1:
+    resolution: {integrity: sha512-tu5L02e0+ebhJpw7ODw10mUvGiRiAJxswfW8qqNEyCA+FjXGOutG48e3sp/kkMY9Fs9xrBVs+JI94SNstRTpDw==}
     engines: {node: '>=20'}
     peerDependencies:
-      seroval: ^1.0
+      seroval: ^1.8.0
 
-  seroval@1.7.2:
-    resolution: {integrity: sha512-NPOYrDVbvtuTo5m9InqKE7O6wBASON46OabjyqLUGPvoXNDYp0pReuFYkqOQwGsoj1OpZVj6mIdnRRgt5O1/gQ==}
+  seroval@1.9.6:
+    resolution: {integrity: sha512-sB5G7jhKffvevGY3+6uljNunyWXi+dYDuDFlYt6/s2To1NQzotXo/8WG3qI42EkE8C7qyQf2gSjtZo+ryBx/rQ==}
     engines: {node: '>=20'}
 
   shebang-command@2.0.0:
@@ -2682,7 +2682,7 @@ snapshots:
 
   '@tabler/icons@3.59.0': {}
 
-  '@tanstack/history@1.162.5': {}
+  '@tanstack/history@1.162.6': {}
 
   '@tanstack/query-core@5.108.4': {}
 
@@ -2693,12 +2693,11 @@ snapshots:
     optionalDependencies:
       '@types/react': 19.3.4
 
-  '@tanstack/react-router@1.171.0(@types/react@19.3.4)(react-dom@19.3.1(react@19.3.1))(react@19.3.1)':
+  '@tanstack/react-router@1.172.1(@types/react@19.3.4)(react-dom@19.3.1(react@19.3.1))(react@19.3.1)':
     dependencies:
-      '@tanstack/history': 1.162.5
+      '@tanstack/history': 1.162.6
       '@tanstack/react-store': 0.11.4(@types/react@19.3.4)(react-dom@19.3.1(react@19.3.1))(react@19.3.1)
-      '@tanstack/router-core': 1.172.0
-      isbot: 5.2.2
+      '@tanstack/router-core': 1.173.1
       react: 19.3.1
       react-dom: 19.3.1(react@19.3.1)
     transitivePeerDependencies:
@@ -2713,12 +2712,13 @@ snapshots:
     optionalDependencies:
       '@types/react': 19.3.4
 
-  '@tanstack/router-core@1.172.0':
+  '@tanstack/router-core@1.173.1':
     dependencies:
-      '@tanstack/history': 1.162.5
+      '@tanstack/history': 1.162.6
       cookie-es: 3.1.1
-      seroval: 1.7.2
-      seroval-plugins: 1.7.2(seroval@1.7.2)
+      isbot: 5.2.2
+      seroval: 1.9.6
+      seroval-plugins: 1.9.1(seroval@1.9.6)
 
   '@tanstack/store@0.11.3': {}
 
@@ -3469,11 +3469,11 @@ snapshots:
 
   semver@7.8.6: {}
 
-  seroval-plugins@1.7.2(seroval@1.7.2):
+  seroval-plugins@1.9.1(seroval@1.9.6):
     dependencies:
-      seroval: 1.7.2
+      seroval: 1.9.6
 
-  seroval@1.7.2: {}
+  seroval@1.9.6: {}
 
   shebang-command@2.0.0:
     dependencies:
