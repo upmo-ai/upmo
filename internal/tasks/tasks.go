@@ -53,6 +53,7 @@ type (
 	Lister         = app.Lister
 	TemplateBook   = app.TemplateBook
 	Automations    = app.Automations
+	AutomationBook = app.AutomationBook
 	Sandboxes      = app.Sandboxes
 	Opening        = app.Opening
 	Task           = app.Task
