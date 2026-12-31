@@ -655,6 +655,7 @@ func TestSQLFailurePathsStripUnreadCitations(t *testing.T) {
 	for _, tc := range []struct{ name, in, want string }{
 		{"nested", strings.Repeat("["+citeU1+":1:", 1520) + strings.Repeat("0]", 1600), strings.Repeat("0]", 80) + " [unsourced]"},
 		{"adjacent", strings.Repeat("a", 33) + strings.Repeat(token(citeU9, 1, 0), 1523) + ".", strings.Repeat("a", 33) + " [unsourced]."},
+		{"many sentences", strings.Repeat("x. ", 21319) + token(citeU9, 1, 0) + ".", strings.Repeat("x. ", 21319) + "[unsourced]."}, // 13.a
 	} {
 		t.Run("hostile "+tc.name, func(t *testing.T) {
 			var got string

@@ -132,13 +132,22 @@ func TestBranchSharedViewOnlyChatPropagatesTaintAndSummaryRules(t *testing.T) {
 			t.Fatalf("cloned %s citations = %s, want null", body, *got)
 		}
 	}
+	wire := map[string]string{}
 	for _, line := range wireLines(t, r.httpMux(viewer), summary.ID) {
+		wire[line.Body] = string(line.Citations)
+	}
+	for _, body := range bodies[:6] {
+		if _, ok := wire[body]; !ok || len(wire) != 6 {
+			t.Fatalf("GET branched lines = %v, want exactly %v", wire, bodies[:6])
+		}
+	}
+	for body, got := range wire {
 		want := "[]"
-		if line.Body == "a1" {
+		if body == "a1" {
 			want = a1Citations
 		}
-		if string(line.Citations) != want {
-			t.Fatalf("GET branched %s citations = %s, want %s", line.Body, line.Citations, want)
+		if got != want {
+			t.Fatalf("GET branched %s citations = %s, want %s", body, got, want)
 		}
 	}
 

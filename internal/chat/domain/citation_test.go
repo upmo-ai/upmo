@@ -104,20 +104,23 @@ func TestVerifyCitationsHostileInputIsLinear(t *testing.T) {
 	for _, tc := range []struct{ name, in, want string }{
 		{"nested", strings.Repeat("["+citeU1+":1:", 1520) + strings.Repeat("0]", 1600), strings.Repeat("0]", 80) + " [unsourced]"},
 		{"adjacent", strings.Repeat("a", 33) + strings.Repeat("["+citeU9+":1:0]", 1523) + ".", strings.Repeat("a", 33) + " [unsourced]."},
+		{"many sentences", strings.Repeat("x. ", 21319) + "[" + citeU9 + ":1:0].", strings.Repeat("x. ", 21319) + "[unsourced]."}, // 13.a
 	} {
-		if n := utf8.RuneCountInString(tc.in); n != 64000 {
-			t.Fatalf("%s: input = %d runes, want 64000", tc.name, n)
-		}
-		start := time.Now()
-		got, cited := VerifyCitations(tc.in, nil)
-		took := time.Since(start)
-		t.Logf("%s: %v", tc.name, took)
-		if got != tc.want || len(cited) != 0 {
-			t.Errorf("%s: cleaned = %.80q (%d bytes) cited = %d, want %.80q (%d bytes) and none", tc.name, got, len(got), len(cited), tc.want, len(tc.want))
-		}
-		if took >= 200*time.Millisecond {
-			t.Errorf("%s: took %v, want under 200ms", tc.name, took)
-		}
+		t.Run(tc.name, func(t *testing.T) {
+			if n := utf8.RuneCountInString(tc.in); n != 64000 {
+				t.Fatalf("input = %d runes, want 64000", n)
+			}
+			start := time.Now()
+			got, cited := VerifyCitations(tc.in, nil)
+			took := time.Since(start)
+			t.Logf("took %v", took)
+			if got != tc.want || len(cited) != 0 {
+				t.Errorf("cleaned = %.80q (%d bytes) cited = %d, want %.80q (%d bytes) and none", got, len(got), len(cited), tc.want, len(tc.want))
+			}
+			if took >= 200*time.Millisecond {
+				t.Errorf("took %v, want under 200ms", took)
+			}
+		})
 	}
 }
 

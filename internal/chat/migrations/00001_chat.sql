@@ -653,14 +653,14 @@ DECLARE
   kept int;
   past int;
   take_blanks boolean;
-  cleaned text;
+  sentences text[];
   lines text[] := '{}';
 BEGIN
   IF body IS NULL OR body !~ tok THEN
     RETURN body;
   END IF;
   FOREACH line IN ARRAY pg_catalog.string_to_array(body, E'\n') LOOP
-    cleaned := '';
+    sentences := '{}';
     FOR part IN SELECT m FROM pg_catalog.regexp_matches(line,
         '([' || ws_class || ']*)((?:[^.!?]|[.!?]+(?=[^.!?' || ws_class || ']))*)([.!?]*)', 'g') AS m LOOP
       content := part[2];
@@ -703,9 +703,10 @@ BEGIN
         content := pg_catalog.btrim(pg_catalog.array_to_string(chunks[kept:total], ''), ws_chars);
         content := CASE WHEN content = '' THEN '[unsourced]' ELSE content || ' [unsourced]' END;
       END IF;
-      cleaned := cleaned || part[1] || content || part[3];
+      -- Append one element: joining text here would copy the line once per sentence.
+      sentences := sentences || (part[1] || content || part[3]);
     END LOOP;
-    lines := lines || cleaned;
+    lines := lines || pg_catalog.array_to_string(sentences, '');
   END LOOP;
   RETURN pg_catalog.array_to_string(lines, E'\n');
 END;
