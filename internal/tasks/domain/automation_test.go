@@ -54,6 +54,9 @@ func TestAutomationTextRefusesNUL(t *testing.T) {
 	if _, err := Trigger(KindCron, "a\x00b", "UTC"); !errors.Is(err, ErrInput) {
 		t.Fatalf("spec error = %v", err)
 	}
+	if got, err := Fill("Report for {{region}}", map[string]string{"region": "EM\x00EA"}); !errors.Is(err, ErrSlot) {
+		t.Fatalf("slot = %q %v, want %v", got, err, ErrSlot)
+	}
 }
 
 func TestAutomationName(t *testing.T) {

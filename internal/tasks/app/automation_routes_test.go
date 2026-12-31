@@ -52,11 +52,11 @@ func TestAutomationRoutesNeedEveryName(t *testing.T) {
 		}},
 		{"update", []string{"task:view", "task:edit", "automation:view", "automation:edit"}, func(b AutomationBook, a Access) error {
 			name := "Renamed"
-			_, err := UpdateAutomation(ctx, b, a, routeAutomationID, UpdateAutomationInput{Name: &name}, false, nil)
+			_, err := UpdateAutomation(ctx, b, a, routeAutomationID, UpdateAutomationInput{Name: &name}, nil, nil)
 			return err
 		}},
 		{"mode", []string{"task:view", "task:edit", "automation:view", "automation:edit"}, func(b AutomationBook, a Access) error {
-			_, err := SetAutomationMode(ctx, b, a, routeAutomationID, domain.ModeOff, false)
+			_, err := SetAutomationMode(ctx, b, a, routeAutomationID, domain.ModeOff, nil)
 			return err
 		}},
 		{"delete", []string{"task:view", "task:delete", "automation:view", "automation:delete"}, func(b AutomationBook, a Access) error {
@@ -161,12 +161,12 @@ func (f *fakeAutomationBook) CreateAutomation(_ context.Context, _ Access, in Cr
 	return AutomationView{}, nil
 }
 
-func (f *fakeAutomationBook) UpdateAutomation(context.Context, Access, string, UpdateAutomationInput, bool) (AutomationView, error) {
+func (f *fakeAutomationBook) UpdateAutomation(context.Context, Access, string, UpdateAutomationInput, StepUp) (AutomationView, error) {
 	f.calls++
 	return AutomationView{}, nil
 }
 
-func (f *fakeAutomationBook) SetAutomationMode(context.Context, Access, string, string, bool) (AutomationView, error) {
+func (f *fakeAutomationBook) SetAutomationMode(context.Context, Access, string, string, StepUp) (AutomationView, error) {
 	f.calls++
 	return AutomationView{}, nil
 }

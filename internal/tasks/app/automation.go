@@ -271,13 +271,19 @@ type AutomationBook interface {
 	ListAutomations(ctx context.Context, access Access) ([]AutomationView, error)
 	GetAutomation(ctx context.Context, access Access, id string) (AutomationView, error)
 	CreateAutomation(ctx context.Context, access Access, in CreateAutomationInput) (AutomationView, error)
-	UpdateAutomation(ctx context.Context, access Access, id string, in UpdateAutomationInput, steppedUp bool) (AutomationView, error)
-	SetAutomationMode(ctx context.Context, access Access, id, mode string, steppedUp bool) (AutomationView, error)
+	UpdateAutomation(ctx context.Context, access Access, id string, in UpdateAutomationInput, stepUp StepUp) (AutomationView, error)
+	SetAutomationMode(ctx context.Context, access Access, id, mode string, stepUp StepUp) (AutomationView, error)
 	DeleteAutomation(ctx context.Context, access Access, id string) error
 	DuplicateAutomation(ctx context.Context, access Access, id string) (AutomationView, error)
 	ListAutomationRuns(ctx context.Context, access Access, id string, limit int) ([]AutomationRun, error)
 	ReassignAutomation(ctx context.Context, access Access, id, userID string) (AutomationView, error)
 }
+
+// StepUp reports whether the caller's sign-in is fresh enough at the moment it
+// is asked. The book asks under its locks, so a sign-in that expired in the
+// wait is refused. It must not use the database: the book holds a connection.
+// Nil refuses.
+type StepUp func() bool
 
 // AgentUsable reports whether a person may run an agent.
 type AgentUsable func(ctx context.Context, userID, agentID string) (domain.PlanApproval, bool, error)
@@ -296,7 +302,8 @@ func ListAutomations(ctx context.Context, book AutomationBook, access Access) ([
 
 // GetAutomation returns one of the caller's own automations.
 func GetAutomation(ctx context.Context, book AutomationBook, access Access, id string) (AutomationView, error) {
-	if err := automationRoute(access, id, "task:view", "automation:view"); err != nil {
+	id, err := automationRoute(access, id, "task:view", "automation:view")
+	if err != nil {
 		return AutomationView{}, err
 	}
 	return book.GetAutomation(ctx, access, id)
@@ -329,8 +336,8 @@ func CreateAutomation(ctx context.Context, book AutomationBook, access Access, i
 		return AutomationView{}, err
 	}
 	if in.TemplateID != "" {
-		if _, err := uuid.Parse(in.TemplateID); err != nil {
-			return AutomationView{}, ErrTask
+		if in.TemplateID, err = canonicalID(in.TemplateID); err != nil {
+			return AutomationView{}, err
 		}
 		return book.CreateAutomation(ctx, access, in)
 	}
@@ -345,8 +352,9 @@ func CreateAutomation(ctx context.Context, book AutomationBook, access Access, i
 
 // UpdateAutomation checks each given field and edits one of the caller's own
 // automations. The book checks the merged values under its locks.
-func UpdateAutomation(ctx context.Context, book AutomationBook, access Access, id string, in UpdateAutomationInput, steppedUp bool, usable AgentUsable) (AutomationView, error) {
-	if err := automationRoute(access, id, "task:view", "task:edit", "automation:view", "automation:edit"); err != nil {
+func UpdateAutomation(ctx context.Context, book AutomationBook, access Access, id string, in UpdateAutomationInput, stepUp StepUp, usable AgentUsable) (AutomationView, error) {
+	id, err := automationRoute(access, id, "task:view", "task:edit", "automation:view", "automation:edit")
+	if err != nil {
 		return AutomationView{}, err
 	}
 	if in.Name != nil {
@@ -362,6 +370,10 @@ func UpdateAutomation(ctx context.Context, book AutomationBook, access Access, i
 			return AutomationView{}, err
 		}
 		in.TimeZone = &zone
+	}
+	if in.Spec != nil {
+		spec := strings.TrimSpace(*in.Spec)
+		in.Spec = &spec
 	}
 	if in.Kind != nil {
 		switch *in.Kind {
@@ -381,8 +393,8 @@ func UpdateAutomation(ctx context.Context, book AutomationBook, access Access, i
 		return AutomationView{}, domain.ErrBudget
 	}
 	if in.AgentID != nil {
-		agent := strings.TrimSpace(*in.AgentID)
-		if _, err := uuid.Parse(agent); err != nil {
+		agent, err := canonicalID(strings.TrimSpace(*in.AgentID))
+		if err != nil {
 			return AutomationView{}, domain.ErrAgent
 		}
 		if err := agentUsable(ctx, usable, access, agent); err != nil {
@@ -390,26 +402,28 @@ func UpdateAutomation(ctx context.Context, book AutomationBook, access Access, i
 		}
 		in.AgentID = &agent
 	}
-	return book.UpdateAutomation(ctx, access, id, in, steppedUp)
+	return book.UpdateAutomation(ctx, access, id, in, stepUp)
 }
 
 // SetAutomationMode switches one of the caller's own automations on or off.
-// On needs steppedUp; the book checks it after the owner, so another person
+// On needs stepUp; the book asks it after the owner check, so another person
 // learns nothing.
-func SetAutomationMode(ctx context.Context, book AutomationBook, access Access, id, mode string, steppedUp bool) (AutomationView, error) {
-	if err := automationRoute(access, id, "task:view", "task:edit", "automation:view", "automation:edit"); err != nil {
+func SetAutomationMode(ctx context.Context, book AutomationBook, access Access, id, mode string, stepUp StepUp) (AutomationView, error) {
+	id, err := automationRoute(access, id, "task:view", "task:edit", "automation:view", "automation:edit")
+	if err != nil {
 		return AutomationView{}, err
 	}
 	if mode != domain.ModeOn && mode != domain.ModeOff {
 		return AutomationView{}, domain.ErrInput
 	}
-	return book.SetAutomationMode(ctx, access, id, mode, steppedUp)
+	return book.SetAutomationMode(ctx, access, id, mode, stepUp)
 }
 
 // DeleteAutomation removes one of the caller's own automations and its fires.
 // Its tasks and its template stay. It needs the delete names, not the edit names.
 func DeleteAutomation(ctx context.Context, book AutomationBook, access Access, id string) error {
-	if err := automationRoute(access, id, "task:view", "task:delete", "automation:view", "automation:delete"); err != nil {
+	id, err := automationRoute(access, id, "task:view", "task:delete", "automation:view", "automation:delete")
+	if err != nil {
 		return err
 	}
 	return book.DeleteAutomation(ctx, access, id)
@@ -418,7 +432,8 @@ func DeleteAutomation(ctx context.Context, book AutomationBook, access Access, i
 // DuplicateAutomation copies one of the caller's own automations, with its
 // template, into a new automation that starts off.
 func DuplicateAutomation(ctx context.Context, book AutomationBook, access Access, id string) (AutomationView, error) {
-	if err := automationRoute(access, id, "task:create", "task:view", "automation:create", "automation:view"); err != nil {
+	id, err := automationRoute(access, id, "task:create", "task:view", "automation:create", "automation:view")
+	if err != nil {
 		return AutomationView{}, err
 	}
 	return book.DuplicateAutomation(ctx, access, id)
@@ -426,7 +441,8 @@ func DuplicateAutomation(ctx context.Context, book AutomationBook, access Access
 
 // ListAutomationRuns returns the newest fires of one of the caller's own automations.
 func ListAutomationRuns(ctx context.Context, book AutomationBook, access Access, id string, limit int) ([]AutomationRun, error) {
-	if err := automationRoute(access, id, "task:view", "automation:view"); err != nil {
+	id, err := automationRoute(access, id, "task:view", "automation:view")
+	if err != nil {
 		return nil, err
 	}
 	if limit < 1 || limit > MaxRunsLimit {
@@ -438,7 +454,8 @@ func ListAutomationRuns(ctx context.Context, book AutomationBook, access Access,
 // RunAutomation is a person's run now of one of their own automations. The
 // bool is true when the dedup key already opened the task.
 func RunAutomation(ctx context.Context, book AutomationBook, gate AutoGate, access Access, id, dedup string, values map[string]string) (string, bool, error) {
-	if err := automationRoute(access, id, "task:create", "task:view", "task:edit", "automation:view", "automation:edit"); err != nil {
+	id, err := automationRoute(access, id, "task:create", "task:view", "task:edit", "automation:view", "automation:edit")
+	if err != nil {
 		return "", false, err
 	}
 	return FireManual(ctx, book, gate, access, id, dedup, values)
@@ -447,11 +464,12 @@ func RunAutomation(ctx context.Context, book AutomationBook, gate AutoGate, acce
 // ReassignAutomation is Reassign that also returns the automation, without its
 // template unless the caller is the new owner.
 func ReassignAutomation(ctx context.Context, book AutomationBook, access Access, id, userID string) (AutomationView, error) {
-	if err := automationRoute(access, id, "members:manage"); err != nil {
+	id, err := automationRoute(access, id, "members:manage")
+	if err != nil {
 		return AutomationView{}, err
 	}
-	if _, err := uuid.Parse(userID); err != nil {
-		return AutomationView{}, ErrTask
+	if userID, err = canonicalID(userID); err != nil {
+		return AutomationView{}, err
 	}
 	return book.ReassignAutomation(ctx, access, id, userID)
 }
@@ -459,6 +477,10 @@ func ReassignAutomation(ctx context.Context, book AutomationBook, access Access,
 // DraftAutomation prefills a new automation from a Done task the caller can
 // see. It writes nothing.
 func DraftAutomation(ctx context.Context, view Viewer, access Access, taskID string) (AutomationDraft, error) {
+	taskID, err := canonicalID(taskID)
+	if err != nil {
+		return AutomationDraft{}, err
+	}
 	task, err := ViewTask(ctx, view, access, taskID)
 	if err != nil {
 		return AutomationDraft{}, err
@@ -484,17 +506,25 @@ func DraftAutomation(ctx context.Context, view Viewer, access Access, taskID str
 	return draft, nil
 }
 
-func automationRoute(access Access, id string, names ...string) error {
+// automationRoute checks the caller's names and returns the canonical id.
+func automationRoute(access Access, id string, names ...string) (string, error) {
 	if err := automationAccess(access); err != nil {
-		return err
+		return "", err
 	}
 	if !holdsAll(access.Allow, names...) {
-		return ErrAccess
+		return "", ErrAccess
 	}
-	if _, err := uuid.Parse(id); err != nil {
-		return ErrTask
+	return canonicalID(id)
+}
+
+// canonicalID is the lowercase dashed form of id. uuid.Parse also takes the
+// urn form, which Postgres refuses, and uppercase, which no saved id equals.
+func canonicalID(id string) (string, error) {
+	parsed, err := uuid.Parse(id)
+	if err != nil {
+		return "", ErrTask
 	}
-	return nil
+	return parsed.String(), nil
 }
 
 func holdsAll(list string, names ...string) bool {
@@ -511,7 +541,7 @@ func checkTemplate(in domain.Template) (domain.Template, error) {
 	if err != nil {
 		return domain.Template{}, err
 	}
-	if _, err := uuid.Parse(normalized.AgentID); err != nil {
+	if normalized.AgentID, err = canonicalID(normalized.AgentID); err != nil {
 		return domain.Template{}, domain.ErrAgent
 	}
 	return normalized, nil

@@ -235,8 +235,11 @@ func (h Handler) updateAutomation(w http.ResponseWriter, r *http.Request) {
 	if !decodeAutomation(w, r, &in) {
 		return
 	}
-	// The store asks for it only for a budget raise on a template that runs on.
-	steppedUp := h.StepUp != nil && h.StepUp(r)
+	// The store asks it only for a budget raise on a template that runs on.
+	var stepUp app.StepUp
+	if in.Budget != nil {
+		stepUp = h.lockedStepUp(r)
+	}
 	view, err := app.UpdateAutomation(r.Context(), h.Automations, access, r.PathValue("id"), app.UpdateAutomationInput{
 		Name:       in.Name,
 		Kind:       in.Kind,
@@ -248,11 +251,22 @@ func (h Handler) updateAutomation(w http.ResponseWriter, r *http.Request) {
 		Outline:    in.Outline,
 		Deliveries: in.Deliveries,
 		Budget:     in.Budget,
-	}, steppedUp, h.AgentUsable)
+	}, stepUp, h.AgentUsable)
 	if refuseAutomation(w, err) {
 		return
 	}
 	writeJSON(w, http.StatusOK, h.automationBody(view))
+}
+
+// lockedStepUp returns the step-up check a store makes under its locks. The
+// passkeys are read here, before the store takes a connection: reading them
+// under a lock would need a second one, and enough waiting requests would then
+// hold the whole pool. Only the age of the sign-in is left to check there.
+func (h Handler) lockedStepUp(r *http.Request) app.StepUp {
+	if h.Fresh == nil || h.StepUp == nil || !h.StepUp(r) {
+		return nil
+	}
+	return func() bool { return h.Fresh(r) }
 }
 
 func (h Handler) deleteAutomation(w http.ResponseWriter, r *http.Request) {
@@ -275,9 +289,12 @@ func (h Handler) setAutomationMode(w http.ResponseWriter, r *http.Request) {
 	if !decodeAutomation(w, r, &in) {
 		return
 	}
-	// The store asks for it after the owner check, and only to switch on.
-	steppedUp := in.Mode == domain.ModeOn && h.StepUp != nil && h.StepUp(r)
-	view, err := app.SetAutomationMode(r.Context(), h.Automations, access, r.PathValue("id"), in.Mode, steppedUp)
+	// The store asks it after the owner check, and only to switch on.
+	var stepUp app.StepUp
+	if in.Mode == domain.ModeOn {
+		stepUp = h.lockedStepUp(r)
+	}
+	view, err := app.SetAutomationMode(r.Context(), h.Automations, access, r.PathValue("id"), in.Mode, stepUp)
 	if refuseAutomation(w, err) {
 		return
 	}

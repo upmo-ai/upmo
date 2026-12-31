@@ -976,6 +976,10 @@ func buildHandler(
 		Stream:       streams,
 		Metrics:      reg,
 		StepUp:       stepUp,
+		Fresh: func(r *http.Request) bool {
+			person, ok := identity.SessionFrom(r.Context())
+			return ok && ideps.identity.Fresh(identity.Session{SignedIn: person.SignedIn})
+		},
 		TaskWorkerRegistered: func() bool {
 			return ideps.taskWorkerRegistered
 		},

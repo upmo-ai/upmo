@@ -153,7 +153,7 @@ func Fill(goal string, values map[string]string) (string, error) {
 	}
 	for _, name := range names {
 		value := strings.TrimSpace(values[name])
-		if value == "" || utf8.RuneCountInString(value) > SpecRunes || strings.Contains(value, "{{") {
+		if value == "" || utf8.RuneCountInString(value) > SpecRunes || strings.Contains(value, "{{") || strings.ContainsRune(value, 0) {
 			return "", ErrSlot
 		}
 		goal = strings.ReplaceAll(goal, "{{"+name+"}}", value)

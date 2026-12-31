@@ -10,6 +10,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -44,6 +45,8 @@ type stepUpEnv struct {
 	ctx     context.Context
 	ada     string
 	cookie  string
+	// later moves the brain's clock past stepUpNow.
+	later *atomic.Int64
 }
 
 func newStepUpEnv(t *testing.T) *stepUpEnv {
@@ -73,7 +76,8 @@ func newStepUpEnv(t *testing.T) *stepUpEnv {
 	if err != nil {
 		t.Fatal(err)
 	}
-	now := func() time.Time { return stepUpNow }
+	later := new(atomic.Int64)
+	now := func() time.Time { return stepUpNow.Add(time.Duration(later.Load())) }
 	handler, err := routesAt(now, pool, cfg, log, boxes, work, notices.Store{Pool: pool}, nil, nil, nil, nil)
 	if err != nil {
 		t.Fatal(err)
@@ -102,7 +106,7 @@ func newStepUpEnv(t *testing.T) *stepUpEnv {
 	if err != nil {
 		t.Fatal(err)
 	}
-	return &stepUpEnv{owner: owner, handler: handler, ctx: ctx, ada: ada, cookie: cookie}
+	return &stepUpEnv{owner: owner, handler: handler, ctx: ctx, ada: ada, cookie: cookie, later: later}
 }
 
 type parkedReply struct {
@@ -513,5 +517,80 @@ func TestStepUpAutomations(t *testing.T) {
 		if got := state(); got != change.after {
 			t.Fatalf("after stale %s = %s, want %s", change.name, got, change.after)
 		}
+	}
+}
+
+// A sign-in that leaves the step-up window while the request waits for its
+// lock is refused, and more waiting requests than the pool has connections
+// all get their answer: the check under the lock needs no second connection.
+func TestStepUpAutomationsExpiresDuringLockWait(t *testing.T) {
+	e := newStepUpEnv(t)
+	agent := e.text(t, `INSERT INTO agents.agents (owner_user_id, name, slug) VALUES ($1::uuid, 'Helper', 'helper') RETURNING id::text`, e.ada)
+	made := e.call(http.MethodPost, "/api/automations", `{"name":"Morning digest","kind":"cron","spec":"0 9 * * 1-5","goal":"Summarize open items","agent_id":"`+agent+`","budget":2000000}`)
+	var item struct {
+		ID string `json:"id"`
+	}
+	if err := json.Unmarshal(made.Body.Bytes(), &item); err != nil || made.Code != http.StatusCreated {
+		t.Fatalf("create = %d %s %v", made.Code, made.Body.String(), err)
+	}
+	mode := func() string {
+		return e.text(t, `SELECT mode FROM tasks.automations WHERE id = $1::uuid`, item.ID)
+	}
+	const requests, connections = 8, 4 // pgtest.App opens 4
+	// switchOn sends the requests, runs change once every pool connection
+	// waits on the row, and returns the answers.
+	switchOn := func(change func()) []*httptest.ResponseRecorder {
+		t.Helper()
+		ctx, cancel := context.WithTimeout(e.ctx, 30*time.Second)
+		defer cancel()
+		tx, err := e.owner.Begin(ctx)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer func() { _ = tx.Rollback(e.ctx) }()
+		if _, err := tx.Exec(ctx, `SELECT 1 FROM tasks.automations WHERE id = $1::uuid FOR UPDATE`, item.ID); err != nil {
+			t.Fatal(err)
+		}
+		done := make(chan *httptest.ResponseRecorder, requests)
+		for range requests {
+			go func() { done <- e.call(http.MethodPost, "/api/automations/"+item.ID+"/mode", `{"mode":"on"}`) }()
+		}
+		for waiting := 0; waiting < connections; time.Sleep(10 * time.Millisecond) {
+			if err := e.owner.QueryRow(ctx, `SELECT count(*) FROM pg_stat_activity WHERE datname = current_database() AND wait_event_type = 'Lock'`).Scan(&waiting); err != nil {
+				t.Fatalf("%d requests wait on the row, want %d: %v", waiting, connections, err)
+			}
+		}
+		change()
+		if err := tx.Commit(ctx); err != nil {
+			t.Fatal(err)
+		}
+		answers := []*httptest.ResponseRecorder{}
+		for range requests {
+			select {
+			case rec := <-done:
+				answers = append(answers, rec)
+			case <-ctx.Done():
+				t.Fatalf("%d of %d requests answered: the pool is stuck", len(answers), requests)
+			}
+		}
+		return answers
+	}
+
+	e.as(t, "passkey", stepUpTen)
+	for _, rec := range switchOn(func() { e.later.Store(int64(11 * time.Minute)) }) {
+		refusedStepUp(t, "switch on after the window", rec)
+	}
+	if got := mode(); got != "off" {
+		t.Fatalf("mode after refused switch-ons = %s, want off", got)
+	}
+
+	e.later.Store(0)
+	for _, rec := range switchOn(func() {}) {
+		if rec.Code != http.StatusOK {
+			t.Errorf("fresh switch on = %d %s, want 200", rec.Code, rec.Body.String())
+		}
+	}
+	if got := mode(); got != "on" {
+		t.Fatalf("mode after fresh switch-ons = %s, want on", got)
 	}
 }

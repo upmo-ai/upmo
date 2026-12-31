@@ -102,11 +102,32 @@ func (s Store) Fire(ctx context.Context, access app.Access, in app.FireInput) (s
 		FROM tasks.automations
 		WHERE id = $1::uuid AND owner_user_id = $2::uuid
 		FOR UPDATE`, in.AutomationID, access.UserID).Scan(&mode, &kind)
+	// A runner fire completes a scheduler claim. An edit, a switch-off, a
+	// reassign or a delete that ended the claim since the scheduler read it
+	// leaves the runner nothing to open, whatever else changed.
+	claimEnded := domain.NotOpened{Outcome: domain.OutcomeSkipped, Reason: domain.ReasonDisabled}
 	if errors.Is(err, pgx.ErrNoRows) {
+		if in.Runner {
+			return "", false, claimEnded
+		}
 		return "", false, app.ErrGone
 	}
 	if err != nil {
 		return "", false, fmt.Errorf("tasks: lock automation: %w", err)
+	}
+	var existing *string
+	var outcome, reason string
+	err = tx.QueryRow(ctx, `
+		SELECT task_id::text, outcome, reason
+		FROM tasks.automation_fires
+		WHERE automation_id = $1::uuid AND dedup_key = $2`, in.AutomationID, in.Dedup).Scan(&existing, &outcome, &reason)
+	if err != nil && !errors.Is(err, pgx.ErrNoRows) {
+		return "", false, fmt.Errorf("tasks: dedup: %w", err)
+	}
+	fired := err == nil
+	pending := in.Runner && fired && outcome == domain.OutcomePending && reason == "scheduled"
+	if in.Runner && !pending {
+		return "", false, claimEnded
 	}
 	if mode != domain.ModeOn {
 		return "", false, domain.ErrMode
@@ -128,36 +149,17 @@ func (s Store) Fire(ctx context.Context, access app.Access, in app.FireInput) (s
 			return "", false, domain.ErrSelf
 		}
 	}
-	var existing *string
-	pending := false
-	var outcome, reason string
-	err = tx.QueryRow(ctx, `
-		SELECT task_id::text, outcome, reason
-		FROM tasks.automation_fires
-		WHERE automation_id = $1::uuid AND dedup_key = $2`, in.AutomationID, in.Dedup).Scan(&existing, &outcome, &reason)
-	// A runner fire completes a scheduler claim. An edit, a switch-off or a
-	// reassign that ended the claim leaves the runner nothing to open.
-	if in.Runner && (errors.Is(err, pgx.ErrNoRows) || err == nil && (outcome != domain.OutcomePending || reason != "scheduled")) {
-		return "", false, domain.NotOpened{Outcome: domain.OutcomeSkipped, Reason: domain.ReasonDisabled}
-	}
-	if err == nil {
-		if outcome == domain.OutcomePending && reason == "scheduled" && in.Runner {
-			pending = true
-		} else {
-			if err := tx.Commit(ctx); err != nil {
-				return "", false, err
-			}
-			if outcome == domain.OutcomePending {
-				return "", false, app.ErrBusy
-			}
-			if existing == nil {
-				return "", true, domain.NotOpened{Outcome: outcome, Reason: reason}
-			}
-			return *existing, true, nil
+	if fired && !pending {
+		if err := tx.Commit(ctx); err != nil {
+			return "", false, err
 		}
-	}
-	if err != nil && !errors.Is(err, pgx.ErrNoRows) {
-		return "", false, fmt.Errorf("tasks: dedup: %w", err)
+		if outcome == domain.OutcomePending {
+			return "", false, app.ErrBusy
+		}
+		if existing == nil {
+			return "", true, domain.NotOpened{Outcome: outcome, Reason: reason}
+		}
+		return *existing, true, nil
 	}
 	if pending {
 		var open bool
@@ -737,9 +739,10 @@ func (s Store) CreateAutomation(ctx context.Context, access app.Access, in app.C
 
 // DuplicateAutomation copies one of the caller's own automations, with a copy
 // of its template, steps and deliveries, into a new automation that starts
-// off with no key, no failures and no reason.
+// off with no key, no failures and no reason. Repeatable Read gives every read
+// one snapshot, so an edit that commits in between cannot split the copy.
 func (s Store) DuplicateAutomation(ctx context.Context, access app.Access, id string) (app.AutomationView, error) {
-	tx, err := s.begin(ctx, access)
+	tx, err := s.beginWith(ctx, access, pgx.TxOptions{IsoLevel: pgx.RepeatableRead})
 	if err != nil {
 		return app.AutomationView{}, err
 	}
@@ -831,9 +834,9 @@ func insertAutomationTx(ctx context.Context, tx pgx.Tx, owner, templateID, name,
 // UpdateAutomation edits one of the caller's own automations and its
 // template. It locks the template first and then every automation on it, the
 // order tasks.reassign_automation takes, and refuses a budget raise while any
-// of them is on unless steppedUp. Changing the schedule ends the pending
+// of them is on unless stepUp, asked under those locks. Changing the schedule ends the pending
 // claims of the scheduler.
-func (s Store) UpdateAutomation(ctx context.Context, access app.Access, id string, in app.UpdateAutomationInput, steppedUp bool) (app.AutomationView, error) {
+func (s Store) UpdateAutomation(ctx context.Context, access app.Access, id string, in app.UpdateAutomationInput, stepUp app.StepUp) (app.AutomationView, error) {
 	tx, err := s.begin(ctx, access)
 	if err != nil {
 		return app.AutomationView{}, err
@@ -942,7 +945,7 @@ func (s Store) UpdateAutomation(ctx context.Context, access app.Access, id strin
 			}
 		}
 	}
-	if template.Budget > saved.Budget && anyOn && !steppedUp {
+	if template.Budget > saved.Budget && anyOn && (stepUp == nil || !stepUp()) {
 		return app.AutomationView{}, app.ErrStepUp
 	}
 	if templateChanged {
@@ -1011,7 +1014,7 @@ func (s Store) UpdateAutomation(ctx context.Context, access app.Access, id strin
 // SetAutomationMode switches one of the caller's own automations on or off.
 // The owner check comes first, so another person gets ErrGone before the
 // step-up and the no-op. Off ends the scheduler's pending claims.
-func (s Store) SetAutomationMode(ctx context.Context, access app.Access, id, mode string, steppedUp bool) (app.AutomationView, error) {
+func (s Store) SetAutomationMode(ctx context.Context, access app.Access, id, mode string, stepUp app.StepUp) (app.AutomationView, error) {
 	tx, err := s.begin(ctx, access)
 	if err != nil {
 		return app.AutomationView{}, err
@@ -1029,7 +1032,7 @@ func (s Store) SetAutomationMode(ctx context.Context, access app.Access, id, mod
 	if err != nil {
 		return app.AutomationView{}, fmt.Errorf("tasks: lock mode: %w", err)
 	}
-	if mode == domain.ModeOn && !steppedUp {
+	if mode == domain.ModeOn && (stepUp == nil || !stepUp()) {
 		return app.AutomationView{}, app.ErrStepUp
 	}
 	if current == mode {

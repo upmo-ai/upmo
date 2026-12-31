@@ -119,12 +119,16 @@ func newAutomationRig(t *testing.T) *automationRig {
 		},
 		TaskWorkerRegistered: func() bool { return !rig.workerDown.Load() },
 		StepUp:               func(*http.Request) bool { return rig.stepUp.Load() },
+		Fresh:                func(*http.Request) bool { return rig.stepUp.Load() },
 	}
 	mux := http.NewServeMux()
 	handler.Mount(mux, nil)
 	rig.handler = audit.Middleware(audit.Routes(), mux, appPool, "brain", nil, slog.New(slog.NewTextHandler(io.Discard, nil)))(mux)
 	return rig
 }
+
+// steppedUp is a fresh sign-in for a direct store call.
+func steppedUp() bool { return true }
 
 // idleRunner takes the queued first turn of a fired task and does nothing.
 type idleRunner struct{}
@@ -681,7 +685,7 @@ func TestAutomationsHTTPStepUpModeAndBudget(t *testing.T) {
 		t.Fatalf("create shared = %d %s", status, raw)
 	}
 	second := rig.automation(raw)
-	if _, err := rig.store.SetAutomationMode(ctx, alice, second.ID, domain.ModeOn, true); err != nil {
+	if _, err := rig.store.SetAutomationMode(ctx, alice, second.ID, domain.ModeOn, steppedUp); err != nil {
 		t.Fatal(err)
 	}
 	budget := func() int64 {
@@ -722,7 +726,7 @@ func TestAutomationsHTTPStepUpModeAndBudget(t *testing.T) {
 		t.Fatalf("event kind = %d %s, want 400", status, raw)
 	}
 	// With both off, a raise needs no step-up.
-	if _, err := rig.store.SetAutomationMode(ctx, alice, second.ID, domain.ModeOff, false); err != nil {
+	if _, err := rig.store.SetAutomationMode(ctx, alice, second.ID, domain.ModeOff, nil); err != nil {
 		t.Fatal(err)
 	}
 	if status, raw := rig.do(http.MethodPatch, path, aliceID, allNames, map[string]any{"budget": 4000000}); status != http.StatusOK || budget() != 4000000 {
@@ -821,7 +825,7 @@ func switchModes(t *testing.T, rig *automationRig) {
 func raceRaiseSwitchOn(t *testing.T, rig *automationRig, first, second automationBody, switchFirst bool) {
 	ctx := context.Background()
 	alice := app.Access{UserID: aliceID, Allow: allNames}
-	if _, err := rig.store.SetAutomationMode(ctx, alice, second.ID, domain.ModeOff, false); err != nil {
+	if _, err := rig.store.SetAutomationMode(ctx, alice, second.ID, domain.ModeOff, nil); err != nil {
 		t.Fatal(err)
 	}
 	before := rig.count(`SELECT budget FROM tasks.templates WHERE id = $1::uuid`, first.TemplateID)
@@ -867,7 +871,7 @@ func raceRaiseSwitchOn(t *testing.T, rig *automationRig, first, second automatio
 			t.Fatal(err)
 		}
 		go func() {
-			_, err := rig.store.SetAutomationMode(ctx, alice, second.ID, domain.ModeOn, true)
+			_, err := rig.store.SetAutomationMode(ctx, alice, second.ID, domain.ModeOn, steppedUp)
 			done <- err
 		}()
 	}
@@ -905,7 +909,7 @@ func TestAutomationsHTTPDeleteKeepsTasksAndTemplates(t *testing.T) {
 		t.Fatalf("create = %d %s", status, raw)
 	}
 	id := rig.automation(raw).ID
-	if _, err := rig.store.SetAutomationMode(ctx, alice, id, domain.ModeOn, true); err != nil {
+	if _, err := rig.store.SetAutomationMode(ctx, alice, id, domain.ModeOn, steppedUp); err != nil {
 		t.Fatal(err)
 	}
 	gate := app.AutoGate{Registered: func() bool { return true }, AgentUsable: func(context.Context, string, string) (domain.PlanApproval, bool, error) {
@@ -1356,5 +1360,223 @@ func waitBlocked(t *testing.T, pool *pgxpool.Pool, pid int32) {
 			t.Fatal("the race did not block")
 		case <-time.After(10 * time.Millisecond):
 		}
+	}
+}
+
+// blockOn holds the row lock query takes, sends send, runs change once send
+// waits on that lock, and returns send's answer.
+func blockOn(t *testing.T, rig *automationRig, query, id string, send func() string, change func()) string {
+	t.Helper()
+	ctx := context.Background()
+	tx, err := rig.owner.Begin(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = tx.Rollback(ctx) }()
+	var pid int32
+	if err := tx.QueryRow(ctx, query, id).Scan(&pid); err != nil {
+		t.Fatal(err)
+	}
+	done := make(chan string, 1)
+	go func() { done <- send() }()
+	waitBlocked(t, rig.owner, pid)
+	change()
+	if err := tx.Commit(ctx); err != nil {
+		t.Fatal(err)
+	}
+	return <-done
+}
+
+// A sign-in that expires while the request waits for its lock is stale.
+func TestAutomationsHTTPStepUpExpiresDuringLockWait(t *testing.T) {
+	rig := newAutomationRig(t)
+	item := rig.create(aliceID, digestBody())
+	path := "/api/automations/" + item.ID
+	send := func(method, path string, body any) func() string {
+		return func() string {
+			status, raw := rig.do(method, path, aliceID, allNames, body)
+			return fmt.Sprintf("%d %s", status, strings.TrimSpace(string(raw)))
+		}
+	}
+	expire := func() { rig.stepUp.Store(false) }
+	const refused = `403 {"error":"sign in again"}`
+
+	rig.stepUp.Store(true)
+	got := blockOn(t, rig, `SELECT pg_backend_pid() FROM tasks.automations WHERE id = $1::uuid FOR UPDATE`, item.ID, send(http.MethodPost, path+"/mode", map[string]any{"mode": "on"}), expire)
+	if mode := rig.text(`SELECT mode FROM tasks.automations WHERE id = $1::uuid`, item.ID); got != refused || mode != domain.ModeOff {
+		t.Errorf("switch on with a sign-in that expired in the wait = %s mode %s, want %s and off", got, mode, refused)
+	}
+
+	rig.switchOn(aliceID, item.ID)
+	rig.stepUp.Store(true)
+	got = blockOn(t, rig, `SELECT pg_backend_pid() FROM tasks.templates WHERE id = $1::uuid FOR UPDATE`, item.TemplateID, send(http.MethodPatch, path, map[string]any{"budget": 3000000}), expire)
+	if budget := rig.count(`SELECT budget FROM tasks.templates WHERE id = $1::uuid`, item.TemplateID); got != refused || budget != 2000000 {
+		t.Errorf("raise with a sign-in that expired in the wait = %s budget %d, want %s and 2000000", got, budget, refused)
+	}
+}
+
+// Whitespace around the saved spec is no new schedule: the pending claim and
+// the armed time stay, and nothing is recorded.
+func TestAutomationsHTTPEquivalentSpecKeepsTheClaim(t *testing.T) {
+	rig := newAutomationRig(t)
+	item := rig.create(aliceID, digestBody())
+	rig.switchOn(aliceID, item.ID)
+	rig.exec(`INSERT INTO tasks.automation_fires (automation_id, dedup_key, outcome, reason) VALUES ($1::uuid, 'cron:2026-01-05T09:00:00Z', 'pending', 'scheduled')`, item.ID)
+	rig.exec(`UPDATE tasks.automations SET scheduled_pending = true WHERE id = $1::uuid`, item.ID)
+	state := func() string {
+		return rig.text(`
+			SELECT concat_ws('|', a.spec, a.mode, a.armed_at, a.scheduled_pending, f.outcome, f.reason)
+			FROM tasks.automations AS a JOIN tasks.automation_fires AS f ON f.automation_id = a.id WHERE a.id = $1::uuid`, item.ID)
+	}
+	before := state()
+	status, raw := rig.do(http.MethodPatch, "/api/automations/"+item.ID, aliceID, allNames, map[string]any{"spec": "  0 9 * * 1-5\n"})
+	if status != http.StatusOK || rig.automation(raw).Spec != "0 9 * * 1-5" {
+		t.Fatalf("equivalent spec = %d %s, want 200 and 0 9 * * 1-5", status, raw)
+	}
+	if after := state(); after != before {
+		t.Errorf("after an equivalent spec = %s, want %s", after, before)
+	}
+	if n := rig.count(`SELECT count(*) FROM audit.pending WHERE action = 'automation.update' AND target_id = $1`, item.ID); n != 0 {
+		t.Errorf("update events = %d, want 0", n)
+	}
+	if n := rig.unrecorded(); n != 0 {
+		t.Errorf("unrecorded changes = %d, want 0", n)
+	}
+}
+
+// Every spelling uuid.Parse takes names the same row on every automation input.
+func TestAutomationsHTTPAcceptsEverySpellingOfAnID(t *testing.T) {
+	rig := newAutomationRig(t)
+	task := rig.seed(`
+		INSERT INTO tasks.tasks (owner_user_id, visibility, goal, status, budget, allow)
+		VALUES ($1::uuid, 'private', 'File the report', 'Done', 0, 'task:create,task:view,task:edit')
+		RETURNING id::text`, aliceID)
+	for _, spelling := range []struct {
+		name string
+		of   func(string) string
+	}{
+		{"urn", func(id string) string { return "urn:uuid:" + id }},
+		{"uppercase", strings.ToUpper},
+	} {
+		t.Run(spelling.name, func(t *testing.T) {
+			as := spelling.of
+			want := func(name string, status, wanted int, raw []byte) {
+				t.Helper()
+				if status != wanted {
+					t.Errorf("%s = %d %s, want %d", name, status, raw, wanted)
+				}
+			}
+			status, raw := rig.do(http.MethodPost, "/api/automations", aliceID, allNames, with(digestBody(), "agent_id", as(usableAgent)))
+			want("create with the agent", status, http.StatusCreated, raw)
+			item := rig.create(aliceID, digestBody())
+			status, raw = rig.do(http.MethodPost, "/api/automations", aliceID, allNames, map[string]any{"name": "Shared", "kind": "cron", "spec": "0 10 * * *", "template_id": as(item.TemplateID)})
+			want("create with the template", status, http.StatusCreated, raw)
+
+			path := "/api/automations/" + as(item.ID)
+			status, raw = rig.do(http.MethodGet, path, aliceID, allNames, nil)
+			want("read", status, http.StatusOK, raw)
+			status, raw = rig.do(http.MethodPatch, path, aliceID, allNames, map[string]any{"name": "Renamed"})
+			want("edit", status, http.StatusOK, raw)
+			// The saved agent in another spelling changes nothing.
+			status, raw = rig.do(http.MethodPatch, path, aliceID, allNames, map[string]any{"agent_id": as(usableAgent)})
+			want("edit the agent", status, http.StatusOK, raw)
+			if n := rig.count(`SELECT count(*) FROM audit.pending WHERE action = 'automation.update' AND target_id = $1`, item.ID); n != 1 {
+				t.Errorf("update events = %d, want 1 for the name", n)
+			}
+			rig.stepUp.Store(true)
+			status, raw = rig.do(http.MethodPost, path+"/mode", aliceID, allNames, map[string]any{"mode": "on"})
+			rig.stepUp.Store(false)
+			want("switch on", status, http.StatusOK, raw)
+			status, raw = rig.do(http.MethodPost, path+"/run", aliceID, allNames, nil)
+			want("run", status, http.StatusCreated, raw)
+			status, raw = rig.do(http.MethodGet, path+"/runs", aliceID, allNames, nil)
+			want("runs", status, http.StatusOK, raw)
+			status, raw = rig.do(http.MethodPost, path+"/duplicate", aliceID, allNames, nil)
+			want("duplicate", status, http.StatusCreated, raw)
+			status, raw = rig.do(http.MethodPost, path+"/reassign", managerID, "members:manage", map[string]any{"owner_user_id": as(bobID)})
+			want("reassign", status, http.StatusOK, raw)
+			status, raw = rig.do(http.MethodDelete, path, bobID, allNames, nil)
+			want("delete", status, http.StatusNoContent, raw)
+			status, raw = rig.do(http.MethodPost, "/api/tasks/"+as(task)+"/automate", aliceID, allNames, nil)
+			want("draft", status, http.StatusOK, raw)
+		})
+	}
+}
+
+// Postgres text holds no NUL, so it is refused as input before any write.
+func TestAutomationsHTTPRefusesNUL(t *testing.T) {
+	rig := newAutomationRig(t)
+	item := rig.create(aliceID, with(digestBody(), "goal", "Report for {{region}}"))
+	rig.switchOn(aliceID, item.ID)
+	rows := rig.rows(aliceID)
+	for field, value := range map[string]any{"goal": "Sum\x00marize", "outline": []string{"Gather\x00"}, "deliveries": []string{"dig\x00est.md"}} {
+		if status, raw := rig.do(http.MethodPost, "/api/automations", aliceID, allNames, with(digestBody(), field, value)); status != http.StatusBadRequest {
+			t.Errorf("create with a NUL in %s = %d %s, want 400", field, status, raw)
+		}
+		if status, raw := rig.do(http.MethodPatch, "/api/automations/"+item.ID, aliceID, allNames, map[string]any{field: value}); status != http.StatusBadRequest {
+			t.Errorf("edit with a NUL in %s = %d %s, want 400", field, status, raw)
+		}
+	}
+	if got := rig.rows(aliceID); got != rows {
+		t.Errorf("rows after refused NULs = %s, want %s", got, rows)
+	}
+	for range domain.BreakerLimit {
+		if status, _, raw := rig.run(aliceID, item.ID, "", map[string]any{"values": map[string]string{"region": "EM\x00EA"}}); status != http.StatusBadRequest {
+			t.Errorf("run with a NUL = %d %s, want 400", status, raw)
+		}
+	}
+	if got := rig.text(`SELECT concat_ws('/', failures, mode, (SELECT count(*) FROM tasks.automation_fires WHERE automation_id = a.id)) FROM tasks.automations AS a WHERE id = $1::uuid`, item.ID); got != "0/on/0" {
+		t.Errorf("after refused runs = %s, want 0/on/0", got)
+	}
+}
+
+// An edit that commits between the duplicate's reads never splits the copy
+// between the old template and the new lists.
+func TestAutomationsHTTPDuplicateReadsOneSnapshot(t *testing.T) {
+	rig := newAutomationRig(t)
+	ctx := context.Background()
+	item := rig.create(aliceID, digestBody())
+	tx, err := rig.owner.Begin(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = tx.Rollback(ctx) }()
+	// The duplicate reads the template, then waits here for the steps.
+	if _, err := tx.Exec(ctx, `LOCK TABLE tasks.template_steps IN ACCESS EXCLUSIVE MODE`); err != nil {
+		t.Fatal(err)
+	}
+	var pid int32
+	if err := tx.QueryRow(ctx, `SELECT pg_backend_pid()`).Scan(&pid); err != nil {
+		t.Fatal(err)
+	}
+	type answer struct {
+		status int
+		raw    []byte
+	}
+	done := make(chan answer, 1)
+	go func() {
+		status, raw := rig.do(http.MethodPost, "/api/automations/"+item.ID+"/duplicate", aliceID, allNames, nil)
+		done <- answer{status, raw}
+	}()
+	waitBlocked(t, rig.owner, pid)
+	for _, stmt := range []string{
+		`UPDATE tasks.templates SET goal = 'New goal', budget = 1000000 WHERE id = $1::uuid`,
+		`UPDATE tasks.template_steps SET title = 'New ' || title WHERE template_id = $1::uuid`,
+		`UPDATE tasks.template_deliveries SET target = 'new.md' WHERE template_id = $1::uuid`,
+	} {
+		if _, err := tx.Exec(ctx, stmt, item.TemplateID); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := tx.Commit(ctx); err != nil {
+		t.Fatal(err)
+	}
+	got := <-done
+	if got.status != http.StatusCreated {
+		t.Fatalf("duplicate = %d %s", got.status, got.raw)
+	}
+	copied := rig.automation(got.raw).Template
+	if text := fmt.Sprintf("%s|%d|%s|%s", copied.Goal, copied.Budget, strings.Join(copied.Outline, ","), strings.Join(copied.Deliveries, ",")); text != "Summarize open items|2000000|Gather,Write|digest.md" {
+		t.Fatalf("copy = %s, want Summarize open items|2000000|Gather,Write|digest.md", text)
 	}
 }

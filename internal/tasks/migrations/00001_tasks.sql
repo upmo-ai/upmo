@@ -2225,9 +2225,10 @@ DECLARE
   v_user uuid := NULLIF(current_setting('upmo.user_id', true), '')::uuid;
   v_allow text[] := string_to_array(NULLIF(current_setting('upmo.allow', true), ''), ',');
   -- tasks.reassign_automation runs as the table owner with this setting on.
+  -- An unset setting is NULL, which must read as off, not as unknown.
   v_reassign boolean := current_user = pg_catalog.pg_get_userbyid(
       (SELECT relowner FROM pg_catalog.pg_class WHERE oid = 'tasks.automations'::regclass))
-    AND current_setting('upmo.automation_reassign', true) = 'on';
+    AND current_setting('upmo.automation_reassign', true) IS NOT DISTINCT FROM 'on';
 BEGIN
   IF TG_OP = 'UPDATE' AND NOT v_reassign THEN
     -- Only the owner, holding both edit names, changes what an automation does.
@@ -2258,7 +2259,9 @@ BEGIN
 	-- The scheduler persists FirstDue(armed_at) before it fires; past once targets remain eligible for a missed result.
     IF NEW.owner_user_id IS DISTINCT FROM NULLIF(current_setting('upmo.user_id', true), '')::uuid
       OR ('task:view' = ANY (string_to_array(NULLIF(current_setting('upmo.allow', true), ''), ','))) IS NOT TRUE
-      OR ('automation:view' = ANY (string_to_array(NULLIF(current_setting('upmo.allow', true), ''), ','))) IS NOT TRUE THEN
+      OR ('automation:view' = ANY (string_to_array(NULLIF(current_setting('upmo.allow', true), ''), ','))) IS NOT TRUE
+      OR ('task:edit' = ANY (v_allow)) IS NOT TRUE
+      OR ('automation:edit' = ANY (v_allow)) IS NOT TRUE THEN
       RAISE EXCEPTION 'tasks: automation owner' USING ERRCODE = '42501';
     END IF;
     PERFORM pg_advisory_xact_lock(hashtextextended('tasks:automations:' || NEW.owner_user_id::text, 0::bigint));
@@ -2317,7 +2320,7 @@ BEGIN
   UPDATE tasks.automations
   SET failures = CASE WHEN p_failed THEN failures + 1 ELSE 0 END,
       mode = CASE WHEN p_failed AND failures + 1 >= 3 THEN 'off' ELSE mode END,
-      reason = CASE WHEN p_failed AND failures + 1 >= 3 THEN 'breaker' ELSE reason END
+      reason = CASE WHEN p_failed AND failures + 1 >= 3 AND reason <> 'owner_left' THEN 'breaker' ELSE reason END
   WHERE id = p_id
     AND owner_user_id = NULLIF(current_setting('upmo.user_id', true), '')::uuid;
   GET DIAGNOSTICS v_rows = ROW_COUNT;

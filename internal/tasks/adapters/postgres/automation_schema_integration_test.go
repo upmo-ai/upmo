@@ -1167,6 +1167,9 @@ func TestAutomationSchedulerDownDropsObjects(t *testing.T) {
 	}
 }
 
+// steppedUp is a fresh sign-in for a direct store call.
+func steppedUp() bool { return true }
+
 const schemaAgent = "018f3b2c-7a10-7c4a-8e11-aaaaaaaaaaaa"
 
 // Example 4.b, database side: only the owner holding both edit names changes
@@ -1537,7 +1540,7 @@ func raceReassignEdit(t *testing.T, owner *pgxpool.Pool, store postgres.Store, e
 	budget := int64(41)
 	done := make(chan error, 1)
 	go func() {
-		_, err := store.UpdateAutomation(ctx, ownerAccess, id, app.UpdateAutomationInput{Budget: &budget}, true)
+		_, err := store.UpdateAutomation(ctx, ownerAccess, id, app.UpdateAutomationInput{Budget: &budget}, steppedUp)
 		done <- err
 	}()
 	waitAutomationBlocked(t, owner, pid)
@@ -1583,7 +1586,7 @@ func TestPendingClaimsCanceledOnEditAndReassign(t *testing.T) {
 	// A new schedule ends the claim and stays on.
 	rescheduled := claimed("Rescheduled")
 	spec := "0 10 * * *"
-	if _, err := store.UpdateAutomation(ctx, ownerAccess, rescheduled, app.UpdateAutomationInput{Spec: &spec}, false); err != nil {
+	if _, err := store.UpdateAutomation(ctx, ownerAccess, rescheduled, app.UpdateAutomationInput{Spec: &spec}, nil); err != nil {
 		t.Fatal(err)
 	}
 	if got := fireState(t, owner, rescheduled, staleKey); got != "skipped/rescheduled" || pendingOf(rescheduled) {
@@ -1596,7 +1599,7 @@ func TestPendingClaimsCanceledOnEditAndReassign(t *testing.T) {
 	// cron to once: the stale cron claim's finalize must not switch the once off.
 	toOnce := claimed("To once")
 	once, target := domain.KindOnce, time.Now().UTC().Add(48*time.Hour).Truncate(time.Minute).Format(time.RFC3339)
-	if _, err := store.UpdateAutomation(ctx, ownerAccess, toOnce, app.UpdateAutomationInput{Kind: &once, Spec: &target}, false); err != nil {
+	if _, err := store.UpdateAutomation(ctx, ownerAccess, toOnce, app.UpdateAutomationInput{Kind: &once, Spec: &target}, nil); err != nil {
 		t.Fatal(err)
 	}
 	if err := scheduler.FinalizeKeyForTest(ctx, postgres.DueAutomation{ID: toOnce, OwnerID: ownerUser}, staleKey); err != nil {
@@ -1612,7 +1615,7 @@ func TestPendingClaimsCanceledOnEditAndReassign(t *testing.T) {
 	// cron to webhook and back: the claim ends, and leaving webhook drops the key.
 	hook := claimed("To webhook")
 	webhook, hookSpec := domain.KindWebhook, "hook"
-	if _, err := store.UpdateAutomation(ctx, ownerAccess, hook, app.UpdateAutomationInput{Kind: &webhook, Spec: &hookSpec}, false); err != nil {
+	if _, err := store.UpdateAutomation(ctx, ownerAccess, hook, app.UpdateAutomationInput{Kind: &webhook, Spec: &hookSpec}, nil); err != nil {
 		t.Fatal(err)
 	}
 	if got := fireState(t, owner, hook, staleKey); got != "skipped/rescheduled" || pendingOf(hook) {
@@ -1622,7 +1625,7 @@ func TestPendingClaimsCanceledOnEditAndReassign(t *testing.T) {
 		t.Fatal(err)
 	}
 	cron, cronSpec := domain.KindCron, "0 9 * * *"
-	if _, err := store.UpdateAutomation(ctx, ownerAccess, hook, app.UpdateAutomationInput{Kind: &cron, Spec: &cronSpec}, false); err != nil {
+	if _, err := store.UpdateAutomation(ctx, ownerAccess, hook, app.UpdateAutomationInput{Kind: &cron, Spec: &cronSpec}, nil); err != nil {
 		t.Fatal(err)
 	}
 	if taskBool(t, owner, `SELECT key_hash IS NOT NULL FROM tasks.automations WHERE id = $1::uuid`, hook) {
@@ -1631,13 +1634,13 @@ func TestPendingClaimsCanceledOnEditAndReassign(t *testing.T) {
 
 	// Switching off ends the claim; switching on again does not revive it.
 	off := claimed("Switched off")
-	if _, err := store.SetAutomationMode(ctx, ownerAccess, off, domain.ModeOff, false); err != nil {
+	if _, err := store.SetAutomationMode(ctx, ownerAccess, off, domain.ModeOff, nil); err != nil {
 		t.Fatal(err)
 	}
 	if got := fireState(t, owner, off, staleKey); got != "skipped/disabled" || pendingOf(off) {
 		t.Fatalf("switched-off claim = %s pending:%t", got, pendingOf(off))
 	}
-	if _, err := store.SetAutomationMode(ctx, ownerAccess, off, domain.ModeOn, true); err != nil {
+	if _, err := store.SetAutomationMode(ctx, ownerAccess, off, domain.ModeOn, steppedUp); err != nil {
 		t.Fatal(err)
 	}
 	if err := scheduler.FinalizeKeyForTest(ctx, postgres.DueAutomation{ID: off, OwnerID: ownerUser}, staleKey); err != nil {
@@ -1813,4 +1816,142 @@ func templateCopy(t *testing.T, owner *pgxpool.Pool, id string) string {
 			(SELECT string_agg(title, ',' ORDER BY seq) FROM tasks.template_steps WHERE template_id = template.id),
 			(SELECT string_agg(target, ',' ORDER BY seq) FROM tasks.template_deliveries WHERE template_id = template.id))
 		FROM tasks.templates AS template WHERE template.id = $1::uuid`, id)
+}
+
+// owner_left outlives the failure threshold, and the field guard holds, when
+// the definer runs as the real table owner on a session that never set
+// upmo.automation_reassign.
+func TestOwnerLeftSurvivesTheBreakerUnderTheDefinerOwner(t *testing.T) {
+	ctx := context.Background()
+	owner := up(t)
+	store := postgres.Store{Pool: pgtest.App(t, owner)}
+	id := saveSchemaAutomation(t, store, "Left at the threshold", domain.KindCron)
+	if err := app.OwnerLeft(ctx, store, ownerAccess, ownerUser); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := owner.Exec(ctx, `UPDATE tasks.automations SET failures = 2 WHERE id = $1::uuid`, id); err != nil {
+		t.Fatal(err)
+	}
+	_, plainOwner := tableOwner(t, owner,
+		[]string{"tasks.automations", "tasks.automation_fires"},
+		[]string{"tasks.arm_automation()", "tasks.count_automation_fire(uuid, boolean)"}, true)
+
+	// The guard itself, as the table owner and with the setting unset.
+	for _, tc := range []struct {
+		name, change string
+		access       app.Access
+	}{
+		{"restored owner clears owner_left", `reason = ''`, ownerAccess},
+		{"restored owner trades owner_left for breaker", `reason = 'breaker'`, ownerAccess},
+		{"manager renames", `name = 'Renamed'`, app.Access{UserID: adminUser, Allow: ownerAccess.Allow + ",members:manage"}},
+	} {
+		tx := appTx(t, plainOwner, tc.access)
+		var unset bool
+		if err := tx.QueryRow(ctx, `SELECT current_setting('upmo.automation_reassign', true) IS NULL`).Scan(&unset); err != nil || !unset {
+			t.Fatalf("upmo.automation_reassign unset = %t %v, want true", unset, err)
+		}
+		if _, err := tx.Exec(ctx, `UPDATE tasks.automations SET `+tc.change+` WHERE id = $1::uuid`, id); sqlState(err) != "42501" {
+			t.Errorf("%s as the table owner = %v, want 42501", tc.name, err)
+		}
+		_ = tx.Rollback(ctx)
+	}
+
+	tx := appTx(t, store.Pool, ownerAccess)
+	defer func() { _ = tx.Rollback(ctx) }()
+	if _, err := tx.Exec(ctx, `SELECT tasks.count_automation_fire($1::uuid, true)`, id); err != nil {
+		t.Fatal(err)
+	}
+	if err := tx.Commit(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if failures, mode, reason := automationState(t, owner, id); failures != domain.BreakerLimit || mode != domain.ModeOff || reason != domain.ReasonOwnerLeft {
+		t.Errorf("third failure after owner_left = %d %s %q, want 3 off owner_left", failures, mode, reason)
+	}
+	if err := app.SetMode(ctx, store, ownerAccess, id, domain.ModeOn); !errors.Is(err, domain.ErrMode) {
+		t.Errorf("restored owner switch on = %v, want %v", err, domain.ErrMode)
+	}
+}
+
+// members:manage opens the update policy, so the trigger alone keeps a manager
+// without an edit name from switching on its own automation.
+func TestSwitchOnNeedsBothEditNames(t *testing.T) {
+	ctx := context.Background()
+	owner := up(t)
+	store := postgres.Store{Pool: pgtest.App(t, owner)}
+	full := ownerAccess.Allow + ",task:delete,automation:delete,members:manage"
+	id := saveSchemaAutomationFor(t, store, app.Access{UserID: adminUser, Allow: full}, "Manager own", domain.KindCron)
+	for _, missing := range []string{"task:edit", "automation:edit"} {
+		kept := []string{}
+		for _, name := range strings.Split(full, ",") {
+			if name != missing {
+				kept = append(kept, name)
+			}
+		}
+		access := app.Access{UserID: adminUser, Allow: strings.Join(kept, ",")}
+		if len(kept) != len(strings.Split(full, ","))-1 {
+			t.Fatalf("%s is not in %s", missing, full)
+		}
+		asRole(t, owner, "upmo_app", access, false, func(tx pgx.Tx) {
+			if _, err := tx.Exec(ctx, `UPDATE tasks.automations SET mode = 'on' WHERE id = $1::uuid`, id); sqlState(err) != "42501" {
+				t.Errorf("switch on without %s = %v, want 42501", missing, err)
+			}
+		})
+	}
+	asRole(t, owner, "upmo_app", app.Access{UserID: adminUser, Allow: full}, false, func(tx pgx.Tx) {
+		if _, err := tx.Exec(ctx, `UPDATE tasks.automations SET mode = 'on' WHERE id = $1::uuid`, id); err != nil {
+			t.Errorf("switch on with every name = %v", err)
+		}
+	})
+}
+
+// The scheduler checks the claim, commits, and only then fires. A change that
+// lands in between ends the claim: the runner opens nothing and reports no error.
+func TestRunnerFireAfterTheClaimEnded(t *testing.T) {
+	ctx := context.Background()
+	owner := up(t)
+	store, gate := automationFireStore(t, owner)
+	key := "cron:" + time.Now().UTC().Add(-time.Minute).Truncate(time.Minute).Format(time.RFC3339)
+	for _, tc := range []struct {
+		name  string
+		end   func(id string) error
+		fires string
+	}{
+		{"switch off", func(id string) error {
+			_, err := store.SetAutomationMode(ctx, ownerAccess, id, domain.ModeOff, nil)
+			return err
+		}, "skipped/disabled"},
+		{"reassign", func(id string) error {
+			return app.Reassign(ctx, store, app.Access{UserID: adminUser, Allow: "members:manage"}, id, otherUser)
+		}, ""},
+		{"delete", func(id string) error {
+			return store.DeleteAutomation(ctx, app.Access{UserID: ownerUser, Allow: ownerAccess.Allow + ",task:delete,automation:delete"}, id)
+		}, ""},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			id := saveSchemaAutomation(t, store, "Raced", domain.KindCron)
+			if err := app.SetMode(ctx, store, ownerAccess, id, domain.ModeOn); err != nil {
+				t.Fatal(err)
+			}
+			next := time.Now().UTC().Add(time.Hour)
+			setScheduledPending(t, owner, id, key, &next)
+			// The gate runs after finalizeKey commits and before Store.Fire locks.
+			ended := 0
+			raced := app.AutoGate{Registered: gate.Registered, AgentUsable: func(context.Context, string, string) (domain.PlanApproval, bool, error) {
+				ended++
+				return domain.PlanApprovalAlways, true, tc.end(id)
+			}}
+			if err := (postgres.Scheduler{Store: store, Gate: raced}).FinalizeKeyForTest(ctx, postgres.DueAutomation{ID: id, OwnerID: ownerUser}, key); err != nil {
+				t.Errorf("finalize = %v, want nil", err)
+			}
+			if ended != 1 {
+				t.Fatalf("the change ran %d times, want 1", ended)
+			}
+			if got := taskText(t, owner, `SELECT coalesce(string_agg(outcome || '/' || reason, ','), '') FROM tasks.automation_fires WHERE automation_id = $1::uuid`, id); got != tc.fires {
+				t.Errorf("fires = %q, want %q", got, tc.fires)
+			}
+			if got := taskInt(t, owner, `SELECT count(*) FROM tasks.tasks WHERE automation_id = $1::uuid`, id); got != 0 {
+				t.Errorf("tasks = %d, want 0", got)
+			}
+		})
+	}
 }

@@ -77,6 +77,10 @@ type Handler struct {
 	// StepUp reports whether the person behind r may make a sensitive
 	// change: sharing, approving, opening an editor or funding. Nil refuses.
 	StepUp func(r *http.Request) bool
+	// Fresh reports whether the sign-in behind r is still inside the step-up
+	// window now, without the database. An automation change asks it again
+	// under its locks. Nil refuses.
+	Fresh func(r *http.Request) bool
 	// AutoOpen opens a runner-owned task with idempotency, run admission, and
 	// confirmed first-turn enqueue. Nil falls back to Book when Book implements
 	// app.AutoOpener.
