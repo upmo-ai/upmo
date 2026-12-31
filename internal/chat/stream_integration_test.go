@@ -63,6 +63,8 @@ func mountStream(t *testing.T, base *rig, cfg chat.StreamConfig, wrap func(app.S
 		Stream:  r.hub,
 		Metrics: r.metrics,
 		Access: func(req *http.Request) (chat.Access, bool) {
+			r.rig.mu.Lock()
+			defer r.rig.mu.Unlock()
 			access, ok := r.people[names[req.Header.Get("X-User")]]
 			return access, ok
 		},
@@ -70,6 +72,8 @@ func mountStream(t *testing.T, base *rig, cfg chat.StreamConfig, wrap func(app.S
 			user := req.Header.Get("X-User")
 			r.mu.Lock()
 			defer r.mu.Unlock()
+			r.rig.mu.Lock()
+			defer r.rig.mu.Unlock()
 			return r.people[names[user]], !r.gone[user], nil
 		},
 	}.Mount(mux, nil)
@@ -358,7 +362,20 @@ func TestStreamResumesMidLineByLastEventIDAndAfter(t *testing.T) {
 
 	// And a row written after the stream opened arrives live.
 	r.put(chatID, replyID, 4, "text", "!")
-	s.expectDelta(replyID, 4, "!")
+	for _, sub := range []*sse{s, q, both} {
+		sub.expectDelta(replyID, 4, "!")
+	}
+	r.seedList(chatID)
+	body := "one two three! [" + marker317 + "]"
+	r.finishLine(chatID, replyID, body, cited317)
+	for _, sub := range []*sse{s, q, both} {
+		line := r.checkLine(sub, "owner", chatID, replyID, []any{listRow(2, "Two tasks")})
+		want := []any{map[string]any{"id": marker317, "source_id": source317, "revision": float64(2), "seq": float64(0), "title": "Price list"}}
+		if line["body"] != body || !reflect.DeepEqual(line["citations"], want) {
+			t.Fatalf("terminal line = %v", line)
+		}
+		sub.expectQuiet(100 * time.Millisecond)
+	}
 
 	status, _ := r.get("owner", "/api/chats/"+chatID+"/stream?after=nope", nil)
 	defer func() { _ = status.Body.Close() }()
@@ -850,4 +867,342 @@ func TestChatSSELineMatchesReloadTokenDetail(t *testing.T) {
 	if reloaded != streamed {
 		t.Errorf("reload line =\n%s\nSSE line =\n%s", reloaded, streamed)
 	}
+}
+
+const (
+	source317 = "01990000-0000-7000-8000-0000000000ab"
+	marker317 = source317 + ":2:0"
+	cited317  = `[{"id":"` + marker317 + `","source_id":"` + source317 + `","revision":2,"seq":0,"title":"Price list"}]`
+)
+
+func (r *streamRig) exec(query string, args ...any) {
+	r.t.Helper()
+	if _, err := r.owner.Exec(context.Background(), query, args...); err != nil {
+		r.t.Fatal(err)
+	}
+}
+
+func (r *streamRig) seedList(chatID string) {
+	r.exec(`INSERT INTO chat.turns (chat_id, line_id, seq, role, tool_calls, tool_name, tool_id, body) VALUES
+		($1, $2, 1, 'assistant', '[{"id":"c1","name":"list_tasks","arguments":{"limit":2},"thought_signature":"SIGN317"}]', '', '', 'CALL317'),
+		($1, $2, 2, 'tool', NULL, 'list_tasks', 'c1', 'Two tasks')`, chatID, replyID)
+}
+
+func (r *streamRig) finishLine(chatID, id, body, citations string) {
+	r.exec(`WITH cleared AS (DELETE FROM chat.deltas WHERE chat_id = $1 AND line_id = $2)
+		INSERT INTO chat.lines (chat_id, id, seq, role, model, body, citations)
+		SELECT $1, $2, COALESCE(max(seq), 0) + 1, 'assistant', 'm1', $3, $4
+		FROM chat.lines WHERE chat_id = $1`, chatID, id, body, citations)
+}
+
+func turnRow(seq int, role, name, output string) map[string]any {
+	return map[string]any{
+		"seq": float64(seq), "role": role, "tool_name": name, "action": name, "preview": "",
+		"output": output, "output_hidden": false, "offloaded": false, "is_error": false, "reason": "", "tainted": false,
+	}
+}
+
+func listRow(seq int, output string) map[string]any {
+	row := turnRow(seq, "tool", "list_tasks", output)
+	row["action"], row["preview"] = "read list_tasks (limit=2)", "read list_tasks(limit=2)"
+	return row
+}
+
+func (r *streamRig) response(user, path string, status int) string {
+	r.t.Helper()
+	resp, cancel := r.get(user, path, nil)
+	defer cancel()
+	defer func() { _ = resp.Body.Close() }()
+	body, err := io.ReadAll(resp.Body)
+	if err != nil || resp.StatusCode != status {
+		r.t.Fatalf("GET %s as %s = %d %s (%v)", path, user, resp.StatusCode, body, err)
+	}
+	return strings.TrimSpace(string(body))
+}
+
+func (r *streamRig) checkLine(s *sse, user, chatID, id string, turns []any, forbidden ...string) map[string]any {
+	r.t.Helper()
+	f, line := s.expectLine(id)
+	raw := r.response(user, "/api/chats/"+chatID, 200)
+	for _, token := range append(forbidden, `"tool_calls"`, `"arguments"`, `"thought_signature"`, `"tool_id"`, "SIGN317", "CALL317", "REF317", "awaiting approval") {
+		if strings.Contains(raw, token) || strings.Contains(f.data, token) {
+			r.t.Fatalf("%s: exposed %q", user, token)
+		}
+	}
+	var detail struct{ Lines []map[string]any }
+	if err := json.Unmarshal([]byte(raw), &detail); err != nil {
+		r.t.Fatal(err)
+	}
+	var stored map[string]any
+	for _, l := range detail.Lines {
+		if l["id"] == id {
+			stored = l
+		}
+	}
+	if f.id != r.text("SELECT feed_id::text FROM chat.lines WHERE id = $1", id) || !reflect.DeepEqual(stored, line) {
+		r.t.Fatalf("%s: stream %s differs from GET %v or stored cursor", user, f, stored)
+	}
+	if !reflect.DeepEqual(line["turns"], turns) {
+		r.t.Errorf("%s line %s turns = %.500v, want %.500v", user, id, line["turns"], turns)
+	}
+	return line
+}
+
+func TestChatLineTurnWire(t *testing.T) {
+	r := newStreamRig(t, quiet(), app.ReplyConfig{})
+	id := r.open()
+	r.say(id, "hi", "")
+	r.settle(id)
+	user := r.lines(id)[0].ID
+	r.seedList(id)
+	r.exec(`INSERT INTO chat.turns (chat_id, line_id, seq, role, body) VALUES
+		($1, $2, 3, 'user', 'USER317'), ($1, NULL, 4, 'tool', 'ORPHAN317'),
+		($3, $2, 1, 'tool', 'OTHER317'), ($1, $4, 5, 'tool', 'USER317')`, id, replyID, r.open(), user)
+	r.finishLine(id, replyID, "a", "[]")
+	r.finishLine(id, doneReplyID, "b", "[]")
+	s := r.stream("owner", id, nil, zeroCursor)
+	for _, line := range []map[string]any{
+		r.checkLine(s, "owner", id, user, []any{}),
+		r.checkLine(s, "owner", id, replyID, []any{listRow(2, "Two tasks")}, "USER317", "ORPHAN317", "OTHER317"),
+		r.checkLine(s, "owner", id, doneReplyID, []any{}),
+	} {
+		if !reflect.DeepEqual(line["citations"], []any{}) {
+			t.Fatalf("unexpected citations %v", line["citations"])
+		}
+	}
+	rec := postBranch(t, r.httpMux(ownerAccess), id, replyID, false)
+	if rec.Code != http.StatusCreated {
+		t.Fatalf("branch = %d %s", rec.Code, rec.Body.String())
+	}
+	branch := decodeSummary(t, rec.Body.Bytes()).ID
+	copyStream := r.stream("owner", branch, nil, zeroCursor)
+	copyLines := r.lines(branch)
+	if len(copyLines) != 2 || copyLines[1].Body != "a" {
+		t.Fatalf("branched lines = %v", copyLines)
+	}
+	for _, l := range copyLines {
+		r.checkLine(copyStream, "owner", branch, l.ID, []any{})
+	}
+}
+
+func (r *streamRig) seedPrivate(id string) {
+	seedToolsIdentity(r.t, r.rig)
+	r.seedList(id)
+	r.exec(`INSERT INTO chat.turns (chat_id, line_id, author_id, private_read, seq, role, tool_calls, tool_id, tool_name, body, offloaded, is_error, tainted) VALUES
+		($1,$2,$3,true,3,'assistant','[{"id":"p","name":"search_memory","arguments":{"query":"ARG317"}},{"id":"q","name":"search_memory","arguments":{"query":"ARG317"}}]','','','',false,false,false),
+		($1,$2,$3,true,4,'tool',NULL,'p','search_memory','BODY317',false,false,false),
+		($1,$2,$3,true,5,'simulated',NULL,'p','search_memory','REF317',true,false,false),
+		($1,$2,$3,true,6,'blocked',NULL,'q','search_memory','WHY317',false,true,true)`, id, replyID, ownerUser)
+}
+
+func privateTurns(hidden bool) []any {
+	tool := turnRow(4, "tool", "search_memory", "")
+	reused := turnRow(5, "simulated", "search_memory", "")
+	block := turnRow(6, "blocked", "search_memory", "")
+	reused["offloaded"], block["is_error"], block["tainted"] = true, true, true
+	for _, row := range []map[string]any{tool, reused, block} {
+		row["output_hidden"] = hidden
+		if !hidden {
+			row["action"], row["preview"] = `read search_memory (query="ARG317")`, `read search_memory(query="ARG317")`
+		}
+	}
+	if !hidden {
+		tool["output"], reused["output"], block["reason"] = "BODY317", "Output stored separately", "WHY317"
+	}
+	return []any{listRow(2, "Two tasks"), tool, reused, block}
+}
+
+func (r *streamRig) shareChat(id string) {
+	r.exec(`INSERT INTO identity.shares (object_type, object_id, user_id, level, granted_by)
+		VALUES ('chat', $1, $2, 'editor', $3)`, id, otherUser, ownerUser)
+}
+
+func (r *streamRig) checkPrivate(s *sse, user, id string, hidden bool, extra ...any) {
+	r.t.Helper()
+	forbidden := []string{"PAIR317", "OTHER317", "NULL317"}
+	if hidden {
+		forbidden = append(forbidden, "BODY317", "ARG317", "WHY317")
+	}
+	r.checkLine(s, user, id, replyID, append(privateTurns(hidden), extra...), forbidden...)
+}
+
+func TestChatPrivateTurnWire(t *testing.T) {
+	r := newStreamRig(t, quiet(), app.ReplyConfig{})
+	id := r.open()
+	r.seedPrivate(id)
+	r.exec(`INSERT INTO chat.turns (chat_id,line_id,seq,role,tool_calls,tool_id,tool_name,body,private_read,author_id) VALUES
+		($1,$2,7,'assistant','[{"id":"n","name":"list_tasks","arguments":{"limit":"PAIR317"}}]','','','',false,NULL),
+		($1,$2,8,'tool',NULL,'n','list_tasks','NULL317',true,NULL),
+		($1,$2,9,'tool',NULL,'n','list_tasks','OTHER317',true,$3),
+		($1,$2,10,'assistant','[{"id":"c1","name":"list_tasks","arguments":{"limit":"PAIR317"}}]','','','',true,$3),
+		($1,$2,11,'tool',NULL,'c1','list_tasks','ok',false,NULL),
+		($1,$2,12,'tool',NULL,'','list_tasks','',false,NULL)`, id, replyID, otherUser)
+	r.finishLine(id, replyID, "ok", "[]")
+	for _, suffix := range []string{"", "/stream"} {
+		if got := r.response("other", "/api/chats/"+id+suffix, 404); got != `{"error":"no such chat"}` {
+			t.Fatalf("denied = %s", got)
+		}
+	}
+	check := func(user string, hidden bool) {
+		a, b := turnRow(8, "tool", "list_tasks", ""), turnRow(9, "tool", "list_tasks", "")
+		a["output_hidden"], b["output_hidden"] = true, true
+		s := r.stream(user, id, nil, zeroCursor)
+		defer s.cancel()
+		r.checkPrivate(s, user, id, hidden, a, b, turnRow(11, "tool", "list_tasks", "ok"), turnRow(12, "tool", "list_tasks", ""))
+	}
+	check("owner", false)
+	r.shareChat(id)
+	r.setAccess(otherUser, chat.Access{UserID: otherUser, Allow: "chat:view", SharedView: "{" + id + "}"})
+	check("owner", true)
+	check("other", true)
+	r.exec("UPDATE chat.chats SET visibility = 'everyone' WHERE id = $1", id)
+	r.exec("DELETE FROM identity.shares WHERE object_id = $1", id)
+	r.setAccess(otherUser, otherAccess)
+	check("owner", true)
+	check("other", true)
+}
+
+func TestStreamPrivateTurnsPerViewerInBothReaderOrders(t *testing.T) {
+	for _, first := range []string{"owner", "other"} {
+		t.Run(first, func(t *testing.T) {
+			rows := &pausedRows{}
+			r := newStreamRigRows(t, quiet(), app.ReplyConfig{}, func(store app.StreamRows) app.StreamRows {
+				rows.StreamRows = store
+				return rows
+			})
+			id := r.open()
+			r.seedPrivate(id)
+			second := "other"
+			if first == "other" {
+				second = "owner"
+			}
+			for i, allow := range []string{"chat:view", "chat:view,chat:edit", "chat:create,chat:view,chat:edit,chat:share,chat:delete"} {
+				other := chat.Access{UserID: otherUser, Allow: allow, SharedView: "{" + id + "}"}
+				if i == 1 {
+					r.shareChat(id)
+				}
+				if i > 0 {
+					other.SharedEdit = other.SharedView
+				}
+				r.setAccess(otherUser, other)
+				entered, release := rows.arm()
+				a := r.stream(first, id, nil, zeroCursor)
+				select {
+				case <-entered:
+				case <-time.After(wait):
+					t.Fatal("no feed read")
+				}
+				if rows.held() != names[first] {
+					t.Fatalf("reader = %s, want %s", rows.held(), first)
+				}
+				b := r.stream(second, id, nil, zeroCursor)
+				if i == 0 {
+					r.finishLine(id, replyID, "answer", "[]")
+				}
+				close(release)
+				r.checkPrivate(a, first, id, first != "owner" || i > 0)
+				r.checkPrivate(b, second, id, second != "owner" || i > 0)
+				a.cancel()
+				b.cancel()
+				eventually(t, "both readers detached", func() bool { return r.hub.Open() == 0 })
+			}
+		})
+	}
+}
+
+func TestChatTurnReadFailureClosesTheStream(t *testing.T) {
+	for _, cause := range []string{"permission", "visibility"} {
+		t.Run(cause, func(t *testing.T) {
+			cfg := quiet()
+			cfg.Refresh = 50 * time.Millisecond
+			r := newStreamRig(t, cfg, app.ReplyConfig{})
+			id := r.open()
+			seedToolsIdentity(t, r.rig)
+			user := "owner"
+			if cause == "visibility" {
+				user = "other"
+				r.exec("UPDATE chat.chats SET visibility = 'everyone' WHERE id = $1", id)
+			}
+			r.say(id, "hi", "")
+			s := r.stream(user, id, nil, zeroCursor)
+			prev, _ := s.expectLine(r.lines(id)[0].ID)
+			if cause == "permission" {
+				r.exec("REVOKE SELECT ON chat.turns FROM upmo_app")
+				r.response(user, "/api/chats/"+id, 200)
+			} else {
+				r.shareChat(id)
+				r.setAccess(otherUser, chat.Access{UserID: otherUser, Allow: "chat:view", SharedView: "{" + id + "}"})
+				r.exec("UPDATE chat.chats SET visibility = 'private' WHERE id = $1", id)
+			}
+			r.seedList(id)
+			r.finishLine(id, replyID, "answer", "[]")
+			select {
+			case f, ok := <-s.frames:
+				if ok {
+					t.Errorf("want closed stream, got %s", f)
+				}
+			case <-time.After(wait):
+				t.Fatal("stream remained open")
+			}
+			if cause == "permission" {
+				if got := r.response(user, "/api/chats/"+id, 403); got != `{"error":"unauthorized"}` {
+					t.Fatalf("denied = %s", got)
+				}
+				r.exec("GRANT SELECT ON chat.turns TO upmo_app")
+			}
+			again := r.stream(user, id, nil, "?after="+prev.id)
+			r.checkLine(again, user, id, replyID, []any{listRow(2, "Two tasks")})
+			again.expectQuiet(100 * time.Millisecond)
+		})
+	}
+}
+
+func TestChatTurnPresentation(t *testing.T) {
+	r := newStreamRig(t, quiet(), app.ReplyConfig{})
+	id := r.open()
+	r.exec(`INSERT INTO chat.turns (chat_id,line_id,seq,role,tool_calls) VALUES
+		($1,$2,1,'assistant','[{"id":"a","name":"list_tasks","arguments":{"limit":2}},{"id":"b","name":"open_task","arguments":{"goal":"Plan"}}]'),
+		($1,$2,4,'assistant','[{"id":"a","name":"list_tasks","arguments":{"limit":5}}]'),
+		($1,$2,7,'assistant','[
+			{"id":"c","name":"list_agents","arguments":{}},
+			{"id":"u","name":"unknown317","arguments":{"x":"BAD317"}},
+			{"id":"","name":"list_tasks","arguments":{"limit":"BAD317"}},
+			{"id":"x","name":"open_task","arguments":{"goal":"BAD317"}},
+			{"id":"d","name":"list_tasks","arguments":{"limit":"BAD317"}},
+			{"id":"d","name":"list_tasks","arguments":{}},
+			{"id":"n","name":"list_tasks","arguments":["BAD317"]}]')`, id, replyID)
+	r.exec(`INSERT INTO chat.turns (chat_id,line_id,seq,role,tool_id,tool_name,body,is_error,tainted,offloaded) VALUES
+		($1,$2,2,'simulated','b','open_task','planned',false,false,false),
+		($1,$2,3,'tool','a','list_tasks','Two tasks',false,false,false),
+		($1,$2,5,'tool','a','list_tasks','blocked: policy',true,false,false),
+		($1,$2,6,'blocked','a','list_tasks','policy',true,true,false),
+		($1,$2,8,'tool','c','list_agents','',false,false,false),
+		($1,$2,9,'tool','u','unknown317',repeat('猫',4000),false,false,false),
+		($1,$2,10,'simulated','','list_tasks',repeat('猫',4000),false,false,false),
+		($1,$2,11,'tool','x','list_tasks',repeat('猫',4000)||'x',true,false,false),
+		($1,$2,12,'simulated','d','list_tasks',repeat('猫',4000)||'x',false,false,false),
+		($1,$2,13,'tool','n','list_tasks','REF317',false,false,true),
+		($1,$2,14,'tool','',repeat('n',121),'',false,false,false),
+		($1,$2,15,'tool','','','',false,false,false)`, id, replyID)
+	r.finishLine(id, replyID, "answer", "[]")
+	plan := turnRow(2, "simulated", "open_task", "planned")
+	plan["action"], plan["preview"] = `change open_task (goal="Plan")`, `change open_task(goal="Plan")`
+	failed := turnRow(5, "tool", "list_tasks", "blocked: policy")
+	block := turnRow(6, "blocked", "list_tasks", "")
+	for _, row := range []map[string]any{failed, block} {
+		row["action"], row["preview"], row["is_error"] = "read list_tasks (limit=5)", "read list_tasks(limit=5)", true
+	}
+	block["reason"], block["tainted"] = "policy", true
+	agents := turnRow(8, "tool", "list_agents", "")
+	agents["action"], agents["preview"] = "read list_agents", "read list_agents()"
+	cats := strings.Repeat("猫", 4000)
+	long := turnRow(11, "tool", "list_tasks", cats+"…")
+	long["is_error"] = true
+	offload := turnRow(13, "tool", "list_tasks", "Output stored separately")
+	offload["offloaded"] = true
+	r.checkLine(r.stream("owner", id, nil, zeroCursor), "owner", id, replyID, []any{
+		plan, listRow(3, "Two tasks"), failed, block, agents, turnRow(9, "tool", "unknown317", cats),
+		turnRow(10, "simulated", "list_tasks", cats), long, turnRow(12, "simulated", "list_tasks", cats+"…"),
+		offload, turnRow(14, "tool", strings.Repeat("n", 120)+"…", ""), turnRow(15, "tool", "tool", ""),
+	}, "BAD317")
 }

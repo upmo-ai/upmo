@@ -126,7 +126,12 @@ func (h Handler) stream(w http.ResponseWriter, r *http.Request) {
 			}
 			return
 		case m := <-sub.Out():
-			err = writeEvent(out, access.UserID, m.Event)
+			event, readErr := h.Stream.ForViewer(r.Context(), spec, m.Event)
+			if readErr != nil {
+				reason = "turn read failed"
+				return
+			}
+			err = writeEvent(out, event)
 			sub.Taken()
 		}
 		if err != nil {
@@ -137,10 +142,9 @@ func (h Handler) stream(w http.ResponseWriter, r *http.Request) {
 }
 
 // writeEvent writes one delta, status, hold or line. Its id is the row's, so a
-// client that reconnects resumes after it. A line is masked for viewerID first.
+// client that reconnects resumes after it. The line is already viewer-specific.
 // A hold is empty for every viewer: the author reads the hold from the chat.
-func writeEvent(s stream.SSEWriter, viewerID string, e app.StreamEvent) error {
-	e = app.MaskStreamEvent(e, viewerID)
+func writeEvent(s stream.SSEWriter, e app.StreamEvent) error {
 	switch e.Kind {
 	case app.EventDelta:
 		return s.Event("delta", e.ID, deltaJSON{LineID: e.LineID, Seq: e.Seq, Body: e.Body})

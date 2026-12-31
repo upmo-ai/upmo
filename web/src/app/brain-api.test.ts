@@ -1,5 +1,6 @@
 import { afterEach, describe, expect, it, vi } from "vitest";
 
+import { parseLine } from "../features/chat/stream";
 import { BrainError } from "./api";
 import {
   causeSentence,
@@ -640,6 +641,39 @@ describe("toChat and toChatLine", () => {
     cost_usd: 0.0031,
     at: "2026-11-08T09:12:00Z",
   };
+
+  it("UPM-317 decodes only valid reply details", () => {
+    const turn = {
+      seq: 2, role: "tool", tool_name: "list_tasks", action: "read list_tasks (limit=2)",
+      preview: "read list_tasks(limit=2)", output: "Two tasks", output_hidden: false,
+      offloaded: false, is_error: false, reason: "", tainted: false,
+    };
+    const source = "01990000-0000-7000-8000-0000000000ab";
+    const citation = { id: source + ":2:0", source_id: source, revision: 2, seq: 0, title: "Price list" };
+    for (const decode of [toChatLine, (value: unknown) => parseLine(JSON.stringify(value))]) {
+      const full = { ...assistantLine, turns: [turn], citations: [citation] };
+      expect(decode(full)).toStrictEqual(full);
+      for (const absent of [undefined, null, [], {}]) {
+        expect(decode({ ...full, turns: absent })).toStrictEqual({ ...assistantLine, citations: [citation] });
+        expect(decode({ ...full, citations: absent })).toStrictEqual({ ...assistantLine, turns: [turn] });
+      }
+      const invalid = [{ role: "assistant" }, { seq: 0 }, { seq: 2 ** 53 }, { output_hidden: "false" }, { reason: null }];
+      expect(decode({ ...full, turns: [{ ...turn, extra: true }, ...invalid.map((bad) => ({ ...turn, ...bad }))] }))
+        .toStrictEqual(full);
+      const hidden = { ...turn, output_hidden: true, reason: "WHY317" };
+      expect(decode({ ...assistantLine, turns: [hidden] })).toStrictEqual({
+        ...assistantLine, turns: [{ ...hidden, action: "list_tasks", preview: "", output: "", reason: "" }],
+      });
+      for (const bad of [
+        {}, { id: "wrong" }, { revision: 0, id: source + ":0:0" }, { seq: -1, id: source + ":2:-1" },
+        { title: 1, seq: 1, id: source + ":2:1" }, { source_id: "bad", id: "bad:2:0" },
+        { seq: 2 ** 53, id: source + ":2:9007199254740992" },
+      ]) {
+        expect(decode({ ...full, citations: [citation, { ...citation, ...bad }] }))
+          .toStrictEqual({ ...assistantLine, turns: [turn] });
+      }
+    }
+  });
 
   it("keeps a user line bare and an assistant line's model, tokens and cost", () => {
     expect(toChatLine(userLine)).toEqual(userLine);

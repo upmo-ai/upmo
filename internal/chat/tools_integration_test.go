@@ -2335,3 +2335,109 @@ func TestListAndRevokeChatAllowances(t *testing.T) {
 		t.Fatalf("claim allowed tools = %v, want %v", claim.AllowedTools, wantTools)
 	}
 }
+
+func TestChatHeldCallTurns(t *testing.T) {
+	for _, decision := range []string{"approve", "deny", "stop", "expire"} {
+		t.Run(decision, func(t *testing.T) {
+			ctx := context.Background()
+			base, _ := newToolsRig(t)
+			seedToolsIdentity(t, base)
+			r := mountStream(t, base, quiet(), nil)
+			owner := chat.Access{UserID: ownerUser, Allow: "chat:create,chat:view,chat:edit,task:create,task:view,task:edit", Teams: "{" + toolsTeamA + "}"}
+			r.setAccess(ownerUser, owner)
+			id := r.open()
+			r.say(id, "check and open", "")
+			r.stub.reply(func(call int, s *frames) {
+				if call == 1 {
+					s.doneCalls("m1", 1, 1, nil, stubTool{ID: "r1", Name: "list_tasks", Args: `{"limit":2}`},
+						stubTool{ID: "h1", Name: "open_task", Args: `{"goal":"Bug"}`})
+					return
+				}
+				s.delta("answer")
+				s.done("m1", 1, 1, nil)
+			})
+			job := r.lastJob()
+			reply := job.Args.ReplyID
+			s := r.stream("owner", id, nil, "")
+			if err := r.run(job, 1); err != nil {
+				t.Fatal(err)
+			}
+			s.expectDelta(reply, 0, "")
+			hold := s.expect()
+			if hold.event != "hold" || hold.data != "{}" {
+				t.Fatalf("hold = %s", hold)
+			}
+			s.expectQuiet(100 * time.Millisecond)
+			s.cancel()
+			raw := r.response("owner", "/api/chats/"+id, 200)
+			var pending struct {
+				Hold  struct{ ID string }
+				Lines []map[string]any
+			}
+			if json.Unmarshal([]byte(raw), &pending) != nil || pending.Hold.ID == "" || len(pending.Lines) != 1 ||
+				pending.Lines[0]["role"] != "user" || strings.Contains(raw, "awaiting approval") {
+				t.Fatalf("pending chat = %s", raw)
+			}
+			status, tasks := "done", "0"
+			var err error
+			switch decision {
+			case "approve":
+				tasks = "1"
+				err = app.ApproveHold(ctx, r.store, owner, id, pending.Hold.ID, false)
+			case "deny":
+				err = app.DenyHold(ctx, r.store, owner, id, pending.Hold.ID)
+			case "stop":
+				status = "stopped"
+				err = app.Stop(ctx, r.store, owner, id)
+			case "expire":
+				status = "failed"
+				r.exec("UPDATE chat.holds SET created_at = now() - interval '25 hours' WHERE chat_id = $1", id)
+				_, err = r.store.Sweep(ctx)
+			}
+			if err != nil {
+				t.Fatal(err)
+			}
+			const body = "SELECT body FROM chat.turns WHERE line_id = $1 AND seq = $2"
+			block := turnRow(4, "blocked", "open_task", "")
+			block["action"], block["preview"] = `change open_task (goal="Bug")`, `change open_task(goal="Bug")`
+			block["is_error"], block["reason"] = true, "Needed approval"
+			rows := []any{listRow(2, r.text(body, reply, 2)), block}
+			if status == "done" {
+				if err := r.run(r.lastJob(), 1); err != nil {
+					t.Fatal(err)
+				}
+				output := "denied by user"
+				if decision == "approve" {
+					output = r.text(body, reply, 5)
+					if !strings.Contains(output, "Bug") {
+						t.Fatalf("result = %s", output)
+					}
+				}
+				result := turnRow(5, "tool", "open_task", output)
+				result["is_error"], result["action"], result["preview"] = decision == "deny", block["action"], block["preview"]
+				rows = append(rows, result)
+			}
+			if got := r.text("SELECT count(*)::text FROM tasks.tasks"); got != tasks {
+				t.Fatalf("tasks = %s, want %s", got, tasks)
+			}
+			check := func() {
+				stream := r.stream("owner", id, nil, "?after="+hold.id)
+				defer stream.cancel()
+				line := r.checkLine(stream, "owner", id, reply, rows)
+				if line["status"] != status {
+					t.Fatalf("status = %v, want %s", line["status"], status)
+				}
+			}
+			check()
+			if decision == "approve" {
+				r.exec("UPDATE chat.turns SET private_read = true WHERE chat_id = $1", id)
+				r.shareChat(id)
+				for _, item := range rows {
+					row := item.(map[string]any)
+					row["action"], row["preview"], row["reason"], row["output"], row["output_hidden"] = row["tool_name"], "", "", "", true
+				}
+				check()
+			}
+		})
+	}
+}

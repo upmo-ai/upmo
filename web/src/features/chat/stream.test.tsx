@@ -468,6 +468,71 @@ describe("chat stream page", () => {
     expect(within(log()).queryByText("Thinking")).toBeNull();
   });
 
+  it("UPM-317 replaces partial text with stored reply details once", async () => {
+    const { fetcher, calls, chats } = brain();
+    vi.stubGlobal("fetch", fetcher);
+    renderChat();
+    const source = await openStream();
+    const sourceId = "01990000-0000-7000-8000-0000000000ab";
+    const citation = { id: sourceId + ":2:0", source_id: sourceId, revision: 2, seq: 0, title: "Price list" };
+    const marker = `[${citation.id}]`;
+    const turn = {
+      seq: 2, role: "tool" as const, tool_name: "list_tasks", action: "read list_tasks (limit=2)",
+      preview: "read list_tasks(limit=2)", output: "Two tasks", output_hidden: false,
+      offloaded: false, is_error: false, reason: "", tainted: false,
+    };
+    const details = { turns: [turn], citations: [citation] };
+    const question = stored("u3", "user", "Check " + marker, details);
+    const box = await screen.findByRole("textbox", { name: "Message" });
+    chats[0].lines.push(question);
+    fireEvent.change(box, { target: { value: question.body } });
+    fireEvent.keyDown(box, { key: "Enter" });
+    await within(log()).findByText(question.body);
+    expect(calls.some((call) => call.method === "POST" && call.path === `/api/chats/${askedId}`)).toBe(true);
+    act(() => source.emit("delta", { line_id: "r1", seq: 1, body: marker }, "e1"));
+    await within(log()).findByText(marker);
+    expect(log().querySelector(".chat-tool-row, a, ol")).toBeNull();
+    const reads = threadReads(calls, askedId);
+    const reply = stored("r1", "assistant", "Checked " + marker, { ...details, reply_to: "u3", status: "done" });
+    act(() => {
+      source.emit("line", reply, "e2");
+      source.emit("line", reply, "e2");
+    });
+    await within(log()).findByRole("link", { name: "[1]" });
+    await waitFor(() => {
+      const thread = log().closest<HTMLElement>(".upmo-chat-thread")!;
+      expect(within(thread).getByRole("status").textContent).toBe("Checked [1]");
+    });
+    expect(threadReads(calls, askedId)).toBe(reads);
+    expect(log().querySelectorAll(".chat-tool-row")).toHaveLength(1);
+    expect(within(log()).getAllByRole("link", { name: "[1]" })).toHaveLength(1);
+    expect(within(log()).getAllByRole("heading", { name: "Sources" })).toHaveLength(1);
+    expect(log().querySelectorAll("ol")).toHaveLength(1);
+    fireEvent.click(within(log()).getByRole("button", { name: /list_tasks/ }));
+    expect(within(log()).getByText("Two tasks")).toBeTruthy();
+
+    chats[0].lines.push(
+      { ...reply, turns: [{ ...turn, output_hidden: true }] },
+      stored("s1", "assistant", "", { status: "stopped", turns: [turn] }),
+      stored("f1", "assistant", "No model could answer. " + marker, {
+        ...details, status: "failed", attempts: [{ model: "gpt-x", reason: "rate limited" }],
+      }),
+    );
+    act(() => source.emit("open", ""));
+    await within(log()).findByText("Output hidden");
+    expect(log().textContent).not.toContain("Two tasks");
+    const stopped = within(log()).getByText("Reply stopped.").closest(".upmo-chat-msg--assistant")!;
+    expect(stopped.querySelectorAll(".chat-tool-row")).toHaveLength(1);
+    const alert = within(log()).getByRole("alert");
+    expect(alert.textContent).toContain("No model could answer. [1]");
+    expect(within(alert).getByRole("link", { name: "[1]" }).getAttribute("href")).toBe("#chat-source-f1-1");
+    const failed = alert.closest<HTMLElement>(".upmo-chat-msg--assistant")!;
+    expect(failed.querySelectorAll(".chat-tool-row")).toHaveLength(1);
+    expect(failed.textContent).toContain("Tried gpt-x (rate limited).");
+    expect(within(failed).getByRole("heading", { name: "Sources" })).toBeTruthy();
+    expect(failed.querySelector("#chat-source-f1-1")?.textContent).toBe("Price list · Revision 2 · Chunk 0");
+  });
+
   it("grows the reply as deltas arrive, then shows the stored line in its place", async () => {
     const { fetcher, calls } = brain();
     vi.stubGlobal("fetch", fetcher);

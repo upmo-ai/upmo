@@ -72,6 +72,7 @@ type Tail struct {
 type StreamRows interface {
 	Visible(ctx context.Context, access Access, chatID string) error
 	Newest(ctx context.Context, access Access, chatID string) (string, error)
+	LineTurns(ctx context.Context, access Access, chatID, lineID string) ([]Turn, error)
 	Tail(ctx context.Context, access Access, chatID, after string, limit int) (Tail, error)
 }
 
@@ -183,6 +184,19 @@ func denied(err error) error {
 		return stream.ErrDenied
 	}
 	return err
+}
+
+// ForViewer resolves turns only after fan-out, on the recipient's copy.
+func (h *StreamHub) ForViewer(ctx context.Context, spec StreamSpec, e StreamEvent) (StreamEvent, error) {
+	e = MaskStreamEvent(e, spec.Access.UserID)
+	if e.Kind == EventLine && e.Line.Role == "assistant" {
+		turns, err := h.rows.LineTurns(ctx, spec.Access, spec.ChatID, e.Line.ID)
+		if err != nil {
+			return StreamEvent{}, err
+		}
+		e.Line.Turns = turns
+	}
+	return e, nil
 }
 
 // Heartbeat is the gap between comment lines on a quiet stream.

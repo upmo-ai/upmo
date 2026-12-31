@@ -137,6 +137,7 @@ type Turn struct {
 	Role, Body, ToolName, ToolID string
 	ToolCalls                    []byte
 	IsError, Offloaded, Tainted  bool
+	Redacted                     bool
 }
 
 // ChatSummary is one chat in a list: its derived title and preview, and when

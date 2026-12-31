@@ -110,7 +110,7 @@ import {
   type SourceProvenance,
   type SourceStatus,
 } from "../features/knowledge/types";
-import type { Chat, ChatAttachment, ChatAttempt, ChatHold, ChatHoldCall, ChatLimitKind, ChatLine, ChatPriceSource, ChatSummary, LineRole } from "../features/chat/types";
+import type { Chat, ChatAttachment, ChatAttempt, ChatCitation, ChatHold, ChatHoldCall, ChatLimitKind, ChatLine, ChatPriceSource, ChatSummary, ChatTurn, LineRole } from "../features/chat/types";
 import {
   routeCapabilities,
   type ChatDefaultChoice,
@@ -523,6 +523,45 @@ export function toChatSummary(value: unknown): ChatSummary {
   };
 }
 
+function chatTurn(value: unknown): ChatTurn | undefined {
+  if (!isRecord(value)) return;
+  const { seq, role, tool_name, action, preview, output, output_hidden, offloaded, is_error, reason, tainted } = value;
+  if (
+    typeof seq !== "number" || !Number.isSafeInteger(seq) || seq < 1 ||
+    (role !== "tool" && role !== "blocked" && role !== "simulated") ||
+    typeof tool_name !== "string" || typeof action !== "string" || typeof preview !== "string" ||
+    typeof output !== "string" || typeof reason !== "string" || typeof output_hidden !== "boolean" ||
+    typeof offloaded !== "boolean" || typeof is_error !== "boolean" || typeof tainted !== "boolean"
+  ) return;
+  return {
+    seq, role, tool_name, output_hidden, offloaded, is_error, tainted,
+    action: output_hidden ? tool_name : action,
+    preview: output_hidden ? "" : preview,
+    output: output_hidden ? "" : output,
+    reason: output_hidden ? "" : reason,
+  };
+}
+
+// Dropping just one invalid citation would renumber all the ones after it.
+function chatCitations(value: unknown): ChatCitation[] | undefined {
+  if (!Array.isArray(value) || !value.length) return;
+  const seen = new Set<string>();
+  const citations: ChatCitation[] = [];
+  for (const item of value) {
+    if (!isRecord(item)) return;
+    const { id, source_id, revision, seq, title } = item;
+    if (
+      typeof source_id !== "string" || !chatUUID.test(source_id) || source_id !== source_id.toLowerCase() ||
+      typeof revision !== "number" || !Number.isSafeInteger(revision) || revision < 1 ||
+      typeof seq !== "number" || !Number.isSafeInteger(seq) || seq < 0 ||
+      typeof title !== "string" || typeof id !== "string" || id !== `${source_id}:${revision}:${seq}` || seen.has(id)
+    ) return;
+    seen.add(id);
+    citations.push({ id, source_id, revision, seq, title });
+  }
+  return citations;
+}
+
 /**
  * A line as GET /api/chats/{id} sends it. A user line carries no model; a cost
  * the brain does not know stays null, so it never reads as free.
@@ -563,6 +602,14 @@ export function toChatLine(value: unknown): ChatLine {
   if (status === "done" || status === "failed" || status === "stopped") parsed.status = status;
   if (typeof source.reply_to === "string") parsed.reply_to = source.reply_to;
   if (source.pending === true) parsed.pending = true;
+  if (role === "assistant") {
+    if (Array.isArray(source.turns)) {
+      const turns = source.turns.map(chatTurn).filter((turn) => turn !== undefined);
+      if (turns.length) parsed.turns = turns;
+    }
+    const citations = chatCitations(source.citations);
+    if (citations) parsed.citations = citations;
+  }
   if (Array.isArray(source.attempts) && source.attempts.length > 0) {
     parsed.attempts = source.attempts.map((item) => {
       const attempt = record(item, "attempt");
@@ -688,7 +735,7 @@ export function toModelRole(value: unknown): ModelRole {
   return { role: role as ModelRoleName, source: from as ModelRoleSource, state: state as ModelRoleState, route, model };
 }
 
-const holdUUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+const chatUUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 
 function filled(value: unknown): value is string {
   return typeof value === "string" && value !== "";
@@ -701,8 +748,8 @@ function filled(value: unknown): value is string {
 export function toChatHold(value: unknown): ChatHold | undefined {
   if (!isRecord(value)) return undefined;
   const source = value;
-  if (typeof source.id !== "string" || !holdUUID.test(source.id)) return undefined;
-  if (typeof source.line_id !== "string" || !holdUUID.test(source.line_id)) return undefined;
+  if (typeof source.id !== "string" || !chatUUID.test(source.id)) return undefined;
+  if (typeof source.line_id !== "string" || !chatUUID.test(source.line_id)) return undefined;
   if (!filled(source.action)) return undefined;
   if (!Array.isArray(source.calls)) return undefined;
   const calls: ChatHoldCall[] = [];

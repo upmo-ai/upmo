@@ -22,6 +22,28 @@ export interface ChatAttachmentUpload {
   file: File;
 }
 
+export interface ChatTurn {
+  seq: number;
+  role: "tool" | "simulated" | "blocked";
+  tool_name: string;
+  action: string;
+  preview: string;
+  output: string;
+  output_hidden: boolean;
+  offloaded: boolean;
+  is_error: boolean;
+  reason: string;
+  tainted: boolean;
+}
+
+export interface ChatCitation {
+  id: string;
+  source_id: string;
+  revision: number;
+  seq: number;
+  title: string;
+}
+
 /** One message of GET /api/chats/{id}. */
 export interface ChatLine {
   id: string;
@@ -60,6 +82,8 @@ export interface ChatLine {
   reply_to?: string | null;
   /** The models a failed reply tried, and the plain reason each failed. */
   attempts?: ChatAttempt[];
+  turns?: ChatTurn[];
+  citations?: ChatCitation[];
   /** Uploaded files attached to a user line. */
   attachments?: ChatAttachment[];
   /** The last delta applied to a pending reply, so a replayed one is not added twice. */

@@ -482,6 +482,86 @@
   font-size: 13px;
 }
 
+.chat-citation,
+.chat-unsourced {
+  padding: 1px var(--space-1);
+  border-radius: var(--radius-sm);
+  background: var(--surface-selected);
+  color: var(--ink);
+  font-size: 0.875em;
+  font-weight: 600;
+}
+
+.chat-unsourced {
+  background: var(--warning-soft);
+}
+
+.chat-sources {
+  margin-top: var(--space-3);
+  font-size: 13px;
+  overflow-wrap: anywhere;
+}
+
+.chat-sources h3 {
+  margin: 0;
+  font-size: inherit;
+}
+
+.chat-sources ol {
+  margin: var(--space-1) 0 0;
+  padding-left: var(--space-5);
+}
+
+.chat-sources li:target,
+.chat-citation:focus-visible {
+  outline: 2px solid var(--focus);
+  outline-offset: 2px;
+}
+
+.chat-tool-row {
+  margin-bottom: var(--space-2);
+  padding: var(--space-2) var(--space-3);
+  border: 1px solid var(--border);
+  border-radius: var(--radius-sm);
+  font-size: 13px;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+}
+
+.chat-tool-row button {
+  display: flex;
+  align-items: baseline;
+  flex-wrap: wrap;
+  gap: var(--space-2);
+  width: 100%;
+  padding: 0;
+  border: 0;
+  background: none;
+  color: inherit;
+  font: inherit;
+  white-space: inherit;
+  text-align: left;
+  cursor: pointer;
+}
+
+.chat-tool-row button:focus-visible {
+  outline: 2px solid var(--focus);
+  outline-offset: 2px;
+}
+
+.chat-tool-row button::before {
+  content: "▸";
+}
+
+.chat-tool-row button[aria-expanded="true"]::before {
+  content: "▾";
+}
+
+.chat-tool-status {
+  margin-left: auto;
+  color: var(--ink-muted);
+}
+
 .chat-hold-call + .chat-hold-call {
   margin-top: var(--space-2);
 }

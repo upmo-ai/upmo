@@ -135,6 +135,45 @@ var (
 	}
 )
 
+// Stored replies can include tools no longer offered in the current chat.
+var replyTools = chatToolDefs(true, true, true, true, true)
+
+type RoundCalls []agentloop.ToolCall
+
+func (t Turn) Calls() RoundCalls {
+	var calls RoundCalls
+	if t.Redacted || json.Unmarshal(t.ToolCalls, &calls) != nil {
+		return nil
+	}
+	return calls
+}
+
+// Preview requires a unique ID in this round before checking the tool name.
+func (calls RoundCalls) Preview(t Turn) (action, preview string) {
+	if t.Redacted || t.ToolID == "" {
+		return "", ""
+	}
+	var match *agentloop.ToolCall
+	for i := range calls {
+		if calls[i].ID == t.ToolID {
+			if match != nil {
+				return "", ""
+			}
+			match = &calls[i]
+		}
+	}
+	// RawMessage came from a decoded JSON array, so the first byte identifies the value type.
+	if match == nil || match.Name != t.ToolName || len(match.Arguments) == 0 || match.Arguments[0] != '{' {
+		return "", ""
+	}
+	for _, def := range replyTools {
+		if def.Name == match.Name {
+			return agentloop.RenderCallPreview(def.Name, def.Op, match.Arguments)
+		}
+	}
+	return "", ""
+}
+
 // ValidateChatTool enforces the hard chat tool boundary:
 //  1. Tool name must not be empty or match domain.IsNeverFromChat (prefix + exact-name blocklist across the 4 forbidden domains).
 //  2. Op must be one of OpRead, OpChange, OpDelete.

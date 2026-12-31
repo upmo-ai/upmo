@@ -1,6 +1,7 @@
 package httpapi
 
 import (
+	"strings"
 	"time"
 
 	"github.com/upmo-ai/upmo/internal/chat/app"
@@ -79,6 +80,7 @@ type lineJSON struct {
 	Attachments []attachmentJSON `json:"attachments,omitempty"`
 	// Citations are the knowledge chunks the line cites, [] when none.
 	Citations []citationJSON `json:"citations"`
+	Turns     []turnJSON     `json:"turns"`
 	// Route, Pin and AgentID, on a user line, are the picks it was sent with;
 	// each is null when the person made no pick.
 	Route   *string  `json:"route"`
@@ -152,6 +154,95 @@ func chatBody(chat app.Chat) chatJSON {
 	return body
 }
 
+type turnJSON struct {
+	Seq          int    `json:"seq"`
+	Role         string `json:"role"`
+	ToolName     string `json:"tool_name"`
+	Action       string `json:"action"`
+	Preview      string `json:"preview"`
+	Output       string `json:"output"`
+	OutputHidden bool   `json:"output_hidden"`
+	Offloaded    bool   `json:"offloaded"`
+	IsError      bool   `json:"is_error"`
+	Reason       string `json:"reason"`
+	Tainted      bool   `json:"tainted"`
+}
+
+func capped(text string, limit int) string {
+	for i := range text {
+		if limit == 0 {
+			return text[:i] + "…"
+		}
+		limit--
+	}
+	return text
+}
+
+// An approval placeholder precedes its block. A real result follows it.
+func heldPlaceholder(t app.Turn, later []app.Turn) bool {
+	if t.IsError || t.ToolID == "" {
+		return false
+	}
+	for _, next := range later {
+		if next.Role == "assistant" {
+			break
+		}
+		if next.Role == "blocked" && next.ToolID == t.ToolID {
+			return true
+		}
+	}
+	return false
+}
+
+func turnBodies(line app.Line) []turnJSON {
+	rows := []turnJSON{}
+	if line.Role != "assistant" {
+		return rows
+	}
+	var calls app.RoundCalls
+	for i, t := range line.Turns {
+		switch t.Role {
+		case "assistant":
+			calls = t.Calls()
+			continue
+		case "tool":
+			if heldPlaceholder(t, line.Turns[i+1:]) {
+				continue
+			}
+		case "blocked", "simulated":
+		default:
+			continue
+		}
+		name := capped(t.ToolName, 120)
+		if strings.TrimSpace(t.ToolName) == "" {
+			name = "tool"
+		}
+		action, preview := calls.Preview(t)
+		if action == "" {
+			action = name
+		}
+		row := turnJSON{
+			Seq: t.Seq, Role: t.Role, ToolName: name, Action: action, Preview: preview,
+			OutputHidden: t.Redacted, Offloaded: t.Offloaded, IsError: t.IsError, Tainted: t.Tainted,
+		}
+		if !t.Redacted {
+			switch {
+			case t.Role == "blocked":
+				row.Reason = t.Body
+				if row.Reason == "ask" {
+					row.Reason = "Needed approval"
+				}
+			case t.Offloaded:
+				row.Output = "Output stored separately"
+			default:
+				row.Output = capped(t.Body, 4000)
+			}
+		}
+		rows = append(rows, row)
+	}
+	return rows
+}
+
 // lineBody shapes one line for the wire. Cost is micro-dollars in the store
 // and dollars here; unknown stays null rather than zero.
 func lineBody(line app.Line) lineJSON {
@@ -218,6 +309,7 @@ func lineBody(line app.Line) lineJSON {
 		Attempts:      attempts,
 		Attachments:   attachments,
 		Citations:     citations,
+		Turns:         turnBodies(line),
 		Route:         line.Route,
 		Pin:           pin,
 		AgentID:       line.AgentID,

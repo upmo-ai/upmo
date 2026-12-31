@@ -34,7 +34,18 @@ INSERT INTO chat.lines (chat_id, seq, body, role, at, model, tokens, cost_micro_
 
 -- The one line that knows its context: 41,000 of a 200,000 window.
 INSERT INTO chat.lines (chat_id, seq, body, role, at, model, tokens, input_tokens, output_tokens, cache_read, cache_write, reasoning,
-  cost_micro_usd, price_source, context_window, context_tokens) VALUES
-  ('e2e00000-0000-7000-8000-00000000c102', 2, 'I read the price lists first.', 'assistant',
-    now() - interval '17 minutes 30 seconds', 'claude-opus-5-5', 41000, 40000, 1000, 0, 0, 200, 2000, 'provider', 200000, 41000);
+  cost_micro_usd, price_source, context_window, context_tokens, citations) VALUES
+  ('e2e00000-0000-7000-8000-00000000c102', 2, 'I read the price lists first. [01990000-0000-7000-8000-0000000000ab:2:0] [unsourced] ![pixel](https://probe.invalid/p)', 'assistant',
+    now() - interval '17 minutes 30 seconds', 'claude-opus-5-5', 41000, 40000, 1000, 0, 0, 200, 2000, 'provider', 200000, 41000,
+    '[{"id":"01990000-0000-7000-8000-0000000000ab:2:0","source_id":"01990000-0000-7000-8000-0000000000ab","revision":2,"seq":0,"title":"Price list"}]');
+
+-- seed-tasks.sql removes chats with cascades off, so reattach these turns when the line gets a new id.
+INSERT INTO chat.turns (chat_id, line_id, seq, role, tool_calls, tool_name, tool_id, body)
+SELECT line.chat_id, line.id, turn.*
+FROM chat.lines AS line CROSS JOIN (VALUES
+  (1, 'assistant', '[{"id":"c1","name":"list_tasks","arguments":{"limit":2}}]'::jsonb, '', '', ''),
+  (2, 'tool', NULL, 'list_tasks', 'c1', 'Two tasks')
+) AS turn
+WHERE line.chat_id = 'e2e00000-0000-7000-8000-00000000c102' AND line.seq = 2
+ON CONFLICT (chat_id, seq) DO UPDATE SET line_id = EXCLUDED.line_id;
 COMMIT;
