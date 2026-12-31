@@ -5,6 +5,7 @@ package postgres_test
 import (
 	"context"
 	"fmt"
+	"io/fs"
 	"strings"
 	"testing"
 
@@ -26,6 +27,38 @@ func triggerCount(t *testing.T, pool *pgxpool.Pool) int {
 		t.Fatal(err)
 	}
 	return n
+}
+
+// stripFunction reports whether chat.strip_unread_citations is in pg_proc.
+func stripFunction(t *testing.T, pool *pgxpool.Pool) bool {
+	t.Helper()
+	var found bool
+	if err := pool.QueryRow(context.Background(), `
+		SELECT EXISTS (SELECT 1 FROM pg_proc AS p JOIN pg_namespace AS n ON n.oid = p.pronamespace
+		WHERE n.nspname = 'chat' AND p.proname = 'strip_unread_citations')`).Scan(&found); err != nil {
+		t.Fatal(err)
+	}
+	return found
+}
+
+// downSQL runs each statement of the chat migration's Down section.
+func downSQL(t *testing.T, pool *pgxpool.Pool) {
+	t.Helper()
+	raw, err := fs.ReadFile(chat.Migrations(), "00001_chat.sql")
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, down, ok := strings.Cut(string(raw), "-- +goose Down")
+	if !ok {
+		t.Fatal("no Down section")
+	}
+	for _, stmt := range strings.Split(down, ";") {
+		if stmt = strings.TrimSpace(stmt); stmt != "" {
+			if _, err := pool.Exec(context.Background(), stmt); err != nil {
+				t.Fatalf("%s: %v", stmt, err)
+			}
+		}
+	}
 }
 
 func TestKeepChatTriggerAndRevokeProtectRollingSummaryMonotonicity(t *testing.T) {
@@ -141,6 +174,14 @@ func TestStreamMigrationGoesDownAndUpAgain(t *testing.T) {
 	if got := defaultsShape(t, pool); got != wantDefaultsShape {
 		t.Fatalf("chat.defaults after up = %q, want %q", got, wantDefaultsShape)
 	}
+	if !stripFunction(t, pool) {
+		t.Fatal("chat.strip_unread_citations is missing after up")
+	}
+	// UPM-337: the Down statements alone, before migrate.Down drops the schema, drop the helper.
+	downSQL(t, pool)
+	if stripFunction(t, pool) {
+		t.Fatal("chat.strip_unread_citations is still there after the Down statements")
+	}
 	if err := migrate.Down(ctx, pool, chat.Schema, chat.Migrations()); err != nil {
 		t.Fatal(err)
 	}
@@ -162,6 +203,9 @@ func TestStreamMigrationGoesDownAndUpAgain(t *testing.T) {
 	}
 	if got := triggerCount(t, pool); got != 2 {
 		t.Fatalf("triggers after up again = %d", got)
+	}
+	if !stripFunction(t, pool) {
+		t.Fatal("chat.strip_unread_citations is missing after up again")
 	}
 	if got := defaultsShape(t, pool); got != wantDefaultsShape {
 		t.Fatalf("chat.defaults after up again = %q, want %q", got, wantDefaultsShape)
