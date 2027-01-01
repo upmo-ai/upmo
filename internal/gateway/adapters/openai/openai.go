@@ -917,10 +917,15 @@ func (a Adapter) Embed(ctx context.Context, attempt app.Attempt, inputs []string
 	if paths.EmbedPath == "" {
 		return nil, domain.Usage{}, domain.ClassModelAccess, domain.ErrCapability
 	}
+	var dimensions int
+	if paths.EmbedDimensions {
+		dimensions = domain.EmbedDim
+	}
 	body, err := json.Marshal(struct {
-		Model string   `json:"model"`
-		Input []string `json:"input"`
-	}{Model: attempt.Model, Input: inputs})
+		Model      string   `json:"model"`
+		Input      []string `json:"input"`
+		Dimensions int      `json:"dimensions,omitempty"`
+	}{Model: attempt.Model, Input: inputs, Dimensions: dimensions})
 	if err != nil {
 		return nil, domain.Usage{}, domain.ClassCaller, err
 	}

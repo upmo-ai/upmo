@@ -1563,3 +1563,56 @@ func TestUPM584OpenRouterProbe(t *testing.T) {
 		t.Fatalf("Probe = %+v, %v, %v, want three models and ClassOK", models, class, err)
 	}
 }
+
+func TestEmbedDimensions(t *testing.T) {
+	handler := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		_, _ = io.WriteString(w, `{"data":[{"index":0,"embedding":[1]}]}`)
+	})
+	server := httptest.NewServer(handler)
+	defer server.Close()
+
+	for _, tc := range []struct {
+		name, base string
+		dimensions bool
+	}{
+		{"gemini", "https://generativelanguage.googleapis.com/v1beta/openai", true},
+		{"openai", "https://api.openai.com", true},
+		{"custom", server.URL, false},
+		{"mistral", "https://api.mistral.ai", false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var got map[string]any
+			rt := roundTripFunc(func(r *http.Request) (*http.Response, error) {
+				if tc.base == server.URL {
+					body, err := r.GetBody()
+					if err != nil {
+						return nil, err
+					}
+					defer func() { _ = body.Close() }()
+					if err := json.NewDecoder(body).Decode(&got); err != nil {
+						return nil, err
+					}
+					return http.DefaultTransport.RoundTrip(r)
+				}
+				if err := json.NewDecoder(r.Body).Decode(&got); err != nil {
+					return nil, err
+				}
+				recorder := httptest.NewRecorder()
+				handler.ServeHTTP(recorder, r)
+				return recorder.Result(), nil
+			})
+			a := Adapter{Client: &http.Client{Transport: rt}}
+			_, _, _, err := a.Embed(t.Context(), app.Attempt{BaseURL: tc.base, Model: "m"}, []string{"one"})
+			if err != nil {
+				t.Fatal(err)
+			}
+			want := map[string]any{"model": "m", "input": []any{"one"}}
+			if tc.dimensions {
+				want["dimensions"] = float64(1024)
+			}
+			if !reflect.DeepEqual(got, want) {
+				t.Fatalf("body = %v, want %v", got, want)
+			}
+		})
+	}
+}

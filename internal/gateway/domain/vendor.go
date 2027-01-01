@@ -65,7 +65,8 @@ type Vendor struct {
 	ChatPath      string
 	ModelsPath    string
 	// EmbedPath is empty for a vendor without OpenAI-compatible embeddings.
-	EmbedPath string
+	EmbedPath       string
+	EmbedDimensions bool
 	// Local marks a runtime on the person's own machine. Its BaseURL is only
 	// a suggestion, and its host says nothing about which vendor it is.
 	Local bool
@@ -73,8 +74,8 @@ type Vendor struct {
 
 var vendors = []Vendor{
 	{Key: "anthropic", Name: "Anthropic", Adapter: AdapterAnthropic, BaseURL: "https://api.anthropic.com", SuggestedPlan: PlanMetered, ChatPath: "/v1/messages", ModelsPath: "/v1/models"},
-	{Key: "openai", Name: "OpenAI", Adapter: AdapterOpenAI, BaseURL: "https://api.openai.com", SuggestedPlan: PlanMetered, ChatPath: "/v1/chat/completions", ModelsPath: "/v1/models", EmbedPath: "/v1/embeddings"},
-	{Key: "gemini", Name: "Google Gemini", Adapter: AdapterOpenAI, BaseURL: "https://generativelanguage.googleapis.com/v1beta/openai", SuggestedPlan: PlanMetered, ChatPath: "/chat/completions", ModelsPath: "/models", EmbedPath: "/embeddings"},
+	{Key: "openai", Name: "OpenAI", Adapter: AdapterOpenAI, BaseURL: "https://api.openai.com", SuggestedPlan: PlanMetered, ChatPath: "/v1/chat/completions", ModelsPath: "/v1/models", EmbedPath: "/v1/embeddings", EmbedDimensions: true},
+	{Key: "gemini", Name: "Google Gemini", Adapter: AdapterOpenAI, BaseURL: "https://generativelanguage.googleapis.com/v1beta/openai", SuggestedPlan: PlanMetered, ChatPath: "/chat/completions", ModelsPath: "/models", EmbedPath: "/embeddings", EmbedDimensions: true},
 	{Key: "nebius", Name: "Nebius", Adapter: AdapterOpenAI, BaseURL: "https://api.tokenfactory.nebius.com", SuggestedPlan: PlanMetered, ChatPath: "/v1/chat/completions", ModelsPath: "/v1/models", EmbedPath: "/v1/embeddings"},
 	{Key: "ollama", Name: "Ollama", Adapter: AdapterOpenAI, BaseURL: "http://localhost:11434", SuggestedPlan: PlanLocal, ChatPath: "/v1/chat/completions", ModelsPath: "/v1/models", EmbedPath: "/v1/embeddings", Local: true},
 	{Key: "deepseek", Name: "DeepSeek", Adapter: AdapterOpenAI, BaseURL: "https://api.deepseek.com", SuggestedPlan: PlanMetered, ChatPath: "/chat/completions", ModelsPath: "/models", EmbedPath: "/embeddings"},
