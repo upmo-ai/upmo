@@ -8,9 +8,12 @@ import (
 	"strings"
 	"time"
 
+	"github.com/google/uuid"
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgconn"
 	"github.com/jackc/pgx/v5/pgxpool"
+	"github.com/riverqueue/river"
+	"github.com/riverqueue/river/riverdriver/riverpgxv5"
 
 	"github.com/upmo-ai/upmo/internal/knowledge/app"
 	"github.com/upmo-ai/upmo/internal/knowledge/domain"
@@ -296,7 +299,7 @@ func (s Store) ResetPending(ctx context.Context, access app.Access, sourceID, ve
 	var next string
 	err = tx.QueryRow(ctx, `
 		UPDATE knowledge.sources
-		SET status = 'pending', error = '', updated_at = $2
+		SET status = 'pending', error = '', updated_at = $2, enrich_run = NULL
 		WHERE id = $1::uuid
 		RETURNING xmin::text`,
 		sourceID, time.Now().UTC()).Scan(&next)
@@ -570,7 +573,7 @@ func (t rowTx) Resume(ctx context.Context, folderID string, current app.Current)
 		return "", fmt.Errorf("knowledge: resume: %w", err)
 	}
 	if _, err := t.tx.Exec(ctx, `
-		UPDATE knowledge.sources SET status = 'ready', error = '' WHERE id = $1::uuid`, current.ID); err != nil {
+		UPDATE knowledge.sources SET status = 'ready', error = '', enrich_run = NULL WHERE id = $1::uuid`, current.ID); err != nil {
 		return "", fmt.Errorf("knowledge: resume: %w", err)
 	}
 	switch prior {
@@ -653,7 +656,7 @@ func (t rowTx) Save(
 		tag, err := t.tx.Exec(ctx, `
 			UPDATE knowledge.sources
 			SET title = $3, body = $4, sha256 = $5, updated_at = $6,
-			    status = 'ready', error = '', language = $9::regconfig,
+			    status = 'ready', error = '', enrich_run = NULL, language = $9::regconfig,
 			    source_ref = CASE WHEN $7 <> '' THEN $7 ELSE source_ref END,
 			    provenance = CASE WHEN $8 <> '' THEN $8 ELSE provenance END
 			WHERE id = $1::uuid AND folder_id = $2::uuid
@@ -736,7 +739,47 @@ func (t rowTx) Save(
 			return app.Result{}, fmt.Errorf("knowledge: scout enqueue: %w", err)
 		}
 	}
-	return app.Result{ID: id, Revision: newRev, Chunks: len(pieces), Status: "ready"}, nil
+	status, err := t.startEnrich(ctx, id)
+	if err != nil {
+		return app.Result{}, err
+	}
+	return app.Result{ID: id, Revision: newRev, Chunks: len(pieces), Status: status}, nil
+}
+
+// startEnrich gives the source a new run and its job when enrichment applies, and returns the status it left.
+func (t rowTx) startEnrich(ctx context.Context, id string) (string, error) {
+	if t.store == nil || t.store.Enqueuer == nil || t.store.SharedRoute == nil || t.access.UserID == "" {
+		return "ready", nil
+	}
+	var left bool
+	if err := t.tx.QueryRow(ctx, `
+		SELECT EXISTS (
+			SELECT 1 FROM knowledge.chunks AS chunk
+			JOIN knowledge.sources AS source ON source.id = chunk.source_id AND source.revision = chunk.revision
+			WHERE source.id = $1::uuid AND chunk.seq < $2 AND chunk.context_prefix = '')`, id, app.EnrichCap).Scan(&left); err != nil {
+		return "", fmt.Errorf("knowledge: start enrichment: %w", err)
+	}
+	if !left {
+		return "ready", nil
+	}
+	shared, err := t.store.SharedRoute(ctx, t.tx, app.DistillRoute)
+	if err != nil {
+		return "", fmt.Errorf("knowledge: start enrichment: %w", err)
+	}
+	if !shared {
+		return "ready", nil
+	}
+	run := uuid.NewString()
+	if _, err := t.tx.Exec(ctx, `
+		UPDATE knowledge.sources SET status = 'indexing', enrich_run = $2::uuid WHERE id = $1::uuid`, id, run); err != nil {
+		return "", fmt.Errorf("knowledge: start enrichment: %w", err)
+	}
+	if _, err := t.store.Enqueuer.InsertTx(ctx, t.tx, app.EnrichJobArgs{
+		UserID: t.access.UserID, SourceID: id, RunID: run,
+	}, nil); err != nil {
+		return "", fmt.Errorf("knowledge: enrichment enqueue: %w", err)
+	}
+	return "indexing", nil
 }
 
 func formatHalfvec(v []float32) string {
@@ -1058,4 +1101,44 @@ func (s Store) WriteEnrich(ctx context.Context, access app.Access, sourceID, run
 		return "", denied(err)
 	}
 	return app.EnrichWritten, nil
+}
+
+// NextEnrich queues the next slice and completes this job in one commit. False means no live run or no chunk left.
+// ctx must be the job's own: River reads its client from it.
+func (s Store) NextEnrich(ctx context.Context, access app.Access, job *river.Job[app.EnrichJobArgs], fromSeq int) (bool, error) {
+	tx, err := s.begin(ctx, access)
+	if err != nil {
+		return false, err
+	}
+	defer func() { _ = tx.Rollback(ctx) }()
+	var revision int
+	err = tx.QueryRow(ctx, `
+		SELECT revision FROM knowledge.sources WHERE id = $1::uuid AND enrich_run = $2::uuid FOR SHARE`,
+		job.Args.SourceID, job.Args.RunID).Scan(&revision)
+	if errors.Is(err, pgx.ErrNoRows) {
+		return false, nil
+	}
+	if err != nil {
+		return false, denied(err)
+	}
+	var left bool
+	if err := tx.QueryRow(ctx, `
+		SELECT EXISTS (
+			SELECT 1 FROM knowledge.chunks
+			WHERE source_id = $1::uuid AND revision = $2 AND seq >= $3 AND seq < $4 AND context_prefix = '')`,
+		job.Args.SourceID, revision, fromSeq, app.EnrichCap).Scan(&left); err != nil {
+		return false, denied(err)
+	}
+	if !left {
+		return false, nil
+	}
+	next := job.Args
+	next.FromSeq = fromSeq
+	if _, err := s.Enqueuer.InsertTx(ctx, tx, next, nil); err != nil {
+		return false, fmt.Errorf("knowledge: enrichment enqueue: %w", err)
+	}
+	if _, err := river.JobCompleteTx[*riverpgxv5.Driver](ctx, tx, job); err != nil {
+		return false, fmt.Errorf("knowledge: complete slice: %w", err)
+	}
+	return true, tx.Commit(ctx)
 }

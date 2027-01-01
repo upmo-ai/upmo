@@ -745,6 +745,7 @@ func New(ctx context.Context, cfg Config, opts ...Option) (*App, error) {
 		cleanupPools()
 		return nil, err
 	}
+	var enrichModel knowledge.EnrichModel
 	if cfg.GatewayURL != "" && cfg.GatewayKey != "" {
 		gw, err := memory.OpenGateway(cfg.GatewayURL, cfg.GatewayKey, "memory-extract", env == config.EnvDevelopment, cfg.TLSCAFile)
 		if err != nil {
@@ -756,6 +757,7 @@ func New(ctx context.Context, cfg Config, opts ...Option) (*App, error) {
 			cleanupPools()
 			return nil, fmt.Errorf("brain: knowledge embedder: %w", err)
 		}
+		enrichModel = embedClient
 		reader := knowledgeReader{finder: knowledge.NewStore(pool, nil), embedFor: embedClient.For, members: members}
 		tasks.AddScoutWorker(workers, tasks.ScoutDeps{
 			Goals:     tasks.NewStore(pool, runner, nil),
@@ -817,6 +819,18 @@ func New(ctx context.Context, cfg Config, opts ...Option) (*App, error) {
 		tasks.AddRunWorker(workers, taskWorker)
 		ideps.taskWorkerRegistered = true
 	}
+	// Registered without a gateway too, so a run left by an earlier start still ends.
+	enrichStore := knowledge.NewStore(pool, lazy)
+	enrichStore.SharedRoute = gateway.SharedChatRoute
+	knowledge.AddEnrichWorker(workers, knowledge.EnrichDeps{
+		Store: enrichStore,
+		Model: enrichModel,
+		Access: func(ctx context.Context, userID string) (knowledge.Access, bool, error) {
+			return enrichAccess(ctx, members, userID)
+		},
+		Slice: knowledge.EnrichSlice,
+		Log:   log,
+	})
 	for _, fn := range o.extraWorkers {
 		fn(workers, deps)
 	}
@@ -830,6 +844,7 @@ func New(ctx context.Context, cfg Config, opts ...Option) (*App, error) {
 		jobs.WithWorkers(workers),
 		jobs.WithQueue(chat.ReplyQueue, cfg.ChatWorkers),
 		jobs.WithQueue(tasks.RunQueue, cfg.TaskWorkers),
+		jobs.WithQueue(knowledge.EnrichQueue, knowledge.EnrichWorkers),
 		jobs.WithPeriodic(periodic...),
 		jobs.WithMetrics(reg),
 	)
@@ -1153,6 +1168,7 @@ func buildHandler(
 		if err != nil {
 			return nil, fmt.Errorf("brain: knowledge embedder: %w", err)
 		}
+		knowledgeBook.SharedRoute = gateway.SharedChatRoute
 		knowledgeEmbedFor = embedClient.For
 		embeddingTest = embedClient.Test
 	}
@@ -1714,6 +1730,35 @@ func chatAccess(ctx context.Context, members identity.MemberService, user identi
 	}
 	return chat.Access{
 		UserID:     user.String(),
+		Allow:      allow,
+		Teams:      shares.Teams,
+		SharedView: shares.SharedView,
+		SharedEdit: shares.SharedEdit,
+	}, true, nil
+}
+
+// enrichAccess is the person's live folder access. False means they have none left.
+func enrichAccess(ctx context.Context, members identity.MemberService, userID string) (knowledge.Access, bool, error) {
+	person, err := identity.ParseUserID(userID)
+	if err != nil {
+		return knowledge.Access{}, false, err
+	}
+	allow, err := members.FolderAllow(ctx, person)
+	if errors.Is(err, identity.ErrNoSuchMember) {
+		return knowledge.Access{}, false, nil
+	}
+	if err != nil || allow == "" {
+		return knowledge.Access{}, false, err
+	}
+	shares, err := members.ShareAccess(ctx, person, identity.TypeFolder)
+	if errors.Is(err, identity.ErrNoSuchMember) {
+		return knowledge.Access{}, false, nil
+	}
+	if err != nil {
+		return knowledge.Access{}, false, err
+	}
+	return knowledge.Access{
+		UserID:     person.String(),
 		Allow:      allow,
 		Teams:      shares.Teams,
 		SharedView: shares.SharedView,

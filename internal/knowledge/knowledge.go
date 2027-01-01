@@ -9,6 +9,7 @@ import (
 	"context"
 
 	"github.com/jackc/pgx/v5/pgxpool"
+	"github.com/riverqueue/river"
 
 	"github.com/upmo-ai/upmo/internal/knowledge/adapters/blob"
 	"github.com/upmo-ai/upmo/internal/knowledge/adapters/convert"
@@ -57,11 +58,19 @@ type (
 	ShareGrant  = domain.ShareGrant
 	// EnrichChunk is the chunk an enrichment write names.
 	EnrichChunk = app.EnrichChunk
+	// EnrichDeps and EnrichModel are what the enrichment job needs.
+	EnrichDeps  = app.EnrichDeps
+	EnrichModel = app.EnrichModel
 )
 
 const (
 	ProvenanceCurated = app.ProvenanceCurated
 	ProvenanceWeb     = app.ProvenanceWeb
+
+	// EnrichQueue, EnrichWorkers and EnrichSlice set up the enrichment job.
+	EnrichQueue   = app.EnrichQueue
+	EnrichWorkers = app.EnrichWorkers
+	EnrichSlice   = app.EnrichSlice
 )
 
 // Adapters for URL and file ingest: the body converter with its optional
@@ -81,6 +90,9 @@ type (
 func NewStore(pool *pgxpool.Pool, enqueuer jobs.Enqueuer) Store {
 	return postgres.Store{Pool: pool, Enqueuer: enqueuer}
 }
+
+// AddEnrichWorker registers the job that writes search context for chunks.
+func AddEnrichWorker(workers *river.Workers, deps EnrichDeps) { app.AddEnrichWorker(workers, deps) }
 
 // NewFetcher returns the URL fetcher for URL ingest.
 func NewFetcher() Fetcher { return fetch.New() }

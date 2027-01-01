@@ -3,22 +3,35 @@
 package postgres_test
 
 import (
+	"bytes"
 	"context"
+	"encoding/base64"
+	"encoding/json"
 	"errors"
+	"fmt"
+	"log/slog"
 	"maps"
+	"net/http"
+	"net/http/httptest"
 	"reflect"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgconn"
 	"github.com/jackc/pgx/v5/pgxpool"
+	"github.com/riverqueue/river"
 
 	"github.com/upmo-ai/upmo/internal/gateway"
+	"github.com/upmo-ai/upmo/internal/knowledge"
 	"github.com/upmo-ai/upmo/internal/knowledge/adapters/postgres"
 	"github.com/upmo-ai/upmo/internal/knowledge/app"
 	"github.com/upmo-ai/upmo/internal/platform/brainops"
+	"github.com/upmo-ai/upmo/internal/platform/jobs"
+	"github.com/upmo-ai/upmo/internal/platform/svcsig"
+	"github.com/upmo-ai/upmo/internal/tasks"
 	"github.com/upmo-ai/upmo/internal/testutil/pgtest"
 )
 
@@ -491,4 +504,488 @@ func TestEnrichWriteChangesOneChunk(t *testing.T) {
 	if v := readEnrichRows(t, w.owner, id).Version; v == before.Version {
 		t.Fatalf("version after the ending = %s, want a new one", v)
 	}
+}
+
+const (
+	// answerA is the accepted answer of the distill route, and prefixA its stored prefix.
+	answerA = `{"context":"Tea rules for the Berlin office.","statements":[{"type":"requirement","text":"Order tea before Friday."}]}`
+	prefixA = "Tea rules for the Berlin office.\nrequirement: Order tea before Friday."
+)
+
+// gatewayReply is one answer of the stand-in gateway.
+type gatewayReply struct {
+	status int
+	body   string
+}
+
+func chatReply(answer string) gatewayReply {
+	raw, _ := json.Marshal(map[string]string{"text": answer})
+	return gatewayReply{http.StatusOK, string(raw)}
+}
+
+// scoutStub takes the scout job that every save queues.
+type scoutStub struct {
+	river.WorkerDefaults[tasks.ScoutJobArgs]
+}
+
+func (scoutStub) Work(context.Context, *river.Job[tasks.ScoutJobArgs]) error { return nil }
+
+// enrichRig runs the enrichment job on a real River client. The real
+// knowledge gateway client talks to a stand-in gateway.
+type enrichRig struct {
+	slice   time.Duration
+	noModel bool
+	chat    func(n int, prompt string) gatewayReply // nil answers A; n counts from 1
+	embed   func(n int) gatewayReply                // nil answers a vector
+
+	owner  *pgxpool.Pool
+	store  postgres.Store
+	folder string
+
+	mu             sync.Mutex
+	prompts, texts []string
+	log            bytes.Buffer
+}
+
+// Write keeps the worker's log lines.
+func (r *enrichRig) Write(p []byte) (int, error) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	return r.log.Write(p)
+}
+
+func (r *enrichRig) ServeHTTP(w http.ResponseWriter, req *http.Request) {
+	var in struct {
+		Route, System, Prompt string
+		Inputs                []string
+	}
+	err := json.NewDecoder(req.Body).Decode(&in)
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	var out gatewayReply
+	switch {
+	case err != nil:
+		out = gatewayReply{http.StatusTeapot, err.Error()}
+	case strings.HasSuffix(req.URL.Path, "/Embed"):
+		r.texts = append(r.texts, in.Inputs...)
+		out = gatewayReply{http.StatusOK, `{"model":"model-a","vectors":[` + axisText(5) + `]}`}
+		if r.embed != nil {
+			out = r.embed(len(r.texts))
+		}
+	default:
+		r.prompts = append(r.prompts, in.Prompt)
+		out = chatReply(answerA)
+		if in.Route != app.DistillRoute || !strings.HasPrefix(in.System, "You write search context for one passage of a document.") {
+			out = gatewayReply{http.StatusTeapot, "wrong route or system text"}
+		} else if r.chat != nil {
+			out = r.chat(len(r.prompts), in.Prompt)
+		}
+	}
+	if out.status == http.StatusTemporaryRedirect {
+		w.Header().Set("Location", req.URL.Path)
+	}
+	w.WriteHeader(out.status)
+	_, _ = w.Write([]byte(out.body))
+}
+
+func (r *enrichRig) start(t *testing.T) *enrichRig {
+	t.Helper()
+	r.owner = up(t)
+	if err := brainops.MigrateAll(t.Context(), r.owner); err != nil {
+		t.Fatal(err)
+	}
+	r.exec(t, `INSERT INTO gateway.routes (name, capability, installed) VALUES ($1, 'chat', true)`, app.DistillRoute)
+	server := httptest.NewServer(r)
+	t.Cleanup(server.Close)
+	key := svcsig.KeyPrefix + svcsig.AudienceGateway + "_" + base64.RawStdEncoding.EncodeToString(bytes.Repeat([]byte{1}, 32))
+	client, err := knowledge.OpenEmbedder(server.URL, key, true, "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	pool := pgtest.App(t, r.owner)
+	r.store = postgres.Store{Pool: pool, SharedRoute: gateway.SharedChatRoute}
+	deps := app.EnrichDeps{
+		Store:  &r.store, // its enqueuer opens below, with this worker
+		Model:  client,
+		Access: func(context.Context, string) (app.Access, bool, error) { return ownerAccess, true, nil },
+		Slice:  r.slice,
+		Log:    slog.New(slog.NewJSONHandler(r, nil)),
+	}
+	if r.noModel {
+		deps.Model = nil
+	}
+	workers := river.NewWorkers()
+	river.AddWorker(workers, scoutStub{})
+	app.AddEnrichWorker(workers, deps)
+	work, err := jobs.Open(pool, jobs.WithWorkers(workers), jobs.WithQueue(app.EnrichQueue, app.EnrichWorkers))
+	if err != nil {
+		t.Fatal(err)
+	}
+	r.store.Enqueuer = work
+	if r.folder, err = app.CreateFolder(t.Context(), r.store, ownerAccess, "Tea"); err != nil {
+		t.Fatal(err)
+	}
+	if err := work.Start(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() {
+		ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+		defer cancel()
+		_ = work.Stop(ctx)
+	})
+	return r
+}
+
+func (r *enrichRig) exec(t *testing.T, sql string, args ...any) {
+	t.Helper()
+	if _, err := r.owner.Exec(t.Context(), sql, args...); err != nil {
+		t.Fatalf("%s: %v", sql, err)
+	}
+}
+
+func (r *enrichRig) count(t *testing.T, sql string, args ...any) int {
+	t.Helper()
+	var n int
+	if err := r.owner.QueryRow(t.Context(), sql, args...).Scan(&n); err != nil {
+		t.Fatal(err)
+	}
+	return n
+}
+
+// calls are the chat and embed calls so far.
+func (r *enrichRig) calls() (int, int) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	return len(r.prompts), len(r.texts)
+}
+
+// warned fails unless the worker logged exactly these early endings, each
+// with the ids of the run and no source text.
+func (r *enrichRig) warned(t *testing.T, id, run string, want ...string) {
+	t.Helper()
+	r.mu.Lock()
+	log := r.log.String()
+	r.mu.Unlock()
+	var got []string
+	for line := range strings.Lines(log) {
+		var e struct {
+			Level, Msg, Reason string
+			SourceID           string `json:"source_id"`
+			RunID              string `json:"run_id"`
+			Seq, Attempt       int
+			Status             int
+		}
+		if err := json.Unmarshal([]byte(line), &e); err != nil {
+			t.Fatal(err)
+		}
+		if e.Level != "WARN" || e.Msg != "knowledge enrichment ended early" || e.SourceID != id || e.RunID != run {
+			t.Errorf("log line = %s, want the early ending of source %s run %s", line, id, run)
+		}
+		got = append(got, fmt.Sprintf("%s seq %d attempt %d status %d", e.Reason, e.Seq, e.Attempt, e.Status))
+	}
+	if strings.Join(got, "|") != strings.Join(want, "|") {
+		t.Errorf("endings = %q, want %q", got, want)
+	}
+	for _, secret := range []string{"part0", "part1", "Guide", "Berlin"} {
+		if strings.Contains(log, secret) {
+			t.Errorf("log holds %q:\n%s", secret, log)
+		}
+	}
+}
+
+// enrichJob is one knowledge_enrich row.
+type enrichJob struct {
+	User, Source, Run string
+	FromSeq, Attempt  int
+	State             string
+}
+
+func (r *enrichRig) jobs(t *testing.T) []enrichJob {
+	t.Helper()
+	rows, err := r.owner.Query(t.Context(), `
+		SELECT args->>'user_id', args->>'source_id', args->>'run_id', (args->>'from_seq')::int, attempt, state::text
+		FROM platform.river_job WHERE kind = 'knowledge_enrich' ORDER BY id`)
+	if err != nil {
+		t.Fatal(err)
+	}
+	out, err := pgx.CollectRows(rows, pgx.RowToStructByPos[enrichJob])
+	if err != nil {
+		t.Fatal(err)
+	}
+	return out
+}
+
+// tried waits until the newest job has ended its nth attempt.
+func (r *enrichRig) tried(t *testing.T, n int) {
+	t.Helper()
+	deadline := time.Now().Add(20 * time.Second)
+	for {
+		got := r.jobs(t)
+		if len(got) > 0 {
+			if job := got[len(got)-1]; job.Attempt == n && job.State != "running" {
+				return
+			}
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("jobs = %+v, want attempt %d to end", got, n)
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+}
+
+// hurry runs a job that waits for its next attempt now.
+func (r *enrichRig) hurry(t *testing.T) {
+	t.Helper()
+	r.exec(t, `
+		UPDATE platform.river_job SET state = 'available', scheduled_at = now()
+		WHERE kind = 'knowledge_enrich' AND state IN ('available', 'retryable') AND scheduled_at > now()`)
+}
+
+// settled waits until every enrichment job is completed, without the wait
+// between attempts, and returns the jobs.
+func (r *enrichRig) settled(t *testing.T) []enrichJob {
+	t.Helper()
+	deadline := time.Now().Add(30 * time.Second)
+	for {
+		got := r.jobs(t)
+		left := len(got) == 0
+		for _, job := range got {
+			left = left || job.State != "completed"
+		}
+		if !left {
+			return got
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("jobs = %+v, want all completed", got)
+		}
+		r.hurry(t)
+		time.Sleep(20 * time.Millisecond)
+	}
+}
+
+// prefixes are the stored prefixes in order of seq.
+func (r *enrichRig) prefixes(t *testing.T, id string) []string {
+	t.Helper()
+	rows, err := r.owner.Query(t.Context(), `SELECT context_prefix FROM knowledge.chunks WHERE source_id = $1::uuid ORDER BY seq`, id)
+	if err != nil {
+		t.Fatal(err)
+	}
+	out, err := pgx.CollectRows(rows, pgx.RowTo[string])
+	if err != nil {
+		t.Fatal(err)
+	}
+	return out
+}
+
+// ended fails unless the source is ready with no run and holds these prefixes.
+func (r *enrichRig) ended(t *testing.T, id string, prefixes ...string) {
+	t.Helper()
+	if row := runRows(t, r.owner, id)[id]; row.Status != "ready" || row.Run != "" {
+		t.Errorf("source = %s run %q, want ready with no run", row.Status, row.Run)
+	}
+	if got := r.prefixes(t, id); !reflect.DeepEqual(got, prefixes) {
+		t.Errorf("prefixes = %q, want %q", got, prefixes)
+	}
+}
+
+// sections is a body of n chunks, each on its own heading.
+func sections(n int) string {
+	var b strings.Builder
+	for i := range n {
+		fmt.Fprintf(&b, "# Part %d\n%s\n", i, longSection(fmt.Sprintf("part%d", i), 1700))
+	}
+	return b.String()
+}
+
+// add saves a new source as the owner and returns its id.
+func (r *enrichRig) add(t *testing.T, body string, chunks int) string {
+	t.Helper()
+	got, err := app.Ingest(t.Context(), r.store, ownerAccess, nil, nil, app.Draft{FolderID: r.folder, Title: "Guide", Body: body})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got.Status != "indexing" || got.Chunks != chunks {
+		t.Fatalf("save = %+v, want indexing with %d chunks", got, chunks)
+	}
+	return got.ID
+}
+
+// UPM-330 1.c.
+func TestSaveWithoutGatewayStaysReady(t *testing.T) {
+	r := (&enrichRig{}).start(t)
+	store := r.store
+	store.SharedRoute = nil
+	got, err := app.Ingest(t.Context(), store, ownerAccess, nil, nil, app.Draft{FolderID: r.folder, Title: "Guide", Body: "Ada prefers oolong tea."})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got.Status != "ready" || runRows(t, r.owner, got.ID)[got.ID].Status != "ready" {
+		t.Errorf("save = %+v, want ready", got)
+	}
+	if enrich, scout := len(r.jobs(t)), r.count(t, `SELECT count(*) FROM platform.river_job WHERE kind = 'tasks_proposal_scout'`); enrich != 0 || scout != 1 {
+		t.Errorf("enrich, scout jobs = %d, %d, want 0, 1", enrich, scout)
+	}
+}
+
+// UPM-330 3.b.
+func TestSaveRollsBackWithItsJob(t *testing.T) {
+	r := (&enrichRig{}).start(t)
+	r.refuseJobs(t, 0)
+	_, err := app.Ingest(t.Context(), r.store, ownerAccess, nil, nil, app.Draft{FolderID: r.folder, Title: "Guide", Body: "Ada prefers oolong tea."})
+	if err == nil || !strings.Contains(err.Error(), "no enrichment today") {
+		t.Errorf("save = %v, want the refused insert", err)
+	}
+	if sources, queued := r.count(t, `SELECT count(*) FROM knowledge.sources`), r.count(t, `SELECT count(*) FROM platform.river_job WHERE kind IN ('knowledge_enrich', 'tasks_proposal_scout')`); sources != 0 || queued != 0 {
+		t.Errorf("sources, jobs = %d, %d, want 0, 0", sources, queued)
+	}
+}
+
+// refuseJobs makes the database refuse every enrichment job from that seq on.
+func (r *enrichRig) refuseJobs(t *testing.T, fromSeq int) {
+	t.Helper()
+	r.exec(t, `
+		CREATE FUNCTION public.refuse_enrich() RETURNS trigger LANGUAGE plpgsql AS $$
+		BEGIN RAISE EXCEPTION 'no enrichment today'; END $$`)
+	r.exec(t, fmt.Sprintf(`
+		CREATE TRIGGER refuse_enrich BEFORE INSERT ON platform.river_job FOR EACH ROW
+		WHEN (NEW.kind = 'knowledge_enrich' AND (NEW.args->>'from_seq')::int >= %d)
+		EXECUTE FUNCTION public.refuse_enrich()`, fromSeq))
+}
+
+// UPM-330 4.d.
+func TestEnrichEndsWithoutAGateway(t *testing.T) {
+	r := (&enrichRig{slice: time.Minute, noModel: true}).start(t)
+	id := r.add(t, "Ada prefers oolong tea.", 1)
+	got := r.settled(t)
+	if len(got) != 1 || got[0].Attempt != 1 {
+		t.Fatalf("jobs = %+v, want one in one attempt", got)
+	}
+	r.ended(t, id, "")
+	r.warned(t, id, got[0].Run, "gateway seq 0 attempt 1 status 0")
+}
+
+// UPM-330 8.c.
+func TestEnrichUnstoredSkipIsBounded(t *testing.T) {
+	t.Run("next slice", func(t *testing.T) {
+		r := (&enrichRig{slice: time.Minute, chat: func(int, string) gatewayReply { return chatReply("{") }}).start(t)
+		r.refuseJobs(t, 1)
+		id := r.add(t, sections(2), 2)
+		for try := 1; try <= 4; try++ {
+			r.tried(t, try)
+			if status := runRows(t, r.owner, id)[id].Status; status != "indexing" {
+				t.Fatalf("after try %d the source is %s, want indexing", try, status)
+			}
+			r.hurry(t)
+		}
+		got := r.settled(t)
+		if chats, _ := r.calls(); len(got) != 1 || got[0].Attempt != 5 || chats != 10 {
+			t.Errorf("jobs = %+v with %d chats, want one job, 5 attempts, 10 chats", got, chats)
+		}
+		r.ended(t, id, "", "")
+		r.warned(t, id, got[0].Run, "tries seq 0 attempt 5 status 0")
+	})
+	t.Run("ending", func(t *testing.T) {
+		r := (&enrichRig{slice: time.Minute, chat: func(int, string) gatewayReply { return chatReply("{") }}).start(t)
+		r.exec(t, `CREATE SEQUENCE public.endings`)
+		r.exec(t, `
+			CREATE FUNCTION public.refuse_first_ending() RETURNS trigger LANGUAGE plpgsql AS $$
+			BEGIN
+			  IF nextval('public.endings') = 1 THEN RAISE EXCEPTION 'no ending yet'; END IF;
+			  RETURN NEW;
+			END $$`)
+		r.exec(t, `
+			CREATE TRIGGER refuse_first_ending BEFORE UPDATE ON knowledge.sources FOR EACH ROW
+			WHEN (OLD.status = 'indexing' AND NEW.status = 'ready') EXECUTE FUNCTION public.refuse_first_ending()`)
+		id := r.add(t, "Ada prefers oolong tea.", 1)
+		r.tried(t, 1)
+		if status := runRows(t, r.owner, id)[id].Status; status != "indexing" {
+			t.Fatalf("after the refused ending the source is %s, want indexing", status)
+		}
+		got := r.settled(t)
+		if chats, _ := r.calls(); len(got) != 1 || got[0].Attempt != 2 || chats != 4 {
+			t.Errorf("jobs = %+v with %d chats, want one job, 2 attempts, 4 chats", got, chats)
+		}
+		r.ended(t, id, "")
+		r.warned(t, id, got[0].Run)
+	})
+}
+
+// UPM-330 15.a.
+func TestEnrichGivesUp(t *testing.T) {
+	first := ""
+	r := (&enrichRig{slice: time.Minute, chat: func(_ int, prompt string) gatewayReply {
+		if first == "" {
+			first = prompt
+		}
+		if prompt == first {
+			return chatReply(answerA)
+		}
+		return gatewayReply{http.StatusTooManyRequests, `{"error":"limit"}`}
+	}}).start(t)
+	id := r.add(t, sections(2), 2)
+	got := r.settled(t)
+	if chats, embeds := r.calls(); len(got) != 1 || got[0].Attempt != 5 || chats != 6 || embeds != 1 {
+		t.Errorf("jobs = %+v with %d chats and %d embeds, want one job, 5 attempts, 6 chats, 1 embed", got, chats, embeds)
+	}
+	r.ended(t, id, prefixA, "")
+	r.warned(t, id, got[0].Run, "tries seq 1 attempt 5 status 429")
+}
+
+// UPM-330 15.b.
+func TestEnrichPermanentRefusal(t *testing.T) {
+	refuse := func(status int) func(int, string) gatewayReply {
+		return func(int, string) gatewayReply { return gatewayReply{status, `{"error":"no"}`} }
+	}
+	for _, tc := range []struct {
+		name                    string
+		chat                    func(int, string) gatewayReply
+		embed                   func(int) gatewayReply
+		attempts, chats, embeds int
+		prefix, warn            string
+	}{
+		{"403", refuse(403), nil, 1, 1, 0, "", "refused seq 0 attempt 1 status 403"},
+		{"307", refuse(307), nil, 1, 1, 0, "", "refused seq 0 attempt 1 status 307"},
+		{"not the gateway's JSON", func(n int, _ string) gatewayReply {
+			if n == 1 {
+				return gatewayReply{http.StatusOK, "{"}
+			}
+			return chatReply(answerA)
+		}, nil, 2, 2, 1, prefixA, ""},
+		{"second embed", nil, func(n int) gatewayReply {
+			return gatewayReply{map[int]int{1: 500, 2: 403}[n], `{"error":"no"}`}
+		}, 1, 1, 2, "", "refused seq 0 attempt 1 status 403"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			r := (&enrichRig{slice: time.Minute, chat: tc.chat, embed: tc.embed}).start(t)
+			id := r.add(t, "Ada prefers oolong tea.", 1)
+			got := r.settled(t)
+			if chats, embeds := r.calls(); len(got) != 1 || got[0].Attempt != tc.attempts || chats != tc.chats || embeds != tc.embeds {
+				t.Errorf("jobs = %+v with %d chats and %d embeds, want one job, %d attempts, %d chats, %d embeds",
+					got, chats, embeds, tc.attempts, tc.chats, tc.embeds)
+			}
+			r.ended(t, id, tc.prefix)
+			var want []string
+			if tc.warn != "" {
+				want = []string{tc.warn}
+			}
+			r.warned(t, id, got[0].Run, want...)
+		})
+	}
+}
+
+// UPM-330 15.c.
+func TestEnrichSlices(t *testing.T) {
+	r := (&enrichRig{slice: 0}).start(t)
+	id := r.add(t, sections(3), 3)
+	got := r.settled(t)
+	if len(got) != 3 || got[0].Run == "" {
+		t.Fatalf("jobs = %+v, want 3 of one run", got)
+	}
+	for seq, job := range got {
+		if want := (enrichJob{ownerUser, id, got[0].Run, seq, 1, "completed"}); job != want {
+			t.Errorf("job %d = %+v, want %+v", seq, job, want)
+		}
+	}
+	r.ended(t, id, prefixA, prefixA, prefixA)
+	r.warned(t, id, got[0].Run)
 }

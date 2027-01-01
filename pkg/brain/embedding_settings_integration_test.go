@@ -79,6 +79,29 @@ func (p *embProvider) Embed(ctx context.Context, attempt gatewayapp.Attempt, inp
 	return vectors, domain.Usage{Arrived: true, Input: len(inputs)}, domain.ClassOK, nil
 }
 
+// embChatter is the chat model behind every account. It keeps the prompts in
+// order; answer gets the number of the call, from 1, and runs unlocked.
+type embChatter struct {
+	mu      sync.Mutex
+	prompts []string
+	answer  func(n int) (string, domain.FailureClass)
+}
+
+func (c *embChatter) Chat(_ context.Context, _ gatewayapp.Attempt, req domain.Request) (domain.ChatResult, domain.FailureClass, error) {
+	c.mu.Lock()
+	c.prompts = append(c.prompts, req.Messages[0].Text)
+	n, answer := len(c.prompts), c.answer
+	c.mu.Unlock()
+	if answer == nil {
+		return domain.ChatResult{}, domain.ClassTransient, errors.New("no answer set")
+	}
+	text, class := answer(n)
+	if class != domain.ClassOK {
+		return domain.ChatResult{}, class, errors.New(embSecret)
+	}
+	return domain.ChatResult{Text: text, Usage: domain.Usage{Arrived: true, Input: 10, Output: 5}}, domain.ClassOK, nil
+}
+
 // embLog is a log two servers write to.
 type embLog struct {
 	mu  sync.Mutex
@@ -103,6 +126,7 @@ type embRig struct {
 	owner                  *pgxpool.Pool
 	brain                  *App
 	provider               *embProvider
+	chat                   *embChatter
 	log                    *embLog
 	client                 knowledge.EmbedClient
 	manager, stale, member *http.Cookie
@@ -111,7 +135,7 @@ type embRig struct {
 func newEmbRig(t *testing.T) *embRig {
 	t.Helper()
 	ctx := t.Context()
-	r := &embRig{owner: pgtest.New(t), provider: &embProvider{size: 1024}, log: &embLog{}}
+	r := &embRig{owner: pgtest.New(t), provider: &embProvider{size: 1024}, chat: &embChatter{}, log: &embLog{}}
 	if err := brainops.MigrateAll(ctx, r.owner); err != nil {
 		t.Fatal(err)
 	}
@@ -139,6 +163,7 @@ func newEmbRig(t *testing.T) *embRig {
 		Routes: store, Workspace: store, Ledger: store, Limits: store, Prices: store, Log: log,
 		Secrets: gatewaySecrets{"old": "k", "next": "k", "priced": "k"},
 		Embed:   map[string]gatewayapp.Embedder{domain.AdapterFake: r.provider},
+		Chat:    map[string]gatewayapp.Chatter{domain.AdapterFake: r.chat},
 	}}.Mount(mux)
 	key := serviceKey(t, 'e')
 	derived, err := svcsig.ParseAudienceKey(key, svcsig.AudienceGateway)
