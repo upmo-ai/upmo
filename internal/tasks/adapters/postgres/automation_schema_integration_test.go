@@ -343,6 +343,114 @@ func TestDailyFireLimit(t *testing.T) {
 	}
 }
 
+func TestAutomationOpensAccessIsolation(t *testing.T) {
+	ctx := t.Context()
+	owner, store, _, id := schedulerAutomation(t, "0 9 * * *")
+	seedOpenedFire(t, owner, store, id, "first")
+	for _, user := range []string{ownerUser, otherUser} {
+		if user == otherUser {
+			if err := app.Reassign(ctx, store, adminAccess, id, user); err != nil {
+				t.Fatal(err)
+			}
+		}
+		for _, role := range []string{"upmo_app", "upmo_runner"} {
+			for _, who := range []string{ownerUser, otherUser, adminUser} {
+				allow := ownerAccess.Allow
+				if role == "upmo_runner" {
+					allow = "task:create,task:edit"
+				}
+				for _, names := range []string{allow, allow + ",members:manage"} {
+					asRole(t, owner, role, app.Access{UserID: who, Allow: names}, false, func(tx pgx.Tx) {
+						var got int
+						if err := tx.QueryRow(ctx, `SELECT count(*) FROM tasks.automation_opens WHERE automation_id=$1::uuid`, id).Scan(&got); err != nil {
+							t.Fatal(err)
+						}
+						if (who == user && got != 1) || (who != user && got != 0) {
+							t.Fatalf("%s %s with %s sees %d rows for owner %s", role, who, names, got, user)
+						}
+					})
+				}
+			}
+			for _, stmt := range []string{
+				`INSERT INTO tasks.automation_opens (automation_id, opened_at) VALUES ($1::uuid, now())`,
+				`UPDATE tasks.automation_opens SET opened_at=now() WHERE automation_id=$1::uuid`,
+				`DELETE FROM tasks.automation_opens WHERE automation_id=$1::uuid`,
+			} {
+				asRole(t, owner, role, app.Access{UserID: user, Allow: ownerAccess.Allow}, false, func(tx pgx.Tx) {
+					if _, err := tx.Exec(ctx, `SET LOCAL upmo.automation_opens = 'on'`); err != nil {
+						t.Fatal(err)
+					}
+					if _, err := tx.Exec(ctx, stmt, id); sqlState(err) != "42501" {
+						t.Fatalf("%s %s = %v, want 42501", role, stmt, err)
+					}
+				})
+			}
+		}
+	}
+}
+
+func TestDailyCountMapsAccessRefusal(t *testing.T) {
+	owner, store, _, id := schedulerAutomation(t, "0 9 * * *")
+	if _, err := owner.Exec(t.Context(), `REVOKE SELECT ON tasks.automation_opens FROM upmo_app`); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() {
+		if _, err := owner.Exec(context.Background(), `GRANT SELECT ON tasks.automation_opens TO upmo_app`); err != nil {
+			t.Error(err)
+		}
+	})
+	before := webhookCounts(t, owner, id)
+	in := app.FireInput{AutomationID: id, AgentID: schemaAgent, Dedup: "denied"}
+	startFire(t, store, ownerAccess, in).refused(t, owner, id, before)
+	assertOpenCount(t, owner, id, 0)
+}
+
+func TestAutomationOpenTriggerIgnoresForgedTimestamp(t *testing.T) {
+	ctx := t.Context()
+	owner, store, _, id := schedulerAutomation(t, "0 9 * * *")
+	task := seedDailyFires(t, owner, store, id, 100)
+	assertOpenCount(t, owner, id, 100)
+	asRole(t, owner, "upmo_app", ownerAccess, true, func(tx pgx.Tx) {
+		if _, err := tx.Exec(ctx, `SELECT set_config('upmo.automation_open_at', (now() + interval '25 hours')::text, true)`); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := tx.Exec(ctx, `INSERT INTO tasks.automation_fires (automation_id, dedup_key, task_id, outcome)
+			VALUES ($1::uuid, 'forged', $2::uuid, 'opened')`, id, task); err != nil {
+			t.Fatal(err)
+		}
+	})
+	assertOpenCount(t, owner, id, 101)
+	if got := countRows(t, owner, `SELECT count(*) FROM tasks.automation_opens WHERE automation_id=$1::uuid AND opened_at BETWEEN now() - interval '24 hours' AND now()`, id); got != 101 {
+		t.Fatalf("live opens after forged timestamp = %d, want 101", got)
+	}
+}
+
+func TestAutomationOpenLedgerMigrationRoundTrip(t *testing.T) {
+	ctx := t.Context()
+	owner := up(t)
+	if err := migrate.Down(ctx, owner, tasks.Schema, tasks.Migrations()); err != nil {
+		t.Fatal(err)
+	}
+	var clean bool
+	if err := owner.QueryRow(ctx, `SELECT to_regclass('tasks.automation_opens') IS NULL AND to_regprocedure('tasks.record_automation_open()') IS NULL`).Scan(&clean); err != nil || !clean {
+		t.Fatalf("ledger removed by Down = %t, %v", clean, err)
+	}
+	if err := migrate.Up(ctx, owner, tasks.Schema, tasks.Migrations()); err != nil {
+		t.Fatal(err)
+	}
+	var restored bool
+	if err := owner.QueryRow(ctx, `
+		SELECT relrowsecurity AND relforcerowsecurity
+		  AND (SELECT count(*) FROM pg_policies WHERE schemaname='tasks' AND tablename='automation_opens'
+		       AND policyname IN ('automation_opens_owner', 'automation_opens_select')) = 2
+		  AND EXISTS (SELECT 1 FROM pg_trigger WHERE tgrelid='tasks.automation_fires'::regclass
+		       AND tgname='automation_fires_record_open' AND tgenabled='O'
+		       AND tgfoid='tasks.record_automation_open()'::regprocedure)
+		FROM pg_class WHERE oid='tasks.automation_opens'::regclass`).Scan(&restored); err != nil || !restored {
+		t.Fatalf("ledger, forced RLS, policies and trigger after Up = %t, %v", restored, err)
+	}
+}
+
 func TestDailyFireLimitExpiresAfterTwentyFourHours(t *testing.T) {
 	owner := up(t)
 	store, gate := automationFireStore(t, owner)
@@ -355,14 +463,33 @@ func TestDailyFireLimitExpiresAfterTwentyFourHours(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
-	if _, err := owner.Exec(context.Background(), `
-		UPDATE tasks.automation_fires SET fired_at = now() - interval '25 hours'
-		WHERE automation_id = $1::uuid AND dedup_key = 'old-0'`, id); err != nil {
-		t.Fatal(err)
-	}
+	t.Run("exact cutoff", func(t *testing.T) {
+		ctx := t.Context()
+		at := time.Date(2026, 1, 2, 9, 0, 0, 0, time.UTC)
+		tx, err := owner.Begin(ctx)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer func() { _ = tx.Rollback(ctx) }()
+		if _, err := tx.Exec(ctx, `
+			UPDATE tasks.automation_opens SET opened_at = $2::timestamptz - interval '24 hours' +
+				CASE WHEN id = (SELECT id FROM tasks.automation_opens WHERE automation_id=$1::uuid ORDER BY id LIMIT 1)
+				     THEN interval '0' ELSE interval '1 microsecond' END
+			WHERE automation_id=$1::uuid`, id, at); err != nil {
+			t.Fatal(err)
+		}
+		if got, err := postgres.CountAutomationOpens(ctx, tx, id, at); err != nil || got != 99 {
+			t.Fatalf("count at exact cutoff = %d, %v, want 99", got, err)
+		}
+	})
+	ageOldestOpen(t, owner, id, "23 hours")
+	_, reused, err := app.Fire(t.Context(), store, gate, ownerAccess, id, "early", nil, "")
+	dailyRefusal(t, reused, err)
+	ageOldestOpen(t, owner, id, "24 hours")
 	if opened, _, err := app.Fire(context.Background(), store, gate, ownerAccess, id, "new", nil, ""); err != nil || opened == "" {
 		t.Fatalf("fire after expiry = %q %v", opened, err)
 	}
+	assertOpenCount(t, owner, id, 100)
 }
 
 func TestDailyLimitRace(t *testing.T) {
@@ -399,8 +526,8 @@ func TestAutomationDefinersUnderPlainOwner(t *testing.T) {
 		}
 	}
 	_, plainOwner := tableOwner(t, owner,
-		[]string{"tasks.automations", "tasks.automation_fires"},
-		[]string{"tasks.arm_automation()", "tasks.count_automation_fire(uuid, boolean)", "tasks.automations_due(integer)"}, true)
+		[]string{"tasks.automations", "tasks.automation_fires", "tasks.automation_opens"},
+		[]string{"tasks.arm_automation()", "tasks.count_automation_fire(uuid, boolean)", "tasks.automations_due(integer)", "tasks.record_automation_open()"}, true)
 	for _, id := range limitIDs[:domain.MaxOn] {
 		if err := app.SetMode(context.Background(), store, ownerAccess, id, domain.ModeOn); err != nil {
 			t.Fatal(err)
@@ -430,6 +557,7 @@ func TestAutomationDefinersUnderPlainOwner(t *testing.T) {
 			t.Fatalf("plain daily refusal = %v", err)
 		}
 	}
+	assertOpenCount(t, owner, dailyID, 100)
 	if err := app.SetMode(context.Background(), store, ownerAccess, breakerID, domain.ModeOn); err != nil {
 		t.Fatal(err)
 	}

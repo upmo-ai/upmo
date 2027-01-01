@@ -616,6 +616,10 @@ func TestMigrateCommandAppliesAllSchemasAndAgents(t *testing.T) {
 			Select: []string{"automation_id", "dedup_key", "fired_at", "outcome", "reason", "task_id"},
 			Insert: []string{"automation_id", "dedup_key", "outcome", "reason", "task_id"},
 		},
+		"tasks.automation_opens": {
+			Table:  []string{"SELECT"},
+			Select: []string{"automation_id", "id", "opened_at"},
+		},
 		"tasks.automations": {
 			Table:  []string{"DELETE"},
 			Select: []string{"armed_at", "failures", "id", "kind", "mode", "name", "next_fire_at", "notify", "owner_user_id", "reason", "scheduled_pending", "spec", "template_id", "time_zone"},
@@ -807,6 +811,7 @@ func TestMigrateCommandAppliesAllSchemasAndAgents(t *testing.T) {
 		{"tasks.automations_due(integer)", false, true},
 		{"tasks.reassign_automation(uuid, uuid)", true, false},
 		{"tasks.cancel_pending_fires(uuid, text)", true, false},
+		{"tasks.record_automation_open()", false, false},
 	} {
 		var appExec, runnerExec, publicExec, publicACL, definer, pinned bool
 		if err := owner.QueryRow(ctx, `
@@ -867,15 +872,16 @@ func automationCatalog(t *testing.T, owner *pgxpool.Pool) {
 	t.Helper()
 	ctx := context.Background()
 	for name, want := range map[string]string{
-		"tasks_own_template":        "CREATE TRIGGER tasks_own_template BEFORE INSERT ON tasks.automations FOR EACH ROW EXECUTE FUNCTION tasks.own_template()",
-		"tasks_own_template_update": "CREATE TRIGGER tasks_own_template_update AFTER UPDATE OF template_id, owner_user_id ON tasks.automations FOR EACH ROW EXECUTE FUNCTION tasks.own_template()",
-		"automations_arm":           "CREATE TRIGGER automations_arm BEFORE INSERT OR UPDATE ON tasks.automations FOR EACH ROW EXECUTE FUNCTION tasks.arm_automation()",
+		"tasks_own_template":           "CREATE TRIGGER tasks_own_template BEFORE INSERT ON tasks.automations FOR EACH ROW EXECUTE FUNCTION tasks.own_template()",
+		"tasks_own_template_update":    "CREATE TRIGGER tasks_own_template_update AFTER UPDATE OF template_id, owner_user_id ON tasks.automations FOR EACH ROW EXECUTE FUNCTION tasks.own_template()",
+		"automations_arm":              "CREATE TRIGGER automations_arm BEFORE INSERT OR UPDATE ON tasks.automations FOR EACH ROW EXECUTE FUNCTION tasks.arm_automation()",
+		"automation_fires_record_open": "CREATE TRIGGER automation_fires_record_open AFTER INSERT OR UPDATE OF outcome ON tasks.automation_fires FOR EACH ROW EXECUTE FUNCTION tasks.record_automation_open()",
 	} {
 		var def, enabled string
 		if err := owner.QueryRow(ctx, `
 			SELECT pg_get_triggerdef(oid), tgenabled::text
 			FROM pg_catalog.pg_trigger
-			WHERE tgrelid = 'tasks.automations'::regclass AND tgname = $1`, name).Scan(&def, &enabled); err != nil {
+			WHERE tgrelid IN ('tasks.automations'::regclass, 'tasks.automation_fires'::regclass) AND tgname = $1`, name).Scan(&def, &enabled); err != nil {
 			t.Errorf("trigger %s: %v", name, err)
 		} else if def != want || enabled != "O" {
 			t.Errorf("trigger %s = %s enabled %s, want %s enabled O", name, def, enabled, want)
@@ -895,6 +901,7 @@ func automationCatalog(t *testing.T, owner *pgxpool.Pool) {
 		"tasks.automations/automations_delete": {"PERMISSIVE", "DELETE", "{upmo_app}",
 			`((owner_user_id = (NULLIF(current_setting('upmo.user_id'::text, true), ''::text))::uuid) AND ` +
 				holds("task:view") + ` AND ` + holds("automation:view") + ` AND ` + holds("task:delete") + ` AND ` + holds("automation:delete") + `)`, ""},
+		"tasks.automation_opens/automation_opens_owner":                ownerOnly("tasks.automation_opens", "upmo.automation_opens"),
 		"tasks.automations/automations_owner_cancel":                   ownerOnly("tasks.automations", "upmo.automation_cancel"),
 		"tasks.automation_fires/automation_fires_owner_cancel":         ownerOnly("tasks.automation_fires", "upmo.automation_cancel"),
 		"tasks.automations/automations_owner_reassign":                 ownerOnly("tasks.automations", "upmo.automation_reassign"),
@@ -1106,6 +1113,7 @@ func TestRunnerGrantMap(t *testing.T) {
 	want["tasks.automations"] = rolePrivs{Select: automationCols, Update: []string{"mode", "next_fire_at", "scheduled_pending"}}
 	fireCols := []string{"automation_id", "dedup_key", "fired_at", "outcome", "reason", "task_id"}
 	want["tasks.automation_fires"] = rolePrivs{Table: []string{"SELECT"}, Select: fireCols, Insert: []string{"automation_id", "dedup_key", "outcome", "reason", "task_id"}, Update: []string{"outcome", "reason", "task_id"}}
+	want["tasks.automation_opens"] = rolePrivs{Table: []string{"SELECT"}, Select: []string{"automation_id", "id", "opened_at"}}
 	want["audit.pending"] = rolePrivs{
 		Table:  []string{"INSERT"},
 		Insert: []string{"action", "actor_id", "actor_role_id", "actor_type", "changes", "credential_id", "credential_type", "id", "occurred_at", "outcome", "reason", "request_id", "service", "source_ip", "target_id", "target_type", "user_agent"},
