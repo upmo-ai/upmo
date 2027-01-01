@@ -668,6 +668,7 @@ func TestStreamRepairsAMissedNotification(t *testing.T) {
 		s := r.open("owner", "/api/tasks/"+task.ID+"/stream", nil)
 		s.expectHello()
 		s.expectStatus("Working", "Working")
+		s.expectQuiet(500 * time.Millisecond)
 
 		r.notifyTriggers(false)
 		r.chat(task.ID, "no notification either")

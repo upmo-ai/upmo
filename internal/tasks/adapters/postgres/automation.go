@@ -78,6 +78,8 @@ func (s Store) FireAgent(ctx context.Context, access app.Access, automationID st
 	return agentID, nil
 }
 
+var webhookNames = []string{"task:create", "task:view", "task:edit", "automation:view", "automation:edit"}
+
 // Fire opens one runner-owned task from the template. The same dedup key returns
 // the task already opened.
 func (s Store) Fire(ctx context.Context, access app.Access, in app.FireInput) (string, bool, error) {
@@ -93,8 +95,22 @@ func (s Store) Fire(ctx context.Context, access app.Access, in app.FireInput) (s
 	}
 	defer func() { _ = tx.Rollback(ctx) }()
 
-	if err := lockOwnerAdmission(ctx, tx, access.UserID); err != nil {
+	ownerID, err := uuid.Parse(access.UserID)
+	if err != nil {
+		return "", false, app.ErrAccess
+	}
+	if err := lockOwnerAdmission(ctx, tx, ownerID.String()); err != nil {
 		return "", false, err
+	}
+	if in.Webhook {
+		var live bool
+		err := tx.QueryRow(ctx, `SELECT identity.lock_live_access($1::text[])`, webhookNames).Scan(&live)
+		if isAccessRefusal(err) || (err == nil && !live) {
+			return "", false, app.ErrAccess
+		}
+		if err != nil {
+			return "", false, fmt.Errorf("tasks: lock live access: %w", err)
+		}
 	}
 	var mode, kind string
 	err = tx.QueryRow(ctx, `

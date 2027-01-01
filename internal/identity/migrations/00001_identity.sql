@@ -1154,6 +1154,51 @@ $$;
 REVOKE ALL ON FUNCTION identity.runner_access(uuid) FROM PUBLIC, upmo_app;
 GRANT EXECUTE ON FUNCTION identity.runner_access(uuid) TO upmo_runner;
 
+-- identity.lock_live_access reports whether the session's person
+-- (upmo.user_id) is joined, not disabled, and holds every name in p_perms,
+-- and keeps that answer true until the caller's transaction ends: it holds
+-- the person's row, then their role's row, FOR SHARE. Every revocation locks
+-- the person or the role first (member_set_role, member_disable, role_change,
+-- role_delete, provisioning), so it waits for the caller's commit, or it
+-- committed first and the answer is false.
+-- +goose StatementBegin
+CREATE FUNCTION identity.lock_live_access(p_perms text[])
+RETURNS boolean
+LANGUAGE plpgsql
+VOLATILE
+SECURITY DEFINER
+SET search_path = pg_catalog
+AS $$
+DECLARE
+  v_user uuid := NULLIF(current_setting('upmo.user_id', true), '')::uuid;
+  v_role uuid;
+  v_ok boolean;
+BEGIN
+  IF v_user IS NULL OR p_perms IS NULL OR pg_catalog.cardinality(p_perms) = 0 THEN
+    RETURN false;
+  END IF;
+  SELECT person.role_id INTO v_role
+  FROM identity.users AS person
+  WHERE person.id = v_user
+    AND person.joined_at IS NOT NULL
+    AND person.disabled_at IS NULL
+  FOR SHARE;
+  IF NOT FOUND THEN
+    RETURN false;
+  END IF;
+  -- A second statement: it reads the role_id that the person lock made final.
+  SELECT identity.role_permissions(role.key, role.permissions) @> p_perms INTO v_ok
+  FROM identity.roles AS role
+  WHERE role.id = v_role
+  FOR SHARE;
+  RETURN COALESCE(v_ok, false);
+END;
+$$;
+-- +goose StatementEnd
+
+REVOKE ALL ON FUNCTION identity.lock_live_access(text[]) FROM PUBLIC;
+GRANT EXECUTE ON FUNCTION identity.lock_live_access(text[]) TO upmo_app;
+
 -- +goose StatementBegin
 CREATE FUNCTION identity.member_set_role(
   actor_token_hash bytea,
@@ -3036,6 +3081,7 @@ DROP FUNCTION IF EXISTS identity.add_team_member(bytea, uuid, uuid);
 DROP FUNCTION IF EXISTS identity.remove_team_member(bytea, uuid, uuid);
 DROP FUNCTION IF EXISTS identity.team_create(bytea, text);
 DROP FUNCTION IF EXISTS identity.member_set_role(bytea, uuid, uuid);
+DROP FUNCTION IF EXISTS identity.lock_live_access(text[]);
 DROP FUNCTION IF EXISTS identity.runner_access(uuid);
 DROP FUNCTION IF EXISTS identity.role_permissions(text, text[]);
 DROP FUNCTION IF EXISTS identity.teams_of(uuid);
