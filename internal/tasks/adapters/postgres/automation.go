@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"slices"
 	"strings"
+	"time"
 
 	"github.com/google/uuid"
 	"github.com/jackc/pgx/v5"
@@ -202,13 +203,15 @@ func (s Store) Fire(ctx context.Context, access app.Access, in app.FireInput) (s
 	} else if err := requireLiveAccessTx(ctx, tx, access.UserID, "task:create", "task:edit"); err != nil {
 		return "", false, err
 	}
-	var opened int
-	if err := tx.QueryRow(ctx, `
-		SELECT count(*)
-		FROM tasks.automation_fires
-		WHERE automation_id = $1::uuid
-		  AND outcome = 'opened'
-		  AND fired_at > now() - interval '24 hours'`, in.AutomationID).Scan(&opened); err != nil {
+	var accountAt time.Time
+	if err := tx.QueryRow(ctx, `SELECT clock_timestamp()`).Scan(&accountAt); err != nil {
+		return "", false, fmt.Errorf("tasks: fire count: %w", err)
+	}
+	opened, err := countAutomationOpens(ctx, tx, in.AutomationID, accountAt)
+	if isAccessRefusal(err) {
+		return "", false, app.ErrAccess
+	}
+	if err != nil {
 		return "", false, fmt.Errorf("tasks: fire count: %w", err)
 	}
 	if opened >= domain.MaxFiresPerDay {
@@ -363,6 +366,16 @@ func (s Store) Fire(ctx context.Context, access app.Access, in app.FireInput) (s
 		return "", false, err
 	}
 	return taskID, false, nil
+}
+
+func countAutomationOpens(ctx context.Context, tx pgx.Tx, automationID string, accountAt time.Time) (int, error) {
+	var opened int
+	err := tx.QueryRow(ctx, `
+		SELECT count(*)
+		FROM tasks.automation_opens
+		WHERE automation_id = $1::uuid
+		  AND opened_at > $2::timestamptz - interval '24 hours'`, automationID, accountAt).Scan(&opened)
+	return opened, err
 }
 
 // SetMode turns the automation on or off. On clears a breaker. On is refused after the owner leaves.

@@ -10,6 +10,9 @@ import (
 	"github.com/upmo-ai/upmo/internal/tasks/app"
 )
 
+// CountAutomationOpens exposes the daily count at a fixed instant.
+var CountAutomationOpens = countAutomationOpens
+
 // SpendUpdateSQL is the production spend write. Tests run this statement directly.
 func SpendUpdateSQL() string { return spendUpdateSQL }
 
