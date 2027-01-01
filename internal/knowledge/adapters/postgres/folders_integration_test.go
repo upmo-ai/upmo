@@ -208,13 +208,13 @@ func TestViewerCannotWriteSourcesOrFolder(t *testing.T) {
 		t.Fatalf("reingest = %+v, %v, want ErrAccess and no result", redo, err)
 	}
 	// A failed web page must reset to pending to retry; the edit policy refuses it.
-	page, err := store.CreatePending(ctx, member, app.Pending{
+	page, version, err := store.CreatePending(ctx, member, app.Pending{
 		FolderID: beta, Title: "Page", Kind: "url", SourceRef: "https://unreachable.invalid/", Provenance: "web",
 	})
 	if err != nil {
 		t.Fatal(err)
 	}
-	if err := store.MarkFailed(ctx, member, page, "fetch failed"); err != nil {
+	if err := store.MarkFailed(ctx, member, page, version, "fetch failed"); err != nil {
 		t.Fatal(err)
 	}
 	if _, err := app.Reingest(ctx, store, viewer, nil, nil, nil, nil, nil, beta, page, nil); !errors.Is(err, app.ErrGone) {

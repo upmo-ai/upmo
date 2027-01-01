@@ -61,7 +61,7 @@ func IngestFile(ctx context.Context, store PendingStore, access Access, draft Fi
 			title = name
 		}
 	}
-	id, err := store.CreatePending(ctx, access, Pending{
+	id, version, err := store.CreatePending(ctx, access, Pending{
 		FolderID:   draft.FolderID,
 		Title:      title,
 		Kind:       "file",
@@ -71,7 +71,7 @@ func IngestFile(ctx context.Context, store PendingStore, access Access, draft Fi
 	if err != nil {
 		return PendingResult{}, err
 	}
-	return PendingResult{ID: id, Status: "pending"}, nil
+	return PendingResult{ID: id, Version: version, Status: "pending"}, nil
 }
 
 // ProcessFile converts uploaded bytes and chunks a pending file source.
@@ -83,7 +83,7 @@ func ProcessFile(
 	converter BodyConverter,
 	summarizer Summarizer,
 	embedder Embedder,
-	folderID, sourceID, name, title string,
+	folderID, sourceID, version, name, title string,
 	raw []byte,
 ) error {
 	if err := checkAccess(access); err != nil {
@@ -93,7 +93,7 @@ func ProcessFile(
 		return errors.New("knowledge: process")
 	}
 	fail := func(message string) error {
-		if err := pending.MarkFailed(ctx, access, sourceID, message); err != nil {
+		if err := pending.MarkFailed(ctx, access, sourceID, version, message); err != nil {
 			return err
 		}
 		return nil
@@ -119,6 +119,7 @@ func ProcessFile(
 	_, err = Ingest(ctx, store, access, summarizer, embedder, Draft{
 		FolderID: folderID,
 		SourceID: sourceID,
+		Version:  version,
 		Title:    title,
 		Body:     markdown,
 		Reingest: true,

@@ -57,26 +57,26 @@ func (f *fakeStore) DeleteSource(context.Context, app.Access, string, string) (s
 	return "", f.err
 }
 
-func (f *fakeStore) SetBlobKey(context.Context, app.Access, string, string) error {
-	return f.err
+func (f *fakeStore) SetBlobKey(context.Context, app.Access, string, string, string) (string, error) {
+	return "", f.err
 }
 
-func (f *fakeStore) CreatePending(context.Context, app.Access, app.Pending) (string, error) {
+func (f *fakeStore) CreatePending(context.Context, app.Access, app.Pending) (string, string, error) {
 	f.pending++
 	if f.err != nil {
-		return "", f.err
+		return "", "", f.err
 	}
-	return sourceID, nil
+	return sourceID, "", nil
 }
 
-func (f *fakeStore) MarkFailed(context.Context, app.Access, string, string) error {
+func (f *fakeStore) MarkFailed(context.Context, app.Access, string, string, string) error {
 	f.failed++
 	return f.err
 }
 
-func (f *fakeStore) ResetPending(context.Context, app.Access, string) error {
+func (f *fakeStore) ResetPending(context.Context, app.Access, string, string) (string, error) {
 	f.pending++
-	return f.err
+	return "", f.err
 }
 
 func (f *fakeStore) ListFolders(context.Context, app.Access) ([]app.Folder, error) {
@@ -123,7 +123,7 @@ func (f *fakeStore) CreateFolder(_ context.Context, _ app.Access, name string) (
 type fakeTx struct{ store *fakeStore }
 
 func (fakeTx) Current(context.Context, string, string) (app.Current, error) {
-	return app.Current{}, nil
+	return app.Current{Found: true, ID: sourceID}, nil
 }
 
 func (fakeTx) Resume(context.Context, string, app.Current) (string, error) {

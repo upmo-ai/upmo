@@ -168,20 +168,20 @@ func (h *httpReingest) CreateFolder(ctx context.Context, access app.Access, name
 	return h.Store.CreateFolder(ctx, access, name)
 }
 
-func (h *httpReingest) CreatePending(ctx context.Context, access app.Access, pending app.Pending) (string, error) {
+func (h *httpReingest) CreatePending(ctx context.Context, access app.Access, pending app.Pending) (string, string, error) {
 	return h.Pending.CreatePending(ctx, access, pending)
 }
 
-func (h *httpReingest) MarkFailed(ctx context.Context, access app.Access, sourceID, message string) error {
-	return h.Pending.MarkFailed(ctx, access, sourceID, message)
+func (h *httpReingest) MarkFailed(ctx context.Context, access app.Access, sourceID, version, message string) error {
+	return h.Pending.MarkFailed(ctx, access, sourceID, version, message)
 }
 
-func (h *httpReingest) ResetPending(ctx context.Context, access app.Access, sourceID string) error {
-	return h.Pending.ResetPending(ctx, access, sourceID)
+func (h *httpReingest) ResetPending(ctx context.Context, access app.Access, sourceID, version string) (string, error) {
+	return h.Pending.ResetPending(ctx, access, sourceID, version)
 }
 
-func (h *httpReingest) SetBlobKey(ctx context.Context, access app.Access, sourceID, blobKey string) error {
-	return h.Pending.SetBlobKey(ctx, access, sourceID, blobKey)
+func (h *httpReingest) SetBlobKey(ctx context.Context, access app.Access, sourceID, version, blobKey string) (string, error) {
+	return h.Pending.SetBlobKey(ctx, access, sourceID, version, blobKey)
 }
 
 func (h *httpReingest) ListSources(ctx context.Context, access app.Access, folderID string) ([]app.Source, error) {
@@ -384,6 +384,7 @@ func (h Handler) ingestURL(w http.ResponseWriter, r *http.Request) {
 			embedder,
 			folderID,
 			sourceID,
+			pending.Version,
 			rawURL,
 			title,
 		)
@@ -434,13 +435,14 @@ func (h Handler) ingestFile(w http.ResponseWriter, r *http.Request) {
 	}
 	sourceID := pending.ID
 	if err := h.Blobs.Put(r.Context(), sourceID, raw); err != nil {
-		_ = h.Pending.MarkFailed(r.Context(), access, sourceID, "storage failed")
+		_ = h.Pending.MarkFailed(r.Context(), access, sourceID, pending.Version, "storage failed")
 		writeError(w, http.StatusInternalServerError, "knowledge")
 		return
 	}
-	if err := h.Pending.SetBlobKey(r.Context(), access, sourceID, sourceID); err != nil {
+	version, err := h.Pending.SetBlobKey(r.Context(), access, sourceID, pending.Version, sourceID)
+	if err != nil {
 		_ = h.Blobs.Remove(r.Context(), sourceID)
-		_ = h.Pending.MarkFailed(r.Context(), access, sourceID, "storage failed")
+		_ = h.Pending.MarkFailed(r.Context(), access, sourceID, pending.Version, "storage failed")
 		writeError(w, http.StatusInternalServerError, "knowledge")
 		return
 	}
@@ -462,6 +464,7 @@ func (h Handler) ingestFile(w http.ResponseWriter, r *http.Request) {
 			embedder,
 			folderID,
 			sourceID,
+			version,
 			name,
 			title,
 			raw,

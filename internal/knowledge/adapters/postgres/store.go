@@ -177,22 +177,22 @@ func (s Store) DeleteFolder(ctx context.Context, access app.Access, folderID str
 }
 
 // CreatePending inserts a source waiting on fetch or conversion.
-func (s Store) CreatePending(ctx context.Context, access app.Access, pending app.Pending) (string, error) {
+func (s Store) CreatePending(ctx context.Context, access app.Access, pending app.Pending) (string, string, error) {
 	tx, err := s.begin(ctx, access)
 	if err != nil {
-		return "", err
+		return "", "", err
 	}
 	defer func() { _ = tx.Rollback(ctx) }()
 	var found string
 	err = tx.QueryRow(ctx, `SELECT id::text FROM knowledge.folders WHERE id = $1::uuid`, pending.FolderID).Scan(&found)
 	if errors.Is(err, pgx.ErrNoRows) {
-		return "", app.ErrGone
+		return "", "", app.ErrGone
 	}
 	if err != nil {
-		return "", fmt.Errorf("knowledge: pending: %w", err)
+		return "", "", fmt.Errorf("knowledge: pending: %w", err)
 	}
 	zero := make([]byte, 32)
-	var id string
+	var id, version string
 	err = tx.QueryRow(ctx, `
 		INSERT INTO knowledge.sources (
 			folder_id, title, body, sha256, revision, updated_at,
@@ -201,11 +201,11 @@ func (s Store) CreatePending(ctx context.Context, access app.Access, pending app
 			$1::uuid, $2, '', $3, 0, $4,
 			$5, $6, $7, 'pending', ''
 		)
-		RETURNING id::text`,
+		RETURNING id::text, xmin::text`,
 		pending.FolderID, pending.Title, zero, time.Now().UTC(),
-		pending.Kind, pending.SourceRef, pending.Provenance).Scan(&id)
+		pending.Kind, pending.SourceRef, pending.Provenance).Scan(&id, &version)
 	if err != nil {
-		return "", denied(fmt.Errorf("knowledge: pending: %w", err))
+		return "", "", denied(fmt.Errorf("knowledge: pending: %w", err))
 	}
 	if err := audit.Record(ctx, tx, audit.Event{
 		Action:   audit.SourceAdd,
@@ -216,37 +216,39 @@ func (s Store) CreatePending(ctx context.Context, access app.Access, pending app
 			Values: map[string]audit.Change{"kind": {To: pending.Kind}, "revision": {To: 0}},
 		},
 	}); err != nil {
-		return "", err
+		return "", "", err
 	}
 	if err := tx.Commit(ctx); err != nil {
-		return "", err
+		return "", "", err
 	}
-	return id, nil
+	return id, version, nil
 }
 
 // SetBlobKey records the relative key for original upload bytes.
-func (s Store) SetBlobKey(ctx context.Context, access app.Access, sourceID, blobKey string) error {
+func (s Store) SetBlobKey(ctx context.Context, access app.Access, sourceID, version, blobKey string) (string, error) {
 	tx, err := s.begin(ctx, access)
 	if err != nil {
-		return err
+		return "", err
 	}
 	defer func() { _ = tx.Rollback(ctx) }()
-	tag, err := tx.Exec(ctx, `
+	var next string
+	err = tx.QueryRow(ctx, `
 		UPDATE knowledge.sources
 		SET blob_key = $2, updated_at = $3
-		WHERE id = $1::uuid AND status = 'pending'`,
-		sourceID, blobKey, time.Now().UTC())
+		WHERE id = $1::uuid AND status = 'pending' AND xmin::text = $4
+		RETURNING xmin::text`,
+		sourceID, blobKey, time.Now().UTC(), version).Scan(&next)
+	if errors.Is(err, pgx.ErrNoRows) {
+		return "", app.ErrGone
+	}
 	if err != nil {
-		return fmt.Errorf("knowledge: blob key: %w", err)
+		return "", fmt.Errorf("knowledge: blob key: %w", err)
 	}
-	if tag.RowsAffected() == 0 {
-		return app.ErrGone
-	}
-	return tx.Commit(ctx)
+	return next, tx.Commit(ctx)
 }
 
 // MarkFailed records a failed fetch or conversion without publishing chunks.
-func (s Store) MarkFailed(ctx context.Context, access app.Access, sourceID, message string) error {
+func (s Store) MarkFailed(ctx context.Context, access app.Access, sourceID, version, message string) error {
 	tx, err := s.begin(ctx, access)
 	if err != nil {
 		return err
@@ -255,8 +257,8 @@ func (s Store) MarkFailed(ctx context.Context, access app.Access, sourceID, mess
 	tag, err := tx.Exec(ctx, `
 		UPDATE knowledge.sources
 		SET status = 'failed', error = $2, updated_at = $3
-		WHERE id = $1::uuid AND status = 'pending'`,
-		sourceID, message, time.Now().UTC())
+		WHERE id = $1::uuid AND status = 'pending' AND xmin::text = $4`,
+		sourceID, message, time.Now().UTC(), version)
 	if err != nil {
 		return fmt.Errorf("knowledge: fail: %w", err)
 	}
@@ -268,33 +270,37 @@ func (s Store) MarkFailed(ctx context.Context, access app.Access, sourceID, mess
 
 // ResetPending moves a failed or ready source back to pending for retry. Only
 // Reingest calls it, so the event is the reingest the route applied.
-func (s Store) ResetPending(ctx context.Context, access app.Access, sourceID string) error {
+func (s Store) ResetPending(ctx context.Context, access app.Access, sourceID, version string) (string, error) {
 	tx, err := s.begin(ctx, access)
 	if err != nil {
-		return err
+		return "", err
 	}
 	defer func() { _ = tx.Rollback(ctx) }()
-	var prior string
+	var prior, current string
 	err = tx.QueryRow(ctx, `
-		SELECT status FROM knowledge.sources
-		WHERE id = $1::uuid AND status IN ('failed', 'ready')`,
-		sourceID).Scan(&prior)
+		SELECT status, xmin::text FROM knowledge.sources
+		WHERE id = $1::uuid FOR NO KEY UPDATE`, sourceID).Scan(&prior, &current)
 	if errors.Is(err, pgx.ErrNoRows) {
-		return app.ErrGone
+		return "", app.ErrGone
 	}
 	if err != nil {
-		return fmt.Errorf("knowledge: reset: %w", err)
+		return "", fmt.Errorf("knowledge: reset: %w", err)
 	}
-	tag, err := tx.Exec(ctx, `
+	if current != version || prior == "pending" {
+		return "", app.ErrReingest
+	}
+	var next string
+	err = tx.QueryRow(ctx, `
 		UPDATE knowledge.sources
 		SET status = 'pending', error = '', updated_at = $2
-		WHERE id = $1::uuid AND status IN ('failed', 'ready')`,
-		sourceID, time.Now().UTC())
-	if err != nil {
-		return fmt.Errorf("knowledge: reset: %w", err)
+		WHERE id = $1::uuid
+		RETURNING xmin::text`,
+		sourceID, time.Now().UTC()).Scan(&next)
+	if errors.Is(err, pgx.ErrNoRows) {
+		return "", app.ErrGone
 	}
-	if tag.RowsAffected() == 0 {
-		return app.ErrGone
+	if err != nil {
+		return "", fmt.Errorf("knowledge: reset: %w", err)
 	}
 	if err := audit.Record(ctx, tx, audit.Event{
 		Action:   audit.SourceReingest,
@@ -305,9 +311,9 @@ func (s Store) ResetPending(ctx context.Context, access app.Access, sourceID str
 			Values: map[string]audit.Change{"status": {From: prior, To: "pending"}},
 		},
 	}); err != nil {
-		return err
+		return "", err
 	}
-	return tx.Commit(ctx)
+	return next, tx.Commit(ctx)
 }
 
 // exactScanMax is the number of chunks in scope from which Near uses the
@@ -514,16 +520,16 @@ func arrayOr(literal string) string {
 }
 
 func (t rowTx) Current(ctx context.Context, folderID, sourceID string) (app.Current, error) {
-	var folder string
+	var folder, version string
 	var revision int
 	var hash []byte
 	var mayEdit bool
 	err := t.tx.QueryRow(ctx, `
-		SELECT source.folder_id::text, source.revision, source.sha256,
+		SELECT source.folder_id::text, source.revision, source.sha256, source.xmin::text,
 		       identity.may('edit', folder.object_type, folder.owner_user_id, folder.visibility, folder.visibility_team_id, folder.id)
 		FROM knowledge.sources AS source
 		JOIN knowledge.folders AS folder ON folder.id = source.folder_id
-		WHERE source.id = $1::uuid`, sourceID).Scan(&folder, &revision, &hash, &mayEdit)
+		WHERE source.id = $1::uuid`, sourceID).Scan(&folder, &revision, &hash, &version, &mayEdit)
 	if errors.Is(err, pgx.ErrNoRows) {
 		return app.Current{}, nil
 	}
@@ -540,20 +546,19 @@ func (t rowTx) Current(ctx context.Context, folderID, sourceID string) (app.Curr
 	if len(hash) != 32 {
 		return app.Current{}, fmt.Errorf("knowledge: source hash")
 	}
-	current := app.Current{Found: true, ID: sourceID, Revision: revision}
+	current := app.Current{Found: true, ID: sourceID, Revision: revision, Version: version}
 	copy(current.Hash[:], hash)
 	return current, nil
 }
 
 // Resume makes the source ready when it is still the row that Current read.
-// The hash is matched again: a source deleted and added again under its id
-// starts over at the same revision.
+// A replacement can have the same ID, revision and hash.
 func (t rowTx) Resume(ctx context.Context, folderID string, current app.Current) (string, error) {
 	var prior string
 	err := t.tx.QueryRow(ctx, `
 		SELECT status FROM knowledge.sources
-		WHERE id = $1::uuid AND folder_id = $2::uuid AND revision = $3 AND sha256 = $4
-		FOR NO KEY UPDATE`, current.ID, folderID, current.Revision, current.Hash[:]).Scan(&prior)
+		WHERE id = $1::uuid AND folder_id = $2::uuid AND xmin::text = $3
+		FOR NO KEY UPDATE`, current.ID, folderID, current.Version).Scan(&prior)
 	if errors.Is(err, pgx.ErrNoRows) {
 		return "", app.ErrReingest
 	}
@@ -623,6 +628,9 @@ func (t rowTx) Save(
 		lang = pieces[0].Language
 	}
 	if sourceID == "" {
+		if draft.Reingest {
+			return app.Result{}, app.ErrReingest
+		}
 		err := t.tx.QueryRow(ctx, `
 			INSERT INTO knowledge.sources (
 				folder_id, title, body, sha256, revision, updated_at,
@@ -644,12 +652,16 @@ func (t rowTx) Save(
 			    status = 'ready', error = '', language = $9::regconfig,
 			    source_ref = CASE WHEN $7 <> '' THEN $7 ELSE source_ref END,
 			    provenance = CASE WHEN $8 <> '' THEN $8 ELSE provenance END
-			WHERE id = $1::uuid AND folder_id = $2::uuid`,
-			sourceID, folderID, title, body, hash[:], time.Now().UTC(), ref, provenance, lang)
+			WHERE id = $1::uuid AND folder_id = $2::uuid
+			  AND (NOT $10::boolean OR xmin::text = $11)`,
+			sourceID, folderID, title, body, hash[:], time.Now().UTC(), ref, provenance, lang, draft.Reingest, draft.Version)
 		if err != nil {
 			return app.Result{}, fmt.Errorf("knowledge: source: %w", err)
 		}
 		if tag.RowsAffected() == 0 {
+			if draft.Reingest {
+				return app.Result{}, app.ErrReingest
+			}
 			err = t.tx.QueryRow(ctx, `
 				INSERT INTO knowledge.sources (
 					id, folder_id, title, body, sha256, revision, updated_at,
@@ -845,11 +857,11 @@ func (s Store) ViewSource(ctx context.Context, access app.Access, folderID, sour
 	var source app.SourceDetail
 	var updated time.Time
 	err = tx.QueryRow(ctx, `
-		SELECT id::text, title, body, kind, source_ref, provenance, status, error, blob_key, revision, updated_at
+		SELECT id::text, title, body, kind, source_ref, provenance, status, error, blob_key, revision, updated_at, xmin::text
 		FROM knowledge.sources
 		WHERE id = $1::uuid AND folder_id = $2::uuid`, sourceID, folderID).Scan(
 		&source.ID, &source.Title, &source.Body, &source.Kind, &source.SourceRef,
-		&source.Provenance, &source.Status, &source.Error, &source.BlobKey, &source.Revision, &updated)
+		&source.Provenance, &source.Status, &source.Error, &source.BlobKey, &source.Revision, &updated, &source.Version)
 	if errors.Is(err, pgx.ErrNoRows) {
 		return app.SourceDetail{}, app.ErrGone
 	}

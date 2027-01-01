@@ -16,26 +16,26 @@ type pendingBook struct {
 	err     error
 }
 
-func (p *pendingBook) CreatePending(_ context.Context, _ Access, pending Pending) (string, error) {
+func (p *pendingBook) CreatePending(_ context.Context, _ Access, pending Pending) (string, string, error) {
 	if p.err != nil {
-		return "", p.err
+		return "", "", p.err
 	}
 	p.pending = pending
-	return sourceID, nil
+	return sourceID, "", nil
 }
 
-func (p *pendingBook) MarkFailed(_ context.Context, _ Access, id, message string) error {
+func (p *pendingBook) MarkFailed(_ context.Context, _ Access, id, _, message string) error {
 	p.failed = id
 	p.failMsg = message
 	return p.err
 }
 
-func (p *pendingBook) ResetPending(context.Context, Access, string) error {
-	return p.err
+func (p *pendingBook) ResetPending(context.Context, Access, string, string) (string, error) {
+	return "", p.err
 }
 
-func (p *pendingBook) SetBlobKey(context.Context, Access, string, string) error {
-	return p.err
+func (p *pendingBook) SetBlobKey(context.Context, Access, string, string, string) (string, error) {
+	return "", p.err
 }
 
 type urlStore struct {
@@ -129,6 +129,7 @@ func TestProcessURLReadyFromPlainText(t *testing.T) {
 		nil,
 		folderID,
 		sourceID,
+		"",
 		"https://example.com/guide.txt",
 		"Guide",
 	)
@@ -150,6 +151,7 @@ func TestProcessURLMarksFailedOnBlockedFetch(t *testing.T) {
 		nil,
 		folderID,
 		sourceID,
+		"",
 		"https://example.com/",
 		"",
 	)
@@ -172,6 +174,7 @@ func TestProcessURLMarksFailedOnHTMLWithoutSidecar(t *testing.T) {
 		nil,
 		folderID,
 		sourceID,
+		"",
 		"https://example.com/page",
 		"",
 	)

@@ -29,6 +29,7 @@ func (r *reingestBook) ListSources(context.Context, Access, string) ([]Source, e
 
 func (r *reingestBook) InTx(_ context.Context, _ Access, fn func(Tx) error) error {
 	r.calls++
+	r.current = Current{Found: true, ID: r.detail.ID, Version: r.detail.Version}
 	return fn(&r.clipStore)
 }
 

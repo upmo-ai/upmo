@@ -82,7 +82,8 @@ func Reingest(
 		if ref == "" {
 			return ReingestResult{}, ErrURL
 		}
-		if err := book.ResetPending(ctx, access, sourceID); err != nil {
+		version, err := book.ResetPending(ctx, access, sourceID, source.Version)
+		if err != nil {
 			return ReingestResult{}, err
 		}
 		title := source.Title
@@ -104,6 +105,7 @@ func Reingest(
 				embedder,
 				folderID,
 				sourceID,
+				version,
 				ref,
 				title,
 			)
@@ -146,6 +148,7 @@ func reingestFromBody(
 		SourceRef:  source.SourceRef,
 		Provenance: source.Provenance,
 		Reingest:   true,
+		Version:    source.Version,
 	})
 	if err != nil {
 		return ReingestResult{}, err
@@ -182,7 +185,8 @@ func reingestFileBlob(
 	if err != nil || len(raw) == 0 || len(raw) > maxUpload {
 		return ReingestResult{}, ErrReingest
 	}
-	if err := book.ResetPending(ctx, access, source.ID); err != nil {
+	version, err := book.ResetPending(ctx, access, source.ID, source.Version)
+	if err != nil {
 		return ReingestResult{}, err
 	}
 	name := source.SourceRef
@@ -205,6 +209,7 @@ func reingestFileBlob(
 			embedder,
 			folderID,
 			sourceID,
+			version,
 			name,
 			title,
 			raw,

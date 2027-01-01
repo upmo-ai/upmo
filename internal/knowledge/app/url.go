@@ -31,8 +31,9 @@ type URLDraft struct {
 
 // PendingResult is a source row waiting on fetch or conversion.
 type PendingResult struct {
-	ID     string
-	Status string
+	ID      string
+	Version string
+	Status  string
 }
 
 // Pending is a new source that is not ready yet.
@@ -46,10 +47,10 @@ type Pending struct {
 
 // PendingStore creates pending sources and records failures.
 type PendingStore interface {
-	CreatePending(ctx context.Context, access Access, pending Pending) (string, error)
-	MarkFailed(ctx context.Context, access Access, sourceID, message string) error
-	ResetPending(ctx context.Context, access Access, sourceID string) error
-	SetBlobKey(ctx context.Context, access Access, sourceID, blobKey string) error
+	CreatePending(ctx context.Context, access Access, pending Pending) (id, version string, err error)
+	MarkFailed(ctx context.Context, access Access, sourceID, version, message string) error
+	ResetPending(ctx context.Context, access Access, sourceID, version string) (string, error)
+	SetBlobKey(ctx context.Context, access Access, sourceID, version, blobKey string) (string, error)
 }
 
 // URLFetcher loads one public URL. Production dials through netguard.
@@ -78,7 +79,7 @@ func IngestURL(ctx context.Context, store PendingStore, access Access, draft URL
 	if err != nil {
 		return PendingResult{}, err
 	}
-	id, err := store.CreatePending(ctx, access, Pending{
+	id, version, err := store.CreatePending(ctx, access, Pending{
 		FolderID:   draft.FolderID,
 		Title:      title,
 		Kind:       "url",
@@ -88,7 +89,7 @@ func IngestURL(ctx context.Context, store PendingStore, access Access, draft URL
 	if err != nil {
 		return PendingResult{}, err
 	}
-	return PendingResult{ID: id, Status: "pending"}, nil
+	return PendingResult{ID: id, Version: version, Status: "pending"}, nil
 }
 
 // ProcessURL fetches, converts and chunks a pending URL source. On failure
@@ -102,7 +103,7 @@ func ProcessURL(
 	converter BodyConverter,
 	summarizer Summarizer,
 	embedder Embedder,
-	folderID, sourceID, rawURL, title string,
+	folderID, sourceID, version, rawURL, title string,
 ) error {
 	if err := checkAccess(access); err != nil {
 		return err
@@ -111,7 +112,7 @@ func ProcessURL(
 		return errors.New("knowledge: process")
 	}
 	fail := func(message string) error {
-		if err := pending.MarkFailed(ctx, access, sourceID, message); err != nil {
+		if err := pending.MarkFailed(ctx, access, sourceID, version, message); err != nil {
 			return err
 		}
 		return nil
@@ -133,6 +134,7 @@ func ProcessURL(
 	_, err = Ingest(ctx, store, access, summarizer, embedder, Draft{
 		FolderID: folderID,
 		SourceID: sourceID,
+		Version:  version,
 		Title:    title,
 		Body:     markdown,
 		Reingest: true,
