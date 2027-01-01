@@ -9,6 +9,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"log/slog"
 	"maps"
 	"net/http"
@@ -23,11 +24,13 @@ import (
 	"github.com/jackc/pgx/v5/pgconn"
 	"github.com/jackc/pgx/v5/pgxpool"
 	"github.com/riverqueue/river"
+	"github.com/riverqueue/river/rivertype"
 
 	"github.com/upmo-ai/upmo/internal/gateway"
 	"github.com/upmo-ai/upmo/internal/knowledge"
 	"github.com/upmo-ai/upmo/internal/knowledge/adapters/postgres"
 	"github.com/upmo-ai/upmo/internal/knowledge/app"
+	"github.com/upmo-ai/upmo/internal/platform/audit"
 	"github.com/upmo-ai/upmo/internal/platform/brainops"
 	"github.com/upmo-ai/upmo/internal/platform/jobs"
 	"github.com/upmo-ai/upmo/internal/platform/svcsig"
@@ -317,7 +320,7 @@ func TestEnrichCapRead(t *testing.T) {
 	}{
 		{"empty-prefix", 0, app.EnrichCheck{Live: true, MayEdit: true, Route: true,
 			Chunk: &app.EnrichChunk{Revision: 1, Seq: 1999, Title: "Long", HeadingPath: "", Body: "chunk 1999"}}},
-		{"cap", app.EnrichCap, app.EnrichCheck{Live: true, MayEdit: true, Route: true}},
+		{"cap", 2000, app.EnrichCheck{Live: true, MayEdit: true, Route: true}},
 	} {
 		t.Run(c.name, func(t *testing.T) {
 			got, err := store.CheckEnrich(ctx, ownerAccess, id, run, c.from, true)
@@ -590,6 +593,13 @@ func (r *enrichRig) ServeHTTP(w http.ResponseWriter, req *http.Request) {
 
 func (r *enrichRig) start(t *testing.T) *enrichRig {
 	t.Helper()
+	r.open(t)()
+	return r
+}
+
+// open returns the worker start so tests can inspect or retire queued jobs first.
+func (r *enrichRig) open(t *testing.T) func() {
+	t.Helper()
 	r.owner = up(t)
 	if err := brainops.MigrateAll(t.Context(), r.owner); err != nil {
 		t.Fatal(err)
@@ -625,15 +635,16 @@ func (r *enrichRig) start(t *testing.T) *enrichRig {
 	if r.folder, err = app.CreateFolder(t.Context(), r.store, ownerAccess, "Tea"); err != nil {
 		t.Fatal(err)
 	}
-	if err := work.Start(t.Context()); err != nil {
-		t.Fatal(err)
+	return func() {
+		if err := work.Start(t.Context()); err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() {
+			ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+			defer cancel()
+			_ = work.Stop(ctx)
+		})
 	}
-	t.Cleanup(func() {
-		ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
-		defer cancel()
-		_ = work.Stop(ctx)
-	})
-	return r
 }
 
 func (r *enrichRig) exec(t *testing.T, sql string, args ...any) {
@@ -988,4 +999,374 @@ func TestEnrichSlices(t *testing.T) {
 	}
 	r.ended(t, id, prefixA, prefixA, prefixA)
 	r.warned(t, id, got[0].Run)
+}
+
+type recordedJobs []river.JobArgs
+
+func (q *recordedJobs) InsertTx(_ context.Context, _ pgx.Tx, args river.JobArgs, _ *river.InsertOpts) (*rivertype.JobInsertResult, error) {
+	*q = append(*q, args)
+	return &rivertype.JobInsertResult{}, nil
+}
+
+// UPM-330 6.c.
+func TestReingestStartsByRole(t *testing.T) {
+	w, folder := enrichWorld(t)
+	id := readySource(t, w.store, folder, "Guide", teaText)
+	var queued recordedJobs
+	store := w.store
+	store.Enqueuer = &queued
+	store.SharedRoute = func(context.Context, pgx.Tx, string) (bool, error) { return true, nil }
+	h := sourceHandler(store)
+	h.Access = func(req *http.Request) (app.Access, bool) { return w.person(t, req.Header.Get("X-Role")), true }
+	mux := http.NewServeMux()
+	h.Mount(mux, nil)
+	for _, tc := range []struct {
+		who  string
+		code int
+	}{{"viewer", 403}, {"member", 404}, {"manager", 200}, {"admin", 404}} {
+		rec := httptest.NewRecorder()
+		mux.ServeHTTP(rec, w.request(tc.who, http.MethodPost, "/api/knowledge/folders/"+folder+"/sources/"+id+"/reingest", ""))
+		if rec.Code != tc.code || (tc.code == 200 && rec.Body.String() != reingestBody(id, "indexing")) {
+			t.Errorf("%s: reingest = %d %s, want %d", tc.who, rec.Code, rec.Body, tc.code)
+		}
+	}
+	row := runRows(t, w.owner, id)[id]
+	want := recordedJobs{app.EnrichJobArgs{UserID: w.ids["manager"], SourceID: id, RunID: row.Run}}
+	if row.Status != "indexing" || row.Run == "" || !reflect.DeepEqual(queued, want) {
+		t.Errorf("source %+v jobs %+v, want indexing and %+v", row, queued, want)
+	}
+}
+
+// UPM-330 9.a.
+func TestEnrichHoldsNoLockDuringACall(t *testing.T) {
+	r := &enrichRig{}
+	lock := func() {
+		tx, err := r.owner.Begin(t.Context())
+		if err != nil {
+			t.Error(err)
+			return
+		}
+		defer func() { _ = tx.Rollback(t.Context()) }()
+		if _, err := tx.Exec(t.Context(), `LOCK TABLE knowledge.sources, knowledge.chunks IN ACCESS EXCLUSIVE MODE NOWAIT`); err != nil {
+			t.Error(err)
+		}
+	}
+	r.chat = func(int, string) gatewayReply {
+		lock()
+		return chatReply(answerA)
+	}
+	r.embed = func(int) gatewayReply {
+		lock()
+		return gatewayReply{200, `{"model":"model-a","vectors":[` + axisText(5) + `]}`}
+	}
+	r.start(t)
+	id := r.add(t, teaText, 1)
+	r.settled(t)
+	r.ended(t, id, prefixA)
+	if chats, embeds := r.calls(); chats != 1 || embeds != 1 {
+		t.Errorf("chats, embeds = %d, %d, want one each", chats, embeds)
+	}
+}
+
+func reingestBody(id, status string) string {
+	switch status {
+	case "pending":
+		return `{"id":"` + id + `","status":"pending"}` + "\n"
+	case "refused":
+		return `{"error":"the knowledge input was refused"}` + "\n"
+	default:
+		return `{"chunks":0,"id":"` + id + `","revision":1,"status":"` + status + `"}` + "\n"
+	}
+}
+
+// reingest posts through the audit middleware and leaves any URL worker to the caller.
+func (r *enrichRig) reingest(store app.ReingestStore, id string) (*httptest.ResponseRecorder, func()) {
+	var worker func()
+	h := sourceHandler(store)
+	h.Access = func(req *http.Request) (app.Access, bool) {
+		audit.WithActor(req.Context(), audit.Actor{Type: "user", ID: ownerUser, CredentialType: "session"})
+		return ownerAccess, true
+	}
+	h.Fetcher = staticFetch{ctype: "text/plain", body: []byte(teaText)}
+	h.Converter = app.PassThroughText{}
+	h.AfterAccept = func(fn func()) { worker = fn }
+	mux := http.NewServeMux()
+	h.Mount(mux, nil)
+	served := audit.Middleware(audit.Routes(), mux, r.store.Pool, "brain", nil, slog.New(slog.NewTextHandler(io.Discard, nil)))(mux)
+	rec := httptest.NewRecorder()
+	served.ServeHTTP(rec, httptest.NewRequest(http.MethodPost, "/api/knowledge/folders/"+r.folder+"/sources/"+id+"/reingest", nil))
+	return rec, worker
+}
+
+func wantReingest(t *testing.T, rec *httptest.ResponseRecorder, id string, code int, status string) {
+	t.Helper()
+	if body := reingestBody(id, status); rec.Code != code || rec.Body.String() != body {
+		t.Fatalf("reingest = %d %s, want %d %s", rec.Code, rec.Body, code, body)
+	}
+}
+
+func (r *enrichRig) ready(t *testing.T, kind string) string {
+	t.Helper()
+	store := r.store
+	store.SharedRoute = nil
+	if kind == "url" {
+		folder, id := readyAsyncSource(t, store, kind)
+		r.folder = folder
+		return id
+	}
+	return readySource(t, store, r.folder, "Guide", teaText)
+}
+
+// UPM-330 16.b.
+func TestReingestQueuesMissingPrefixes(t *testing.T) {
+	for _, status := range []string{"indexing", "ready"} {
+		t.Run(status, func(t *testing.T) {
+			r := &enrichRig{}
+			r.open(t)
+			id := r.ready(t, "markdown")
+			if status == "ready" {
+				r.exec(t, `UPDATE knowledge.chunks SET context_prefix = $2 WHERE source_id = $1::uuid`, id, prefixA)
+			}
+			before := runRows(t, r.owner, id)[id]
+			rec, _ := r.reingest(r.store, id)
+			wantReingest(t, rec, id, 200, status)
+			row := runRows(t, r.owner, id)[id]
+			if row.Status != status || row.UpdatedAt != before.UpdatedAt {
+				t.Errorf("source = %+v, want %s at %s", row, status, before.UpdatedAt)
+			}
+			events, jobs := reingestEvents(t, r.owner, id), r.jobs(t)
+			if status == "ready" {
+				if row.Run != "" || len(jobs) != 0 || len(events) != 0 {
+					t.Errorf("run %q, jobs %+v, events %v, want none", row.Run, jobs, events)
+				}
+			} else if row.Run == "" || len(jobs) != 1 || jobs[0].Run != row.Run || !reflect.DeepEqual(events, []string{"success ready indexing"}) {
+				t.Errorf("run %q, jobs %+v, events %v, want one job and one ready to indexing event", row.Run, jobs, events)
+			}
+		})
+	}
+}
+
+// UPM-330 18.a.
+func TestEnrichCap(t *testing.T) {
+	r := &enrichRig{}
+	r.open(t)
+	id := r.ready(t, "markdown")
+	r.exec(t, `UPDATE knowledge.chunks SET context_prefix = 'p' WHERE source_id = $1::uuid`, id)
+	r.exec(t, `INSERT INTO knowledge.chunks (source_id, folder_id, revision, seq, body, context_prefix)
+		SELECT $1::uuid, $2::uuid, 1, n, 'chunk ' || n, CASE WHEN n < 2000 THEN 'p' ELSE '' END
+		FROM generate_series(1, 2000) AS n`, id, r.folder)
+	rec, _ := r.reingest(r.store, id)
+	wantReingest(t, rec, id, 200, "ready")
+	if row, jobs := runRows(t, r.owner, id)[id], r.jobs(t); row.Status != "ready" || row.Run != "" || len(jobs) != 0 {
+		t.Errorf("source %+v jobs %+v, want ready without a run or job", row, jobs)
+	}
+}
+
+// UPM-330 16.c and 16.g.
+func TestReingestReplacesTheRun(t *testing.T) {
+	for _, kind := range []string{"markdown", "url", "route gone"} {
+		t.Run(kind, func(t *testing.T) {
+			hit, release := make(chan struct{}), make(chan struct{})
+			r := (&enrichRig{chat: func(n int, _ string) gatewayReply {
+				if n == 1 {
+					close(hit)
+					<-release
+					return chatReply(`{"context":"Old.","statements":[]}`)
+				}
+				return chatReply(answerA)
+			}}).start(t)
+			free := sync.OnceFunc(func() { close(release) })
+			defer free()
+			var id string
+			if kind == "url" {
+				r.folder, id = readyAsyncSource(t, r.store, kind)
+			} else {
+				id = r.add(t, teaText, 1)
+			}
+			select {
+			case <-hit:
+			case <-time.After(10 * time.Second):
+				t.Fatal("first chat did not start")
+			}
+			old := runRows(t, r.owner, id)[id]
+			code, status := 200, "indexing"
+			switch kind {
+			case "url":
+				code, status = 202, "pending"
+			case "route gone":
+				r.exec(t, `DELETE FROM gateway.routes WHERE name = 'knowledge-distill'`)
+				status = "ready"
+			}
+			rec, worker := r.reingest(r.store, id)
+			wantReingest(t, rec, id, code, status)
+			if kind == "url" {
+				if row := runRows(t, r.owner, id)[id]; row.Status != "pending" || row.Run != "" || worker == nil {
+					t.Fatalf("source %+v, want pending without a run and a URL worker", row)
+				}
+				worker()
+			}
+			if got := reingestEvents(t, r.owner, id); !reflect.DeepEqual(got, []string{"success indexing " + status}) {
+				t.Errorf("events = %v, want one from indexing to %s", got, status)
+			}
+			row, jobs := runRows(t, r.owner, id)[id], r.jobs(t)
+			if old.Run == "" || len(jobs) == 0 || jobs[0].Run != old.Run {
+				t.Fatalf("first run %q, jobs %+v", old.Run, jobs)
+			}
+			want, prefix := 2, prefixA
+			if kind == "route gone" {
+				want, prefix = 1, ""
+				if len(jobs) != 1 || row.Status != "ready" || row.Run != "" {
+					t.Errorf("source %+v, jobs %+v, want ready without a new job", row, jobs)
+				}
+			} else if row.Status != "indexing" || row.Run == "" || row.Run == old.Run || len(jobs) != 2 || jobs[1].Run != row.Run {
+				t.Errorf("source %+v, jobs %+v, want indexing on a second run", row, jobs)
+			}
+			free()
+			r.settled(t)
+			r.ended(t, id, prefix)
+			if chats, embeds := r.calls(); chats != want || embeds != want-1 {
+				t.Errorf("chats, embeds = %d, %d, want %d, %d", chats, embeds, want, want-1)
+			}
+		})
+	}
+}
+
+// UPM-330 16.d and 16.h.
+func TestReingestRefusesAStaleRun(t *testing.T) {
+	for _, kind := range []string{"markdown", "url"} {
+		for _, change := range []string{"start", "end"} {
+			t.Run(kind+"/"+change, func(t *testing.T) {
+				r := &enrichRig{}
+				r.open(t)
+				id := r.ready(t, kind)
+				var before runRow
+				var jobs []enrichJob
+				if change == "end" {
+					startRun(t, r.owner, id)
+				}
+				raced := afterView{Store: r.store, hook: func() {
+					if change == "start" {
+						rec, worker := r.reingest(r.store, id)
+						if kind == "url" {
+							wantReingest(t, rec, id, 202, "pending")
+							worker()
+						} else {
+							wantReingest(t, rec, id, 200, "indexing")
+						}
+					} else {
+						run := runRows(t, r.owner, id)[id].Run
+						if err := r.store.FinishEnrichment(t.Context(), id, run); err != nil {
+							t.Fatal(err)
+						}
+					}
+					before, jobs = runRows(t, r.owner, id)[id], r.jobs(t)
+					if change == "start" && (before.Run == "" || len(jobs) != 1 || jobs[0].Run != before.Run) {
+						t.Fatalf("hook left %+v, jobs %+v, want a new run and job", before, jobs)
+					}
+					if change == "end" && (before.Status != "ready" || before.Run != "") {
+						t.Fatalf("hook left %+v, want ready without a run", before)
+					}
+				}}
+				rec, worker := r.reingest(raced, id)
+				wantReingest(t, rec, id, 400, "refused")
+				if got := runRows(t, r.owner, id)[id]; got != before || worker != nil || !reflect.DeepEqual(r.jobs(t), jobs) {
+					t.Errorf("source %+v, jobs %+v, want %+v, %+v with no worker", got, r.jobs(t), before, jobs)
+				}
+			})
+		}
+	}
+}
+
+// UPM-330 16.i.
+func TestReingestWaitsForAChunkWrite(t *testing.T) {
+	for _, kind := range []string{"markdown", "url"} {
+		t.Run(kind, func(t *testing.T) {
+			r := &enrichRig{}
+			r.open(t)
+			id := r.ready(t, kind)
+			old := startRun(t, r.owner, id)
+			ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
+			defer cancel()
+			tx, err := r.owner.Begin(ctx)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer func() { _ = tx.Rollback(t.Context()) }()
+			var pid int32
+			if err := tx.QueryRow(ctx, `SELECT pg_backend_pid() FROM knowledge.sources WHERE id = $1::uuid FOR SHARE`, id).Scan(&pid); err != nil {
+				t.Fatal(err)
+			}
+			done := make(chan *httptest.ResponseRecorder, 1)
+			go func() {
+				rec, _ := r.reingest(r.store, id)
+				done <- rec
+			}()
+			for {
+				blocked, err := pgtest.BlockedBy(ctx, r.owner, pid)
+				if err != nil {
+					t.Fatal(err)
+				}
+				if blocked {
+					break
+				}
+				select {
+				case rec := <-done:
+					t.Fatalf("reingest finished before the lock was released: %d %s", rec.Code, rec.Body)
+				default:
+				}
+			}
+			if err := tx.Commit(ctx); err != nil {
+				t.Fatal(err)
+			}
+			rec := <-done
+			row := runRows(t, r.owner, id)[id]
+			if kind == "url" {
+				wantReingest(t, rec, id, 202, "pending")
+				if row.Status != "pending" || row.Run != "" {
+					t.Errorf("source %+v, want pending with no run", row)
+				}
+			} else {
+				wantReingest(t, rec, id, 200, "indexing")
+				if row.Status != "indexing" || row.Run == "" || row.Run == old {
+					t.Errorf("source %+v, want a new run after %s", row, old)
+				}
+			}
+		})
+	}
+}
+
+// UPM-330 16.f.
+func TestReingestRecoversALostJob(t *testing.T) {
+	for _, state := range []string{"deleted", "discarded", "canceled"} {
+		t.Run(state, func(t *testing.T) {
+			r := &enrichRig{slice: app.EnrichSlice}
+			start := r.open(t)
+			id := r.add(t, sections(2), 2)
+			old := runRows(t, r.owner, id)[id].Run
+			switch state {
+			case "deleted":
+				r.exec(t, `DELETE FROM platform.river_job WHERE kind = 'knowledge_enrich'`)
+			case "canceled":
+				// River spells the cancellation state differently from the project's US English.
+				r.exec(t, `UPDATE platform.river_job SET finalized_at = now(), state = (
+					SELECT s FROM unnest(enum_range(NULL::platform.river_job_state)) AS s WHERE s::text LIKE 'cancel%'
+				) WHERE kind = 'knowledge_enrich'`)
+			case "discarded":
+				r.exec(t, `UPDATE platform.river_job SET state = $1, finalized_at = now() WHERE kind = 'knowledge_enrich'`, state)
+			}
+			before := r.jobs(t)
+			rec, _ := r.reingest(r.store, id)
+			wantReingest(t, rec, id, 200, "indexing")
+			row, jobs := runRows(t, r.owner, id)[id], r.jobs(t)
+			if row.Run == "" || row.Run == old || len(jobs) != len(before)+1 || jobs[len(before)].Run != row.Run {
+				t.Fatalf("source %+v, jobs %+v, want a new run and job after %s", row, jobs, old)
+			}
+			start()
+			r.tried(t, 1)
+			if got := r.jobs(t); got[len(got)-1].State != "completed" {
+				t.Errorf("jobs %+v, want completed", got)
+			}
+			r.ended(t, id, prefixA, prefixA)
+		})
+	}
 }

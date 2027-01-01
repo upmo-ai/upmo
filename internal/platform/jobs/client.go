@@ -18,9 +18,8 @@ import (
 
 // RescueStuckAfter is how long a job may sit in the running state before River
 // takes it back and runs it again, which is what rescues a job whose process
-// died. It is above the longest job timeout of any worker: the chat reply
-// worker's ten minutes plus its finish write; every other worker keeps River's
-// one minute.
+// died. It is above the longest job timeout of any worker, ten minutes, plus
+// its finish write.
 const RescueStuckAfter = 15 * time.Minute
 
 // Client wraps River for transactional enqueue and in-process workers.

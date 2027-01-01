@@ -12,6 +12,8 @@ import (
 	"regexp"
 	"slices"
 	"strings"
+	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -367,6 +369,7 @@ func TestEnrichStopsWithoutAccess(t *testing.T) {
 		endings []string
 	}{
 		"share removed":   {dropShare, nil},
+		"viewer":          {`UPDATE identity.shares SET level = 'viewer' WHERE object_type = 'folder' AND user_id = $1::uuid`, []string{"access"}},
 		"person disabled": {disablePerson, []string{"access"}},
 	} {
 		t.Run(name, func(t *testing.T) {
@@ -515,4 +518,219 @@ func TestEnrichWithoutAnEmbeddingModel(t *testing.T) {
 		t.Errorf("chunks = %+v, want %+v", got, want)
 	}
 	r.endings(t)
+}
+
+// UPM-330 6.d.
+func TestEnrichOldJobLeavesTheNewRun(t *testing.T) {
+	replaceDuringChat(t, true)
+}
+
+// UPM-330 16.e.
+func TestNewContentEndsTheOldRun(t *testing.T) {
+	replaceDuringChat(t, false)
+}
+
+// Hold the replacement's answer until the job for the old run has ended.
+func replaceDuringChat(t *testing.T, recreate bool) {
+	t.Helper()
+	r := newEmbRig(t)
+	r.distillRoute(t, embManager, "everyone", "chat")
+	embeds := r.countPrefixEmbeds()
+	hit := make(chan int, 2)
+	first, second := make(chan struct{}), make(chan struct{})
+	release := sync.OnceFunc(func() { close(first) })
+	finish := sync.OnceFunc(func() { close(second) })
+	defer release()
+	defer finish()
+	r.chat.answer = func(n int) (string, domain.FailureClass) {
+		switch n {
+		case 1:
+			hit <- n
+			<-first
+		case 2:
+			hit <- n
+			<-second
+		}
+		return enrichAnswer, domain.ClassOK
+	}
+	wait := func(want int) {
+		t.Helper()
+		select {
+		case n := <-hit:
+			if n != want {
+				t.Fatalf("chat %d, want %d", n, want)
+			}
+		case <-time.After(10 * time.Second):
+			t.Fatalf("chat %d did not start", want)
+		}
+	}
+	folder := r.shareTea(t)
+	const body = "Ada prefers oolong tea."
+	id := r.addText(t, r.member, folder, body)
+	wait(1)
+	old := r.source(t, id)
+	path := "/api/knowledge/folders/" + folder + "/sources"
+	who, user, text, revision := r.member, embMember, "Ada prefers green tea.", 2
+	if recreate {
+		who, user, text, revision = r.manager, embManager, body, 1
+		req := httptest.NewRequest(http.MethodDelete, path+"/"+id, nil)
+		req.AddCookie(who)
+		rec := httptest.NewRecorder()
+		r.brain.Handler().ServeHTTP(rec, req)
+		if rec.Code != 204 {
+			t.Fatalf("delete = %d %s, want 204", rec.Code, rec.Body)
+		}
+	}
+	req := httptest.NewRequest(http.MethodPost, path, strings.NewReader(`{"source_id":"`+id+`","title":"Guide","body":"`+text+`"}`))
+	req.AddCookie(who)
+	rec := httptest.NewRecorder()
+	r.brain.Handler().ServeHTTP(rec, req)
+	want := fmt.Sprintf(`{"chunks":1,"id":"%s","revision":%d,"skipped":false}`+"\n", id, revision)
+	if rec.Code != 201 || rec.Body.String() != want {
+		t.Fatalf("POST = %d %s, want 201 %s", rec.Code, rec.Body, want)
+	}
+	wait(2)
+	next := r.source(t, id)
+	if next.Status != "indexing" || next.Run == "" || next.Run == old.Run || next.Body != text || next.Revision != revision {
+		t.Fatalf("new source %+v, want a new run over revision %d after %+v", next, revision, old)
+	}
+	release()
+	deadline := time.Now().Add(10 * time.Second)
+	for {
+		jobs := r.enrichJobs(t)
+		if len(jobs) == 2 && jobs[0].State == "completed" {
+			want := []enrichRow{{embMember, id, old.Run, 0, 1, "completed"}, {user, id, next.Run, 0, 1, "running"}}
+			if !slices.Equal(jobs, want) {
+				t.Fatalf("jobs %+v, want %+v", jobs, want)
+			}
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("old job did not finish: %+v", jobs)
+		}
+	}
+	if got, chunks := r.source(t, id), r.chunks(t, id); got != next || len(chunks) != 1 || chunks[0].Prefix != "" || embeds() != 0 {
+		t.Fatalf("source %+v, chunks %+v, embeds %d, want the new run untouched", got, chunks, embeds())
+	}
+	finish()
+	r.enriched(t, id, enrichPrefix)
+	if embeds() != 1 {
+		t.Errorf("prefix embeds = %d, want 1", embeds())
+	}
+	if recreate {
+		var member, manager, total int
+		err := r.owner.QueryRow(t.Context(), `SELECT count(*) FILTER (WHERE user_id = $1::uuid),
+			count(*) FILTER (WHERE user_id = $2::uuid), count(*) FROM gateway.ledger WHERE route = 'knowledge-distill'`,
+			embMember, embManager).Scan(&member, &manager, &total)
+		if err != nil || member != 1 || manager != 1 || total != 2 {
+			t.Errorf("chat ledger member %d manager %d total %d, %v, want one each", member, manager, total, err)
+		}
+	}
+	r.endings(t)
+}
+
+// UPM-330 8.a.
+func TestEnrichRetryDoesNotPayTwice(t *testing.T) {
+	r := newEmbRig(t)
+	r.distillRoute(t, embManager, "everyone", "chat")
+	r.chat.answer = func(n int) (string, domain.FailureClass) {
+		if n == 2 {
+			return "", domain.ClassTransient
+		}
+		return enrichAnswer, domain.ClassOK
+	}
+	id := r.addText(t, r.member, r.addFolder(t, r.member), enrichBody(3))
+	jobs := r.enriched(t, id, enrichPrefix, enrichPrefix, enrichPrefix)
+	if got := r.chatCalls(); !slices.Equal(got, []int{1, 2, 1}) || len(jobs) != 1 || jobs[0].Attempt != 2 {
+		t.Errorf("chats %v jobs %+v, want 1, 2, 1 over two attempts", got, jobs)
+	}
+}
+
+// UPM-330 10.g and 10.h.
+func TestEnrichCrossesAReindex(t *testing.T) {
+	const body = "Ada prefers oolong tea."
+	const input = enrichPrefix + "\n" + body
+	for _, start := range []string{"old", "no model"} {
+		t.Run(start, func(t *testing.T) {
+			var requests, calls atomic.Int32
+			r := newEmbRigWithEmbedHook(t, func(r *embRig, inputs []string, status int) {
+				if !slices.Equal(inputs, []string{input}) {
+					return
+				}
+				n := requests.Add(1)
+				if n == 1 && start == "no model" {
+					if status != 409 {
+						t.Errorf("first embed status = %d, want 409", status)
+					}
+					r.during(t, `UPDATE identity.workspace SET embed_account_id = $1::uuid, embed_model = 'next' WHERE id`, embNext)
+					r.during(t, `UPDATE knowledge.chunks SET embedding = $1::halfvec(1024), embedding_model = 'next' WHERE body = $2`,
+						"[1"+strings.Repeat(",0", 1023)+"]", body)
+				} else if status != 200 {
+					t.Errorf("embed %d status = %d, want 200", n, status)
+				}
+			})
+			wantCalls := int32(2)
+			if start == "no model" {
+				pgtest.SetEmbeddingModel(t, r.owner, "", "")
+				wantCalls = 1
+			}
+			r.provider.axis = func(model, text string) int {
+				if text != input {
+					return 0
+				}
+				calls.Add(1)
+				if model == "old" {
+					r.during(t, `UPDATE identity.workspace SET embed_account_id = $1::uuid, embed_model = 'next' WHERE id`, embNext)
+					return 1
+				}
+				return 2
+			}
+			r.distillRoute(t, embManager, "everyone", "chat")
+			r.chat.answer = always(enrichAnswer)
+			id := r.addText(t, r.member, r.addFolder(t, r.member), body)
+			r.enriched(t, id, enrichPrefix)
+			if chats := r.chatCalls(); !slices.Equal(chats, []int{1}) || requests.Load() != 2 || calls.Load() != wantCalls {
+				t.Errorf("chats %v, embed requests %d, provider calls %d, want 1, 2, %d", chats, requests.Load(), calls.Load(), wantCalls)
+			}
+			want := enrichedChunk{Body: body, Prefix: enrichPrefix, Model: "next", Vector: "[0,0,1" + strings.Repeat(",0", 1021) + "]"}
+			if got := r.chunks(t, id); !slices.Equal(got, []enrichedChunk{want}) {
+				t.Errorf("chunks %+v, want the next model's vector of prefix and body", got)
+			}
+		})
+	}
+}
+
+// UPM-330 12.d.
+func TestPrefixIsNeverShown(t *testing.T) {
+	for _, model := range []string{"none", "old"} {
+		t.Run(model, func(t *testing.T) {
+			r := newEmbRig(t)
+			if model == "none" {
+				pgtest.SetEmbeddingModel(t, r.owner, "", "")
+			}
+			r.distillRoute(t, embManager, "everyone", "chat")
+			r.chat.answer = always(`{"context":"zebra","statements":[]}`)
+			folder := r.addFolder(t, r.member)
+			id := r.addText(t, r.member, folder, "Ada prefers oolong tea.")
+			r.enriched(t, id, "zebra")
+			base := "/api/knowledge/folders/" + folder
+			for _, path := range []string{base + "/search?q=zebra", "/api/knowledge/search?q=zebra", base + "/sources", base + "/sources/" + id} {
+				req := httptest.NewRequest(http.MethodGet, path, nil)
+				req.AddCookie(r.member)
+				rec := httptest.NewRecorder()
+				r.brain.Handler().ServeHTTP(rec, req)
+				body := rec.Body.String()
+				if rec.Code != 200 || strings.Contains(body, "zebra") {
+					t.Errorf("GET %s = %d %s, want 200 without prefix", path, rec.Code, body)
+				}
+				if model == "none" && strings.Contains(path, "/search") {
+					if body != "[]\n" && body != `{"hits":[],"message":"No passage in knowledge answers this","unranked":true}`+"\n" {
+						t.Errorf("GET %s = %s, want no hits", path, body)
+					}
+				} else if !strings.Contains(body, id) {
+					t.Errorf("GET %s = %s, want source %s", path, body, id)
+				}
+			}
+		})
+	}
 }

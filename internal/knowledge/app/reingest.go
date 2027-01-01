@@ -37,7 +37,7 @@ type FileBlobs interface {
 	Open(ctx context.Context, key string) (io.ReadCloser, error)
 }
 
-// Reingest retries a pending, failed or ready source. It fetches URLs again,
+// Reingest retries a pending, failed, ready or indexing source. It fetches URLs again,
 // converts stored files again or rechunks the stored body.
 func Reingest(
 	ctx context.Context,
@@ -70,7 +70,7 @@ func Reingest(
 	// shortcut: each retry of a pending source starts another worker, and the
 	// old one stops only at its version check. Use a job queue if that load matters.
 	switch source.Status {
-	case "pending", "failed", "ready":
+	case "pending", "failed", "ready", "indexing":
 	default:
 		return ReingestResult{}, ErrReingest
 	}

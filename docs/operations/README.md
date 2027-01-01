@@ -14,6 +14,10 @@ Environment variables are in [Configuration](../configuration.md).
 
 Signed-in members can read `GET /api/settings/embedding`. People with `settings:manage` can request `POST /api/settings/embedding/estimate` and, after step-up, start `PUT /api/settings/embedding`. Starting a change tests the selected account with fixed text before it creates a reindex run; it does not switch the live embedding model.
 
+## Knowledge search context
+
+Add a chat route named `knowledge-distill`, installed or shared with everyone, to let Upmo write a short search context for each new knowledge passage. The person who adds or re-ingests the source pays. Choose a fast model without long reasoning: an answer that takes more than 28 seconds is lost. Upmo writes context for the first 2,000 passages of a source. The rest stay searchable without it.
+
 ## Create the first owner
 
 Run `upmo bootstrap --email <email> --name <name>`. It prints a one-time link. Open the link to register the owner's passkey.

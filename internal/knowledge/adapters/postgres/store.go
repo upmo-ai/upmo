@@ -558,7 +558,7 @@ func (t rowTx) Current(ctx context.Context, folderID, sourceID string) (app.Curr
 	return current, nil
 }
 
-// Resume makes the source ready when it is still the row that Current read.
+// Resume restarts enrichment if needed on the row that Current read.
 // A replacement can have the same ID, revision and hash.
 func (t rowTx) Resume(ctx context.Context, folderID string, current app.Current) (string, error) {
 	var prior string
@@ -576,24 +576,29 @@ func (t rowTx) Resume(ctx context.Context, folderID string, current app.Current)
 		UPDATE knowledge.sources SET status = 'ready', error = '', enrich_run = NULL WHERE id = $1::uuid`, current.ID); err != nil {
 		return "", fmt.Errorf("knowledge: resume: %w", err)
 	}
-	switch prior {
-	case "failed":
+	status, err := t.startEnrich(ctx, current.ID)
+	if err != nil {
+		return "", err
+	}
+	switch {
+	case prior == "pending":
+		// ResetPending already recorded the re-ingest.
+	case prior == "ready" && status == "ready":
+		audit.NoChange(ctx)
+	default:
 		if err := audit.Record(ctx, t.tx, audit.Event{
 			Action:   audit.SourceReingest,
 			Outcome:  audit.Success,
 			TargetID: current.ID,
 			Changes: audit.Changes{
 				Fields: []string{"status"},
-				Values: map[string]audit.Change{"status": {From: prior, To: "ready"}},
+				Values: map[string]audit.Change{"status": {From: prior, To: status}},
 			},
 		}); err != nil {
 			return "", err
 		}
-	case "ready":
-		audit.NoChange(ctx)
 	}
-	// A pending source needs no event: ResetPending recorded its re-ingest.
-	return "ready", nil
+	return status, nil
 }
 
 func (t rowTx) FindClip(ctx context.Context, sourceRef string) (string, string, error) {

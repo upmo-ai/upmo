@@ -258,3 +258,29 @@ func TestKnowledgeGatewayServiceTLS(t *testing.T) {
 		})
 	}
 }
+
+func TestGatewayStatusWithShortBody(t *testing.T) {
+	for _, code := range []int{403, 409} {
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+			w.Header().Set("Content-Length", "10")
+			w.WriteHeader(code)
+			_, _ = io.WriteString(w, "short")
+		}))
+		t.Cleanup(srv.Close)
+		client, err := Open(srv.URL, serviceKey(t, 'k'), true, "")
+		if err != nil {
+			t.Fatal(err)
+		}
+		_, err = client.Chat(t.Context(), "person", "S", "P")
+		var status HTTPError
+		if !errors.As(err, &status) || status.Status != code {
+			t.Errorf("chat = %v, want HTTPError %d", err, code)
+		}
+		if code == 409 {
+			_, _, err = client.For("person").Embed(t.Context(), []string{"tea"})
+			if !errors.Is(err, app.ErrNoEmbeddingModel) {
+				t.Errorf("embed = %v, want ErrNoEmbeddingModel", err)
+			}
+		}
+	}
+}

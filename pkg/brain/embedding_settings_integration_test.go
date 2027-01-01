@@ -7,6 +7,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"io"
 	"log/slog"
 	"net/http"
 	"net/http/httptest"
@@ -134,6 +135,11 @@ type embRig struct {
 
 func newEmbRig(t *testing.T) *embRig {
 	t.Helper()
+	return newEmbRigWithEmbedHook(t, nil)
+}
+
+func newEmbRigWithEmbedHook(t *testing.T, after func(*embRig, []string, int)) *embRig {
+	t.Helper()
 	ctx := t.Context()
 	r := &embRig{owner: pgtest.New(t), provider: &embProvider{size: 1024}, chat: &embChatter{}, log: &embLog{}}
 	if err := brainops.MigrateAll(ctx, r.owner); err != nil {
@@ -174,7 +180,29 @@ func newEmbRig(t *testing.T) *embRig {
 	if err != nil {
 		t.Fatal(err)
 	}
-	server := httptest.NewServer(signed)
+	handler := signed
+	if after != nil {
+		handler = http.HandlerFunc(func(w http.ResponseWriter, req *http.Request) {
+			if !strings.HasSuffix(req.URL.Path, "/Embed") {
+				signed.ServeHTTP(w, req)
+				return
+			}
+			// Hold the real reply until the test has crossed the embed with a model switch.
+			var body bytes.Buffer
+			req.Body = io.NopCloser(io.TeeReader(req.Body, &body))
+			rec := httptest.NewRecorder()
+			signed.ServeHTTP(rec, req)
+			var in struct{ Inputs []string }
+			if err := json.Unmarshal(body.Bytes(), &in); err != nil {
+				t.Error(err)
+			}
+			after(r, in.Inputs, rec.Code)
+			w.Header().Set("Content-Type", rec.Header().Get("Content-Type"))
+			w.WriteHeader(rec.Code)
+			_, _ = w.Write(rec.Body.Bytes())
+		})
+	}
+	server := httptest.NewServer(handler)
 	t.Cleanup(server.Close)
 	if r.client, err = knowledge.OpenEmbedder(server.URL, key, true, ""); err != nil {
 		t.Fatal(err)
