@@ -7,6 +7,7 @@ import (
 	"context"
 	"crypto/sha256"
 	"encoding/json"
+	"fmt"
 	"io"
 	"log/slog"
 	"net/http"
@@ -664,16 +665,25 @@ func TestSealerUnderConcurrentWriters(t *testing.T) {
 func TestSealedAtMovesForwardAcrossPartitions(t *testing.T) {
 	owner, app := setup(t)
 	ctx := context.Background()
+	if err := audit.Retain(ctx, owner, time.Now().UTC(), 365*100); err != nil {
+		t.Fatal(err)
+	}
 	if err := audit.Record(ctx, app, audit.Event{Action: audit.AuthSignOut, Outcome: audit.Success}); err != nil {
 		t.Fatal(err)
 	}
 	if _, err := audit.SealOnce(ctx, owner, io.Discard); err != nil {
 		t.Fatal(err)
 	}
+	var firstSealed time.Time
+	if err := owner.QueryRow(ctx, `SELECT sealed_at FROM audit.head WHERE one`).Scan(&firstSealed); err != nil {
+		t.Fatal(err)
+	}
+	firstSealed = firstSealed.UTC()
+	boundary := time.Date(firstSealed.Year(), firstSealed.Month()+1, 1, 0, 0, 0, 0, time.UTC)
 	// Push the chain's sealed time past a month boundary: the next event
 	// occurs before the boundary but is sealed after it, and still may not
 	// send position or sealed time backwards.
-	if _, err := owner.Exec(ctx, `UPDATE audit.head SET sealed_at = '2027-01-15T00:00:00Z' WHERE one`); err != nil {
+	if _, err := owner.Exec(ctx, `UPDATE audit.head SET sealed_at = $1 WHERE one`, boundary.AddDate(0, 0, 14)); err != nil {
 		t.Fatal(err)
 	}
 	if err := audit.Record(ctx, app, audit.Event{Action: audit.AuthSignOut, Outcome: audit.Success}); err != nil {
@@ -685,8 +695,8 @@ func TestSealedAtMovesForwardAcrossPartitions(t *testing.T) {
 	checkChain(t, owner, 2)
 
 	row, _, _ := readEvent(t, owner, 2)
-	if row.OccurredAt.After(time.Date(2027, 1, 1, 0, 0, 0, 0, time.UTC)) {
-		t.Fatalf("the test lost its point: occurred_at %v is after the boundary", row.OccurredAt)
+	if row.OccurredAt.After(boundary) {
+		t.Fatalf("the test lost its point: occurred_at %v is after the boundary %v", row.OccurredAt, boundary)
 	}
 	first := partitionOf(t, owner, 1)
 	second := partitionOf(t, owner, 2)
@@ -696,8 +706,9 @@ func TestSealedAtMovesForwardAcrossPartitions(t *testing.T) {
 	if first == "audit.events_default" {
 		t.Fatal("the first event landed in the default partition")
 	}
-	if second != "audit.events_y2027m01" {
-		t.Fatalf("the later-sealed event landed in %s", second)
+	wantSecond := fmt.Sprintf("audit.events_y%04dm%02d", boundary.Year(), int(boundary.Month()))
+	if second != wantSecond {
+		t.Fatalf("the later-sealed event landed in %s, want %s", second, wantSecond)
 	}
 }
 
