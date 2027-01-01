@@ -801,6 +801,7 @@ func TestMigrateCommandAppliesAllSchemasAndAgents(t *testing.T) {
 		fn              string
 		appExec, runner bool
 	}{
+		{"identity.lock_live_access(text[])", true, false},
 		{"tasks.automation_template(uuid)", true, true},
 		{"tasks.count_automation_fire(uuid, boolean)", true, true},
 		{"tasks.automations_due(integer)", false, true},
@@ -1166,6 +1167,12 @@ func TestRunnerGrantMap(t *testing.T) {
 		}
 		if canExecute != (role == "upmo_runner") {
 			t.Errorf("%s execute identity.runner_access = %t, want %t", role, canExecute, role == "upmo_runner")
+		}
+		if err := owner.QueryRow(ctx, `SELECT has_function_privilege($1, 'identity.lock_live_access(text[])', 'EXECUTE')`, role).Scan(&canExecute); err != nil {
+			t.Fatal(err)
+		}
+		if canExecute != (role == "upmo_app") {
+			t.Errorf("%s execute identity.lock_live_access = %t, want %t", role, canExecute, role == "upmo_app")
 		}
 	}
 	appPool := pgtest.AppLogin(t, owner)

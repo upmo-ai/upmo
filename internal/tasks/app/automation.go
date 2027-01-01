@@ -38,6 +38,8 @@ type FireInput struct {
 	// NoTripOnSlot answers a bad slot value as the caller's mistake, without
 	// counting a failed fire toward the breaker.
 	NoTripOnSlot bool
+	// Webhook is a webhook call: the store locks the owner's live access before any replay and holds it through commit.
+	Webhook bool
 }
 
 // SaveAutomation records a named trigger that points at a template. It starts off.
