@@ -268,8 +268,8 @@ func (s Store) MarkFailed(ctx context.Context, access app.Access, sourceID, vers
 	return tx.Commit(ctx)
 }
 
-// ResetPending moves a failed or ready source back to pending for retry. Only
-// Reingest calls it, so the event is the reingest the route applied.
+// ResetPending starts a new version even for a pending source so an older
+// worker cannot finish the new run.
 func (s Store) ResetPending(ctx context.Context, access app.Access, sourceID, version string) (string, error) {
 	tx, err := s.begin(ctx, access)
 	if err != nil {
@@ -286,7 +286,7 @@ func (s Store) ResetPending(ctx context.Context, access app.Access, sourceID, ve
 	if err != nil {
 		return "", fmt.Errorf("knowledge: reset: %w", err)
 	}
-	if current != version || prior == "pending" {
+	if current != version {
 		return "", app.ErrReingest
 	}
 	var next string

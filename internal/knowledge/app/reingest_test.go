@@ -114,9 +114,21 @@ func TestReingestFileWithoutBlobOrBodyRefused(t *testing.T) {
 	}
 }
 
-func TestReingestPendingIsRefused(t *testing.T) {
+func TestReingestPendingURLRunsWorker(t *testing.T) {
 	book := &reingestBook{
 		detail: SourceDetail{ID: sourceID, Kind: "url", Status: "pending", SourceRef: "https://example.com/x"},
+	}
+	const body = "Ada prefers oolong tea."
+	got, err := Reingest(context.Background(), book, allowAll, fakeFetch{ctype: "text/plain", body: []byte(body)},
+		PassThroughText{}, nil, nil, nil, folderID, sourceID, func(fn func()) { fn() })
+	if err != nil || got != (ReingestResult{ID: sourceID, Status: "pending", Async: true}) || book.saved.Body != body {
+		t.Fatalf("reingest = %+v, %v, saved %q, want pending and %q", got, err, book.saved.Body, body)
+	}
+}
+
+func TestReingestUnknownStatusIsRefused(t *testing.T) {
+	book := &reingestBook{
+		detail: SourceDetail{ID: sourceID, Kind: "url", Status: "unknown", SourceRef: "https://example.com/x"},
 	}
 	_, err := Reingest(context.Background(), book, allowAll, nil, nil, nil, nil, nil, folderID, sourceID, nil)
 	if !errors.Is(err, ErrReingest) {

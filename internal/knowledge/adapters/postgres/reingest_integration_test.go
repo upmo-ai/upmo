@@ -150,8 +150,8 @@ func reingestText(t *testing.T, store postgres.Store, converter app.BodyConverte
 	var worker func()
 	got, err := app.Reingest(t.Context(), store, ownerAccess, staticFetch{ctype: "text/plain", body: []byte(body)},
 		converter, nil, embed, uploadBytes(body), folder, id, func(fn func()) { worker = fn })
-	if err != nil || got != (app.ReingestResult{ID: id, Status: "pending", Async: true}) {
-		t.Fatalf("reingest = %+v, %v, want pending", got, err)
+	if err != nil || got != (app.ReingestResult{ID: id, Status: "pending", Async: true}) || worker == nil {
+		t.Fatalf("reingest = %+v, %v, want pending with worker", got, err)
 	}
 	return worker
 }
@@ -633,14 +633,34 @@ func TestBlobKeyNeedsItsRun(t *testing.T) {
 }
 
 func TestResetNeedsTheViewedRow(t *testing.T) {
-	for _, change := range []string{"replaced", "deleted", "pending"} {
+	for _, kind := range asyncKinds {
+		t.Run("same-version/"+kind, func(t *testing.T) {
+			owner := up(t)
+			store := postgres.Store{Pool: pgtest.App(t, owner)}
+			folder, id := readyAsyncSource(t, store, kind)
+			var want sourceRow
+			raced := afterView{Store: store, hook: func() {
+				startReingest(t, store, app.PassThroughText{}, folder, id)
+				want = readSource(t, owner, id)
+			}}
+			_, err := app.Reingest(t.Context(), raced, ownerAccess, staticFetch{}, app.PassThroughText{}, nil, nil,
+				uploadBytes(teaText), folder, id, func(func()) { t.Fatal("second worker started") })
+			if !errors.Is(err, app.ErrReingest) {
+				t.Fatalf("second reingest = %v, want ErrReingest", err)
+			}
+			if got := readSource(t, owner, id); got != want || got.Status != "pending" {
+				t.Errorf("source = %+v, want %+v", got, want)
+			}
+			if got := reingestEvents(t, owner, id); !reflect.DeepEqual(got, []string{"success ready pending"}) {
+				t.Errorf("events = %q, want only the first reset", got)
+			}
+		})
+	}
+	for _, change := range []string{"replaced", "deleted"} {
 		t.Run(change, func(t *testing.T) {
 			owner := up(t)
 			store := postgres.Store{Pool: pgtest.App(t, owner)}
 			folder, id := readyAsyncSource(t, store, "url")
-			if change == "pending" {
-				startReingest(t, store, app.PassThroughText{}, folder, id)
-			}
 			viewed, err := store.ViewSource(t.Context(), ownerAccess, folder, id)
 			if err != nil {
 				t.Fatal(err)
@@ -674,7 +694,7 @@ func TestResetNeedsTheViewedRow(t *testing.T) {
 	}
 }
 
-func addedSource(t *testing.T, store postgres.Store, kind string) (string, func(), func()) {
+func addedSource(t *testing.T, store postgres.Store, kind string, converter app.BodyConverter) (string, string, func(), func()) {
 	t.Helper()
 	folder, err := app.CreateFolder(t.Context(), store, ownerAccess, "Notes")
 	if err != nil {
@@ -684,7 +704,7 @@ func addedSource(t *testing.T, store postgres.Store, kind string) (string, func(
 	h := sourceHandler(store)
 	h.Delete = store
 	h.Fetcher = staticFetch{ctype: "text/plain", body: []byte(waterText)}
-	h.Converter = app.PassThroughText{}
+	h.Converter = converter
 	h.Blobs = knowledge.Volume{Root: t.TempDir()}
 	h.AfterAccept = func(fn func()) { worker = fn }
 	mux := http.NewServeMux()
@@ -715,7 +735,7 @@ func addedSource(t *testing.T, store postgres.Store, kind string) (string, func(
 		got["id"] == "" || got["status"] != "pending" || worker == nil {
 		t.Fatalf("add = %d %s, want 202 pending with worker", rec.Code, rec.Body.String())
 	}
-	return got["id"], worker, func() {
+	return folder, got["id"], worker, func() {
 		rec := httptest.NewRecorder()
 		mux.ServeHTTP(rec, httptest.NewRequest(http.MethodDelete, path+got["id"], nil))
 		if rec.Code != http.StatusNoContent {
@@ -724,12 +744,74 @@ func addedSource(t *testing.T, store postgres.Store, kind string) (string, func(
 	}
 }
 
+func TestReingestRecoversAnAbandonedRun(t *testing.T) {
+	for _, tc := range []struct {
+		name      string
+		converter app.BodyConverter
+		body      string
+	}{
+		{"restart", app.PassThroughText{}, waterText},
+		{"old-run-wakes/other-text", app.PassThroughText{}, teaText},
+		{"old-run-wakes/conversion-error", failingConvert{}, waterText},
+	} {
+		for _, kind := range asyncKinds {
+			t.Run(tc.name+"/"+kind, func(t *testing.T) {
+				owner := up(t)
+				store := postgres.Store{Pool: pgtest.App(t, owner)}
+				folder, id, old, _ := addedSource(t, store, kind, tc.converter)
+				version := sourceVersion(t, owner, id)
+				next := reingestText(t, store, app.PassThroughText{}, nil, folder, id, tc.body)
+				want := readSource(t, owner, id)
+				if want.Status != "pending" || want.Error != "" || want.Revision != 0 || sourceVersion(t, owner, id) == version {
+					t.Fatalf("source = %+v, want a new pending run at revision 0", want)
+				}
+				if got := reingestEvents(t, owner, id); !reflect.DeepEqual(got, []string{"success pending pending"}) {
+					t.Fatalf("events = %q, want one pending to pending reset", got)
+				}
+				if tc.name != "restart" {
+					old()
+					if got := readSource(t, owner, id); got != want {
+						t.Errorf("source = %+v, want %+v", got, want)
+					}
+				}
+				next()
+				checkReady(t, owner, id, kind, tc.body, 1)
+			})
+		}
+	}
+}
+
+func TestReingestPendingFileWithoutBlob(t *testing.T) {
+	owner := up(t)
+	store := postgres.Store{Pool: pgtest.App(t, owner)}
+	folder, err := app.CreateFolder(t.Context(), store, ownerAccess, "Notes")
+	if err != nil {
+		t.Fatal(err)
+	}
+	pending, err := app.IngestFile(t.Context(), store, ownerAccess, app.FileDraft{FolderID: folder, Name: "guide.md", Bytes: []byte(teaText)})
+	if err != nil {
+		t.Fatal(err)
+	}
+	want := readSource(t, owner, pending.ID)
+	_, err = app.Reingest(t.Context(), store, ownerAccess, nil, app.PassThroughText{}, nil, nil,
+		uploadBytes(teaText), folder, pending.ID, func(func()) { t.Fatal("worker started without a blob key") })
+	if !errors.Is(err, app.ErrReingest) {
+		t.Fatalf("reingest = %v, want ErrReingest", err)
+	}
+	if got := readSource(t, owner, pending.ID); got != want || got.Status != "pending" || got.BlobKey != "" {
+		t.Errorf("source = %+v, want %+v", got, want)
+	}
+	if got := reingestEvents(t, owner, pending.ID); len(got) != 0 {
+		t.Errorf("events = %q, want none", got)
+	}
+}
+
 func TestAddedSourceFinishes(t *testing.T) {
 	for _, kind := range asyncKinds {
 		t.Run(kind, func(t *testing.T) {
 			owner := up(t)
 			store := postgres.Store{Pool: pgtest.App(t, owner)}
-			id, worker, _ := addedSource(t, store, kind)
+			_, id, worker, _ := addedSource(t, store, kind, app.PassThroughText{})
 			worker()
 			got := checkReady(t, owner, id, kind, waterText, 1)
 			if kind == "file" && got.BlobKey != id {
@@ -744,7 +826,7 @@ func TestAddedSourceStaysDeleted(t *testing.T) {
 		t.Run(kind, func(t *testing.T) {
 			owner := up(t)
 			store := postgres.Store{Pool: pgtest.App(t, owner)}
-			_, worker, remove := addedSource(t, store, kind)
+			_, _, worker, remove := addedSource(t, store, kind, app.PassThroughText{})
 			remove()
 			worker()
 			checkDeleted(t, owner)

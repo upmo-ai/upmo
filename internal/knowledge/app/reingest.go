@@ -37,9 +37,8 @@ type FileBlobs interface {
 	Open(ctx context.Context, key string) (io.ReadCloser, error)
 }
 
-// Reingest retries a failed or ready source. URL kinds re-fetch; file kinds
-// with a blob re-convert; others rechunk from the stored body. Pending
-// sources are refused.
+// Reingest retries a pending, failed or ready source. It fetches URLs again,
+// converts stored files again or rechunks the stored body.
 func Reingest(
 	ctx context.Context,
 	book ReingestStore,
@@ -69,9 +68,7 @@ func Reingest(
 		return ReingestResult{}, err
 	}
 	switch source.Status {
-	case "pending":
-		return ReingestResult{}, ErrReingest
-	case "failed", "ready":
+	case "pending", "failed", "ready":
 	default:
 		return ReingestResult{}, ErrReingest
 	}
