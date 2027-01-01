@@ -287,6 +287,17 @@ async function expectSaveWhole(page, label) {
   );
 }
 
+// UPM-583: the open rename field takes at least this share of the title area.
+async function expectRenameWide(page, label, share) {
+  await until(`${label} rename width`, () =>
+    page.evaluate((min) => {
+      const field = document.querySelector("input[aria-label='New chat title']").getBoundingClientRect().width;
+      const left = document.querySelector(".chat-thread-header-left").getBoundingClientRect().width;
+      return { ok: left > 0 && field >= left * min, field: Math.round(field), left: Math.round(left) };
+    }, share),
+  );
+}
+
 // UPM-507: the rules capped at --chat-container-width, with where to put a probe
 // for the ones that show only now and then (a fallback notice, a send error,
 // picked files), so every rule is read in its real place.
@@ -571,9 +582,12 @@ try {
   const pricesReply = messageLog(page).locator(".upmo-chat-msg--assistant").filter({ hasText: "I read the price lists first." });
   const activity = pricesReply.locator(".chat-tool-row");
   const toggle = activity.getByRole("button");
-  for (const text of ["list_tasks", "read list_tasks (limit=2)", "Done"]) {
+  for (const text of ["List", "limit=2", "Done"]) {
     await toggle.getByText(text, { exact: true }).waitFor();
   }
+  // UPM-583: the status icon names itself on hover.
+  await activity.locator(".chat-tool-status").hover();
+  await page.getByRole("tooltip", { name: "Done", exact: true }).waitFor();
   if ((await toggle.getAttribute("aria-expanded")) !== "false" || (await activity.textContent()).includes("Two tasks")) {
     throw new Error("UPM-317 activity starts open");
   }
@@ -623,9 +637,17 @@ try {
   await page.getByRole("heading", { level: 2, name: "Plan the offsite" }).waitFor();
 
   // Rename through the thread header: the heading and the sidebar show the new title.
+  // UPM-583: the pencil names itself on hover, and Enter in the title field saves.
+  await page.getByRole("button", { name: "Rename chat" }).hover();
+  await page.getByRole("tooltip", { name: "Rename", exact: true }).waitFor();
+  await page.getByRole("button", { name: "Rename chat" }).click();
+  await page.getByRole("textbox", { name: "New chat title" }).fill("Q4 Offsite Draft");
+  await page.getByRole("textbox", { name: "New chat title" }).press("Enter");
+  await page.getByRole("heading", { level: 2, name: "Q4 Offsite Draft" }).waitFor();
   await page.getByRole("button", { name: "Rename chat" }).click();
   await page.getByRole("textbox", { name: "New chat title" }).fill("Q4 Offsite Plan");
   await expectSaveWhole(page, "UPM-507 at 1280x900");
+  await expectRenameWide(page, "UPM-583 at 1280x900", 0.6);
   await page.getByRole("button", { name: "Save" }).click();
   await page.getByRole("heading", { level: 2, name: "Q4 Offsite Plan" }).waitFor();
   await page.reload({ waitUntil: "domcontentloaded", timeout: 30_000 });
@@ -692,6 +714,11 @@ try {
   });
   await page.getByRole("button", { name: "Rename chat" }).click();
   await expectSaveWhole(page, "UPM-507 at 390x800");
+  await page.setViewportSize({ width: 375, height: 800 });
+  await expectRenameWide(page, "UPM-583 at 375x800", 0.8);
+  await expectSaveWhole(page, "UPM-583 at 375x800");
+  await expectNoSideScroll(page, "UPM-583 at 375x800");
+  await page.setViewportSize({ width: 390, height: 800 });
   await page.getByRole("button", { name: "Save" }).click();
   await page.getByRole("textbox", { name: "New chat title" }).waitFor({ state: "hidden" });
   await page.getByRole("heading", { level: 2, name: pricesTitle }).waitFor();
