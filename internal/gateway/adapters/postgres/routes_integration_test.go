@@ -448,3 +448,179 @@ func TestChatStreamRPCUppercaseIDsReachOwnAndTeamAccounts(t *testing.T) {
 		t.Fatalf("status=%d models=%q body=%q, want a reply from the team model after trying the payer's model", rec.Code, w.adapter.models(), rec.Body.String())
 	}
 }
+
+// routeWorld is the gateway schema with one member on one team and two house
+// accounts, for the route rules of source knowledge.
+type routeWorld struct {
+	pool                  *pgxpool.Pool
+	user, team            string
+	account, otherAccount string
+}
+
+func newRouteWorld(t *testing.T) *routeWorld {
+	t.Helper()
+	ctx := context.Background()
+	w := &routeWorld{pool: pgtest.New(t)}
+	if err := migrate.Up(ctx, w.pool, gateway.Schema, gateway.Migrations()); err != nil {
+		t.Fatal(err)
+	}
+	// An install keeps one joined workspace owner.
+	if _, err := w.pool.Exec(ctx, `
+		INSERT INTO identity.users (email, email_hash, email_hash_key_id, name, role_id, joined_at)
+		VALUES ('founder@example.com', sha256(convert_to('founder@example.com', 'UTF8')), 'k1', 'Founder', (SELECT id FROM identity.roles WHERE key = 'owner'), now())`); err != nil {
+		t.Fatal(err)
+	}
+	for _, q := range []struct {
+		sql  string
+		dest *string
+	}{
+		{`INSERT INTO identity.users (email, email_hash, email_hash_key_id, name, role_id, joined_at)
+		  VALUES ('alice@example.com', sha256(convert_to('alice@example.com', 'UTF8')), 'k1', 'Alice', (SELECT id FROM identity.roles WHERE key = 'member'), now())
+		  RETURNING id::text`, &w.user},
+		{`INSERT INTO identity.teams (name) VALUES ('Alpha') RETURNING id::text`, &w.team},
+		{`INSERT INTO gateway.provider_accounts (name, adapter, credential_ref, plan_kind, house, visibility)
+		  VALUES ('house-a', 'fake', 'ref_a', 'metered', true, 'everyone') RETURNING id::text`, &w.account},
+		{`INSERT INTO gateway.provider_accounts (name, adapter, credential_ref, plan_kind, house, visibility)
+		  VALUES ('house-b', 'fake', 'ref_b', 'metered', true, 'everyone') RETURNING id::text`, &w.otherAccount},
+	} {
+		if err := w.pool.QueryRow(ctx, q.sql).Scan(q.dest); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if _, err := w.pool.Exec(ctx, `INSERT INTO identity.team_members (team_id, user_id) VALUES ($1::uuid, $2::uuid)`, w.team, w.user); err != nil {
+		t.Fatal(err)
+	}
+	return w
+}
+
+// route adds a route of the member's, or an installed one, with one hop on
+// the first account when model is set, and returns its id.
+func (w *routeWorld) route(t *testing.T, name, capability, visibility string, installed bool, model string) string {
+	t.Helper()
+	ctx := context.Background()
+	owner, teams := w.user, []string{}
+	if installed {
+		owner = ""
+	}
+	if visibility == "team" {
+		teams = []string{w.team}
+	}
+	var id string
+	if err := w.pool.QueryRow(ctx, `
+		INSERT INTO gateway.routes (name, capability, owner_user_id, visibility, team_ids, installed)
+		VALUES ($1, $2, NULLIF($3, '')::uuid, $4, $5::uuid[], $6)
+		RETURNING id::text`, name, capability, owner, visibility, teams, installed).Scan(&id); err != nil {
+		t.Fatal(err)
+	}
+	if model != "" {
+		if _, err := w.pool.Exec(ctx, `
+			INSERT INTO gateway.route_links (route_id, position, provider_account_id, model, retry_budget)
+			VALUES ($1::uuid, 1, $2::uuid, $3, 0)`, id, w.account, model); err != nil {
+			t.Fatal(err)
+		}
+	}
+	return id
+}
+
+// TestKnowledgeResolvesOnlyEveryoneRoutes pins example 2.c: source knowledge
+// never resolves a private or team route, other sources resolve as before.
+func TestKnowledgeResolvesOnlyEveryoneRoutes(t *testing.T) {
+	w := newRouteWorld(t)
+	ctx := context.Background()
+	w.route(t, "knowledge-distill", "chat", "private", false, "m-private")
+	team := w.route(t, "knowledge-distill", "chat", "team", false, "m-team")
+	store := postgres.Store{Pool: pgtest.Login(t, w.pool, "upmo_gateway")}
+	knowledge := domain.Principal{User: w.user, Source: domain.SourceKnowledge}
+	if r, err := store.ByNameFor(ctx, "knowledge-distill", knowledge); !errors.Is(err, domain.ErrNoRoute) {
+		t.Fatalf("knowledge with a private and a team route = %+v, %v, want ErrNoRoute", r, err)
+	}
+	r, err := store.ByNameFor(ctx, "knowledge-distill", domain.Principal{User: w.user, Source: domain.SourceChat})
+	if err != nil || len(r.Links) != 1 || r.Links[0].Model != "m-team" {
+		t.Fatalf("chat = %+v, %v, want the team route", r, err)
+	}
+	if _, err := w.pool.Exec(ctx, `UPDATE gateway.routes SET visibility = 'everyone', team_ids = '{}' WHERE id = $1::uuid`, team); err != nil {
+		t.Fatal(err)
+	}
+	r, err = store.ByNameFor(ctx, "knowledge-distill", knowledge)
+	if err != nil || len(r.Links) != 1 || r.Links[0].Model != "m-team" {
+		t.Fatalf("knowledge with an everyone route = %+v, %v, want that route", r, err)
+	}
+}
+
+// TestSharedChatRoute pins example 2.d: only an installed or everyone chat
+// route counts, though upmo_app sees the team and private ones too.
+func TestSharedChatRoute(t *testing.T) {
+	w := newRouteWorld(t)
+	ctx := context.Background()
+	w.route(t, "r-installed", "chat", "everyone", true, "")
+	w.route(t, "r-everyone", "chat", "everyone", false, "")
+	w.route(t, "r-team", "chat", "team", false, "")
+	w.route(t, "r-private", "chat", "private", false, "")
+	w.route(t, "r-embed", "embed", "everyone", false, "")
+	tx, err := pgtest.AppLogin(t, w.pool).Begin(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = tx.Rollback(ctx) }()
+	if _, err := tx.Exec(ctx, `SELECT set_config('upmo.user_id', $1, true), set_config('upmo.teams', $2, true)`, w.user, "{"+w.team+"}"); err != nil {
+		t.Fatal(err)
+	}
+	var seen int
+	if err := tx.QueryRow(ctx, `SELECT count(*) FROM gateway.routes WHERE name IN ('r-team', 'r-private')`).Scan(&seen); err != nil || seen != 2 {
+		t.Fatalf("upmo_app sees %d of the team and private routes, %v, want 2", seen, err)
+	}
+	for name, want := range map[string]bool{
+		"r-installed": true, "r-everyone": true,
+		"r-team": false, "r-private": false, "r-embed": false, "r-none": false,
+	} {
+		got, err := gateway.SharedChatRoute(ctx, tx, name)
+		if err != nil || got != want {
+			t.Errorf("SharedChatRoute(%s) = %t, %v, want %t", name, got, err, want)
+		}
+	}
+}
+
+// TestKnowledgeRouteReadsOneSnapshot pins example 2.e: for source knowledge,
+// an edit that makes the route private and moves its hop, committed between
+// the route read and the hop read, is never half seen: the old hop serves.
+func TestKnowledgeRouteReadsOneSnapshot(t *testing.T) {
+	w := newRouteWorld(t)
+	ctx := context.Background()
+	id := w.route(t, "knowledge-distill", "chat", "everyone", false, "m-old")
+	cfg, err := pgxpool.ParseConfig(pgtest.LoginURL(t, w.pool, "upmo_gateway"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	cfg.ConnConfig.Tracer = &snapshotEdit{edit: func(ctx context.Context) {
+		tx, err := w.pool.Begin(ctx)
+		if err != nil {
+			t.Errorf("edit: %v", err)
+			return
+		}
+		defer func() { _ = tx.Rollback(ctx) }()
+		if _, err := tx.Exec(ctx, `UPDATE gateway.routes SET visibility = 'private' WHERE id = $1::uuid`, id); err != nil {
+			t.Errorf("edit: %v", err)
+			return
+		}
+		if _, err := tx.Exec(ctx, `UPDATE gateway.route_links SET provider_account_id = $2::uuid, model = 'm-new' WHERE route_id = $1::uuid`, id, w.otherAccount); err != nil {
+			t.Errorf("edit: %v", err)
+			return
+		}
+		if err := tx.Commit(ctx); err != nil {
+			t.Errorf("edit: %v", err)
+		}
+	}}
+	pool, err := pgxpool.NewWithConfig(ctx, cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(pool.Close)
+	r, err := postgres.Store{Pool: pool}.ByNameFor(ctx, "knowledge-distill", domain.Principal{User: w.user, Source: domain.SourceKnowledge})
+	if err != nil || len(r.Links) != 1 || r.Links[0].Model != "m-old" || r.Links[0].Account.ID != w.account {
+		t.Fatalf("route = %+v, %v, want the old hop m-old on %s", r, err, w.account)
+	}
+	var visibility string
+	if err := w.pool.QueryRow(ctx, `SELECT visibility FROM gateway.routes WHERE id = $1::uuid`, id).Scan(&visibility); err != nil || visibility != "private" {
+		t.Fatalf("route after the edit = %q, %v, want private", visibility, err)
+	}
+}

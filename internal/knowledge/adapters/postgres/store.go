@@ -27,6 +27,10 @@ type Store struct {
 	// transaction the store already opened, so folder.share seals in the
 	// same commit. Nil refuses SaveShare.
 	ReplaceFolderGrants func(ctx context.Context, tx pgx.Tx, folderID, visibility, teamID string, grants []domain.ShareGrant, grantedBy string) error
+	// SharedRoute tells, inside a transaction the store already opened,
+	// whether a chat route of that name is installed or shared with
+	// everyone. Nil means no route.
+	SharedRoute func(ctx context.Context, tx pgx.Tx, name string) (bool, error)
 }
 
 type rowTx struct {
@@ -925,4 +929,133 @@ func (s Store) DeleteSource(ctx context.Context, access app.Access, folderID, so
 		return "", err
 	}
 	return blobKey, nil
+}
+
+// FinishEnrichment ends the run of an indexing source. It needs no access:
+// the ending must work after the person lost it.
+func (s Store) FinishEnrichment(ctx context.Context, sourceID, runID string) error {
+	if s.Pool == nil {
+		return fmt.Errorf("knowledge: no database")
+	}
+	_, err := s.Pool.Exec(ctx, `SELECT knowledge.finish_enrichment($1::uuid, $2::uuid)`, sourceID, runID)
+	return err
+}
+
+// CheckEnrich tells whether the run is live, the person may edit its source
+// and the distill route is shared, and when readChunk is set reads the first
+// chunk from fromSeq that has no prefix yet.
+func (s Store) CheckEnrich(ctx context.Context, access app.Access, sourceID, runID string, fromSeq int, readChunk bool) (app.EnrichCheck, error) {
+	tx, err := s.begin(ctx, access)
+	if err != nil {
+		return app.EnrichCheck{}, err
+	}
+	defer func() { _ = tx.Rollback(ctx) }()
+	var check app.EnrichCheck
+	var revision int
+	var title string
+	err = tx.QueryRow(ctx, `
+		SELECT source.revision, source.title,
+		       identity.may('edit', folder.object_type, folder.owner_user_id, folder.visibility, folder.visibility_team_id, folder.id)
+		FROM knowledge.sources AS source
+		JOIN knowledge.folders AS folder ON folder.id = source.folder_id
+		WHERE source.id = $1::uuid AND source.enrich_run = $2::uuid`, sourceID, runID).Scan(&revision, &title, &check.MayEdit)
+	if errors.Is(err, pgx.ErrNoRows) {
+		return app.EnrichCheck{}, nil
+	}
+	if err != nil {
+		return app.EnrichCheck{}, denied(err)
+	}
+	check.Live = true
+	if check.MayEdit && s.SharedRoute != nil {
+		if check.Route, err = s.SharedRoute(ctx, tx, app.DistillRoute); err != nil {
+			return app.EnrichCheck{}, err
+		}
+	}
+	if readChunk && check.Route {
+		// Each statement has its own snapshot, so the run is matched again: a
+		// source deleted and added again with the same id and revision has
+		// another run or none, and its text is never returned.
+		chunk := app.EnrichChunk{Revision: revision, Title: title}
+		err = tx.QueryRow(ctx, `
+			SELECT chunk.seq, chunk.heading_path, chunk.body
+			FROM knowledge.chunks AS chunk
+			JOIN knowledge.sources AS source ON source.id = chunk.source_id
+			WHERE chunk.source_id = $1::uuid AND source.enrich_run = $2::uuid AND chunk.revision = $3
+			  AND chunk.seq >= $4 AND chunk.seq < $5 AND chunk.context_prefix = ''
+			ORDER BY chunk.seq LIMIT 1`, sourceID, runID, revision, fromSeq, app.EnrichCap).Scan(&chunk.Seq, &chunk.HeadingPath, &chunk.Body)
+		switch {
+		case err == nil:
+			check.Chunk = &chunk
+		case !errors.Is(err, pgx.ErrNoRows):
+			return app.EnrichCheck{}, denied(err)
+		}
+	}
+	// Commit now, so no transaction stays open during the calls that follow.
+	if err := tx.Commit(ctx); err != nil {
+		return app.EnrichCheck{}, err
+	}
+	return check, nil
+}
+
+// WriteEnrich stores the prefix of one chunk, with its vector when one is
+// given, while the run is live and the person may edit its source. It writes
+// no source column, so every row version a worker holds stays valid. It does
+// not run through InTx: a changed model is an answer here, not a retry.
+func (s Store) WriteEnrich(ctx context.Context, access app.Access, sourceID, runID string, chunk app.EnrichChunk, prefix string, vector []float32, model string) (app.EnrichWrite, error) {
+	tx, err := s.begin(ctx, access)
+	if err != nil {
+		return "", err
+	}
+	defer func() { _ = tx.Rollback(ctx) }()
+	// FOR SHARE applies sources_update, so only an editor's live run locks the row.
+	err = tx.QueryRow(ctx, `
+		SELECT 1 FROM knowledge.sources WHERE id = $1::uuid AND enrich_run = $2::uuid FOR SHARE`,
+		sourceID, runID).Scan(new(int))
+	if errors.Is(err, pgx.ErrNoRows) {
+		return app.EnrichRunGone, nil
+	}
+	if err != nil {
+		return "", denied(err)
+	}
+	var tag pgconn.CommandTag
+	if vector != nil {
+		tag, err = tx.Exec(ctx, `
+			UPDATE knowledge.chunks
+			SET context_prefix = $4, embedding = NULLIF($5, '')::halfvec(1024), embedding_model = $6
+			WHERE source_id = $1::uuid AND revision = $2 AND seq = $3 AND context_prefix = ''`,
+			sourceID, chunk.Revision, chunk.Seq, prefix, formatHalfvec(vector), model)
+	} else {
+		// A prefix alone never lands on a vector made without it.
+		tag, err = tx.Exec(ctx, `
+			UPDATE knowledge.chunks SET context_prefix = $4
+			WHERE source_id = $1::uuid AND revision = $2 AND seq = $3 AND context_prefix = '' AND embedding IS NULL`,
+			sourceID, chunk.Revision, chunk.Seq, prefix)
+	}
+	if oneEmbeddingModel(err) {
+		return app.EnrichModelMoved, nil
+	}
+	if err != nil {
+		return "", denied(err)
+	}
+	if tag.RowsAffected() == 0 {
+		var there bool
+		err = tx.QueryRow(ctx, `
+			SELECT context_prefix <> '' FROM knowledge.chunks
+			WHERE source_id = $1::uuid AND revision = $2 AND seq = $3`,
+			sourceID, chunk.Revision, chunk.Seq).Scan(&there)
+		switch {
+		case errors.Is(err, pgx.ErrNoRows):
+			return app.EnrichRunGone, nil
+		case err != nil:
+			return "", denied(err)
+		case there:
+			return app.EnrichPrefixThere, nil
+		default:
+			return app.EnrichModelMoved, nil
+		}
+	}
+	if err := tx.Commit(ctx); err != nil {
+		return "", denied(err)
+	}
+	return app.EnrichWritten, nil
 }

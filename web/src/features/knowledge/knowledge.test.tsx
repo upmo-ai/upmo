@@ -3,9 +3,11 @@ import { act, cleanup, createEvent, fireEvent, render, screen, waitFor, within }
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
 import { App } from "../../App";
-import { type ApiClient } from "../../app/api";
+import { type ApiClient, type KnowledgeSource } from "../../app/api";
 import { createStubApi } from "../../test/stub-api";
 import { AppProviders } from "../../theme";
+import { sourcesPollMs } from "./folder";
+import { createKnowledgeStub } from "./stub";
 import { MAX_FILE_BYTES } from "./types";
 
 // A source settles this long after it is added. Long enough to be seen pending,
@@ -68,6 +70,14 @@ function withSources(patch: (base: Sources) => Partial<Sources>): ApiClient {
       sources: { ...base.knowledge.sources, ...patch(base.knowledge.sources) },
     },
   };
+}
+
+async function addMarkdown(title: string, body: string) {
+  click(await screen.findByRole("tab", { name: "Markdown" }));
+  enter("Title", title);
+  enter("Markdown", body);
+  click(screen.getByRole("button", { name: "Add Markdown" }));
+  return findRow(new RegExp(title));
 }
 
 function pause(ms = 30) {
@@ -635,5 +645,109 @@ describe("Knowledge page", () => {
     expect(await screen.findByRole("heading", { level: 1, name: "Folder not found" })).toBeTruthy();
     click(screen.getByRole("link", { name: "Back to Knowledge" }));
     expect(await screen.findByRole("heading", { level: 1, name: "Knowledge" })).toBeTruthy();
+  });
+
+  it("UPM-581 shows an indexing source and its actions", async () => {
+    // The row cannot settle during the checks.
+    const base = createStubApi({ knowledgeIngestMs: INGEST_MS, knowledgeIndexMs: 60_000 });
+    const reingested: string[] = [];
+    const client: ApiClient = {
+      ...base,
+      knowledge: {
+        ...base.knowledge,
+        folders: {
+          ...base.knowledge.folders,
+          async list() {
+            return (await base.knowledge.folders.list()).map((folder) =>
+              folder.id === "folder-legal" ? { ...folder, can_edit: false } : folder,
+            );
+          },
+        },
+        sources: {
+          ...base.knowledge.sources,
+          async reingest(folderId, sourceId) {
+            reingested.push(sourceId);
+            return base.knowledge.sources.reingest(folderId, sourceId);
+          },
+        },
+      },
+    };
+    renderAt("/knowledge/folder-policies", client);
+    const added = within(await addMarkdown("Onboarding", "Collect your laptop."));
+    expect(added.getByText("Indexing")).toBeTruthy();
+    expect(screen.getByText("1 source is still being indexed. You can already search it.").getAttribute("role")).toBe("status");
+    expect(added.getByRole("button", { name: "Re-ingest Onboarding" })).toBeTruthy();
+    expect(added.getByRole("button", { name: "Delete Onboarding" })).toBeTruthy();
+    expect(added.queryByRole("button", { name: "Retry Onboarding" })).toBeNull();
+
+    enter("Search query", "laptop");
+    click(screen.getByRole("button", { name: "Search" }));
+    const results = await screen.findByRole("list", { name: "Search results" });
+    expect(within(results).getByText("Collect your laptop.")).toBeTruthy();
+
+    const [stored] = await base.knowledge.sources.list("folder-policies");
+    click(within(row(/Onboarding/)).getByRole("button", { name: "Re-ingest Onboarding" }));
+    // Revision 2 shows the list was read again after the re-ingest.
+    await waitFor(() => {
+      expect(within(row(/Onboarding/)).getByText("2")).toBeTruthy();
+    });
+    expect(reingested).toEqual([stored!.id]);
+    expect(within(row(/Onboarding/)).getByText("Indexing")).toBeTruthy();
+
+    await addMarkdown("Rota", "Ada opens on Monday.");
+    expect(await screen.findByText("2 sources are still being indexed. You can already search them.")).toBeTruthy();
+
+    click(screen.getByRole("tab", { name: "Web page" }));
+    enter("Web address", "https://example.com/guide");
+    click(screen.getByRole("button", { name: "Add web page" }));
+    await waitFor(() => {
+      expect(screen.getByText("1 source is still being added.")).toBeTruthy();
+      expect(screen.getByText("2 sources are still being indexed. You can already search them.")).toBeTruthy();
+    });
+    cleanup();
+
+    await base.knowledge.sources.addMarkdown("folder-legal", { title: "Imprint", body: "Who runs this site." });
+    renderAt("/knowledge/folder-legal", client);
+    const shown = within(await findRow(/Imprint/));
+    expect(shown.getByText("Indexing")).toBeTruthy();
+    expect(shown.queryByRole("button")).toBeNull();
+  }, 15_000);
+
+  it("UPM-581 polls by status", async () => {
+    const of = (...statuses: KnowledgeSource["status"][]) => statuses.map((status) => ({ status }) as KnowledgeSource);
+    expect(sourcesPollMs(undefined)).toBe(false);
+    expect(sourcesPollMs([])).toBe(false);
+    expect(sourcesPollMs(of("ready", "failed"))).toBe(false);
+    expect(sourcesPollMs(of("ready", "indexing"))).toBe(5000);
+    expect(sourcesPollMs(of("indexing", "pending"))).toBe(1000);
+    expect(sourcesPollMs(of("pending"))).toBe(1000);
+
+    renderAt("/knowledge/folder-policies", createStubApi({ knowledgeIngestMs: INGEST_MS, knowledgeIndexMs: 300 }));
+    const added = await addMarkdown("Onboarding", "Collect your laptop.");
+    expect(within(added).getByText("Indexing")).toBeTruthy();
+    // A one second poll would have shown Ready by now.
+    await pause(3000);
+    expect(within(row(/Onboarding/)).getByText("Indexing")).toBeTruthy();
+    await waitFor(() => {
+      expect(within(row(/Onboarding/)).getByText("Ready")).toBeTruthy();
+    }, { timeout: 4000 });
+  }, 15_000);
+
+  it("UPM-581 restarts the indexing timer on a re-ingest", async () => {
+    vi.useFakeTimers();
+    try {
+      const { sources } = createKnowledgeStub({ ingestMs: INGEST_MS, indexMs: 300 });
+      const folder = "folder-policies";
+      await sources.addMarkdown(folder, { title: "Onboarding", body: "Collect your laptop." });
+      const [added] = await sources.list(folder);
+      vi.advanceTimersByTime(200);
+      await sources.reingest(folder, added!.id);
+      vi.advanceTimersByTime(200);
+      expect((await sources.list(folder))[0]).toMatchObject({ status: "indexing", revision: 2 });
+      vi.advanceTimersByTime(100);
+      expect((await sources.list(folder))[0]).toMatchObject({ status: "ready", revision: 2 });
+    } finally {
+      vi.useRealTimers();
+    }
   });
 });

@@ -508,6 +508,7 @@ func TestMigrateCommandAppliesAllSchemasAndAgents(t *testing.T) {
 			Table:  []string{"DELETE", "INSERT", "SELECT"},
 			Select: []string{"body", "body_tsv", "context_prefix", "embedding", "embedding_model", "folder_id", "heading_path", "language", "prefix_tsv", "revision", "seq", "source_id", "trust"},
 			Insert: []string{"body", "body_tsv", "context_prefix", "embedding", "embedding_model", "folder_id", "heading_path", "language", "prefix_tsv", "revision", "seq", "source_id", "trust"},
+			Update: []string{"context_prefix", "embedding", "embedding_model"},
 		},
 		"knowledge.chunk_vectors_next": {},
 		"knowledge.folders": {
@@ -520,9 +521,9 @@ func TestMigrateCommandAppliesAllSchemasAndAgents(t *testing.T) {
 		"knowledge.goose_db_version": {},
 		"knowledge.sources": {
 			Table:  []string{"DELETE", "INSERT", "SELECT"},
-			Select: []string{"blob_key", "body", "error", "folder_id", "id", "kind", "language", "provenance", "revision", "sha256", "source_ref", "status", "title", "updated_at"},
-			Insert: []string{"blob_key", "body", "error", "folder_id", "id", "kind", "language", "provenance", "revision", "sha256", "source_ref", "status", "title", "updated_at"},
-			Update: []string{"blob_key", "body", "error", "kind", "language", "provenance", "revision", "sha256", "source_ref", "status", "title", "updated_at"},
+			Select: []string{"blob_key", "body", "enrich_run", "error", "folder_id", "id", "kind", "language", "provenance", "revision", "sha256", "source_ref", "status", "title", "updated_at"},
+			Insert: []string{"blob_key", "body", "enrich_run", "error", "folder_id", "id", "kind", "language", "provenance", "revision", "sha256", "source_ref", "status", "title", "updated_at"},
+			Update: []string{"blob_key", "body", "enrich_run", "error", "kind", "language", "provenance", "revision", "sha256", "source_ref", "status", "title", "updated_at"},
 		},
 		"memory.extracts": {
 			Table:  []string{"INSERT", "SELECT"},
@@ -840,6 +841,7 @@ func TestMigrateCommandAppliesAllSchemasAndAgents(t *testing.T) {
 		"runtime.drop_task_sandbox_claim(uuid, bytea)",
 		"runtime.drop_held_task_sandbox(uuid, text)",
 		"runtime.ready_task_sandbox(uuid, text)",
+		"knowledge.finish_enrichment(uuid, uuid)",
 	} {
 		var appExec, runnerExec, publicExec, publicACL, definer, pinned bool
 		if err := owner.QueryRow(ctx, `
@@ -1255,7 +1257,7 @@ func TestRunnerGrantMap(t *testing.T) {
 		if err := owner.QueryRow(ctx, `SELECT has_function_privilege($1, 'gateway.task_ledger_totals(uuid, uuid)', 'EXECUTE')`, role).Scan(&canRun); err != nil || canRun != (role == "upmo_runner") {
 			t.Errorf("%s EXECUTE gateway.task_ledger_totals = %t err=%v", role, canRun, err)
 		}
-		for _, fn := range []string{"gateway.start_embedding_reindex(uuid, text)", "gateway.embedding_reindex_size()"} {
+		for _, fn := range []string{"gateway.start_embedding_reindex(uuid, text)", "gateway.embedding_reindex_size()", "knowledge.finish_enrichment(uuid, uuid)"} {
 			if err := owner.QueryRow(ctx, `SELECT has_function_privilege($1, $2, 'EXECUTE')`, role, fn).Scan(&canRun); err != nil || canRun != (role == "upmo_app") {
 				t.Errorf("%s EXECUTE %s = %t err=%v", role, fn, canRun, err)
 			}
