@@ -195,11 +195,25 @@ func (s Store) ByName(ctx context.Context, name string) (domain.Route, error) {
 	return s.loadRouteLinks(ctx, routeID, r, domain.Principal{})
 }
 
+// SharedChatRoute reports whether a chat route of that name is installed or
+// shared with everyone, in a transaction the caller already opened. An
+// installed route is always everyone. A team or private route never counts:
+// a knowledge passage may only reach a route the whole workspace shares.
+func SharedChatRoute(ctx context.Context, tx pgx.Tx, name string) (bool, error) {
+	var shared bool
+	err := tx.QueryRow(ctx, `
+		SELECT EXISTS (SELECT 1 FROM gateway.routes WHERE name = $1 AND capability = 'chat' AND visibility = 'everyone')`,
+		name).Scan(&shared)
+	return shared, err
+}
+
 // ByNameFor loads one route by name for the calling principal. System workers
 // (who.User == "") only resolve installed or shared routes; user requests
 // resolve routes the user can use via identity.can_use, narrowed to who.TeamID
 // when set. A private route resolves only while the workspace lets the person
-// have one (identity.member_routes_allowed).
+// have one (identity.member_routes_allowed). Source knowledge resolves only an
+// installed or everyone route, so a passage never reaches a team's or a
+// person's own route, and reads the route and its hops from one snapshot.
 func (s Store) ByNameFor(ctx context.Context, name string, who domain.Principal) (domain.Route, error) {
 	if who.User == "" {
 		return s.ByName(ctx, name)
@@ -229,7 +243,14 @@ func (s Store) ByNameFor(ctx context.Context, name string, who domain.Principal)
 	}
 	// The teams, the caller settings, the route and its hops share one transaction.
 	// Read committed, as loadRouteLinks: a route deleted mid-request is not served.
-	tx, err := s.Pool.Begin(ctx)
+	// Source knowledge reads one snapshot instead, as ByIDFor: a route made
+	// private between the two reads never serves its new hops.
+	knowledge := who.Source == domain.SourceKnowledge
+	opts := pgx.TxOptions{}
+	if knowledge {
+		opts.IsoLevel = pgx.RepeatableRead
+	}
+	tx, err := s.Pool.BeginTx(ctx, opts)
 	if err != nil {
 		return domain.Route{}, err
 	}
@@ -247,8 +268,9 @@ func (s Store) ByNameFor(ctx context.Context, name string, who domain.Principal)
 		WHERE name = $1
 		  AND (installed OR (identity.can_use($2::uuid, COALESCE($3::uuid[], '{}'), owner_user_id, visibility, team_ids)
 		    AND (visibility <> 'private' OR identity.member_routes_allowed())))
+		  AND (NOT $4::boolean OR installed OR visibility = 'everyone')
 		ORDER BY installed DESC, (visibility <> 'private') DESC, id
-		LIMIT 1`, name, who.User, teams).Scan(&routeID, &r.Name, &cap, &decision)
+		LIMIT 1`, name, who.User, teams, knowledge).Scan(&routeID, &r.Name, &cap, &decision)
 	if errors.Is(err, pgx.ErrNoRows) {
 		return domain.Route{}, domain.WithRouteError(domain.ErrNoRoute, fmt.Sprintf("gateway: no route %q", name))
 	}

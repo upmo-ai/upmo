@@ -9,6 +9,7 @@ import (
 	"fmt"
 	"slices"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -742,3 +743,230 @@ func TestReindexProgressSkipsAStalePrefix(t *testing.T) {
 	storeReindexItems(t, owner, run.ID, items[1:])
 	wantReindex(t, owner, reindexState{State: "running", Account: pgtest.EmbedAccount, Model: "old", Done: 1, Total: 2, OldRows: 2, Staged: 2})
 }
+
+// pauseKey marks a query the pause tracer watches, from its start to its end.
+type pauseKey struct{}
+
+// pauseTracer closes hit the first time a query holding sql ends, with an
+// error when failed is set and without one otherwise. With hold set, that
+// query's caller then waits until release is closed.
+type pauseTracer struct {
+	sql     string
+	failed  bool
+	hold    bool
+	once    sync.Once
+	hit     chan struct{}
+	release chan struct{}
+	freed   sync.Once
+}
+
+// free lets a held query go on; a second call does nothing.
+func (p *pauseTracer) free() { p.freed.Do(func() { close(p.release) }) }
+
+func newPauseTracer(sql string, failed, hold bool) *pauseTracer {
+	return &pauseTracer{sql: sql, failed: failed, hold: hold, hit: make(chan struct{}), release: make(chan struct{})}
+}
+
+func (p *pauseTracer) TraceQueryStart(ctx context.Context, _ *pgx.Conn, data pgx.TraceQueryStartData) context.Context {
+	if strings.Contains(data.SQL, p.sql) {
+		return context.WithValue(ctx, pauseKey{}, true)
+	}
+	return ctx
+}
+
+func (p *pauseTracer) TraceQueryEnd(ctx context.Context, _ *pgx.Conn, data pgx.TraceQueryEndData) {
+	if ctx.Value(pauseKey{}) == nil || (data.Err != nil) != p.failed {
+		return
+	}
+	first := false
+	p.once.Do(func() {
+		first = true
+		close(p.hit)
+	})
+	if first && p.hold {
+		<-p.release
+	}
+}
+
+// tracedPool is a new pool on cfg with tracer. A failed test frees a held
+// query first, so closing the pool does not wait on it.
+func tracedPool(t *testing.T, cfg *pgxpool.Config, tracer *pauseTracer) *pgxpool.Pool {
+	t.Helper()
+	cfg.ConnConfig.Tracer = tracer
+	pool, err := pgxpool.NewWithConfig(t.Context(), cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(pool.Close)
+	t.Cleanup(tracer.free)
+	return pool
+}
+
+// enrichReindexWorld is a reindex world whose source is indexing with one
+// chunk without a prefix: on the old model's vector, or with no model and no
+// vector. It returns the run id.
+func enrichReindexWorld(t *testing.T, vector bool) (*pgxpool.Pool, string) {
+	t.Helper()
+	owner, target := reindexWorld(t)
+	if vector {
+		reindexExec(t, owner, `
+			INSERT INTO knowledge.chunks (source_id, folder_id, revision, seq, body, embedding, embedding_model)
+			VALUES ($1::uuid, $2::uuid, 1, 0, 'chunk 0', $3::halfvec(1024), 'old')`, reindexSource, reindexFolder, reindexVector(reindexAxis(0)))
+	} else {
+		pgtest.SetEmbeddingModel(t, owner, "", "")
+		reindexExec(t, owner, `
+			INSERT INTO knowledge.chunks (source_id, folder_id, revision, seq, body) VALUES ($1::uuid, $2::uuid, 1, 0, 'chunk 0')`, reindexSource, reindexFolder)
+	}
+	var run string
+	if err := owner.QueryRow(t.Context(), `
+		UPDATE knowledge.sources SET status = 'indexing', enrich_run = uuidv7() WHERE id = $1::uuid
+		RETURNING enrich_run::text`, reindexSource).Scan(&run); err != nil {
+		t.Fatal(err)
+	}
+	startReindexRun(t, owner, target, time.Now())
+	return owner, run
+}
+
+// enrichChunkRow is the chunk an enrichment write races the switch on.
+type enrichChunkRow struct {
+	Prefix, Model string
+	Vector        bool
+}
+
+// readEnrichChunk reads the chunk, and whether its vector is want.
+func readEnrichChunk(t *testing.T, owner *pgxpool.Pool, want []float32) enrichChunkRow {
+	t.Helper()
+	var row enrichChunkRow
+	if err := owner.QueryRow(t.Context(), `
+		SELECT context_prefix, embedding_model, COALESCE(embedding = $1::halfvec(1024), false) FROM knowledge.chunks`,
+		reindexVector(want)).Scan(&row.Prefix, &row.Model, &row.Vector); err != nil {
+		t.Fatal(err)
+	}
+	return row
+}
+
+var enrichAccess = knowledge.Access{UserID: reindexPerson, Allow: "folder:view,folder:edit"}
+
+// enrichWrite runs the write step as upmo_app on pool and sends its answer.
+func enrichWrite(pool *pgxpool.Pool, run string, vector []float32, model string) chan string {
+	out := make(chan string, 1)
+	go func() {
+		got, err := knowledge.NewStore(pool, nil).WriteEnrich(context.Background(), enrichAccess, reindexSource, run,
+			knowledge.EnrichChunk{Revision: 1, Seq: 0}, "p", vector, model)
+		out <- fmt.Sprintf("%s %v", got, err)
+	}()
+	return out
+}
+
+// switchState is the run state and the workspace model.
+func switchState(t *testing.T, owner *pgxpool.Pool) string {
+	t.Helper()
+	var state string
+	if err := owner.QueryRow(t.Context(), `
+		SELECT r.state || ' ' || w.embed_model FROM gateway.embedding_reindex AS r, identity.workspace AS w`).Scan(&state); err != nil {
+		t.Fatal(err)
+	}
+	return state
+}
+
+// waitHit waits until a pause tracer hits.
+func waitHit(t *testing.T, what string, p *pauseTracer) {
+	t.Helper()
+	select {
+	case <-p.hit:
+	case <-time.After(10 * time.Second):
+		t.Fatalf("timed out waiting until %s", what)
+	}
+}
+
+// raceEnrichment races one enrichment write with the switch in both lock
+// orders: with a vector on the old model, or a prefix alone from no model.
+func raceEnrichment(t *testing.T, vector bool) {
+	var written []float32
+	model, before := "", "running "
+	if vector {
+		written, model, before = reindexAxis(50), "old", "running old"
+	}
+	pgtest.BothOrders(t, map[string]func(*testing.T){
+		// The write is open when the switch tries: nothing switches until it
+		// commits, then the switch embeds the new prefix and goes through.
+		"child-first": func(t *testing.T) {
+			owner, run := enrichReindexWorld(t, vector)
+			appCfg, err := pgxpool.ParseConfig(pgtest.LoginURL(t, owner, "upmo_app"))
+			if err != nil {
+				t.Fatal(err)
+			}
+			pause := newPauseTracer("UPDATE knowledge.chunks", false, true)
+			write := enrichWrite(tracedPool(t, appCfg, pause), run, written, model)
+			waitHit(t, "the write has updated the chunk", pause)
+			refused := newPauseTracer("LOCK TABLE", true, false)
+			deps := EmbeddingReindexDeps{Owner: tracedPool(t, owner.Config(), refused), Embedder: &reindexEmbedder{}}
+			tick := make(chan error, 1)
+			go func() { tick <- RunEmbeddingReindex(t.Context(), deps) }()
+			waitHit(t, "the switch is refused its lock", refused)
+			if got := switchState(t, owner); got != before {
+				t.Fatalf("reindex while the write is open = %q, want %q", got, before)
+			}
+			pause.free()
+			if got := <-write; got != "written <nil>" {
+				t.Fatalf("write = %s, want written", got)
+			}
+			if err := <-tick; err != nil {
+				t.Fatal(err)
+			}
+			texts := deps.Embedder.(*reindexEmbedder).texts
+			if want := [][]string{{"chunk 0"}, {knowledge.EmbedText("p", "chunk 0")}}; !slices.EqualFunc(texts, want, slices.Equal) {
+				t.Fatalf("texts = %q, want %q", texts, want)
+			}
+			if got, want := readEnrichChunk(t, owner, reindexAxis(2)), (enrichChunkRow{Prefix: "p", Model: "next", Vector: true}); got != want {
+				t.Fatalf("chunk = %+v, want %+v, on the vector of the new prefix", got, want)
+			}
+			if got := switchState(t, owner); got != "done next" {
+				t.Fatalf("reindex = %q, want done next", got)
+			}
+		},
+		// The switch holds the table: the write waits, then finds the model
+		// moved and changes nothing.
+		"end-first": func(t *testing.T) {
+			owner, run := enrichReindexWorld(t, vector)
+			locked := newPauseTracer("LOCK TABLE", false, true)
+			deps := EmbeddingReindexDeps{Owner: tracedPool(t, owner.Config(), locked), Embedder: &reindexEmbedder{}}
+			tick := make(chan error, 1)
+			go func() { tick <- RunEmbeddingReindex(t.Context(), deps) }()
+			waitHit(t, "the switch holds its lock", locked)
+			var switchPID int32
+			if err := owner.QueryRow(t.Context(), `
+				SELECT pid FROM pg_stat_activity
+				WHERE datname = current_database() AND state = 'idle in transaction' AND query LIKE 'LOCK TABLE knowledge.chunks%'`).Scan(&switchPID); err != nil {
+				t.Fatal(err)
+			}
+			write := enrichWrite(pgtest.AppLogin(t, owner), run, written, model)
+			waitReindex(t, "the write waits on the switch", func() bool {
+				ok, err := pgtest.BlockedBy(t.Context(), owner, switchPID)
+				if err != nil {
+					t.Fatal(err)
+				}
+				return ok
+			})
+			locked.free()
+			if err := <-tick; err != nil {
+				t.Fatal(err)
+			}
+			if got := <-write; got != "model_moved <nil>" {
+				t.Fatalf("write = %s, want model_moved", got)
+			}
+			if got, want := readEnrichChunk(t, owner, reindexAxis(1)), (enrichChunkRow{Model: "next", Vector: true}); got != want {
+				t.Fatalf("chunk = %+v, want %+v, untouched by the write", got, want)
+			}
+			if got := switchState(t, owner); got != "done next" {
+				t.Fatalf("reindex = %q, want done next", got)
+			}
+		},
+	})
+}
+
+// UPM-581 10.f: a vector write races the switch.
+func TestReindexSwitchAndEnrichment(t *testing.T) { raceEnrichment(t, true) }
+
+// UPM-581 10.f: a prefix-only write races the switch from no model.
+func TestReindexFirstModelAndEnrichment(t *testing.T) { raceEnrichment(t, false) }
