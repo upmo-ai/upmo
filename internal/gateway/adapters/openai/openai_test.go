@@ -1070,7 +1070,7 @@ func TestProbeParsesRecordedFixturesAndRejectsBadLists(t *testing.T) {
 		{"empty id", []byte(`{"data":[{"id":""}]}`)},
 		{"empty after prefix strip", []byte(`{"data":[{"id":"models/"}]}`)},
 		{"trailing garbage", []byte(`{"data":[]}extra`)},
-		{"non-string pricing", []byte(`{"data":[{"id":"m","pricing":{"prompt":1.5}}]}`)},
+		{"invalid pricing text", []byte(`{"data":[{"id":"m","pricing":{"prompt":"1\u00002"}}]}`)},
 		{"negative context length", []byte(`{"data":[{"id":"m","context_length":-1}]}`)},
 		{"oversized body", append([]byte(`{"data":[{"id":"gpt-x"}]`), append(bytes.Repeat([]byte{' '}, 4<<20), '}')...)},
 		{"too many entries", tooMany},
@@ -1517,4 +1517,49 @@ func TestServiceTierDecoding(t *testing.T) {
 			t.Fatalf("usage = %+v, want service_tier=batch", res.Usage)
 		}
 	})
+}
+
+func TestUPM584PricingOverrides(t *testing.T) {
+	models, err := parseModels([]byte(`{"data":[
+		{"id":"a","pricing":{"prompt":"0.000001","completion":"0.000002","overrides":[{"min_prompt_tokens":272000,"prompt":"0.00008"}]}},
+		{"id":"b"},{"id":"c"}
+	]}`))
+	want := map[string]string{"prompt": "0.000001", "completion": "0.000002"}
+	if err != nil || len(models) != 3 || !reflect.DeepEqual(models[0].Pricing, want) {
+		t.Fatalf("parseModels = %+v, %v, want three models with first pricing %v", models, err, want)
+	}
+}
+
+func TestUPM584NonStringPricing(t *testing.T) {
+	models, err := parseModels([]byte(`{"data":[
+		{"id":"a","pricing":{"prompt":0.5,"completion":"0.000002","image":null}},
+		{"id":"b","pricing":{"prompt":0.5,"completion":null}}
+	]}`))
+	want := map[string]string{"completion": "0.000002"}
+	if err != nil || len(models) != 2 || !reflect.DeepEqual(models[0].Pricing, want) || models[1].Pricing != nil {
+		t.Fatalf("parseModels = %+v, %v, want pricing %v and nil", models, err, want)
+	}
+}
+
+func TestUPM584ControlCharacter(t *testing.T) {
+	models, err := parseModels([]byte(`{"data":[{"id":"a"},{"id":"b","pricing":{"prompt":"1\u00002"}}]}`))
+	if err == nil || err.Error() != "gateway: invalid pricing" || models != nil {
+		t.Fatalf("parseModels = %+v, %v, want nil and invalid pricing", models, err)
+	}
+}
+
+func TestUPM584OpenRouterProbe(t *testing.T) {
+	body, err := os.ReadFile("testdata/openrouter-models-sample.json")
+	if err != nil {
+		t.Fatal(err)
+	}
+	stub := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		_, _ = w.Write(body)
+	}))
+	defer stub.Close()
+
+	models, class, err := Adapter{}.Probe(context.Background(), app.Attempt{BaseURL: stub.URL, Secret: "sk-test", PlanKind: domain.PlanLocal})
+	if err != nil || class != domain.ClassOK || len(models) != 3 {
+		t.Fatalf("Probe = %+v, %v, %v, want three models and ClassOK", models, class, err)
+	}
 }

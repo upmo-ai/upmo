@@ -1,0 +1,330 @@
+{
+ "data": [
+  {
+   "id": "openai/gpt-6.2-cyber",
+   "canonical_slug": "openai/gpt-6.2-cyber-20261221",
+   "hugging_face_id": null,
+   "is_open_weight": false,
+   "name": "OpenAI: GPT-6.2 Cyber",
+   "created": 1797888342,
+   "description": "GPT-6.2 Cyber is a reasoning model from OpenAI for authorized security research. It can help maintainers review code, write patches, and verify that fixes address reported vulnerabilities. Access is limited...",
+   "context_length": 1050000,
+   "architecture": {
+    "modality": "text->text",
+    "input_modalities": [
+     "text"
+    ],
+    "output_modalities": [
+     "text"
+    ],
+    "tokenizer": "GPT",
+    "instruct_type": null
+   },
+   "pricing": {
+    "prompt": "0.00004",
+    "completion": "0.0002",
+    "input_cache_read": "0.000002",
+    "input_cache_write": "0.00005",
+    "overrides": [
+     {
+      "min_prompt_tokens": 272000,
+      "prompt": "0.00008",
+      "completion": "0.0003",
+      "input_cache_read": "0.000004",
+      "input_cache_write": "0.0001"
+     }
+    ]
+   },
+   "top_provider": {
+    "context_length": 1050000,
+    "max_completion_tokens": 128000,
+    "is_moderated": true
+   },
+   "per_request_limits": null,
+   "supported_parameters": [
+    "include_reasoning",
+    "max_tokens",
+    "reasoning",
+    "response_format",
+    "seed",
+    "structured_outputs"
+   ],
+   "default_parameters": {},
+   "supported_voices": null,
+   "knowledge_cutoff": null,
+   "expiration_date": null,
+   "links": {
+    "details": "/api/v1/models/openai/gpt-6.2-cyber-20261221/endpoints"
+   },
+   "endpoints": [
+    "/api/v1/chat/completions",
+    "/api/v1/completions",
+    "/api/v1/messages",
+    "/api/v1/responses"
+   ],
+   "reasoning": {
+    "mandatory": false
+   }
+  },
+  {
+   "id": "moonshotai/kimi-k3.2-flash",
+   "canonical_slug": "moonshotai/kimi-k3.2-flash-20261221",
+   "hugging_face_id": null,
+   "is_open_weight": false,
+   "name": "MoonshotAI: Kimi K3.2 Flash",
+   "created": 1798207066,
+   "description": "Kimi K3.2 Flash is a fast, cost-efficient multimodal reasoning model from Moonshot AI, and the first Flash tier in the Kimi family. It is suited for high-volume and latency-sensitive work...",
+   "context_length": 1048576,
+   "architecture": {
+    "modality": "text+image+video->text",
+    "input_modalities": [
+     "text",
+     "image",
+     "video"
+    ],
+    "output_modalities": [
+     "text"
+    ],
+    "tokenizer": "Other",
+    "instruct_type": null
+   },
+   "pricing": {
+    "prompt": "0.0000003",
+    "completion": "0.0000012",
+    "input_cache_read": "0.000000006"
+   },
+   "top_provider": {
+    "context_length": 1048576,
+    "max_completion_tokens": 943718,
+    "is_moderated": false
+   },
+   "per_request_limits": null,
+   "supported_parameters": [
+    "frequency_penalty",
+    "include_reasoning",
+    "logit_bias",
+    "logprobs",
+    "max_tokens",
+    "parallel_tool_calls",
+    "presence_penalty",
+    "reasoning",
+    "reasoning_effort",
+    "repetition_penalty",
+    "response_format",
+    "stop",
+    "structured_outputs",
+    "temperature",
+    "tool_choice",
+    "tools",
+    "top_k",
+    "top_logprobs",
+    "top_p"
+   ],
+   "default_parameters": {
+    "top_p": 0.95
+   },
+   "supported_voices": null,
+   "knowledge_cutoff": null,
+   "expiration_date": null,
+   "links": {
+    "details": "/api/v1/models/moonshotai/kimi-k3.2-flash-20261221/endpoints"
+   },
+   "endpoints": [
+    "/api/v1/chat/completions",
+    "/api/v1/completions",
+    "/api/v1/messages",
+    "/api/v1/responses"
+   ],
+   "benchmarks": {
+    "design_arena": [
+     {
+      "arena": "agents",
+      "category": "pdf",
+      "elo": 1293,
+      "win_rate": 63.2,
+      "rank": 6
+     },
+     {
+      "arena": "models",
+      "category": "3d",
+      "elo": 1313,
+      "win_rate": 51.9,
+      "rank": 22
+     },
+     {
+      "arena": "models",
+      "category": "codecategories",
+      "elo": 1382,
+      "win_rate": 51.5,
+      "rank": 21
+     },
+     {
+      "arena": "models",
+      "category": "gamedev",
+      "elo": 1288,
+      "win_rate": 50.1,
+      "rank": 22
+     }
+    ],
+    "artificial_analysis": {
+     "intelligence_index": 44,
+     "coding_index": null,
+     "agentic_index": null,
+     "finance_and_accounting_index": 53,
+     "strategy_and_ops_index": 59,
+     "legal_index": 48,
+     "healthcare_and_medical_index": 48,
+     "engineering_index": 47,
+     "economics_index": 53,
+     "cyber_index": null,
+     "openness_index": null,
+     "multilingual_index": null,
+     "decision_index": null,
+     "coding_agent_index": null
+    }
+   },
+   "reasoning": {
+    "mandatory": true,
+    "default_enabled": true,
+    "supported_efforts": [
+     "max",
+     "xhigh",
+     "high",
+     "medium",
+     "low"
+    ],
+    "default_effort": "max"
+   }
+  },
+  {
+   "id": "tencent/hy4.1-flash",
+   "canonical_slug": "tencent/hy4.1-flash-20261224",
+   "hugging_face_id": "tencent/Hy4.1-flash",
+   "is_open_weight": true,
+   "name": "Tencent: Hy4.1 flash",
+   "created": 1798084902,
+   "description": "Hy4.1 flash is an open-weight multimodal reasoning model from Tencent, with 12B active parameters, roughly a quarter of the flagship [Hy4](https://openrouter.ai/tencent/hy4). It accepts text and image input, has a 1M-token...",
+   "context_length": 1048576,
+   "architecture": {
+    "modality": "text+image->text",
+    "input_modalities": [
+     "text",
+     "image"
+    ],
+    "output_modalities": [
+     "text"
+    ],
+    "tokenizer": "Other",
+    "instruct_type": null
+   },
+   "pricing": {
+    "prompt": "0.000000035",
+    "completion": "0.0000001405",
+    "input_cache_read": "0.0000000015"
+   },
+   "top_provider": {
+    "context_length": 1048576,
+    "max_completion_tokens": 65536,
+    "is_moderated": false
+   },
+   "per_request_limits": null,
+   "supported_parameters": [
+    "frequency_penalty",
+    "include_reasoning",
+    "logit_bias",
+    "max_completion_tokens",
+    "max_tokens",
+    "min_p",
+    "parallel_tool_calls",
+    "presence_penalty",
+    "reasoning",
+    "reasoning_effort",
+    "repetition_penalty",
+    "response_format",
+    "seed",
+    "stop",
+    "structured_outputs",
+    "temperature",
+    "tool_choice",
+    "tools",
+    "top_k",
+    "top_p"
+   ],
+   "default_parameters": {},
+   "supported_voices": null,
+   "knowledge_cutoff": null,
+   "expiration_date": null,
+   "links": {
+    "details": "/api/v1/models/tencent/hy4.1-flash-20261224/endpoints"
+   },
+   "endpoints": [
+    "/api/v1/chat/completions",
+    "/api/v1/completions",
+    "/api/v1/messages",
+    "/api/v1/responses"
+   ],
+   "benchmarks": {
+    "design_arena": [
+     {
+      "arena": "agents",
+      "category": "fullstack",
+      "elo": 1325,
+      "win_rate": 49.7,
+      "rank": 24
+     },
+     {
+      "arena": "agents",
+      "category": "mobileapps",
+      "elo": 1203,
+      "win_rate": 46.7,
+      "rank": 28
+     },
+     {
+      "arena": "agents",
+      "category": "pdf",
+      "elo": 1180,
+      "win_rate": 47.7,
+      "rank": 30
+     },
+     {
+      "arena": "models",
+      "category": "3d",
+      "elo": 1272,
+      "win_rate": 47.5,
+      "rank": 32
+     },
+     {
+      "arena": "models",
+      "category": "codecategories",
+      "elo": 1328,
+      "win_rate": 44.8,
+      "rank": 43
+     },
+     {
+      "arena": "models",
+      "category": "gamedev",
+      "elo": 1204,
+      "win_rate": 40.6,
+      "rank": 53
+     },
+     {
+      "arena": "models",
+      "category": "website",
+      "elo": 1321,
+      "win_rate": 46.9,
+      "rank": 40
+     }
+    ]
+   },
+   "reasoning": {
+    "mandatory": false,
+    "default_enabled": true,
+    "supported_efforts": [
+     "high",
+     "none"
+    ],
+    "default_effort": "high"
+   }
+  }
+ ]
+}
