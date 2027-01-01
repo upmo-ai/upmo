@@ -110,7 +110,7 @@ type openAIModelItem struct {
 	ID            string              `json:"id"`
 	ContextLength *int                `json:"context_length"`
 	Architecture  *openAIArchitecture `json:"architecture"`
-	Pricing       map[string]*string  `json:"pricing"`
+	Pricing       map[string]any      `json:"pricing"`
 }
 
 func parseModels(raw []byte) ([]domain.SeenModel, error) {
@@ -173,17 +173,18 @@ func parseModels(raw []byte) ([]domain.SeenModel, error) {
 	return out, nil
 }
 
-func cleanPricing(in map[string]*string) (map[string]string, error) {
+func cleanPricing(in map[string]any) (map[string]string, error) {
 	if len(in) == 0 {
 		return nil, nil
 	}
 	out := make(map[string]string, len(in))
-	for k, v := range in {
-		if v == nil {
+	for k, raw := range in {
+		v, ok := raw.(string)
+		if !ok {
 			continue
 		}
 		key := strings.TrimSpace(k)
-		val := strings.TrimSpace(*v)
+		val := strings.TrimSpace(v)
 		if key == "" || !domain.ValidModelText(key) || !domain.ValidModelText(val) {
 			return nil, fmt.Errorf("gateway: invalid pricing")
 		}
