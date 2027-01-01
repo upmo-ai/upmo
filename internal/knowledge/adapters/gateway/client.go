@@ -202,12 +202,12 @@ func (c Client) send(ctx context.Context, path string, body any, limit int64) ([
 		return nil, fmt.Errorf("knowledge: gateway: %w", err)
 	}
 	defer func() { _ = res.Body.Close() }()
+	if res.StatusCode != http.StatusOK {
+		return nil, HTTPError{Status: res.StatusCode}
+	}
 	payload, err := io.ReadAll(io.LimitReader(res.Body, limit))
 	if err != nil {
 		return nil, fmt.Errorf("knowledge: gateway: %w", err)
-	}
-	if res.StatusCode != http.StatusOK {
-		return nil, HTTPError{Status: res.StatusCode}
 	}
 	return payload, nil
 }

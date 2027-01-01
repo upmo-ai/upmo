@@ -7,6 +7,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"io"
 	"log/slog"
 	"net/http"
 	"net/http/httptest"
@@ -79,6 +80,29 @@ func (p *embProvider) Embed(ctx context.Context, attempt gatewayapp.Attempt, inp
 	return vectors, domain.Usage{Arrived: true, Input: len(inputs)}, domain.ClassOK, nil
 }
 
+// embChatter is the chat model behind every account. It keeps the prompts in
+// order; answer gets the number of the call, from 1, and runs unlocked.
+type embChatter struct {
+	mu      sync.Mutex
+	prompts []string
+	answer  func(n int) (string, domain.FailureClass)
+}
+
+func (c *embChatter) Chat(_ context.Context, _ gatewayapp.Attempt, req domain.Request) (domain.ChatResult, domain.FailureClass, error) {
+	c.mu.Lock()
+	c.prompts = append(c.prompts, req.Messages[0].Text)
+	n, answer := len(c.prompts), c.answer
+	c.mu.Unlock()
+	if answer == nil {
+		return domain.ChatResult{}, domain.ClassTransient, errors.New("no answer set")
+	}
+	text, class := answer(n)
+	if class != domain.ClassOK {
+		return domain.ChatResult{}, class, errors.New(embSecret)
+	}
+	return domain.ChatResult{Text: text, Usage: domain.Usage{Arrived: true, Input: 10, Output: 5}}, domain.ClassOK, nil
+}
+
 // embLog is a log two servers write to.
 type embLog struct {
 	mu  sync.Mutex
@@ -103,6 +127,7 @@ type embRig struct {
 	owner                  *pgxpool.Pool
 	brain                  *App
 	provider               *embProvider
+	chat                   *embChatter
 	log                    *embLog
 	client                 knowledge.EmbedClient
 	manager, stale, member *http.Cookie
@@ -110,8 +135,13 @@ type embRig struct {
 
 func newEmbRig(t *testing.T) *embRig {
 	t.Helper()
+	return newEmbRigWithEmbedHook(t, nil)
+}
+
+func newEmbRigWithEmbedHook(t *testing.T, after func(*embRig, []string, int)) *embRig {
+	t.Helper()
 	ctx := t.Context()
-	r := &embRig{owner: pgtest.New(t), provider: &embProvider{size: 1024}, log: &embLog{}}
+	r := &embRig{owner: pgtest.New(t), provider: &embProvider{size: 1024}, chat: &embChatter{}, log: &embLog{}}
 	if err := brainops.MigrateAll(ctx, r.owner); err != nil {
 		t.Fatal(err)
 	}
@@ -139,6 +169,7 @@ func newEmbRig(t *testing.T) *embRig {
 		Routes: store, Workspace: store, Ledger: store, Limits: store, Prices: store, Log: log,
 		Secrets: gatewaySecrets{"old": "k", "next": "k", "priced": "k"},
 		Embed:   map[string]gatewayapp.Embedder{domain.AdapterFake: r.provider},
+		Chat:    map[string]gatewayapp.Chatter{domain.AdapterFake: r.chat},
 	}}.Mount(mux)
 	key := serviceKey(t, 'e')
 	derived, err := svcsig.ParseAudienceKey(key, svcsig.AudienceGateway)
@@ -149,7 +180,29 @@ func newEmbRig(t *testing.T) *embRig {
 	if err != nil {
 		t.Fatal(err)
 	}
-	server := httptest.NewServer(signed)
+	handler := signed
+	if after != nil {
+		handler = http.HandlerFunc(func(w http.ResponseWriter, req *http.Request) {
+			if !strings.HasSuffix(req.URL.Path, "/Embed") {
+				signed.ServeHTTP(w, req)
+				return
+			}
+			// Hold the real reply until the test has crossed the embed with a model switch.
+			var body bytes.Buffer
+			req.Body = io.NopCloser(io.TeeReader(req.Body, &body))
+			rec := httptest.NewRecorder()
+			signed.ServeHTTP(rec, req)
+			var in struct{ Inputs []string }
+			if err := json.Unmarshal(body.Bytes(), &in); err != nil {
+				t.Error(err)
+			}
+			after(r, in.Inputs, rec.Code)
+			w.Header().Set("Content-Type", rec.Header().Get("Content-Type"))
+			w.WriteHeader(rec.Code)
+			_, _ = w.Write(rec.Body.Bytes())
+		})
+	}
+	server := httptest.NewServer(handler)
 	t.Cleanup(server.Close)
 	if r.client, err = knowledge.OpenEmbedder(server.URL, key, true, ""); err != nil {
 		t.Fatal(err)
