@@ -5,11 +5,15 @@ import (
 	"crypto/tls"
 	"encoding/base64"
 	"encoding/json"
+	"errors"
+	"io"
 	"net/http"
 	"net/http/httptest"
 	"strings"
+	"sync/atomic"
 	"testing"
 
+	"github.com/upmo-ai/upmo/internal/knowledge/app"
 	"github.com/upmo-ai/upmo/internal/platform/svcsig"
 	"github.com/upmo-ai/upmo/internal/testutil/servicetls"
 )
@@ -99,6 +103,74 @@ func TestTestUsesOnlyCandidateAndPerson(t *testing.T) {
 	}
 	if err := client.Test(context.Background(), user, account, "candidate"); err != nil {
 		t.Fatal(err)
+	}
+}
+
+func TestCallChat(t *testing.T) {
+	const user = "018f3b2c-7a10-7c4a-8e11-111111111111"
+	secret := serviceKey(t, 'k')
+	var elsewhere atomic.Int32
+	second := httptest.NewServer(http.HandlerFunc(func(http.ResponseWriter, *http.Request) { elsewhere.Add(1) }))
+	t.Cleanup(second.Close)
+	reply := func(body string) http.HandlerFunc {
+		return func(w http.ResponseWriter, _ *http.Request) { _, _ = io.WriteString(w, body) }
+	}
+	full := reply(`{"text":"T","model":"m","usage":{},"cost_usd":null,"cost_micro_usd":null,"context_window":8192,"estimated":false}`)
+	for _, tc := range []struct {
+		name         string
+		user, prompt string
+		reply        http.HandlerFunc
+		want         string
+		wantErr      bool
+		wantStatus   int
+		wantRequests int32
+	}{
+		{name: "answer", user: user, prompt: "P", reply: full, want: "T", wantRequests: 1},
+		{name: "no text", user: user, prompt: "P", reply: reply(`{"model":"m"}`), wantErr: true, wantRequests: 1},
+		{name: "null text", user: user, prompt: "P", reply: reply(`{"text":null}`), wantErr: true, wantRequests: 1},
+		{name: "text not a string", user: user, prompt: "P", reply: reply(`{"text":1}`), wantErr: true, wantRequests: 1},
+		{name: "body over 64 KiB", user: user, prompt: "P", reply: reply(`{"text":"` + strings.Repeat("a", 65536) + `"}`), wantErr: true, wantRequests: 1},
+		{name: "no person", prompt: "P", reply: full, wantErr: true},
+		{name: "no prompt", user: user, reply: full, wantErr: true},
+		{
+			name: "redirect", user: user, prompt: "P", wantErr: true, wantStatus: http.StatusTemporaryRedirect, wantRequests: 1,
+			reply: http.RedirectHandler(second.URL+"/elsewhere", http.StatusTemporaryRedirect).ServeHTTP,
+		},
+		{
+			name: "conflict", user: user, prompt: "P", wantErr: true, wantStatus: http.StatusConflict, wantRequests: 1,
+			reply: func(w http.ResponseWriter, _ *http.Request) { http.Error(w, "conflict", http.StatusConflict) },
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var requests atomic.Int32
+			var path, body string
+			srv := httptest.NewServer(mustGateway(t, secret, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				requests.Add(1)
+				raw, _ := io.ReadAll(r.Body)
+				path, body = r.URL.Path, string(raw)
+				tc.reply(w, r)
+			})))
+			t.Cleanup(srv.Close)
+			client, err := Open(srv.URL, secret, true, "")
+			if err != nil {
+				t.Fatal(err)
+			}
+			got, err := client.Chat(t.Context(), tc.user, "S", tc.prompt)
+			if got != tc.want || (err != nil) != tc.wantErr {
+				t.Fatalf("chat = %q, %v, want %q, error %v", got, err, tc.want, tc.wantErr)
+			}
+			if requests.Load() != tc.wantRequests || elsewhere.Load() != 0 {
+				t.Fatalf("requests = %d, redirect target %d, want %d and 0", requests.Load(), elsewhere.Load(), tc.wantRequests)
+			}
+			var status HTTPError
+			if errors.As(err, &status); status.Status != tc.wantStatus || errors.Is(err, app.ErrNoEmbeddingModel) {
+				t.Fatalf("err = %v, want status %d", err, tc.wantStatus)
+			}
+			wantBody := `{"max_output_tokens":1024,"prompt":"P","route":"knowledge-distill","source":"knowledge","system":"S","user_id":"` + user + `"}`
+			if tc.wantRequests == 1 && (path != "/upmo.gateway.v1.Gateway/Chat" || body != wantBody) {
+				t.Fatalf("sent %s %s, want %s", path, body, wantBody)
+			}
+		})
 	}
 }
 

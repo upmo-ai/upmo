@@ -35,12 +35,16 @@ CREATE TABLE knowledge.sources (
   error text NOT NULL DEFAULT '',
   blob_key text NOT NULL DEFAULT '',
   language regconfig NOT NULL DEFAULT 'pg_catalog.simple'::regconfig,
+  -- The enrichment run that owns an indexing source; a stored id outlives
+  -- retries and restarts, which the row version does not.
+  enrich_run uuid,
   CONSTRAINT sources_title_check CHECK (title <> ''),
   CONSTRAINT sources_sha_check CHECK (octet_length(sha256) = 32),
   CONSTRAINT sources_revision_check CHECK (revision >= 0),
   CONSTRAINT sources_kind_check CHECK (kind IN ('markdown', 'file', 'url', 'clip')),
   CONSTRAINT sources_provenance_check CHECK (provenance IN ('curated', 'web')),
-  CONSTRAINT sources_status_check CHECK (status IN ('pending', 'ready', 'failed')),
+  CONSTRAINT sources_status_check CHECK (status IN ('pending', 'ready', 'indexing', 'failed')),
+  CONSTRAINT sources_run_check CHECK ((status = 'indexing') = (enrich_run IS NOT NULL)),
   -- Lets chunks pin their folder to the same row as their source, so a
   -- chunk can never claim a folder its source is not in.
   CONSTRAINT sources_id_folder_unique UNIQUE (id, folder_id)
@@ -197,6 +201,23 @@ CREATE POLICY chunks_insert ON knowledge.chunks
       AND identity.may('edit', folder.object_type, folder.owner_user_id, folder.visibility, folder.visibility_team_id, folder.id)
   ));
 
+CREATE POLICY chunks_update ON knowledge.chunks
+  FOR UPDATE
+  USING (EXISTS (
+    SELECT 1
+    FROM knowledge.sources AS source
+    JOIN knowledge.folders AS folder ON folder.id = source.folder_id
+    WHERE source.id = source_id
+      AND identity.may('edit', folder.object_type, folder.owner_user_id, folder.visibility, folder.visibility_team_id, folder.id)
+  ))
+  WITH CHECK (EXISTS (
+    SELECT 1
+    FROM knowledge.sources AS source
+    JOIN knowledge.folders AS folder ON folder.id = source.folder_id
+    WHERE source.id = source_id
+      AND identity.may('edit', folder.object_type, folder.owner_user_id, folder.visibility, folder.visibility_team_id, folder.id)
+  ));
+
 CREATE POLICY chunks_delete ON knowledge.chunks
   FOR DELETE
   USING (EXISTS (
@@ -207,11 +228,26 @@ CREATE POLICY chunks_delete ON knowledge.chunks
       AND identity.may('edit', folder.object_type, folder.owner_user_id, folder.visibility, folder.visibility_team_id, folder.id)
   ));
 
+-- Ends one enrichment run and nothing else. Row security is forced on
+-- sources, so it runs as the owner: the ending must work after the person
+-- lost access, and it returns nothing, so it tells no caller what exists.
+-- +goose StatementBegin
+CREATE FUNCTION knowledge.finish_enrichment(p_source uuid, p_run uuid) RETURNS void
+LANGUAGE sql SECURITY DEFINER SET search_path = pg_catalog, pg_temp AS $$
+  UPDATE knowledge.sources SET status = 'ready', enrich_run = NULL
+  WHERE id = p_source AND enrich_run = p_run AND status = 'indexing';
+$$;
+-- +goose StatementEnd
+REVOKE ALL ON FUNCTION knowledge.finish_enrichment(uuid, uuid) FROM PUBLIC;
+GRANT EXECUTE ON FUNCTION knowledge.finish_enrichment(uuid, uuid) TO upmo_app;
+
 GRANT USAGE ON SCHEMA knowledge TO upmo_app;
 GRANT SELECT, INSERT, DELETE ON knowledge.sources TO upmo_app;
-GRANT UPDATE (title, body, sha256, revision, updated_at, kind, source_ref, provenance, status, error, blob_key, language)
+GRANT UPDATE (title, body, sha256, revision, updated_at, kind, source_ref, provenance, status, error, blob_key, language, enrich_run)
   ON knowledge.sources TO upmo_app;
 GRANT SELECT, INSERT, DELETE ON knowledge.chunks TO upmo_app;
+-- The enrichment write changes a chunk's prefix and vector, nothing else.
+GRANT UPDATE (context_prefix, embedding, embedding_model) ON knowledge.chunks TO upmo_app;
 GRANT EXECUTE ON FUNCTION knowledge.one_embedding_model() TO upmo_app;
 REVOKE ALL ON FUNCTION knowledge.one_embedding_model() FROM PUBLIC;
 
@@ -221,6 +257,7 @@ SELECT identity.protect('knowledge.folders');
 
 DROP TRIGGER IF EXISTS chunks_one_embedding_model ON knowledge.chunks;
 DROP FUNCTION IF EXISTS knowledge.one_embedding_model();
+DROP FUNCTION IF EXISTS knowledge.finish_enrichment(uuid, uuid);
 DROP TABLE IF EXISTS knowledge.chunk_vectors_next;
 DROP TABLE IF EXISTS knowledge.chunks;
 DROP TABLE IF EXISTS knowledge.sources;

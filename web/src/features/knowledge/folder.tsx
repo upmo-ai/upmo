@@ -37,6 +37,9 @@ import "./knowledge.css";
 /** How often the source list is read again while a source is still pending. */
 export const PENDING_POLL_MS = 1000;
 
+/** The same while a source is only being indexed. That takes minutes, and the source is already searchable. */
+export const INDEXING_POLL_MS = 5000;
+
 const updatedOn = new Intl.DateTimeFormat("en-GB", {
   day: "numeric",
   month: "short",
@@ -55,6 +58,11 @@ const provenanceLabel: Record<SourceProvenance, string> = {
   web: "From the web",
 };
 
+export function sourcesPollMs(sources: KnowledgeSource[] | undefined): number | false {
+  if (sources?.some((item) => item.status === "pending")) return PENDING_POLL_MS;
+  return sources?.some((item) => item.status === "indexing") ? INDEXING_POLL_MS : false;
+}
+
 function StatusBadge({ status }: { status: KnowledgeSource["status"] }) {
   if (status === "pending") {
     return (
@@ -63,11 +71,24 @@ function StatusBadge({ status }: { status: KnowledgeSource["status"] }) {
       </Badge>
     );
   }
+  if (status === "indexing") {
+    return (
+      <Badge color="blue" leftSection={<Spinner size={12} aria-hidden />}>
+        Indexing
+      </Badge>
+    );
+  }
   return status === "ready" ? <Badge color="teal">Ready</Badge> : <Badge color="red">Failed</Badge>;
 }
 
 function pendingNote(count: number) {
   return count === 1 ? "1 source is still being added." : `${count} sources are still being added.`;
+}
+
+function indexingNote(count: number) {
+  return count === 1
+    ? "1 source is still being indexed. You can already search it."
+    : `${count} sources are still being indexed. You can already search them.`;
 }
 
 export function KnowledgeFolderPage() {
@@ -87,8 +108,7 @@ export function KnowledgeFolderPage() {
     queryFn: () => api.knowledge.sources.list(folderId),
     enabled: Boolean(folder),
     refetchOnMount: "always",
-    refetchInterval: (query) =>
-      query.state.data?.some((item) => item.status === "pending") ? PENDING_POLL_MS : false,
+    refetchInterval: (query) => sourcesPollMs(query.state.data),
   });
 
   const [renaming, setRenaming] = useState(false);
@@ -129,6 +149,7 @@ export function KnowledgeFolderPage() {
 
   const list = sources.data ?? [];
   const pending = list.filter((item) => item.status === "pending").length;
+  const indexing = list.filter((item) => item.status === "indexing").length;
   const deleting = list.find((item) => item.id === deleteSourceId);
 
   if (leaving) return null;
@@ -220,7 +241,7 @@ export function KnowledgeFolderPage() {
               Retry
             </Button>
           ) : null}
-          {item.status === "ready" ? (
+          {item.status === "ready" || item.status === "indexing" ? (
             <Button
               size="compact-sm"
               variant="default"
@@ -288,6 +309,11 @@ export function KnowledgeFolderPage() {
         {pending > 0 ? (
           <Text size="sm" c="dimmed" role="status">
             {pendingNote(pending)}
+          </Text>
+        ) : null}
+        {indexing > 0 ? (
+          <Text size="sm" c="dimmed" role="status">
+            {indexingNote(indexing)}
           </Text>
         ) : null}
         {sources.data && list.length === 0 ? (

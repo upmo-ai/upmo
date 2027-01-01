@@ -21,6 +21,7 @@ import {
   toEvent,
   toGatewayRoute,
   toKnowledgeFolder,
+  toKnowledgeSource,
   toModelRole,
   toMember,
   toModelPricing,
@@ -1952,6 +1953,11 @@ describe("createBrainApi knowledge", () => {
       `DELETE ${base}/sources/${S}`,
       `DELETE ${base}`,
     ]);
+  });
+
+  it("UPM-581 reads an indexing source and refuses a status it does not know", () => {
+    expect(toKnowledgeSource({ ...sourceRows[0], status: "indexing" }).status).toBe("indexing");
+    expect(() => toKnowledgeSource({ ...sourceRows[0], status: "unknown" })).toThrow("The brain sent an unknown status.");
   });
 
   it("UPM-498 refuses knowledge calls when the brain answers 404, with no sample folders", async () => {

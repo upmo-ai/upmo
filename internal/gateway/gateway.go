@@ -259,6 +259,12 @@ func NewOpenRouter(publicURL string) *app.OpenRouter {
 	return &app.OpenRouter{PublicURL: publicURL, Exchange: openrouter.NewKeys().Exchange}
 }
 
+// SharedChatRoute reports whether a chat route of that name is installed or
+// shared with everyone, inside tx, a transaction of another context.
+func SharedChatRoute(ctx context.Context, tx pgx.Tx, name string) (bool, error) {
+	return postgres.SharedChatRoute(ctx, tx, name)
+}
+
 // NewRouteBook reads routing rows for settings screens. It never resolves secrets.
 func NewRouteBook(pool *pgxpool.Pool) app.RouteBook {
 	return postgres.Store{Pool: pool}

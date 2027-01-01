@@ -55,6 +55,8 @@ type (
 	ShareGrants = app.ShareGrants
 	ShareMember = app.ShareMember
 	ShareGrant  = domain.ShareGrant
+	// EnrichChunk is the chunk an enrichment write names.
+	EnrichChunk = app.EnrichChunk
 )
 
 const (
