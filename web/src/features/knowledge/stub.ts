@@ -226,6 +226,7 @@ export function createKnowledgeStub(options: { ingestMs?: number } = {}): Knowle
   const folders = clone(folderSeed);
   const sources = clone(sourceSeed);
   const doomed = new Map<string, string>();
+  const timers = new Map<string, ReturnType<typeof setTimeout>>();
   let serial = 0;
 
   function nextId(prefix: string) {
@@ -270,7 +271,9 @@ export function createKnowledgeStub(options: { ingestMs?: number } = {}): Knowle
   }
 
   function settle(folderId: string, sourceId: string) {
-    setTimeout(() => {
+    clearTimeout(timers.get(sourceId));
+    const timer = setTimeout(() => {
+      timers.delete(sourceId);
       const found = sources[folderId]?.find((item) => item.id === sourceId);
       if (!found || found.status !== "pending") return;
       const reason = doomed.get(sourceId);
@@ -289,6 +292,7 @@ export function createKnowledgeStub(options: { ingestMs?: number } = {}): Knowle
           ? `Content fetched from ${found.source_ref}.`
           : `Text extracted from ${found.source_ref}.`);
     }, ingestMs);
+    timers.set(sourceId, timer);
   }
 
   function addPending(
@@ -425,7 +429,6 @@ export function createKnowledgeStub(options: { ingestMs?: number } = {}): Knowle
       },
       async reingest(folderId, sourceId) {
         const found = sourceOf(folderId, sourceId);
-        if (found.status === "pending") throw new Error("That source is still being added.");
         if (found.kind === "markdown" || found.kind === "clip") {
           found.revision += 1;
           found.status = "ready";

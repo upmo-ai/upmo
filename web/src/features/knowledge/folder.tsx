@@ -208,7 +208,7 @@ export function KnowledgeFolderPage() {
       // The server refuses source writes without edit; the controls follow it.
       render: (item) => !folder.can_edit ? null : (
         <Group gap="xs" wrap="nowrap" justify="flex-end">
-          {item.status === "failed" ? (
+          {item.status === "failed" || item.status === "pending" ? (
             <Button
               size="compact-sm"
               variant="default"

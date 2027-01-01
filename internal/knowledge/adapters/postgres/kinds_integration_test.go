@@ -71,7 +71,7 @@ func TestURLPendingThenReady(t *testing.T) {
 	err = app.ProcessURL(ctx, store, store, ownerAccess,
 		staticFetch{ctype: "text/plain", body: []byte("Ada prefers oolong tea.")},
 		app.PassThroughText{}, nil, nil,
-		folder, pending.ID, "https://example.com/guide.txt", "Guide")
+		folder, pending.ID, pending.Version, "https://example.com/guide.txt", "Guide")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -105,7 +105,7 @@ func TestURLProcessFailureLeavesNoChunks(t *testing.T) {
 	if err := app.ProcessURL(ctx, store, store, ownerAccess,
 		staticFetch{ctype: "text/html", body: []byte("<p>x</p>")},
 		app.PassThroughText{}, nil, nil,
-		folder, pending.ID, "https://example.com/page.html", ""); err != nil {
+		folder, pending.ID, pending.Version, "https://example.com/page.html", ""); err != nil {
 		t.Fatal(err)
 	}
 	var status, errText string
@@ -149,7 +149,7 @@ func TestFileMarkdownPendingThenReady(t *testing.T) {
 		t.Fatal(err)
 	}
 	if err := app.ProcessFile(ctx, store, store, ownerAccess, app.PassThroughText{}, nil, nil,
-		folder, pending.ID, "guide.md", "Guide", []byte("Ada prefers oolong tea.")); err != nil {
+		folder, pending.ID, pending.Version, "guide.md", "Guide", []byte("Ada prefers oolong tea.")); err != nil {
 		t.Fatal(err)
 	}
 	var kind, status string
@@ -249,7 +249,7 @@ func TestReingestFailedURLReachesReady(t *testing.T) {
 	if err := app.ProcessURL(ctx, store, store, ownerAccess,
 		staticFetch{ctype: "text/html", body: []byte("<p>x</p>")},
 		app.PassThroughText{}, nil, nil,
-		folder, pending.ID, "https://example.com/guide.txt", "Guide"); err != nil {
+		folder, pending.ID, pending.Version, "https://example.com/guide.txt", "Guide"); err != nil {
 		t.Fatal(err)
 	}
 	var status string

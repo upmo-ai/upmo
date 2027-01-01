@@ -1,6 +1,6 @@
 import { createMemoryHistory } from "@tanstack/react-router";
 import { act, cleanup, createEvent, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
-import { afterEach, beforeEach, describe, expect, it } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
 import { App } from "../../App";
 import { type ApiClient } from "../../app/api";
@@ -169,7 +169,7 @@ describe("Knowledge page", () => {
     });
     expect(screen.getByText("1 source is still being added.").getAttribute("role")).toBe("status");
     expect(within(row(/Market scan/)).queryByText("Upmo could not fetch that address.")).toBeNull();
-    expect(within(row(/Market scan/)).queryByRole("button", { name: /Retry|Re-ingest/ })).toBeNull();
+    expect(within(row(/Market scan/)).getByRole("button", { name: "Retry Market scan" })).toBeTruthy();
 
     await waitFor(() => {
       expect(within(row(/Market scan/)).getByText("Ready")).toBeTruthy();
@@ -178,6 +178,24 @@ describe("Knowledge page", () => {
     expect(screen.queryByText(/still being added/)).toBeNull();
     expect(within(row(/Market scan/)).getByRole("button", { name: "Re-ingest Market scan" })).toBeTruthy();
   }, 10_000);
+
+  it("keeps a retried source pending until the new run finishes", async () => {
+    vi.useFakeTimers();
+    try {
+      const { sources } = createStubApi({ knowledgeIngestMs: INGEST_MS }).knowledge;
+      const folder = "folder-research";
+      await sources.addUrl(folder, { url: "https://example.com/guide" });
+      const [added] = await sources.list(folder);
+      vi.advanceTimersByTime(100);
+      await sources.reingest(folder, added.id);
+      vi.advanceTimersByTime(INGEST_MS - 100);
+      expect((await sources.list(folder))[0]).toMatchObject({ status: "pending", revision: 0 });
+      vi.advanceTimersByTime(100);
+      expect((await sources.list(folder))[0]).toMatchObject({ status: "ready", revision: 1 });
+    } finally {
+      vi.useRealTimers();
+    }
+  });
 
   it("UPM-139 adds a web page as pending and resolves it without a reload", async () => {
     await openFolder("/knowledge/folder-policies", "Policies");
@@ -397,7 +415,8 @@ describe("Knowledge page", () => {
   });
 
   it("UPM-494 hides add, retry, re-ingest and delete source on a folder the person cannot edit", async () => {
-    const base = createStubApi({ knowledgeIngestMs: INGEST_MS });
+    const base = createStubApi({ knowledgeIngestMs: 10_000 });
+    await base.knowledge.sources.addUrl("folder-research", { url: "https://example.com/guide", title: "Guide" });
     const client: ApiClient = {
       ...base,
       knowledge: {
@@ -415,6 +434,9 @@ describe("Knowledge page", () => {
     renderAt("/knowledge/folder-research", client);
     await screen.findByRole("heading", { level: 1, name: "Research" });
     await findRow(/Market scan/);
+    const pending = within(row(/Guide/));
+    expect(pending.getByText("Pending")).toBeTruthy();
+    expect(pending.queryByRole("button")).toBeNull();
     expect(row(/Notes\.md/)).toBeTruthy();
     // UPM-540: the folder's own actions follow the same right.
     expect(screen.queryByRole("button", { name: "Rename" })).toBeNull();

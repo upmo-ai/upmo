@@ -21,21 +21,21 @@ type book struct {
 	body   string
 }
 
-func (b *book) CreatePending(context.Context, app.Access, app.Pending) (string, error) {
-	return sourceID, nil
+func (b *book) CreatePending(context.Context, app.Access, app.Pending) (string, string, error) {
+	return sourceID, "", nil
 }
 
-func (b *book) MarkFailed(_ context.Context, _ app.Access, id, _ string) error {
+func (b *book) MarkFailed(_ context.Context, _ app.Access, id, _, _ string) error {
 	b.failed = id
 	return nil
 }
 
-func (b *book) ResetPending(context.Context, app.Access, string) error {
-	return nil
+func (b *book) ResetPending(context.Context, app.Access, string, string) (string, error) {
+	return "", nil
 }
 
-func (b *book) SetBlobKey(context.Context, app.Access, string, string) error {
-	return nil
+func (b *book) SetBlobKey(context.Context, app.Access, string, string, string) (string, error) {
+	return "", nil
 }
 
 func (b *book) InTx(_ context.Context, _ app.Access, fn func(app.Tx) error) error {
@@ -72,7 +72,7 @@ func TestProcessFilePDFUsesSidecar(t *testing.T) {
 	access := app.Access{UserID: userID, Allow: "folder:edit"}
 	conv := convert.Client{Sidecar: openSidecar(t, srv.URL)}
 	err := app.ProcessFile(context.Background(), store, store, access, conv, nil, nil,
-		folderID, sourceID, "guide.pdf", "Guide", []byte("%PDF-1.4 fixture"))
+		folderID, sourceID, "", "guide.pdf", "Guide", []byte("%PDF-1.4 fixture"))
 	if err != nil || store.failed != "" || store.body != "Ada prefers oolong tea." {
 		t.Fatalf("err %v failed %q body %q", err, store.failed, store.body)
 	}
@@ -83,7 +83,7 @@ func TestProcessFilePDFFailsWhenSidecarDown(t *testing.T) {
 	access := app.Access{UserID: userID, Allow: "folder:edit"}
 	conv := convert.Client{Sidecar: openSidecar(t, "http://127.0.0.1:1")}
 	err := app.ProcessFile(context.Background(), store, store, access, conv, nil, nil,
-		folderID, sourceID, "guide.pdf", "Guide", []byte("%PDF-1.4 fixture"))
+		folderID, sourceID, "", "guide.pdf", "Guide", []byte("%PDF-1.4 fixture"))
 	if err != nil || store.failed != sourceID || store.body != "" {
 		t.Fatalf("err %v failed %q body %q", err, store.failed, store.body)
 	}

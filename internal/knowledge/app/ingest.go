@@ -63,6 +63,8 @@ type Draft struct {
 	SourceRef  string
 	Provenance string
 	Reingest   bool
+	// shortcut: xmin can repeat on this row after about 4 billion transactions. Use a wider version if runs can last that long.
+	Version string
 }
 
 // Result is what an ingest did. Skipped means the stored hash already matched.
@@ -87,6 +89,7 @@ type Embedder interface {
 
 // Current is the published source, when there is one.
 type Current struct {
+	Version  string
 	Found    bool
 	ID       string
 	Revision int
@@ -161,6 +164,9 @@ func Ingest(
 			current, err := tx.Current(ctx, draft.FolderID, draft.SourceID)
 			if err != nil {
 				return err
+			}
+			if draft.Reingest && (!current.Found || current.Version != draft.Version) {
+				return ErrReingest
 			}
 			if current.Found && current.Hash == hash && current.Revision > 0 {
 				var status string

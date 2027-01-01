@@ -37,9 +37,8 @@ type FileBlobs interface {
 	Open(ctx context.Context, key string) (io.ReadCloser, error)
 }
 
-// Reingest retries a failed or ready source. URL kinds re-fetch; file kinds
-// with a blob re-convert; others rechunk from the stored body. Pending
-// sources are refused.
+// Reingest retries a pending, failed or ready source. It fetches URLs again,
+// converts stored files again or rechunks the stored body.
 func Reingest(
 	ctx context.Context,
 	book ReingestStore,
@@ -68,10 +67,10 @@ func Reingest(
 	if err != nil {
 		return ReingestResult{}, err
 	}
+	// shortcut: each retry of a pending source starts another worker, and the
+	// old one stops only at its version check. Use a job queue if that load matters.
 	switch source.Status {
-	case "pending":
-		return ReingestResult{}, ErrReingest
-	case "failed", "ready":
+	case "pending", "failed", "ready":
 	default:
 		return ReingestResult{}, ErrReingest
 	}
@@ -82,7 +81,8 @@ func Reingest(
 		if ref == "" {
 			return ReingestResult{}, ErrURL
 		}
-		if err := book.ResetPending(ctx, access, sourceID); err != nil {
+		version, err := book.ResetPending(ctx, access, sourceID, source.Version)
+		if err != nil {
 			return ReingestResult{}, err
 		}
 		title := source.Title
@@ -104,6 +104,7 @@ func Reingest(
 				embedder,
 				folderID,
 				sourceID,
+				version,
 				ref,
 				title,
 			)
@@ -146,6 +147,7 @@ func reingestFromBody(
 		SourceRef:  source.SourceRef,
 		Provenance: source.Provenance,
 		Reingest:   true,
+		Version:    source.Version,
 	})
 	if err != nil {
 		return ReingestResult{}, err
@@ -182,7 +184,8 @@ func reingestFileBlob(
 	if err != nil || len(raw) == 0 || len(raw) > maxUpload {
 		return ReingestResult{}, ErrReingest
 	}
-	if err := book.ResetPending(ctx, access, source.ID); err != nil {
+	version, err := book.ResetPending(ctx, access, source.ID, source.Version)
+	if err != nil {
 		return ReingestResult{}, err
 	}
 	name := source.SourceRef
@@ -205,6 +208,7 @@ func reingestFileBlob(
 			embedder,
 			folderID,
 			sourceID,
+			version,
 			name,
 			title,
 			raw,

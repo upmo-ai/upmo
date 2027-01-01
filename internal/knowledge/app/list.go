@@ -53,6 +53,7 @@ type Source struct {
 
 // SourceDetail is one document including the body.
 type SourceDetail struct {
+	Version    string
 	ID         string
 	Title      string
 	Body       string

@@ -101,7 +101,7 @@ func TestKnowledgeSourceActionsSealTheirWrites(t *testing.T) {
 	sealed()
 
 	// A URL source waits on its fetch as a pending row.
-	pending, err := store.CreatePending(ctx, knowledgeAccess, app.Pending{
+	pending, _, err := store.CreatePending(ctx, knowledgeAccess, app.Pending{
 		FolderID:   folder,
 		Title:      "A pending page",
 		Kind:       "url",
@@ -149,7 +149,11 @@ func TestKnowledgeSourceActionsSealTheirWrites(t *testing.T) {
 	}
 
 	// A reingest resets a ready source; its event carries the status edge.
-	if err := store.ResetPending(ctx, knowledgeAccess, saved.ID); err != nil {
+	var version string
+	if err := owner.QueryRow(ctx, `SELECT xmin::text FROM knowledge.sources WHERE id = $1::uuid`, saved.ID).Scan(&version); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := store.ResetPending(ctx, knowledgeAccess, saved.ID, version); err != nil {
 		t.Fatal(err)
 	}
 	rows = sealed()
