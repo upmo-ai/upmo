@@ -622,4 +622,236 @@ func TestFireRollsBackWhenTheJobFails(t *testing.T) {
 	if after := counts(); after != before {
 		t.Fatalf("counts after failed fire = %v, want %v", after, before)
 	}
+	assertOpenCount(t, owner, automationID, 0)
+}
+
+func assertOpenCount(t *testing.T, owner *pgxpool.Pool, id string, want int) {
+	t.Helper()
+	if got := countRows(t, owner, `SELECT count(*) FROM tasks.automation_opens WHERE automation_id = $1::uuid`, id); got != want {
+		t.Fatalf("ledger rows for %s = %d, want %d", id, got, want)
+	}
+}
+
+func seedDailyFires(t *testing.T, owner *pgxpool.Pool, store postgres.Store, id string, n int) string {
+	t.Helper()
+	task := seedOpenedFire(t, owner, store, id, "seed-1")
+	if _, err := owner.Exec(t.Context(), `
+		INSERT INTO tasks.automation_fires (automation_id, dedup_key, task_id, outcome)
+		SELECT $1::uuid, 'seed-' || i, $2::uuid, 'opened' FROM generate_series(2, $3::int) i`, id, task, n); err != nil {
+		t.Fatal(err)
+	}
+	return task
+}
+
+func ageOldestOpen(t *testing.T, owner *pgxpool.Pool, id, age string) {
+	t.Helper()
+	if tag, err := owner.Exec(t.Context(), `
+		UPDATE tasks.automation_opens SET opened_at = clock_timestamp() - $2::interval
+		WHERE id = (SELECT id FROM tasks.automation_opens WHERE automation_id = $1::uuid ORDER BY opened_at, id LIMIT 1)`, id, age); err != nil || tag.RowsAffected() != 1 {
+		t.Fatalf("age oldest open = %v, %v", tag, err)
+	}
+}
+
+func dailyRefusal(t *testing.T, reused bool, err error) {
+	t.Helper()
+	if reused || !errors.Is(err, domain.NotOpened{Outcome: domain.OutcomeRefused, Reason: domain.ReasonDailyLimit}) {
+		t.Fatalf("fire = reused:%t err:%v, want new refused/daily_limit", reused, err)
+	}
+}
+
+func TestDailyLimitCountsOpenedFiresOnly(t *testing.T) {
+	ctx := t.Context()
+	owner, store, gate, id := schedulerAutomation(t, "0 9 * * *")
+	first, reused, err := app.FireManual(ctx, store, gate, ownerAccess, id, "manual", nil)
+	if err != nil || reused || first == "" {
+		t.Fatalf("manual = %q %t %v", first, reused, err)
+	}
+	assertOpenCount(t, owner, id, 1)
+	if again, reused, err := app.FireManual(ctx, store, gate, ownerAccess, id, "manual", nil); err != nil || !reused || again != first {
+		t.Fatalf("replay = %q %t %v", again, reused, err)
+	}
+	if _, _, err := app.Fire(ctx, store, app.AutoGate{}, ownerAccess, id, "failed", nil, ""); !errors.Is(err, app.ErrRunnerUnavailable) {
+		t.Fatalf("failed gate = %v", err)
+	}
+	setScheduledPending(t, owner, id, "skip", nil)
+	if _, _, err := app.FireScheduled(ctx, store, gate, ownerAccess, id, "skip"); !errors.Is(err, domain.NotOpened{Outcome: domain.OutcomeSkipped, Reason: domain.ReasonPreviousOpen}) {
+		t.Fatalf("previous open = %v", err)
+	}
+	if _, err := owner.Exec(ctx, `UPDATE tasks.tasks SET paused=true, pause_reason='ended' WHERE id=$1::uuid`, first); err != nil {
+		t.Fatal(err)
+	}
+	setScheduledPending(t, owner, id, "complete", nil)
+	if _, err := owner.Exec(ctx, `UPDATE tasks.automation_fires SET fired_at = now() - interval '91 days' WHERE automation_id=$1::uuid AND dedup_key='complete'`, id); err != nil {
+		t.Fatal(err)
+	}
+	assertOpenCount(t, owner, id, 1)
+	if task, reused, err := app.FireScheduled(ctx, store, gate, ownerAccess, id, "complete"); err != nil || reused || task == "" {
+		t.Fatalf("completion = %q %t %v", task, reused, err)
+	}
+	if _, err := owner.Exec(ctx, `UPDATE tasks.automation_fires SET outcome='opened' WHERE automation_id=$1::uuid AND outcome='opened'`, id); err != nil {
+		t.Fatal(err)
+	}
+	assertOpenCount(t, owner, id, 2)
+	if got := countRows(t, owner, `SELECT count(*) FROM tasks.automation_opens WHERE automation_id=$1::uuid AND opened_at > now() - interval '24 hours'`, id); got != 2 {
+		t.Fatalf("live opens after scheduled completion = %d, want 2", got)
+	}
+	if swept, err := postgres.FireSweep(ctx, owner); err != nil || swept != 1 {
+		t.Fatalf("swept claims = %d, %v, want 1", swept, err)
+	}
+	assertOpenCount(t, owner, id, 2)
+}
+
+func TestDailyLimitSurvivesReassign(t *testing.T) {
+	ctx := t.Context()
+	owner, store, gate, id := schedulerAutomation(t, "0 9 * * *")
+	task := seedDailyFires(t, owner, store, id, 100)
+	for _, user := range []string{ownerUser, otherUser} {
+		if err := app.Reassign(ctx, store, adminAccess, id, user); err != nil {
+			t.Fatal(err)
+		}
+		if err := app.SetMode(ctx, store, app.Access{UserID: user, Allow: ownerAccess.Allow}, id, domain.ModeOn); err != nil {
+			t.Fatal(err)
+		}
+		if user == ownerUser {
+			if got, reused, err := app.Fire(ctx, store, gate, ownerAccess, id, "seed-1", nil, ""); err != nil || !reused || got != task {
+				t.Fatalf("same owner replay = %q %t %v", got, reused, err)
+			}
+			assertOpenCount(t, owner, id, 100)
+		}
+	}
+	bo := app.Access{UserID: otherUser, Allow: ownerAccess.Allow}
+	_, reused, err := app.FireManual(ctx, store, gate, bo, id, "manual", nil)
+	dailyRefusal(t, reused, err)
+	_, reused, err = app.Fire(ctx, store, gate, bo, id, "seed-1", nil, "")
+	dailyRefusal(t, reused, err)
+	setScheduledPending(t, owner, id, "scheduled", nil)
+	_, reused, err = app.FireScheduled(ctx, store, gate, bo, id, "scheduled")
+	dailyRefusal(t, reused, err)
+	for _, key := range []string{"manual", "seed-1", "scheduled"} {
+		if got := fireState(t, owner, id, key); got != "refused/daily_limit" {
+			t.Fatalf("fire %s = %s", key, got)
+		}
+	}
+	assertOpenCount(t, owner, id, 100)
+	ageOldestOpen(t, owner, id, "24 hours")
+	if task, reused, err := app.Fire(ctx, store, gate, bo, id, "next", nil, ""); err != nil || reused || task == "" {
+		t.Fatalf("after expiry = %q %t %v", task, reused, err)
+	}
+	_, reused, err = app.Fire(ctx, store, gate, bo, id, "over", nil, "")
+	dailyRefusal(t, reused, err)
+	assertOpenCount(t, owner, id, 100)
+}
+
+func TestDailyLimitGoesWithTheAutomation(t *testing.T) {
+	ctx := t.Context()
+	owner, store, _, id := schedulerAutomation(t, "0 9 * * *")
+	seedOpenedFire(t, owner, store, id, "first")
+	b, err := app.DuplicateAutomation(ctx, store, ownerAccess, id)
+	if err != nil {
+		t.Fatal(err)
+	}
+	assertOpenCount(t, owner, id, 1)
+	assertOpenCount(t, owner, b.ID, 0)
+	seedOpenedFire(t, owner, store, b.ID, "second")
+	access := ownerAccess
+	access.Allow += ",task:delete,automation:delete"
+	if err := app.DeleteAutomation(ctx, store, access, id); err != nil {
+		t.Fatal(err)
+	}
+	assertOpenCount(t, owner, id, 0)
+	assertOpenCount(t, owner, b.ID, 1)
+}
+
+const lockAutomation = `SELECT 1 FROM tasks.automations WHERE id=$1::uuid FOR UPDATE`
+
+func TestDailyLimitRaceAfterReassign(t *testing.T) {
+	for _, order := range []string{"two fires", "fire first", "reassign first"} {
+		t.Run(order, func(t *testing.T) {
+			ctx := t.Context()
+			owner, store, gate, id := schedulerAutomation(t, "0 9 * * *")
+			seedDailyFires(t, owner, store, id, 99)
+			bo := app.Access{UserID: otherUser, Allow: ownerAccess.Allow}
+			in := app.FireInput{AutomationID: id, AgentID: schemaAgent, Dedup: "last"}
+			if order == "two fires" {
+				if err := app.Reassign(ctx, store, adminAccess, id, otherUser); err != nil {
+					t.Fatal(err)
+				}
+				if err := app.SetMode(ctx, store, bo, id, domain.ModeOn); err != nil {
+					t.Fatal(err)
+				}
+				tx := holdWebhookRow(t, owner, lockAutomation, id)
+				first := startFire(t, store, bo, in)
+				pid := waitUntilBlocked(t, owner, automationPID(t, tx), "", first.done)
+				in.Dedup = "extra"
+				second := startFire(t, store, bo, in)
+				waitUntilBlocked(t, owner, pid, "advisory", second.done)
+				if err := tx.Commit(ctx); err != nil {
+					t.Fatal(err)
+				}
+				first.opened(t, "")
+				<-second.done
+				dailyRefusal(t, second.reused, second.err)
+			} else {
+				tx := holdWebhookRow(t, owner, lockAutomation, id)
+				pid := automationPID(t, tx)
+				var fire *fireResult
+				if order == "fire first" {
+					fire = startFire(t, store, ownerAccess, in)
+					waitUntilBlocked(t, owner, pid, "", fire.done)
+				}
+				reassigned := make(chan error, 1)
+				go func() { reassigned <- app.Reassign(ctx, store, adminAccess, id, otherUser) }()
+				if order == "reassign first" {
+					waitAutomationBlocked(t, owner, pid)
+					fire = startFire(t, store, ownerAccess, in)
+				}
+				waitUntilBlockedCount(t, owner, pid, 2, fire.done)
+				if err := tx.Commit(ctx); err != nil {
+					t.Fatal(err)
+				}
+				if err := <-reassigned; err != nil {
+					t.Fatal(err)
+				}
+				if err := app.SetMode(ctx, store, bo, id, domain.ModeOn); err != nil {
+					t.Fatal(err)
+				}
+				if order == "fire first" {
+					fire.opened(t, "")
+				} else {
+					<-fire.done
+					if !errors.Is(fire.err, app.ErrGone) {
+						t.Fatalf("old owner fire = %v, want gone", fire.err)
+					}
+					startFire(t, store, bo, in).opened(t, "")
+				}
+			}
+			_, reused, err := app.Fire(ctx, store, gate, bo, id, "over", nil, "")
+			dailyRefusal(t, reused, err)
+			assertOpenCount(t, owner, id, 100)
+		})
+	}
+}
+
+func TestDailyLimitCapturesTimeAfterAutomationLock(t *testing.T) {
+	ctx := t.Context()
+	owner, store, gate, id := schedulerAutomation(t, "0 9 * * *")
+	seedDailyFires(t, owner, store, id, 100)
+	ageOldestOpen(t, owner, id, "23 hours 59 minutes")
+	tx := holdWebhookRow(t, owner, lockAutomation, id)
+	fire := startFire(t, store, ownerAccess, app.FireInput{AutomationID: id, AgentID: schemaAgent, Dedup: "waiting"})
+	waitUntilBlocked(t, owner, automationPID(t, tx), "transactionid", fire.done)
+	ageOldestOpen(t, owner, id, "24 hours")
+	if err := tx.Commit(ctx); err != nil {
+		t.Fatal(err)
+	}
+	fire.opened(t, "")
+	_, reused, err := app.Fire(ctx, store, gate, ownerAccess, id, "extra", nil, "")
+	dailyRefusal(t, reused, err)
+	assertOpenCount(t, owner, id, 100)
+	if got := countRows(t, owner, `SELECT count(*) FROM tasks.automation_opens WHERE automation_id=$1::uuid AND opened_at > now() - interval '24 hours'`, id); got != 100 {
+		t.Fatalf("live opens = %d, want 100", got)
+	}
+	if got := countRows(t, owner, `SELECT count(*) FROM tasks.tasks WHERE automation_id=$1::uuid`, id); got != 1 {
+		t.Fatalf("new tasks = %d, want 1", got)
+	}
 }

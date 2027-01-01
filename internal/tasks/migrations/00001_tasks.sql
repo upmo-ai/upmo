@@ -2027,6 +2027,76 @@ CREATE TABLE tasks.automation_fires (
 
 CREATE INDEX automation_fires_automation_fired_at_idx ON tasks.automation_fires (automation_id, fired_at);
 
+-- tasks.automation_opens counts the opened fires of an automation for the
+-- daily limit. A reassign deletes the fire history but not this, so the
+-- limit holds across owners. It goes with the automation. Only
+-- tasks.record_automation_open writes it.
+CREATE TABLE tasks.automation_opens (
+  id uuid PRIMARY KEY DEFAULT uuidv7(),
+  automation_id uuid NOT NULL REFERENCES tasks.automations (id) ON DELETE CASCADE,
+  opened_at timestamptz NOT NULL
+);
+
+CREATE INDEX automation_opens_automation_opened_at_idx ON tasks.automation_opens (automation_id, opened_at);
+
+ALTER TABLE tasks.automation_opens ENABLE ROW LEVEL SECURITY;
+ALTER TABLE tasks.automation_opens FORCE ROW LEVEL SECURITY;
+
+-- +goose StatementBegin
+CREATE FUNCTION tasks.record_automation_open()
+RETURNS trigger
+LANGUAGE plpgsql
+SECURITY DEFINER
+SET search_path = pg_catalog
+AS $$
+DECLARE
+  v_opened_at timestamptz;
+BEGIN
+  IF NEW.outcome <> 'opened' OR (TG_OP = 'UPDATE' AND OLD.outcome = 'opened') THEN
+    RETURN NULL;
+  END IF;
+  v_opened_at := pg_catalog.clock_timestamp();
+  PERFORM pg_catalog.set_config('upmo.automation_opens', 'on', true);
+  DELETE FROM tasks.automation_opens
+  WHERE automation_id = NEW.automation_id
+    AND opened_at <= v_opened_at - interval '24 hours';
+  INSERT INTO tasks.automation_opens (automation_id, opened_at)
+  VALUES (NEW.automation_id, v_opened_at);
+  PERFORM pg_catalog.set_config('upmo.automation_opens', '', true);
+  RETURN NULL;
+END;
+$$;
+-- +goose StatementEnd
+REVOKE ALL ON FUNCTION tasks.record_automation_open() FROM PUBLIC;
+
+CREATE TRIGGER automation_fires_record_open
+  AFTER INSERT OR UPDATE OF outcome ON tasks.automation_fires
+  FOR EACH ROW
+  EXECUTE FUNCTION tasks.record_automation_open();
+
+CREATE POLICY automation_opens_owner ON tasks.automation_opens
+  FOR ALL
+  USING (
+    current_user = pg_catalog.pg_get_userbyid(
+      (SELECT relowner FROM pg_catalog.pg_class WHERE oid = 'tasks.automation_opens'::regclass))
+    AND current_setting('upmo.automation_opens', true) = 'on'
+  )
+  WITH CHECK (
+    current_user = pg_catalog.pg_get_userbyid(
+      (SELECT relowner FROM pg_catalog.pg_class WHERE oid = 'tasks.automation_opens'::regclass))
+    AND current_setting('upmo.automation_opens', true) = 'on'
+  );
+
+CREATE POLICY automation_opens_select ON tasks.automation_opens
+  FOR SELECT TO upmo_app, upmo_runner
+  USING (EXISTS (
+    SELECT 1 FROM tasks.automations AS a
+    WHERE a.id = automation_id
+      AND a.owner_user_id = NULLIF(current_setting('upmo.user_id', true), '')::uuid
+  ));
+
+GRANT SELECT ON tasks.automation_opens TO upmo_app, upmo_runner;
+
 ALTER TABLE tasks.automations ENABLE ROW LEVEL SECURITY;
 ALTER TABLE tasks.automations FORCE ROW LEVEL SECURITY;
 ALTER TABLE tasks.automation_fires ENABLE ROW LEVEL SECURITY;
@@ -3771,6 +3841,9 @@ DROP TRIGGER IF EXISTS automations_arm ON tasks.automations;
 DROP FUNCTION IF EXISTS tasks.arm_automation();
 DROP FUNCTION IF EXISTS tasks.count_automation_fire(uuid, boolean);
 DROP TRIGGER IF EXISTS tasks_own_template ON tasks.automations;
+DROP TABLE IF EXISTS tasks.automation_opens;
+DROP TRIGGER IF EXISTS automation_fires_record_open ON tasks.automation_fires;
+DROP FUNCTION IF EXISTS tasks.record_automation_open();
 DROP TABLE IF EXISTS tasks.automation_fires;
 DROP POLICY IF EXISTS tasks_runner_owned_insert ON tasks.tasks;
 DROP TABLE IF EXISTS tasks.automations;
