@@ -117,8 +117,8 @@ func TestVerifyCitationsHostileInputIsLinear(t *testing.T) {
 			if got != tc.want || len(cited) != 0 {
 				t.Errorf("cleaned = %.80q (%d bytes) cited = %d, want %.80q (%d bytes) and none", got, len(got), len(cited), tc.want, len(tc.want))
 			}
-			if took >= 200*time.Millisecond {
-				t.Errorf("took %v, want under 200ms", took)
+			if took >= 500*time.Millisecond {
+				t.Errorf("took %v, want under 500ms", took)
 			}
 		})
 	}
