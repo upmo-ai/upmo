@@ -769,7 +769,14 @@ func TestReingestRecoversAnAbandonedRun(t *testing.T) {
 					t.Fatalf("events = %q, want one pending to pending reset", got)
 				}
 				if tc.name != "restart" {
+					adds := sourceAdds(t, owner, id)
 					old()
+					if got := sourceAdds(t, owner, id); got != adds {
+						t.Errorf("source.add events = %d, want %d", got, adds)
+					}
+					if got := reingestEvents(t, owner, id); len(got) != 1 {
+						t.Errorf("events = %q, want only the reset", got)
+					}
 					if got := readSource(t, owner, id); got != want {
 						t.Errorf("source = %+v, want %+v", got, want)
 					}

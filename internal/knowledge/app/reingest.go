@@ -67,6 +67,8 @@ func Reingest(
 	if err != nil {
 		return ReingestResult{}, err
 	}
+	// shortcut: each retry of a pending source starts another worker, and the
+	// old one stops only at its version check. Use a job queue if that load matters.
 	switch source.Status {
 	case "pending", "failed", "ready":
 	default:
