@@ -1,6 +1,6 @@
 import { Anchor, Card, Popover, Progress, Stack, Text, ThemeIcon, Title, Tooltip, useMantineTheme } from "@mantine/core";
 import { useMediaQuery } from "@mantine/hooks";
-import { IconCheck, IconGitBranch, IconInfoCircle, IconLayoutSidebar, IconPencil, IconPlus, IconRefresh, IconSearch, IconServer, IconTrash } from "@tabler/icons-react";
+import { IconCheck, IconGitBranch, IconInfoCircle, IconLayoutSidebar, IconPencil, IconPlus, IconRefresh, IconSearch, IconServer, IconShare, IconTrash } from "@tabler/icons-react";
 import { useQuery, useQueryClient, type QueryClient } from "@tanstack/react-query";
 import { Link } from "@tanstack/react-router";
 import { Fragment, useCallback, useEffect, useLayoutEffect, useRef, useState, type ChangeEvent } from "react";
@@ -1128,16 +1128,19 @@ export function ChatPage() {
                     value={renaming.text}
                     onChange={(event) => setRenaming({ ...renaming, text: event.currentTarget.value })}
                     rightSection={
-                      <IconButton
-                        type="submit"
-                        aria-label="Save"
-                        variant="subtle"
-                        size={28}
-                        className="chat-head-btn"
-                        disabled={!renaming.text.trim() || rename.isPending}
-                      >
-                        <IconCheck size={16} stroke={1.75} aria-hidden="true" />
-                      </IconButton>
+                      <Tooltip label="Save" position="bottom" openDelay={400} withinPortal events={{ hover: true, focus: true, touch: false }}>
+                        <IconButton
+                          type="submit"
+                          aria-label="Save"
+                          tooltip={null}
+                          variant="subtle"
+                          size={28}
+                          className="chat-head-btn"
+                          disabled={!renaming.text.trim() || rename.isPending}
+                        >
+                          <IconCheck size={16} stroke={1.75} aria-hidden="true" />
+                        </IconButton>
+                      </Tooltip>
                     }
                   />
                   {renaming.error ? <Text c="red" size="xs">{renaming.error}</Text> : null}
@@ -1148,15 +1151,23 @@ export function ChatPage() {
                     {activeChat?.title ?? "Chat"}
                   </Title>
                   {thread.data?.can_edit ? (
-                    <IconButton aria-label="Rename chat" variant="subtle" size={28} className="chat-head-btn chat-rename-btn" onClick={openRename}>
-                      <IconPencil size={16} stroke={1.75} aria-hidden="true" />
-                    </IconButton>
+                    <Tooltip label="Rename" position="bottom" openDelay={400} withinPortal events={{ hover: true, focus: true, touch: false }}>
+                      <IconButton aria-label="Rename chat" tooltip={null} variant="subtle" size={28} className="chat-head-btn chat-rename-btn" onClick={openRename}>
+                        <IconPencil size={16} stroke={1.75} aria-hidden="true" />
+                      </IconButton>
+                    </Tooltip>
                   ) : null}
                 </>
               )}
             </div>
             {activeChat ? (
-              <Button variant="subtle" size="xs" className="chat-share-btn" onClick={() => setSharingId(activeChat.id)}>
+              <Button
+                variant="default"
+                size="xs"
+                className="chat-share-btn"
+                leftSection={<IconShare size={14} stroke={1.75} aria-hidden="true" />}
+                onClick={() => setSharingId(activeChat.id)}
+              >
                 Share
               </Button>
             ) : null}

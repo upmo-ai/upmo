@@ -314,6 +314,14 @@
   flex-wrap: wrap;
   align-items: center;
   gap: var(--space-1);
+  flex: 1;
+  min-width: 0;
+}
+
+/* The field takes the row; a rename error goes under it. */
+.chat-rename > * {
+  flex: 1 1 100%;
+  min-width: 0;
 }
 
 .chat-delete {
@@ -530,7 +538,7 @@
 
 .chat-tool-row button {
   display: flex;
-  align-items: baseline;
+  align-items: center;
   flex-wrap: wrap;
   gap: var(--space-2);
   width: 100%;
@@ -555,6 +563,11 @@
 
 .chat-tool-row button[aria-expanded="true"]::before {
   content: "▾";
+}
+
+.chat-tool-icon,
+.chat-tool-status {
+  display: inline-flex;
 }
 
 .chat-tool-status {

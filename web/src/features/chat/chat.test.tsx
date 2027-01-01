@@ -96,13 +96,15 @@ describe("Chat page", () => {
     renderChat("/chat", await meterClient([{ turns: turns.map((turn, i) => ({ ...turn, seq: i + 2 })) }]));
     await screen.findByRole("button", { name: "Copy reply" });
     const rows = [...messageLog().querySelectorAll<HTMLElement>(".chat-tool-row")];
-    const statuses = ["Done", "Error", "Reused earlier result", "Blocked", "Reused earlier result", "Blocked",
-      "Blocked", "Done", "Done", "Done", "Reused earlier result", "Blocked"];
+    const statuses = ["Done", "Error", "Reused", "Blocked", "Reused", "Blocked",
+      "Blocked", "Done", "Done", "Done", "Reused", "Blocked"];
+    const labels: Record<string, string> = { list_tasks: "TasksList", open_task: "TaskOpen", search_memory: "MemorySearch" };
+    const details = ["limit=2", "limit=5", 'goal="Plan"', "limit=5", 'goal="Plan"', 'goal="Bug"', "limit=5", "limit=2", "limit=2", "", "", ""];
     expect(rows).toHaveLength(turns.length);
     const closed = rows.map((row, i) => {
       const turn = turns[i]!;
       const button = within(row).getByRole("button", { expanded: false });
-      expect(button.textContent).toBe(turn.tool_name + (turn.output_hidden ? "" : turn.action) + statuses[i]);
+      expect(button.textContent).toBe(labels[turn.tool_name]! + (turn.output_hidden ? "" : details[i]) + statuses[i]);
       const text = button.textContent +
         (turn.role === "blocked" ? turn.output_hidden ? "Reason hidden" : turn.reason : "") +
         (turn.tainted ? "This chat had read untrusted content" : "");
@@ -122,6 +124,96 @@ describe("Chat page", () => {
       expect(row.textContent).toBe(closed[i]! + preview + outputs[i]);
     });
     expect(messageLog().textContent).not.toMatch(/BODY317|ARG317|WHY317/);
+  });
+
+  it("UPM-583 names each tool row with its icons, verb, arguments and status (4a-4e)", async () => {
+    const memory = { ...listTasks, tool_name: "search_memory", action: 'read search_memory (query="Sumon")' };
+    const turns: ChatTurn[] = [
+      memory,
+      { ...memory, is_error: true },
+      { ...listTasks, tool_name: "search_knowledge", action: "read search_knowledge" },
+      { ...listTasks, tool_name: "open_task", action: "change open_task" },
+      listTasks,
+      { ...listTasks, tool_name: "ping", action: "read ping" },
+      { ...listTasks, role: "blocked" },
+      { ...listTasks, role: "simulated" },
+    ];
+    renderChat("/chat", await meterClient([{ turns: turns.map((turn, i) => ({ ...turn, seq: i + 2 })) }]));
+    await screen.findByRole("button", { name: "Copy reply" });
+    const buttons = [...messageLog().querySelectorAll<HTMLElement>(".chat-tool-row button")];
+    const rows = buttons.map((button) => [
+      [...button.querySelectorAll("svg")].map((svg) => /tabler-icon-([a-z-]+)/.exec(svg.getAttribute("class") ?? "")?.[1]),
+      button.querySelector("strong")?.textContent,
+      button.textContent,
+      [...button.querySelectorAll(".mantine-VisuallyHidden-root")].map((node) => node.textContent),
+    ]);
+    expect(rows).toEqual([
+      [["brain", "check"], "Search", 'MemorySearchquery="Sumon"Done', ["Memory", "Done"]],
+      [["brain", "alert-triangle"], "Search", 'MemorySearchquery="Sumon"Error', ["Memory", "Error"]],
+      [["books", "check"], "Search", "KnowledgeSearchDone", ["Knowledge", "Done"]],
+      [["tool", "check"], "Open", "TaskOpenDone", ["Task", "Done"]],
+      [["tool", "check"], "List", "TasksListlimit=2Done", ["Tasks", "Done"]],
+      [["tool", "check"], "Ping", "PingDone", ["Done"]],
+      [["tool", "lock"], "List", "TasksListlimit=2Blocked", ["Tasks", "Blocked"]],
+      [["tool", "repeat"], "List", "TasksListlimit=2Reused", ["Tasks", "Reused"]],
+    ]);
+
+    const hoverShows = async (row: number, icon: string, tooltip: string) => {
+      const target = buttons[row]!.querySelector(`svg.tabler-icon-${icon}`)!.parentElement!;
+      fireEvent.mouseEnter(target);
+      expect((await screen.findByRole("tooltip")).textContent).toBe(tooltip);
+      fireEvent.mouseLeave(target);
+      await waitFor(() => expect(screen.queryByRole("tooltip")).toBeNull());
+    };
+    await hoverShows(0, "brain", "Memory");
+    await hoverShows(0, "check", "Done");
+    await hoverShows(1, "alert-triangle", "Error");
+    await hoverShows(2, "books", "Knowledge");
+    await hoverShows(3, "tool", "Task");
+    await hoverShows(4, "tool", "Tasks");
+    await hoverShows(6, "lock", "Blocked");
+    await hoverShows(7, "repeat", "Reused");
+    fireEvent.mouseEnter(buttons[5]!.querySelector("svg.tabler-icon-tool")!.parentElement!);
+    await new Promise((resolve) => setTimeout(resolve, 600));
+    expect(screen.queryByRole("tooltip")).toBeNull();
+  });
+
+  it("UPM-583 opens a tool row's tooltips while its button has keyboard focus (4h)", async () => {
+    const memory = { ...listTasks, tool_name: "search_memory", action: 'read search_memory (query="Sumon")' };
+    renderChat("/chat", await meterClient([{ turns: [memory] }]));
+    await screen.findByRole("button", { name: "Copy reply" });
+    const button = messageLog().querySelector<HTMLElement>(".chat-tool-row button")!;
+    expect(button.querySelector("[tabindex]")).toBeNull();
+    act(() => button.focus());
+    // jsdom has no layout, so Mantine may keep a tooltip at display: none.
+    const tooltips = await screen.findAllByRole("tooltip", { hidden: true });
+    expect(tooltips.map((tooltip) => tooltip.textContent)).toEqual(["Memory", "Done"]);
+    act(() => button.blur());
+    await waitFor(() => expect(screen.queryByRole("tooltip", { hidden: true })).toBeNull());
+  });
+
+  it("UPM-583 shows tooltips on the rename and save icon buttons (4f)", async () => {
+    renderChat("/chat", await meterClient([{}]));
+    const pencil = await screen.findByRole("button", { name: "Rename chat" });
+    fireEvent.mouseEnter(pencil);
+    expect((await screen.findByRole("tooltip")).textContent).toBe("Rename");
+    fireEvent.mouseLeave(pencil);
+    await waitFor(() => expect(screen.queryByRole("tooltip")).toBeNull());
+    fireEvent.focus(pencil);
+    // jsdom has no layout, so Mantine keeps a reopened tooltip at display: none.
+    expect((await screen.findByRole("tooltip", { hidden: true })).textContent).toBe("Rename");
+    fireEvent.click(pencil);
+    await waitFor(() => expect(screen.queryByRole("tooltip", { hidden: true })).toBeNull());
+    fireEvent.mouseEnter(screen.getByRole("button", { name: "Save" }));
+    expect((await screen.findByRole("tooltip", { hidden: true })).textContent).toBe("Save");
+    expect(screen.getByRole("button", { name: "Share" }).textContent).toBe("Share");
+  });
+
+  it("UPM-583 draws Share as a bordered button with an icon", async () => {
+    renderChat("/chat", await meterClient([{}]));
+    const share = await screen.findByRole("button", { name: "Share" });
+    expect(share.getAttribute("data-variant")).toBe("default");
+    expect(share.querySelector("svg.tabler-icon-share")).toBeTruthy();
   });
 
   it("UPM-317 links verified markers within one reply", async () => {
@@ -161,13 +253,13 @@ describe("Chat page", () => {
       "<img src=x> <svg onload=alert(1)> <iframe src=x> <script>alert(1)</script> <object data=x> <embed src=x> " +
       marker + " [unsourced]";
     renderChat("/chat", await meterClient([{ id: "r1", body, turns: [{ ...listTasks, output }], citations: [{ ...price, title }] }]));
-    fireEvent.click(await screen.findByRole("button", { name: /list_tasks/ }));
+    fireEvent.click(await screen.findByRole("button", { name: /List/ }));
     const reply = messageLog().querySelector<HTMLElement>(".chat-reply-message .upmo-chat-msg__text")!;
     expect(reply.textContent).toContain("pixel bad good");
     expect(within(reply).getByText(output)).toBeTruthy();
     expect(reply.textContent).toContain(title + " · Revision 2 · Chunk 0");
     const unsafe = reply.querySelectorAll("img, svg, iframe, script, object, embed");
-    expect([...unsafe].filter((node) => !node.closest(".chat-reply-meta"))).toEqual([]);
+    expect([...unsafe].filter((node) => !node.matches("svg.tabler-icon") && !node.closest(".chat-reply-meta"))).toEqual([]);
     const links = [...reply.querySelectorAll("a")];
     const hrefs = links.map((a) => a.getAttribute("href")!);
     expect(hrefs.some((href) => /^javascript:/i.test(href.replace(/\s/g, "")))).toBe(false);

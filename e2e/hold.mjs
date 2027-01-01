@@ -156,9 +156,9 @@ try {
     if (actual.join(",") !== statuses.join(",") || (await rows.count()) !== statuses.length) {
       throw new Error(`tool statuses: ${actual}, expected ${statuses}`);
     }
-    if ((await rows.getByText("open_task", { exact: true }).count()) !== statuses.length ||
+    if ((await rows.getByText("Open", { exact: true }).count()) !== statuses.length ||
         (await log.textContent()).includes("awaiting approval")) {
-      throw new Error("expected open_task rows without a pending placeholder");
+      throw new Error("expected Open rows without a pending placeholder");
     }
   }
   await checkRows(["Blocked", "Error"]);

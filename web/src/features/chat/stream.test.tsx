@@ -508,7 +508,7 @@ describe("chat stream page", () => {
     expect(within(log()).getAllByRole("link", { name: "[1]" })).toHaveLength(1);
     expect(within(log()).getAllByRole("heading", { name: "Sources" })).toHaveLength(1);
     expect(log().querySelectorAll("ol")).toHaveLength(1);
-    fireEvent.click(within(log()).getByRole("button", { name: /list_tasks/ }));
+    fireEvent.click(within(log()).getByRole("button", { name: /List/ }));
     expect(within(log()).getByText("Two tasks")).toBeTruthy();
 
     chats[0].lines.push(
