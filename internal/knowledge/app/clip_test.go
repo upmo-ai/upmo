@@ -33,6 +33,10 @@ func (s *clipStore) FindClip(context.Context, string) (string, string, error) {
 	return s.clipID, s.clipFolder, nil
 }
 
+func (*clipStore) Resume(context.Context, string, Current) (string, error) {
+	return "ready", nil
+}
+
 func (s *clipStore) Save(_ context.Context, draft Draft, _ [32]byte, pieces []Piece) (Result, error) {
 	s.saved = draft
 	s.pieces = pieces
@@ -40,7 +44,7 @@ func (s *clipStore) Save(_ context.Context, draft Draft, _ [32]byte, pieces []Pi
 	if draft.SourceID != "" {
 		id = draft.SourceID
 	}
-	return Result{ID: id, Revision: 1, Chunks: len(pieces)}, nil
+	return Result{ID: id, Revision: 1, Chunks: len(pieces), Status: "ready"}, nil
 }
 
 func TestIngestClipCreatesWebProvenance(t *testing.T) {

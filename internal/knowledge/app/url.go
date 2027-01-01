@@ -135,7 +135,13 @@ func ProcessURL(
 		SourceID: sourceID,
 		Title:    title,
 		Body:     markdown,
+		Reingest: true,
 	})
+	if errors.Is(err, ErrReingest) {
+		// Another writer changed or removed the source, so a pending row now
+		// belongs to a newer run, which ends it.
+		return nil
+	}
 	if err != nil {
 		return fail("ingest failed")
 	}

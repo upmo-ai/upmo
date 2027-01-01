@@ -55,9 +55,13 @@ func (urlTx) Current(context.Context, string, string) (Current, error) {
 	return Current{Found: true, ID: sourceID, Revision: 0}, nil
 }
 
+func (urlTx) Resume(context.Context, string, Current) (string, error) {
+	return "ready", nil
+}
+
 func (t urlTx) Save(_ context.Context, draft Draft, _ [32]byte, pieces []Piece) (Result, error) {
 	t.store.body = draft.Body
-	return Result{ID: sourceID, Revision: 1, Chunks: len(pieces)}, nil
+	return Result{ID: sourceID, Revision: 1, Chunks: len(pieces), Status: "ready"}, nil
 }
 
 func (urlTx) FindClip(context.Context, string) (string, string, error) {

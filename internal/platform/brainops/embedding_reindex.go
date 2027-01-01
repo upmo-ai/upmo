@@ -225,6 +225,8 @@ func reindexBatch(ctx context.Context, owner *pgxpool.Pool) ([]reindexItem, erro
 		FROM knowledge.chunks AS chunk
 		LEFT JOIN knowledge.chunk_vectors_next AS next
 		  ON (next.source_id, next.revision, next.seq) = (chunk.source_id, chunk.revision, chunk.seq)
+		 -- A vector made with an older prefix counts as not staged.
+		 AND next.context_prefix = chunk.context_prefix
 		WHERE next.source_id IS NULL
 		ORDER BY chunk.source_id, chunk.revision, chunk.seq
 		LIMIT $1`, reindexBatchSize)
@@ -306,14 +308,15 @@ func storeReindexBatch(ctx context.Context, owner *pgxpool.Pool, runID string, i
 				SELECT * FROM unnest($1::uuid[], $2::int[], $3::int[], $4::text[], $5::text[], $6::text[])
 				  AS x(source_id, revision, seq, prefix, body, embedding)
 			)
-			INSERT INTO knowledge.chunk_vectors_next (source_id, revision, seq, embedding)
-			SELECT input.source_id, input.revision, input.seq, input.embedding::halfvec(1024)
+			INSERT INTO knowledge.chunk_vectors_next (source_id, revision, seq, embedding, context_prefix)
+			SELECT input.source_id, input.revision, input.seq, input.embedding::halfvec(1024), input.prefix
 			FROM input JOIN knowledge.chunks AS chunk
 			  ON (chunk.source_id, chunk.revision, chunk.seq) = (input.source_id, input.revision, input.seq)
 			 -- A source deleted and added again under its id reuses the key.
 			 AND (chunk.context_prefix, chunk.body) = (input.prefix, input.body)
 			FOR KEY SHARE OF chunk SKIP LOCKED
-			ON CONFLICT DO NOTHING`, sources, revisions, seqs, prefixes, bodies, encoded)
+			ON CONFLICT (source_id, revision, seq) DO UPDATE
+			SET embedding = EXCLUDED.embedding, context_prefix = EXCLUDED.context_prefix`, sources, revisions, seqs, prefixes, bodies, encoded)
 	} else {
 		facts := make([]string, len(items))
 		for i, item := range items {
@@ -334,7 +337,11 @@ func storeReindexBatch(ctx context.Context, owner *pgxpool.Pool, runID string, i
 	}
 	_, err = tx.Exec(ctx, `
 		UPDATE gateway.embedding_reindex
-		SET done = (SELECT count(*) FROM knowledge.chunk_vectors_next) + (SELECT count(*) FROM memory.fact_vectors_next),
+		SET done = (SELECT count(*) FROM knowledge.chunk_vectors_next AS next
+		            JOIN knowledge.chunks AS chunk
+		              ON (chunk.source_id, chunk.revision, chunk.seq) = (next.source_id, next.revision, next.seq)
+		             AND chunk.context_prefix = next.context_prefix)
+		         + (SELECT count(*) FROM memory.fact_vectors_next),
 		    total = (SELECT count(*) FROM knowledge.chunks) + (SELECT count(*) FROM memory.facts),
 		    progress_at = $2, failing_since = NULL
 		WHERE id AND run_id = $1::uuid AND state = 'running'`, runID, now)
@@ -345,7 +352,8 @@ func storeReindexBatch(ctx context.Context, owner *pgxpool.Pool, runID string, i
 }
 
 // switchEmbeddingReindex moves the setting and every vector to the new model
-// in one transaction. Rows without a staged vector end it without a change.
+// in one transaction. Rows without a staged vector of their current prefix end
+// it without a change.
 // shortcut: writers wait about 1 ms per row during the switch, and 10 minutes
 // caps it near 500,000 rows; use a second vector column with its own index
 // when an install gets there.
@@ -376,7 +384,8 @@ func switchEmbeddingReindex(ctx context.Context, deps EmbeddingReindexDeps, run 
 	if err := tx.QueryRow(ctx, `
 		SELECT (SELECT count(*) FROM knowledge.chunks AS chunk
 		        WHERE NOT EXISTS (SELECT 1 FROM knowledge.chunk_vectors_next AS next
-		                          WHERE (next.source_id, next.revision, next.seq) = (chunk.source_id, chunk.revision, chunk.seq)))
+		                          WHERE (next.source_id, next.revision, next.seq) = (chunk.source_id, chunk.revision, chunk.seq)
+		                            AND next.context_prefix = chunk.context_prefix))
 		     + (SELECT count(*) FROM memory.facts AS fact
 		        WHERE NOT EXISTS (SELECT 1 FROM memory.fact_vectors_next AS next WHERE next.fact_id = fact.id))`).Scan(&missing); err != nil {
 		return err

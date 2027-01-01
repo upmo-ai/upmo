@@ -73,6 +73,7 @@ CREATE TABLE knowledge.chunks (
   ) STORED,
   PRIMARY KEY (source_id, revision, seq),
   CONSTRAINT chunks_body_check CHECK (body <> ''),
+  CONSTRAINT chunks_prefix_check CHECK (octet_length(context_prefix) <= 800),
   CONSTRAINT chunks_trust_check CHECK (trust = 'document'),
   CONSTRAINT chunks_revision_check CHECK (revision > 0 AND seq >= 0),
   CONSTRAINT chunks_embed_pair_check CHECK (
@@ -100,6 +101,9 @@ CREATE TABLE knowledge.chunk_vectors_next (
   revision int NOT NULL,
   seq int NOT NULL,
   embedding halfvec(1024) NOT NULL,
+  -- The prefix the vector was made with. A chunk whose prefix has changed
+  -- since then needs a new vector.
+  context_prefix text NOT NULL DEFAULT '',
   PRIMARY KEY (source_id, revision, seq),
   FOREIGN KEY (source_id, revision, seq)
     REFERENCES knowledge.chunks (source_id, revision, seq)

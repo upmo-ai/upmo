@@ -53,6 +53,7 @@ type Access struct {
 
 // Draft is one source to store. Body is kept verbatim.
 // Kind, SourceRef and Provenance apply on insert; empty Kind is markdown.
+// Reingest ends an unchanged source ready; any other save of it is a no-op.
 type Draft struct {
 	FolderID   string
 	SourceID   string
@@ -61,14 +62,17 @@ type Draft struct {
 	Kind       string
 	SourceRef  string
 	Provenance string
+	Reingest   bool
 }
 
 // Result is what an ingest did. Skipped means the stored hash already matched.
+// Status is the one it left; it is empty when it did not touch the source.
 type Result struct {
 	ID       string
 	Revision int
 	Chunks   int
 	Skipped  bool
+	Status   string
 }
 
 // Summarizer proposes a ranking prefix for one chunk. The prefix is not evidence.
@@ -103,6 +107,9 @@ type Piece struct {
 // Tx is one ingest transaction.
 type Tx interface {
 	Current(ctx context.Context, folderID, sourceID string) (Current, error)
+	// Resume makes an unchanged source ready. ErrReingest means the source is
+	// no longer the one Current read.
+	Resume(ctx context.Context, folderID string, current Current) (status string, err error)
 	Save(ctx context.Context, draft Draft, hash [32]byte, pieces []Piece) (Result, error)
 	FindClip(ctx context.Context, sourceRef string) (id, folderID string, err error)
 }
@@ -156,7 +163,13 @@ func Ingest(
 				return err
 			}
 			if current.Found && current.Hash == hash && current.Revision > 0 {
-				result = Result{ID: current.ID, Revision: current.Revision, Skipped: true}
+				var status string
+				if draft.Reingest {
+					if status, err = tx.Resume(ctx, draft.FolderID, current); err != nil {
+						return err
+					}
+				}
+				result = Result{ID: current.ID, Revision: current.Revision, Skipped: true, Status: status}
 				return nil
 			}
 		}
