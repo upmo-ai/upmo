@@ -145,13 +145,14 @@ func reingestFromBody(
 		Kind:       source.Kind,
 		SourceRef:  source.SourceRef,
 		Provenance: source.Provenance,
+		Reingest:   true,
 	})
 	if err != nil {
 		return ReingestResult{}, err
 	}
 	return ReingestResult{
 		ID:       result.ID,
-		Status:   "ready",
+		Status:   result.Status,
 		Revision: result.Revision,
 		Chunks:   result.Chunks,
 	}, nil

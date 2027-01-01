@@ -631,3 +631,114 @@ func TestReindexEmpty(t *testing.T) {
 		t.Fatalf("embed calls = %d, want 0", len(embedder.texts))
 	}
 }
+
+// stageReindexRows stages every row without the switch, on vector axis 9.
+func stageReindexRows(t *testing.T, owner *pgxpool.Pool) {
+	t.Helper()
+	run, found, err := reindexRunning(t.Context(), owner)
+	if err != nil || !found {
+		t.Fatal(found, err)
+	}
+	for {
+		items, err := reindexBatch(t.Context(), owner)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if len(items) == 0 {
+			return
+		}
+		storeReindexItems(t, owner, run.ID, items)
+	}
+}
+
+func storeReindexItems(t *testing.T, owner *pgxpool.Pool, runID string, items []reindexItem) {
+	t.Helper()
+	vectors := make([][]float32, len(items))
+	for i := range vectors {
+		vectors[i] = reindexAxis(9)
+	}
+	if stored, err := storeReindexBatch(t.Context(), owner, runID, items, vectors, time.Now()); err != nil || !stored {
+		t.Fatalf("store = %v %v, want every row staged", stored, err)
+	}
+}
+
+const changeReindexPrefix = `UPDATE knowledge.chunks SET context_prefix = 'About coffee' WHERE seq = 0`
+
+// The switch alone refuses a vector that was made with another prefix.
+func TestReindexSwitchRefusesAStalePrefix(t *testing.T) {
+	owner, target := reindexWorld(t)
+	seedReindexRows(t, owner, 2)
+	startReindexRun(t, owner, target, time.Now())
+	stageReindexRows(t, owner)
+	reindexExec(t, owner, changeReindexPrefix)
+	run, found, err := reindexRunning(t.Context(), owner)
+	if err != nil || !found {
+		t.Fatal(found, err)
+	}
+	if err := switchEmbeddingReindex(t.Context(), EmbeddingReindexDeps{Owner: owner}, run, time.Now()); err != nil {
+		t.Fatal(err)
+	}
+	wantReindex(t, owner, reindexState{State: "running", Account: pgtest.EmbedAccount, Model: "old", Done: 5, Total: 5, OldRows: 4, Bare: 1, Staged: 5})
+}
+
+// A full tick embeds the changed chunk again, and only that one.
+func TestReindexRestagesAStalePrefix(t *testing.T) {
+	owner, target := reindexWorld(t)
+	seedReindexRows(t, owner, 2)
+	startReindexRun(t, owner, target, time.Now())
+	stageReindexRows(t, owner)
+	reindexExec(t, owner, changeReindexPrefix)
+	embedder := &reindexEmbedder{}
+	tickReindex(t, owner, embedder)
+	if want := knowledge.EmbedText("About coffee", "chunk 0"); len(embedder.texts) != 1 || !slices.Equal(embedder.texts[0], []string{want}) {
+		t.Fatalf("texts = %q, want only %q", embedder.texts, want)
+	}
+	wantReindex(t, owner, reindexState{State: "done", Account: target, Model: "next", Done: 5, Total: 5, NewRows: 5, Events: 1})
+	var fresh, kept bool
+	if err := owner.QueryRow(t.Context(), `
+		SELECT (SELECT embedding = $1::halfvec(1024) FROM knowledge.chunks WHERE seq = 0),
+		       (SELECT embedding = $2::halfvec(1024) FROM knowledge.chunks WHERE seq = 1)`,
+		reindexVector(reindexAxis(1)), reindexVector(reindexAxis(9))).Scan(&fresh, &kept); err != nil {
+		t.Fatal(err)
+	}
+	if !fresh || !kept {
+		t.Fatalf("vector of the new prefix = %v, kept vector = %v, want both", fresh, kept)
+	}
+}
+
+// A prefix changed while its batch was embedded: that vector is not staged.
+func TestReindexDropsAChangedPrefix(t *testing.T) {
+	owner, target := reindexWorld(t)
+	seedReindexRows(t, owner, 1)
+	startReindexRun(t, owner, target, time.Now())
+	embedder := &reindexEmbedder{hook: func(int) {
+		if _, err := owner.Exec(t.Context(), changeReindexPrefix); err != nil {
+			t.Error(err)
+		}
+	}}
+	tickReindex(t, owner, embedder)
+	wantReindex(t, owner, reindexState{State: "running", Account: pgtest.EmbedAccount, Model: "old", Total: 4, OldRows: 3, Bare: 1})
+}
+
+// Progress does not count a staged vector that must be made again.
+func TestReindexProgressSkipsAStalePrefix(t *testing.T) {
+	owner, target := reindexWorld(t)
+	for seq := range 2 {
+		if err := addReindexChunk(t.Context(), owner, seq); err != nil {
+			t.Fatal(err)
+		}
+	}
+	startReindexRun(t, owner, target, time.Now())
+	run, found, err := reindexRunning(t.Context(), owner)
+	if err != nil || !found {
+		t.Fatal(found, err)
+	}
+	items, err := reindexBatch(t.Context(), owner)
+	if err != nil || len(items) != 2 {
+		t.Fatalf("batch = %v %v, want both chunks", items, err)
+	}
+	storeReindexItems(t, owner, run.ID, items[:1])
+	reindexExec(t, owner, changeReindexPrefix)
+	storeReindexItems(t, owner, run.ID, items[1:])
+	wantReindex(t, owner, reindexState{State: "running", Account: pgtest.EmbedAccount, Model: "old", Done: 1, Total: 2, OldRows: 2, Staged: 2})
+}

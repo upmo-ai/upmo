@@ -54,9 +54,13 @@ func (b *book) FindClip(context.Context, string) (string, string, error) {
 	return "", "", nil
 }
 
+func (*book) Resume(context.Context, string, app.Current) (string, error) {
+	return "ready", nil
+}
+
 func (b *book) Save(_ context.Context, draft app.Draft, _ [32]byte, pieces []app.Piece) (app.Result, error) {
 	b.body = draft.Body
-	return app.Result{ID: sourceID, Revision: 1, Chunks: len(pieces)}, nil
+	return app.Result{ID: sourceID, Revision: 1, Chunks: len(pieces), Status: "ready"}, nil
 }
 
 func TestProcessFilePDFUsesSidecar(t *testing.T) {

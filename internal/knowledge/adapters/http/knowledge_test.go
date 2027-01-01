@@ -126,9 +126,13 @@ func (fakeTx) Current(context.Context, string, string) (app.Current, error) {
 	return app.Current{}, nil
 }
 
+func (fakeTx) Resume(context.Context, string, app.Current) (string, error) {
+	return "ready", nil
+}
+
 func (t fakeTx) Save(_ context.Context, draft app.Draft, _ [32]byte, pieces []app.Piece) (app.Result, error) {
 	t.store.drafts = append(t.store.drafts, draft)
-	return app.Result{ID: sourceID, Revision: 1, Chunks: len(pieces)}, nil
+	return app.Result{ID: sourceID, Revision: 1, Chunks: len(pieces), Status: "ready"}, nil
 }
 
 func (fakeTx) FindClip(context.Context, string) (string, string, error) {

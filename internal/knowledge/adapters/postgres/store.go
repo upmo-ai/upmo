@@ -545,6 +545,45 @@ func (t rowTx) Current(ctx context.Context, folderID, sourceID string) (app.Curr
 	return current, nil
 }
 
+// Resume makes the source ready when it is still the row that Current read.
+// The hash is matched again: a source deleted and added again under its id
+// starts over at the same revision.
+func (t rowTx) Resume(ctx context.Context, folderID string, current app.Current) (string, error) {
+	var prior string
+	err := t.tx.QueryRow(ctx, `
+		SELECT status FROM knowledge.sources
+		WHERE id = $1::uuid AND folder_id = $2::uuid AND revision = $3 AND sha256 = $4
+		FOR NO KEY UPDATE`, current.ID, folderID, current.Revision, current.Hash[:]).Scan(&prior)
+	if errors.Is(err, pgx.ErrNoRows) {
+		return "", app.ErrReingest
+	}
+	if err != nil {
+		return "", fmt.Errorf("knowledge: resume: %w", err)
+	}
+	if _, err := t.tx.Exec(ctx, `
+		UPDATE knowledge.sources SET status = 'ready', error = '' WHERE id = $1::uuid`, current.ID); err != nil {
+		return "", fmt.Errorf("knowledge: resume: %w", err)
+	}
+	switch prior {
+	case "failed":
+		if err := audit.Record(ctx, t.tx, audit.Event{
+			Action:   audit.SourceReingest,
+			Outcome:  audit.Success,
+			TargetID: current.ID,
+			Changes: audit.Changes{
+				Fields: []string{"status"},
+				Values: map[string]audit.Change{"status": {From: prior, To: "ready"}},
+			},
+		}); err != nil {
+			return "", err
+		}
+	case "ready":
+		audit.NoChange(ctx)
+	}
+	// A pending source needs no event: ResetPending recorded its re-ingest.
+	return "ready", nil
+}
+
 func (t rowTx) FindClip(ctx context.Context, sourceRef string) (string, string, error) {
 	var id, folderID string
 	err := t.tx.QueryRow(ctx, `
@@ -681,7 +720,7 @@ func (t rowTx) Save(
 			return app.Result{}, fmt.Errorf("knowledge: scout enqueue: %w", err)
 		}
 	}
-	return app.Result{ID: id, Revision: newRev, Chunks: len(pieces)}, nil
+	return app.Result{ID: id, Revision: newRev, Chunks: len(pieces), Status: "ready"}, nil
 }
 
 func formatHalfvec(v []float32) string {
