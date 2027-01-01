@@ -1676,7 +1676,7 @@ export function knowledgePath(id: string) {
 
 const sourceKinds: readonly SourceKind[] = ["markdown", "file", "url", "clip"];
 const sourceProvenances: readonly SourceProvenance[] = ["curated", "web"];
-const sourceStatuses: readonly SourceStatus[] = ["pending", "ready", "failed"];
+const sourceStatuses: readonly SourceStatus[] = ["pending", "ready", "indexing", "failed"];
 
 function oneOf<T extends string>(source: Json, key: string, values: readonly T[]): T {
   const value = source[key];

@@ -1,5 +1,7 @@
 package app
 
+import "github.com/upmo-ai/upmo/internal/knowledge/domain"
+
 const (
 	// EnrichCap is the first chunk seq an enrichment run never reads.
 	EnrichCap = 2000
@@ -35,3 +37,21 @@ const (
 	// EnrichModelMoved is a vector or model changed since the embed: embed once more.
 	EnrichModelMoved EnrichWrite = "model_moved"
 )
+
+// DistillText turns a distill answer into the text stored as a chunk's prefix:
+// the context, then one line per statement while the whole fits the prefix cap.
+func DistillText(answer string) (string, error) {
+	distilled, err := domain.ParseDistilled(answer)
+	if err != nil {
+		return "", err
+	}
+	text := distilled.Context
+	for _, statement := range distilled.Statements {
+		line := "\n" + statement.Type + ": " + statement.Text
+		if len(text)+len(line) > prefixBytes {
+			break
+		}
+		text += line
+	}
+	return quarantine(text), nil
+}

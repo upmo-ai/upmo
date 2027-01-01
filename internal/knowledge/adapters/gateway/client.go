@@ -1,4 +1,4 @@
-// Package gateway is brain's knowledge client for the model gateway Embed RPC.
+// Package gateway is brain's knowledge client for the model gateway Embed and Chat RPCs.
 // It signs each call with the service HMAC and does not import the gateway process.
 package gateway
 
@@ -6,6 +6,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"net/http"
@@ -18,9 +19,16 @@ import (
 	"github.com/upmo-ai/upmo/internal/platform/tlscheck"
 )
 
-const pathEmbed = "/upmo.gateway.v1.Gateway/Embed"
+const (
+	pathChat  = "/upmo.gateway.v1.Gateway/Chat"
+	pathEmbed = "/upmo.gateway.v1.Gateway/Embed"
 
-// Client embeds knowledge text with the workspace embedding model.
+	maxEmbedReply    = 8 << 20
+	maxChatReply     = 64 << 10
+	chatOutputTokens = 1024
+)
+
+// Client embeds knowledge text with the workspace embedding model and asks the distill route.
 type Client struct {
 	base string
 	http *http.Client
@@ -89,6 +97,31 @@ func (c Client) Test(ctx context.Context, userID, accountID, model string) error
 	}, &struct{}{})
 }
 
+// Chat asks the distill route for one answer in a person's name.
+func (c Client) Chat(ctx context.Context, userID, system, prompt string) (string, error) {
+	if userID == "" || prompt == "" {
+		return "", fmt.Errorf("knowledge: chat input")
+	}
+	payload, err := c.send(ctx, pathChat, map[string]any{
+		"route":             app.DistillRoute,
+		"system":            system,
+		"prompt":            prompt,
+		"user_id":           userID,
+		"source":            gatewayapi.SourceKnowledge,
+		"max_output_tokens": chatOutputTokens,
+	}, maxChatReply)
+	if err != nil {
+		return "", err
+	}
+	var out struct {
+		Text *string `json:"text"`
+	}
+	if err := json.Unmarshal(payload, &out); err != nil || out.Text == nil {
+		return "", fmt.Errorf("knowledge: gateway body")
+	}
+	return *out.Text, nil
+}
+
 // Embed implements app.Embedder for one person.
 func (c Call) Embed(ctx context.Context, texts []string) (string, [][]float32, error) {
 	if c.userID == "" || len(texts) == 0 {
@@ -136,33 +169,45 @@ func floatVectors(rows [][]float64) [][]float32 {
 	return vectors
 }
 
+// post is an embed call: there a 409 means no embedding model is set.
 func (c Client) post(ctx context.Context, path string, body any, dest any) error {
-	raw, err := json.Marshal(body)
+	payload, err := c.send(ctx, path, body, maxEmbedReply)
 	if err != nil {
-		return err
-	}
-	req, err := http.NewRequestWithContext(ctx, http.MethodPost, c.base+path, bytes.NewReader(raw))
-	if err != nil {
-		return err
-	}
-	req.Header.Set("Content-Type", "application/json")
-	res, err := c.http.Do(req)
-	if err != nil {
-		return fmt.Errorf("knowledge: gateway: %w", err)
-	}
-	defer func() { _ = res.Body.Close() }()
-	payload, err := io.ReadAll(io.LimitReader(res.Body, 8<<20))
-	if err != nil {
-		return fmt.Errorf("knowledge: gateway: %w", err)
-	}
-	if res.StatusCode != http.StatusOK {
-		if res.StatusCode == http.StatusConflict {
+		var refused HTTPError
+		if errors.As(err, &refused) && refused.Status == http.StatusConflict {
 			return app.ErrNoEmbeddingModel
 		}
-		return HTTPError{Status: res.StatusCode}
+		return err
 	}
 	if err := json.Unmarshal(payload, dest); err != nil {
 		return fmt.Errorf("knowledge: gateway body")
 	}
 	return nil
+}
+
+// send posts body and returns at most limit bytes of a 200 reply. Any other
+// status, a redirect included, is an HTTPError.
+func (c Client) send(ctx context.Context, path string, body any, limit int64) ([]byte, error) {
+	raw, err := json.Marshal(body)
+	if err != nil {
+		return nil, err
+	}
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, c.base+path, bytes.NewReader(raw))
+	if err != nil {
+		return nil, err
+	}
+	req.Header.Set("Content-Type", "application/json")
+	res, err := c.http.Do(req)
+	if err != nil {
+		return nil, fmt.Errorf("knowledge: gateway: %w", err)
+	}
+	defer func() { _ = res.Body.Close() }()
+	payload, err := io.ReadAll(io.LimitReader(res.Body, limit))
+	if err != nil {
+		return nil, fmt.Errorf("knowledge: gateway: %w", err)
+	}
+	if res.StatusCode != http.StatusOK {
+		return nil, HTTPError{Status: res.StatusCode}
+	}
+	return payload, nil
 }

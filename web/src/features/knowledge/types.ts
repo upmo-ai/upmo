@@ -1,6 +1,6 @@
 export type SourceKind = "markdown" | "file" | "url" | "clip";
 export type SourceProvenance = "curated" | "web";
-export type SourceStatus = "pending" | "ready" | "failed";
+export type SourceStatus = "pending" | "ready" | "indexing" | "failed";
 
 /**
  * A folder of sources. The server sends all five fields. can_edit only hides

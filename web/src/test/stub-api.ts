@@ -414,6 +414,8 @@ export interface StubOptions {
   /** How long the stub takes to write an assistant reply, in milliseconds. */
   replyDelayMs?: number;
   knowledgeIngestMs?: number;
+  /** How long a readable source stays indexing. Unset: it is ready at once. */
+  knowledgeIndexMs?: number;
   /** Start with no usage recorded, so the usage page shows its empty states. */
   emptyUsage?: boolean;
   /** Replace the monthly limits the usage page reads. */
@@ -1197,7 +1199,7 @@ export function createStubApi(options: StubOptions = {}): ApiClient {
         return presentShare(taskId);
       },
     },
-    knowledge: createKnowledgeStub({ ingestMs: options.knowledgeIngestMs }),
+    knowledge: createKnowledgeStub({ ingestMs: options.knowledgeIngestMs, indexMs: options.knowledgeIndexMs }),
     tokens: {
       async list() {
         return tokens.map((token) => copy(token));

@@ -219,9 +219,10 @@ function words(text: string): string[] {
  * The in-memory knowledge API. URL and file sources are accepted as pending and
  * settle after ingestMs. An address with "unreachable" in it, an address on a
  * private network and a file with "corrupt" in its name settle as failed, every
- * time. Any other failure (the seeded one) clears when it is retried.
+ * time. Any other failure (the seeded one) clears when it is retried. With
+ * indexMs set, a source that would be ready is indexing that long first.
  */
-export function createKnowledgeStub(options: { ingestMs?: number } = {}): KnowledgeApi {
+export function createKnowledgeStub(options: { ingestMs?: number; indexMs?: number } = {}): KnowledgeApi {
   const ingestMs = options.ingestMs ?? DEFAULT_INGEST_MS;
   const folders = clone(folderSeed);
   const sources = clone(sourceSeed);
@@ -270,6 +271,17 @@ export function createKnowledgeStub(options: { ingestMs?: number } = {}): Knowle
     return name.trim();
   }
 
+  function finish(stored: StoredSource) {
+    stored.status = options.indexMs === undefined ? "ready" : "indexing";
+    if (options.indexMs === undefined) return;
+    clearTimeout(timers.get(stored.id));
+    const timer = setTimeout(() => {
+      timers.delete(stored.id);
+      if (stored.status === "indexing") stored.status = "ready";
+    }, options.indexMs);
+    timers.set(stored.id, timer);
+  }
+
   function settle(folderId: string, sourceId: string) {
     clearTimeout(timers.get(sourceId));
     const timer = setTimeout(() => {
@@ -283,7 +295,7 @@ export function createKnowledgeStub(options: { ingestMs?: number } = {}): Knowle
         found.error = reason;
         return;
       }
-      found.status = "ready";
+      finish(found);
       found.revision += 1;
       delete found.error;
       found.body =
@@ -359,6 +371,7 @@ export function createKnowledgeStub(options: { ingestMs?: number } = {}): Knowle
           updated_at: new Date().toISOString(),
           body: input.body,
         };
+        finish(stored);
         list.unshift(stored);
       },
       async addUrl(folderId, input) {
@@ -411,6 +424,7 @@ export function createKnowledgeStub(options: { ingestMs?: number } = {}): Knowle
         }
         if (found) {
           Object.assign(found, { title, body: input.markdown, revision: found.revision + 1, updated_at: new Date().toISOString() });
+          finish(found);
           return { id: found.id, revision: found.revision, chunks: 1, skipped: false };
         }
         const stored: StoredSource = {
@@ -424,6 +438,7 @@ export function createKnowledgeStub(options: { ingestMs?: number } = {}): Knowle
           updated_at: new Date().toISOString(),
           body: input.markdown,
         };
+        finish(stored);
         list.unshift(stored);
         return { id: stored.id, revision: 1, chunks: 1, skipped: false };
       },
@@ -431,7 +446,7 @@ export function createKnowledgeStub(options: { ingestMs?: number } = {}): Knowle
         const found = sourceOf(folderId, sourceId);
         if (found.kind === "markdown" || found.kind === "clip") {
           found.revision += 1;
-          found.status = "ready";
+          finish(found);
           found.updated_at = new Date().toISOString();
           delete found.error;
           return;
@@ -452,7 +467,7 @@ export function createKnowledgeStub(options: { ingestMs?: number } = {}): Knowle
       if (wanted.length === 0) throw new Error("Enter something to search for.");
       const hits: KnowledgeHit[] = [];
       for (const found of sourcesOf(folderId)) {
-        if (found.status !== "ready") continue;
+        if (found.status !== "ready" && found.status !== "indexing") continue;
         found.body.split(/\n\s*\n/).forEach((chunk, seq) => {
           const have = new Set(words(chunk));
           if (wanted.every((word) => have.has(word))) {
