@@ -131,6 +131,11 @@ async function expectBadgesFullyVisible(page) {
   await page.setViewportSize({ width: 1280, height: 800 });
 }
 
+// A message in the shell's message area; an earlier toast with the same text may still be there.
+async function toast(on, text) {
+  await on.locator(".upmo-toaster").getByText(text, { exact: true }).first().waitFor();
+}
+
 async function signIn(page) {
   await signInWithPassword(page, url);
 }
@@ -321,6 +326,7 @@ async function approvalFlow(page) {
   if (held !== emailPreview) throw new Error(`email preview is ${JSON.stringify(held)}`);
   await email.getByText(askSentence, { exact: true }).waitFor();
   await email.getByRole("button", { name: "Approve" }).click();
+  await toast(page, "Approved.");
   await settleText(headerStatus(page), "Working");
   await email.waitFor({ state: "detached" });
 
@@ -338,6 +344,7 @@ async function approvalFlow(page) {
   const renewal = page.getByRole("group", { name: actions.renewal });
   await renewal.waitFor();
   await renewal.getByRole("button", { name: "Deny" }).click();
+  await toast(page, "Denied.");
   await settleText(headerStatus(page), "Working");
   await renewal.waitFor({ state: "detached" });
 
@@ -362,6 +369,7 @@ async function approvalFlow(page) {
   if (!(await send.isDisabled())) throw new Error("Send answer was enabled with no answer");
   await question.getByRole("textbox", { name: "Your answer" }).fill("Use EUR");
   await send.click();
+  await toast(page, "Reply sent.");
   await settleText(headerStatus(page), "Working");
   await question.waitFor({ state: "detached" });
 
@@ -519,6 +527,7 @@ async function autoRunUiFlow(page, agent) {
   await page.getByRole("button", { name: "End", exact: true }).click();
   const stop = page.getByRole("dialog", { name: "Stop this run?" });
   await stop.getByRole("button", { name: "Stop run", exact: true }).click();
+  await toast(page, "Task ended.");
   await stop.waitFor({ state: "hidden" });
   await ended.waitFor();
   await resume.waitFor();
@@ -533,6 +542,7 @@ async function autoRunUiFlow(page, agent) {
   if (await amount.inputValue() !== "2.00") throw new Error("Fund did not default to 2.00 USD");
   await amount.fill("1.25");
   await fund.getByRole("button", { name: "Add funds", exact: true }).click();
+  await toast(page, "Funds added.");
   await fund.waitFor({ state: "hidden" });
   const afterFund = await readTask();
   if (afterFund.budget_micro_usd !== 3_250_000 || afterFund.pause_reason !== "ended") {
@@ -540,6 +550,7 @@ async function autoRunUiFlow(page, agent) {
   }
 
   await resume.click();
+  await toast(page, "Task resumed.");
   await ended.waitFor({ state: "detached" });
   const afterResume = await readTask();
   if (afterResume.pause_reason !== null) {

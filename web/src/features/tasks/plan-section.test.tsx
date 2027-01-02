@@ -75,6 +75,17 @@ function renderTask(api: ApiClient, path = `/tasks/${taskId}`) {
   );
 }
 
+/** The shell's messages (.upmo-toaster); "empty" means it has no children. */
+function toaster(): HTMLElement {
+  const root = document.querySelector<HTMLElement>(".upmo-toaster");
+  if (!root) throw new Error("no .upmo-toaster");
+  return root;
+}
+
+async function toastSays(text: string) {
+  await waitFor(() => expect(within(toaster()).getByText(text)).toBeTruthy());
+}
+
 async function planRegion() {
   return screen.findByRole("region", { name: "Plan" });
 }
@@ -223,6 +234,7 @@ describe("UPM-292 plan section", () => {
     const reads = calls.reads;
     const approvals = calls.approvals;
     fireEvent.click(within(dialog).getByRole("button", { name: "Accept finding" }));
+    await toastSays("Finding accepted.");
     await waitFor(() => expect(screen.queryByRole("dialog", { name: "Accept this finding?" })).toBeNull());
     expect(calls.accepted).toEqual([[taskId, 1]]);
     await waitFor(() => expect(calls.reads).toBeGreaterThan(reads));
@@ -240,6 +252,8 @@ describe("UPM-292 plan section", () => {
     fireEvent.click(within(dialog).getByRole("button", { name: "Accept finding" }));
     expect((await within(dialog).findByRole("alert")).textContent).toBe("the finding is already settled");
     expect(screen.getByRole("dialog", { name: "Accept this finding?" })).toBeTruthy();
+    await act(async () => new Promise<void>((resolve) => setTimeout(resolve, 50)));
+    expect(toaster().children).toHaveLength(0);
     const reads = calls.reads;
     fireEvent.click(within(dialog).getByRole("button", { name: "Cancel" }));
     await waitFor(() => expect(screen.queryByRole("dialog", { name: "Accept this finding?" })).toBeNull());

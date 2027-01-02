@@ -86,6 +86,7 @@ function NewTaskForm({ onClose, proposal }: { onClose: () => void; proposal?: St
     proposal ? [TASKS_KEY, NOTIFICATIONS_KEY] : [TASKS_KEY],
     {
       shown: true,
+      done: "Task created.",
       onSuccess: async (created) => {
         onClose();
         await navigate({ to: "/tasks/$taskId", params: { taskId: created.id } });

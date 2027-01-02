@@ -750,6 +750,7 @@ export function ChatPage() {
     [],
     {
       shown: true,
+      done: "Tool call approved.",
       onSuccess: (_, input) => {
         decided(input);
         if (input.allowForChat) void queryClient.invalidateQueries({ queryKey: chatAllowancesQueryKey(input.chatId) });
@@ -760,7 +761,7 @@ export function ChatPage() {
   const deny = useWrite(
     (input: { chatId: string; holdId: string }) => api.chats.denyHold(input.chatId, input.holdId),
     [],
-    { shown: true, onSuccess: (_, input) => decided(input), onError: refused },
+    { shown: true, done: "Tool call denied.", onSuccess: (_, input) => decided(input), onError: refused },
   );
   const holdBusy =
     hold !== undefined &&
@@ -778,7 +779,10 @@ export function ChatPage() {
   const revoke = useWrite(
     (input: { chatId: string; tool: string }) => api.chats.revokeAllowance(input.chatId, input.tool),
     [],
-    { onSuccess: (_, input) => void queryClient.invalidateQueries({ queryKey: chatAllowancesQueryKey(input.chatId) }) },
+    {
+      done: "Tool permission removed.",
+      onSuccess: (_, input) => void queryClient.invalidateQueries({ queryKey: chatAllowancesQueryKey(input.chatId) }),
+    },
   );
 
   const branch = useWrite(
@@ -810,6 +814,9 @@ export function ChatPage() {
     (input: { id: string; title: string }) => api.chats.rename(input.id, input.title),
     [chatsQueryKey(), chatQueryKey(activeId ?? "")],
     {
+      // The open form words a failure; once it is closed, the shell does.
+      shown: renaming !== undefined,
+      done: "Chat renamed.",
       onSuccess: (_, { id }) => setRenaming((form) => (form?.id === id ? undefined : form)),
       onError: (error, { id }) =>
         setRenaming((form) => (form?.id === id ? { ...form, error: sendRefusal(error) } : form)),
@@ -820,6 +827,8 @@ export function ChatPage() {
     (id: string) => api.chats.remove(id),
     [chatsQueryKey()],
     {
+      shown: deleting !== undefined,
+      done: "Chat deleted.",
       onSuccess: (_, id) => {
         setDeleting((form) => (form?.id === id ? undefined : form));
         setSelectedId((current) => (current === id ? undefined : current));

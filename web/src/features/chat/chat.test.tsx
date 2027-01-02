@@ -42,6 +42,20 @@ function messageLog() {
   return screen.getByRole("log", { name: "Messages" });
 }
 
+/** The shell's messages (.upmo-toaster); "empty" means it has no children. */
+function toaster(): HTMLElement {
+  const root = document.querySelector<HTMLElement>(".upmo-toaster");
+  if (!root) throw new Error("no .upmo-toaster");
+  return root;
+}
+
+async function toastSays(text: string) {
+  await waitFor(() => expect(within(toaster()).getByText(text)).toBeTruthy());
+}
+
+// Lets a settled write reach the shell's messages.
+const settle = () => act(async () => new Promise<void>((resolve) => setTimeout(resolve, 50)));
+
 // The page loads with its route, so wait for it.
 function findChatList() {
   return screen.findByRole("navigation", { name: "Chat list" });
@@ -332,6 +346,7 @@ describe("Chat page", () => {
     expect(box.value).toBe("");
     expect(await within(messageLog()).findByText(/A stubbed reply to: "Click to send"/, {}, replyTimeout)).toBeTruthy();
     expect(screen.getByRole("button", { name: "Send" }).getAttribute("aria-disabled")).toBe("true");
+    expect(toaster().children).toHaveLength(0);
   });
 
   it("uses the label of a chosen Agent and Model or route, not its value", async () => {
@@ -533,6 +548,7 @@ describe("UPM-201 chats from the API", () => {
     const items = within(list).getAllByRole("button", { name: /\d\d:\d\d$|\d+ \w{3}$/ });
     expect(items[0]?.textContent).toContain("Plan the offsite");
     expect(items[0]?.getAttribute("aria-current")).toBe("page");
+    expect(toaster().children).toHaveLength(0);
   });
 
   it("UPM-201 shows an unknown cost as Unknown, never as zero", async () => {
@@ -974,6 +990,7 @@ describe("UPM-201 chats from the API", () => {
     fireEvent.click(save);
 
     await waitFor(() => expect(rename).toHaveBeenCalledWith("roadmap-priorities", "Q4 Planning"));
+    await toastSays("Chat renamed.");
     expect(await screen.findByRole("heading", { level: 2, name: "Q4 Planning" })).toBeTruthy();
     await waitFor(() => expect(within(list).getByRole("button", { name: /Q4 Planning/ })).toBeTruthy());
   });
@@ -1046,6 +1063,7 @@ describe("UPM-201 chats from the API", () => {
     fireEvent.click(screen.getByRole("button", { name: "Confirm delete chat" }));
 
     await waitFor(() => expect(remove).toHaveBeenCalledWith("roadmap-priorities"));
+    await toastSays("Chat deleted.");
     await waitFor(() => expect(within(list).queryByRole("button", { name: /Roadmap priorities/ })).toBeNull());
   });
 
@@ -1152,6 +1170,103 @@ describe("UPM-201 chats from the API", () => {
     await within(messageLog()).findByText(/What did the interviews tell us/);
     expect(screen.queryByRole("textbox", { name: "New chat title" })).toBeNull();
     expect(rename).not.toHaveBeenCalled();
+  });
+
+  it("UPM-599 shows a failed rename or delete once, in its form", async () => {
+    const base = quick();
+    const client: ApiClient = {
+      ...base,
+      chats: {
+        ...base.chats,
+        rename: async () => {
+          throw new Error("The title was refused.");
+        },
+        remove: async () => {
+          throw new Error("The chat was kept.");
+        },
+      },
+    };
+    renderChat("/chat", client);
+    await findChatList();
+    await within(messageLog()).findByText(/Summarize the launch notes/);
+
+    fireEvent.click(screen.getByRole("button", { name: "Rename chat" }));
+    fireEvent.change(screen.getByRole("textbox", { name: "New chat title" }), { target: { value: "Q4 Planning" } });
+    fireEvent.click(screen.getByRole("button", { name: "Save" }));
+    expect(await screen.findByText("The title was refused.")).toBeTruthy();
+    await settle();
+    expect(screen.getAllByText("The title was refused.")).toHaveLength(1);
+    expect(toaster().children).toHaveLength(0);
+
+    fireEvent.click(screen.getByRole("button", { name: "Delete chat" }));
+    fireEvent.click(screen.getByRole("button", { name: "Confirm delete chat" }));
+    expect(await screen.findByText("The chat was kept.")).toBeTruthy();
+    await settle();
+    expect(screen.getAllByText("The chat was kept.")).toHaveLength(1);
+    expect(toaster().children).toHaveLength(0);
+  });
+
+  it("UPM-599 shows a failed rename or delete in a message once its form is closed", async () => {
+    const base = quick();
+    let failRemove: (error: Error) => void = () => {};
+    let failRename: (error: Error) => void = () => {};
+    const remove = vi.fn<ApiClient["chats"]["remove"]>(() => new Promise<void>((_, reject) => (failRemove = reject)));
+    const rename = vi.fn<ApiClient["chats"]["rename"]>(() => new Promise<ChatSummary>((_, reject) => (failRename = reject)));
+    const client: ApiClient = { ...base, chats: { ...base.chats, remove, rename } };
+    renderChat("/chat", client);
+    const list = await findChatList();
+    await within(messageLog()).findByText(/Summarize the launch notes/);
+    const closeToast = async () => {
+      fireEvent.click(within(toaster()).getByRole("button", { name: "Dismiss" }));
+      await waitFor(() => expect(toaster().children).toHaveLength(0));
+    };
+
+    // Delete is confirmed, then another chat is opened while it runs.
+    fireEvent.click(screen.getByRole("button", { name: "Delete chat" }));
+    fireEvent.click(screen.getByRole("button", { name: "Confirm delete chat" }));
+    await waitFor(() => expect(remove).toHaveBeenCalledTimes(1));
+    fireEvent.click(within(list).getByRole("button", { name: /Research summary/ }));
+    await within(messageLog()).findByText(/What did the interviews tell us/);
+    await act(async () => failRemove(new Error("The chat was kept.")));
+    await toastSays("The chat was kept.");
+    expect(screen.getAllByText("The chat was kept.")).toHaveLength(1);
+    await closeToast();
+
+    // Delete is confirmed, then Cancel closes the prompt while it runs.
+    fireEvent.click(screen.getByRole("button", { name: "Delete chat" }));
+    fireEvent.click(screen.getByRole("button", { name: "Confirm delete chat" }));
+    await waitFor(() => expect(remove).toHaveBeenCalledTimes(2));
+    fireEvent.click(screen.getByRole("button", { name: "Cancel delete chat" }));
+    await act(async () => failRemove(new Error("The chat was kept.")));
+    await toastSays("The chat was kept.");
+    expect(screen.getAllByText("The chat was kept.")).toHaveLength(1);
+    await closeToast();
+
+    // Rename is saved, then another chat is opened while it runs.
+    fireEvent.click(screen.getByRole("button", { name: "Rename chat" }));
+    fireEvent.change(screen.getByRole("textbox", { name: "New chat title" }), { target: { value: "Q4 Planning" } });
+    fireEvent.click(screen.getByRole("button", { name: "Save" }));
+    await waitFor(() => expect(rename).toHaveBeenCalledTimes(1));
+    fireEvent.click(within(list).getByRole("button", { name: /Roadmap priorities/ }));
+    await within(messageLog()).findByText(/Summarize the launch notes/);
+    await act(async () => failRename(new Error("The title was refused.")));
+    await toastSays("The title was refused.");
+    expect(screen.getAllByText("The title was refused.")).toHaveLength(1);
+  });
+
+  it("UPM-599 sends an expired session to sign in from a rename", async () => {
+    const base = quick();
+    const rename = async (): Promise<never> => {
+      throw new BrainError(401, "unauthorized");
+    };
+    const history = renderChat("/chat", { ...base, chats: { ...base.chats, rename } });
+    await findChatList();
+    await within(messageLog()).findByText(/Summarize the launch notes/);
+
+    fireEvent.click(screen.getByRole("button", { name: "Rename chat" }));
+    fireEvent.change(screen.getByRole("textbox", { name: "New chat title" }), { target: { value: "Q4 Planning" } });
+    fireEvent.click(screen.getByRole("button", { name: "Save" }));
+    await waitFor(() => expect(history.location.pathname).toBe("/login"));
   });
 });
 
@@ -1782,6 +1897,8 @@ describe("UPM-319 stop, retry and branch", () => {
     const retries = screen.getAllByRole("button", { name: "Retry" });
     fireEvent.click(retries[retries.length - 1]);
     await waitFor(() => expect(retry).toHaveBeenCalledWith("roadmap-priorities", "stopped-1", expect.anything()));
+    await settle();
+    expect(toaster().children).toHaveLength(0);
   });
 
   it("TestWebRetryDoneAndBranchEarlierTurn", async () => {
@@ -1873,6 +1990,7 @@ describe("UPM-319 stop, retry and branch", () => {
     );
     expect(await screen.findByRole("heading", { level: 2, name: "Branched chat" })).toBeTruthy();
     expect(screen.getByText("branched turn")).toBeTruthy();
+    expect(toaster().children).toHaveLength(0);
   });
 });
 

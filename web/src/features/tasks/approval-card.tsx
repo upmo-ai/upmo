@@ -85,10 +85,12 @@ function CheckHoldCard({ approval }: { approval: Approval }) {
   const approve = useWrite(
     (text: string | undefined) => api.approvals.approve(approval.id, text),
     [APPROVALS_KEY, TASKS_KEY],
+    { done: "Trying again." },
   );
   const deny = useWrite(
     () => api.approvals.deny(approval.id),
     [APPROVALS_KEY, TASKS_KEY],
+    { done: "Task marked failed." },
   );
 
   return (
@@ -118,10 +120,12 @@ function PlanApprovalCard({ approval }: { approval: Approval }) {
   const approve = useWrite(
     () => api.approvals.approve(approval.id),
     [APPROVALS_KEY, TASKS_KEY],
+    { done: "Approved." },
   );
   const deny = useWrite(
     (text: string | undefined) => api.approvals.deny(approval.id, text),
     [APPROVALS_KEY, TASKS_KEY],
+    { done: "Denied." },
   );
 
   return (
@@ -148,10 +152,12 @@ function DecisionCard({ approval }: { approval: Approval }) {
   const approve = useWrite(
     () => api.approvals.approve(approval.id),
     [APPROVALS_KEY, TASKS_KEY],
+    { done: "Approved." },
   );
   const deny = useWrite(
     () => api.approvals.deny(approval.id),
     [APPROVALS_KEY, TASKS_KEY],
+    { done: "Denied." },
   );
 
   return (
@@ -217,10 +223,12 @@ function QuestionCard({ approval }: { approval: Approval }) {
   const send = useWrite(
     (text: string) => api.approvals.approve(approval.id, text),
     [APPROVALS_KEY, TASKS_KEY],
+    { done: "Reply sent." },
   );
   const decline = useWrite(
     () => api.approvals.deny(approval.id),
     [APPROVALS_KEY, TASKS_KEY],
+    { done: "Question declined." },
   );
   const busy = send.isPending || decline.isPending;
   const trimmed = answer.trim();

@@ -24,6 +24,7 @@ export function PlanSection({ task, canAccept }: { task: Task; canAccept: boolea
   const [seq, setSeq] = useState<number | null>(null);
   const accept = useWrite((n: number) => api.acceptFinding(task.id, n), [TASKS_KEY, APPROVALS_KEY], {
     shown: true,
+    done: "Finding accepted.",
     onSuccess: () => setSeq(null),
   });
   if (!task.plan) return null;

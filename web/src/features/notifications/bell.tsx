@@ -89,6 +89,7 @@ export function NotificationsBell() {
   const actions = useRef(new Map<string, HTMLButtonElement>());
   const approveApproval = useMutation({
     mutationFn: (id: string) => api.approvals.approve(id),
+    meta: { done: "Approved." },
     onSuccess: () => {
       void queryClient.invalidateQueries({ queryKey: approvalsQueryKey() });
       void queryClient.invalidateQueries({ queryKey: tasksQueryKey() });
@@ -99,6 +100,7 @@ export function NotificationsBell() {
   });
   const dismissNote = useMutation({
     mutationFn: (id: string) => api.dismissNotification(id),
+    meta: { done: "Notification dismissed." },
     onSuccess: () => {
       void queryClient.invalidateQueries({ queryKey: notificationsQueryKey() });
     },

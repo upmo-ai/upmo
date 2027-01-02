@@ -77,6 +77,7 @@ export function HomePage() {
   const recent = all.filter((task) => ended(task.status)).slice(0, shown);
 
   const dismiss = useWrite((id: string) => api.dismissNotification(id), [NOTIFICATIONS_KEY], {
+    done: "Notification dismissed.",
     onSuccess: (_, id) => {
       const at = proposals.findIndex((note) => note.id === id);
       moved.current = { gone: id, next: proposals[at + 1]?.id };

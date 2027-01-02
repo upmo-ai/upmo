@@ -21,6 +21,11 @@ const pricesTitle = "Summarize the supplier prices";
 
 const viewport = { width: 1280, height: 900 };
 
+// A message in the shell's message area; an earlier toast with the same text may still be there.
+async function toast(on, text) {
+  await on.locator(".upmo-toaster").getByText(text, { exact: true }).first().waitFor();
+}
+
 async function until(label, read, timeout = 5000) {
   const deadline = Date.now() + timeout;
   let last;
@@ -649,6 +654,7 @@ try {
   await expectSaveWhole(page, "UPM-507 at 1280x900");
   await expectRenameWide(page, "UPM-583 at 1280x900", 0.6);
   await page.getByRole("button", { name: "Save" }).click();
+  await toast(page, "Chat renamed.");
   await page.getByRole("heading", { level: 2, name: "Q4 Offsite Plan" }).waitFor();
   await page.reload({ waitUntil: "domcontentloaded", timeout: 30_000 });
   await page.getByRole("heading", { level: 2, name: "Q4 Offsite Plan" }).waitFor();
@@ -659,6 +665,7 @@ try {
   // Delete through the thread header with a confirmation, and the chat stays gone after a reload.
   await page.getByRole("button", { name: "Delete chat" }).click();
   await page.getByRole("button", { name: "Confirm delete chat" }).click();
+  await toast(page, "Chat deleted.");
   await until("UPM-320 the deleted chat leaves the sidebar", async () => {
     const gone = (await page.getByRole("button", { name: "Q4 Offsite Plan" }).count()) === 0;
     return { ok: gone };

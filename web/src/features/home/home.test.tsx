@@ -23,6 +23,17 @@ function renderAt(path: string, client: ApiClient = createStubApi()) {
   return history;
 }
 
+/** The shell's messages (.upmo-toaster); "empty" means it has no children. */
+function toaster(): HTMLElement {
+  const root = document.querySelector<HTMLElement>(".upmo-toaster");
+  if (!root) throw new Error("no .upmo-toaster");
+  return root;
+}
+
+async function toastSays(text: string) {
+  await waitFor(() => expect(within(toaster()).getByText(text)).toBeTruthy());
+}
+
 function region(name: string) {
   return screen.getByRole("region", { name });
 }
@@ -131,6 +142,7 @@ describe("UPM-241 home feed", () => {
     expect(await dialog.findByLabelText("Agent")).toBeTruthy();
     fireEvent.change(dialog.getByLabelText(/Goal/), { target: { value: "Archive the receipts from May" } });
     fireEvent.click(dialog.getByRole("button", { name: "Create task" }));
+    await toastSays("Task created.");
 
     expect(await screen.findByRole("heading", { level: 1, name: "Archive the receipts from May" })).toBeTruthy();
     expect(screen.queryByRole("dialog", { name: "New task" })).toBeNull();
@@ -174,6 +186,7 @@ describe("UPM-241 home feed", () => {
       first.focus();
       first.click();
     });
+    await toastSays("Notification dismissed.");
     await waitFor(() => expect(screen.queryByText("First idea")).toBeNull());
     expect(api.dismissNotification).toHaveBeenCalledWith("p1");
     await waitFor(() => expect(document.activeElement).toBe(within(row("Proposed for you", "Second idea")).getByRole("button", { name: "Dismiss" })));

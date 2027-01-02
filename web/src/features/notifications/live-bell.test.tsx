@@ -104,6 +104,17 @@ function renderAt(path: string, client: ApiClient = createBrainApi()) {
   return history;
 }
 
+/** The shell's messages (.upmo-toaster); "empty" means it has no children. */
+function toaster(): HTMLElement {
+  const root = document.querySelector<HTMLElement>(".upmo-toaster");
+  if (!root) throw new Error("no .upmo-toaster");
+  return root;
+}
+
+async function toastSays(text: string) {
+  await waitFor(() => expect(within(toaster()).getByText(text)).toBeTruthy());
+}
+
 function headerStatus() {
   return document.querySelector(".task-header .upmo-status-badge")?.textContent;
 }
@@ -211,6 +222,7 @@ describe("approvals and notifications from the brain", () => {
     act(() => {
       within(card).getByRole("button", { name: "Approve" }).click();
     });
+    await toastSays("Approved.");
 
     await waitFor(() => {
       expect(screen.queryByRole("group", { name: approvalAction })).toBeNull();
@@ -231,6 +243,7 @@ describe("approvals and notifications from the brain", () => {
     act(() => {
       within(dialog).getByRole("button", { name: "Approve", hidden: true }).click();
     });
+    await toastSays("Approved.");
 
     await waitFor(() => {
       expect(screen.queryByRole("group", { name: approvalAction })).toBeNull();
@@ -249,6 +262,7 @@ describe("approvals and notifications from the brain", () => {
     act(() => {
       within(card).getByRole("button", { name: "Deny" }).click();
     });
+    await toastSays("Denied.");
 
     await waitFor(() => {
       expect(screen.queryByRole("group", { name: approvalAction })).toBeNull();
@@ -270,6 +284,8 @@ describe("approvals and notifications from the brain", () => {
     expect(await screen.findByText("the task is no longer waiting")).toBeTruthy();
     expect(screen.getByRole("group", { name: approvalAction })).toBeTruthy();
     expect(headerStatus()).toBe("Needs approval");
+    await toastSays("the task is no longer waiting");
+    expect(within(toaster()).queryByText("Approved.")).toBeNull();
   });
 
   it("dismisses a notification with DELETE and the row leaves the list", async () => {
@@ -285,6 +301,7 @@ describe("approvals and notifications from the brain", () => {
     act(() => {
       within(row).getByRole("button", { name: "Dismiss", hidden: true }).click();
     });
+    await toastSays("Notification dismissed.");
 
     await waitFor(() => {
       expect(screen.getByRole("button", { name: "Notifications, 4 unread" })).toBeTruthy();
