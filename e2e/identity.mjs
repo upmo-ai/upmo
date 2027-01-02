@@ -137,6 +137,7 @@ async function avatarFlow(page) {
   await openAccountItem(page, "Personalization");
   await card.waitFor();
   await card.getByRole("button", { name: "Remove photo" }).click();
+  await page.locator(".upmo-toaster").getByText("Photo removed.", { exact: true }).first().waitFor();
   await card.getByRole("button", { name: "Upload photo" }).waitFor();
   await card.getByRole("img", { name: "Your avatar" }).waitFor({ state: "hidden" });
   await page.locator(".shell-user-card img.shell-avatar-img").waitFor({ state: "hidden" });
@@ -234,12 +235,12 @@ async function identityFlow(page) {
   const clientDetails = page.getByRole("switch", { name: "Record IP address and user agent in audit events" });
   await clientDetails.click();
   await page.getByRole("button", { name: "Save workspace", exact: true }).click();
-  await page.getByText("Workspace saved.", { exact: true }).waitFor();
+  await page.locator(".upmo-toaster").getByText("Workspace saved.", { exact: true }).first().waitFor();
   await page.reload({ waitUntil: "domcontentloaded" });
   if (await clientDetails.isChecked()) throw new Error("audit client details switch stayed on after saving off");
   await clientDetails.click();
   await page.getByRole("button", { name: "Save workspace", exact: true }).click();
-  await page.getByText("Workspace saved.", { exact: true }).waitFor();
+  await page.locator(".upmo-toaster").getByText("Workspace saved.", { exact: true }).first().waitFor();
   await page.reload({ waitUntil: "domcontentloaded" });
   if (!(await clientDetails.isChecked())) throw new Error("audit client details switch stayed off after saving on");
   await page.getByRole("link", { name: "Members", exact: true }).click();
@@ -269,6 +270,7 @@ async function identityFlow(page) {
   await share.getByLabel("Level", { exact: true }).click();
   await page.getByRole("option", { name: "Viewer", exact: true }).click();
   await share.getByRole("button", { name: "Add person" }).click();
+  await page.locator(".upmo-toaster").getByText("Sharing saved.", { exact: true }).first().waitFor();
   const partnerRole = share.getByRole("combobox", { name: `Access for ${partnerName}` });
   await partnerRole.waitFor();
   if ((await partnerRole.inputValue()) !== "Viewer") {
@@ -365,6 +367,7 @@ async function identityFlow(page) {
   const revoke = page.getByRole("dialog");
   await revoke.getByText("Revoke the Ship?").waitFor();
   await revoke.getByRole("button", { name: "Revoke token" }).click();
+  await page.locator(".upmo-toaster").getByText("Token revoked.", { exact: true }).first().waitFor();
   await page.getByText("Ship", { exact: true }).waitFor({ state: "hidden" });
   await page.getByText("No API tokens yet.").waitFor();
 

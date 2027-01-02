@@ -79,6 +79,16 @@ function live(adminPermissions: string[], extra: Role[] = []) {
   return { fetcher, writes };
 }
 
+function toaster(): HTMLElement {
+  const root = document.querySelector<HTMLElement>(".upmo-toaster");
+  if (!root) throw new Error("no .upmo-toaster");
+  return root;
+}
+
+async function toastSays(text: string) {
+  await waitFor(() => expect(toaster().textContent).toContain(text));
+}
+
 async function settled() {
   const table = await screen.findByRole("table", { name: "Roles" });
   await within(table).findByText("People lead");
@@ -160,6 +170,18 @@ describe("roles page", () => {
     await waitFor(() => {
       expect(writes).toEqual([{ method: "DELETE", path: "/api/roles/role-recruiter", body: null }]);
     });
+    await toastSays("Role deleted.");
+  });
+
+  it("UPM-600 says when a role is duplicated", async () => {
+    const { fetcher, writes } = live(["roles:manage", "task:view"]);
+    globalThis.fetch = fetcher;
+    renderAt("/admin/roles");
+    await settled();
+
+    fireEvent.click(await screen.findByRole("button", { name: "Duplicate People lead" }));
+    await toastSays("Role duplicated.");
+    expect(writes).toEqual([{ method: "POST", path: "/api/roles/role-people/duplicate", body: { name: "People lead copy" } }]);
   });
 
   it("shows the full grantable permission catalog", async () => {
@@ -217,6 +239,7 @@ describe("roles page", () => {
         },
       ]);
     });
+    await toastSays("Role saved.");
   });
 
   it("drops Members from Management right after the actor removes members:manage from their own role", async () => {
@@ -283,6 +306,7 @@ describe("roles page", () => {
 
     await waitFor(() => expect(screen.getByRole("alert").textContent).toBe("Nothing was changed."));
     await waitFor(() => expect(screen.queryByRole("dialog", { name: "Confirm your password" })).toBeNull());
+    expect(toaster().textContent).not.toContain("Role saved.");
     const still = screen.getByRole("dialog", { name: "Edit role" });
     expect((within(still).getByLabelText("Role name") as HTMLInputElement).value).toBe("Finance leads");
     expect(writes.filter((write) => write.method === "PUT")).toHaveLength(1);

@@ -72,6 +72,7 @@ function StubMembers() {
     [MEMBERS_KEY],
     {
       shown: true,
+      done: "Member invited.",
       onSuccess: async () => {
         setEmail("");
         setError("");
@@ -82,6 +83,7 @@ function StubMembers() {
   const setMemberRole = useWrite(
     (input: { id: string; role: InviteRole }) => api.members.setRole(input.id, input.role),
     [MEMBERS_KEY],
+    { done: "Role changed." },
   );
   const remove = useWrite(
     () => {
@@ -90,6 +92,7 @@ function StubMembers() {
     },
     [MEMBERS_KEY],
     {
+      done: "Member removed.",
       onSuccess: async () => {
         setRemoveId(null);
       },
@@ -346,9 +349,15 @@ function LiveMembers() {
   const actorOwns = actor?.role.system === "owner";
   const removing = list.find((member) => member.id === removeId) ?? null;
 
-  async function run(action: () => Promise<void>) {
+  // A mutation, so the shell says when it worked; the page shows its own error.
+  const write = useWrite((job: { action: () => Promise<void>; done: string | null }) => job.action(), [], {
+    shown: true,
+    done: (_data, job) => job.done,
+  });
+
+  async function run(action: () => Promise<void>, done: string | null) {
     try {
-      await action();
+      await write.mutateAsync({ action, done });
       setError("");
     } catch (cause) {
       setError(cause instanceof Error ? cause.message : "Try again.");
@@ -396,7 +405,7 @@ function LiveMembers() {
               setEmail("");
               setName("");
               await members.refetch();
-            });
+            }, "Member invited.");
           }}
         >
           <Stack gap="sm">
@@ -472,7 +481,7 @@ function LiveMembers() {
                                 await memberWrite(`/api/teams/${team.id}/members/${member.id}`, "DELETE", null);
                               }
                               await members.refetch();
-                            });
+                            }, on ? "Added to the team." : "Removed from the team.");
                           }}
                         />
                       ))}
@@ -501,7 +510,7 @@ function LiveMembers() {
                             setLink("");
                             void run(async () => {
                               setLink(signInLink(await memberWrite(path, "POST", null)));
-                            });
+                            }, null);
                           }}
                         >
                           {member.invited ? "New invite link" : "Reset link"}
@@ -536,7 +545,7 @@ function LiveMembers() {
           void run(async () => {
             await memberWrite(`/api/members/${id}`, "DELETE", null);
             await members.refetch();
-          });
+          }, "Member removed.");
         }}
       />
       <ConfirmDialog
@@ -556,7 +565,7 @@ function LiveMembers() {
           void run(async () => {
             await memberWrite(`/api/members/${pending.member.id}/role`, "PUT", { role_id: pending.role.id });
             await members.refetch();
-          });
+          }, "Role changed.");
         }}
       />
     </Stack>

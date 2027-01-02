@@ -3,7 +3,7 @@ import { act, cleanup, render, screen, waitFor, within } from "@testing-library/
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
 import { App } from "../../App";
-import { passkeyOfferStorageKey, type ApiClient } from "../../app/api";
+import { BrainError, passkeyOfferStorageKey, type ApiClient } from "../../app/api";
 import { createStubApi } from "../../test/stub-api";
 import { createBrainApi } from "../../app/brain-api";
 import { AppProviders } from "../../theme";
@@ -17,6 +17,17 @@ function renderHome(client: ApiClient = createStubApi()) {
       <App history={history} client={client} />
     </AppProviders>,
   );
+  return history;
+}
+
+function toaster(): HTMLElement {
+  const root = document.querySelector<HTMLElement>(".upmo-toaster");
+  if (!root) throw new Error("no .upmo-toaster");
+  return root;
+}
+
+async function toastSays(text: string) {
+  await waitFor(() => expect(toaster().textContent).toContain(text));
 }
 
 // The brain's /api/session answer. passkey_count is left out when the brain
@@ -99,6 +110,8 @@ describe("passkey offer", () => {
       expect(screen.queryByRole("region", { name: offerName })).toBeNull();
     });
     expect(localStorage.getItem(passkeyOfferStorageKey("sam"))).not.toBeNull();
+    await act(() => new Promise((resolve) => setTimeout(resolve, 50)));
+    expect(toaster().children).toHaveLength(0);
 
     cleanup();
     renderHome();
@@ -115,6 +128,7 @@ describe("passkey offer", () => {
     await waitFor(() => {
       expect(screen.queryByRole("region", { name: offerName })).toBeNull();
     });
+    await toastSays("Passkey added.");
 
     cleanup();
     renderHome();
@@ -238,6 +252,7 @@ describe("passkey offer", () => {
     await waitFor(() => {
       expect(screen.queryByRole("region", { name: offerName })).toBeNull();
     });
+    await toastSays("Passkey added.");
     const posts = fetcher.mock.calls
       .filter(([, init]) => init?.method === "POST")
       .map(([input]) => String(input));
@@ -274,10 +289,64 @@ describe("passkey offer", () => {
       within(dialog).getByRole("button", { name: "Cancel" }).click();
     });
     await waitFor(() => expect(screen.queryByRole("dialog", { name: "Confirm your password" })).toBeNull());
+    await waitFor(() => expect(within(toaster()).getByRole("alert").textContent).toContain("Nothing was changed."));
 
     expect(screen.getByRole("region", { name: offerName })).toBeTruthy();
     expect(dismiss).not.toHaveBeenCalled();
     expect(fetcher.mock.calls.filter(([input]) => String(input) === "/api/passkeys/options")).toHaveLength(1);
+  });
+
+  it("UPM-600 a failed Add passkey says so and keeps the offer", async () => {
+    vi.stubGlobal("PublicKeyCredential", { parseCreationOptionsFromJSON: (value: unknown) => value });
+    vi.stubGlobal(
+      "fetch",
+      vi.fn<typeof fetch>(async (input) => {
+        const path = String(input);
+        if (path === "/api/session") return Response.json({ user_id: "ada", sign_in_method: "password", has_password: true });
+        if (path === "/api/passkeys") return Response.json([]);
+        if (path === "/api/passkeys/options") return new Response(null, { status: 500 });
+        return liveRead(path) ?? Response.json({ error: "not found" }, { status: 404 });
+      }),
+    );
+    renderHome(createBrainApi());
+    const offer = await screen.findByRole("region", { name: offerName });
+    act(() => {
+      within(offer).getByRole("button", { name: "Add passkey" }).click();
+    });
+    await waitFor(() =>
+      expect(within(toaster()).getByRole("alert").textContent).toContain("Could not add the passkey. Try again."),
+    );
+    expect(toaster().textContent).not.toContain("passkey 500");
+    expect(screen.getByRole("region", { name: offerName })).toBeTruthy();
+  });
+
+  it("UPM-600 a failed Not now says so and keeps the offer", async () => {
+    stubSession({ sign_in_method: "password", passkey_count: 0 });
+    const client = createStubApi();
+    vi.spyOn(client.me, "dismissPasskeyOffer").mockRejectedValue(new Error("storage is full"));
+    renderHome(client);
+    const offer = await screen.findByRole("region", { name: offerName });
+    act(() => {
+      within(offer).getByRole("button", { name: "Not now" }).click();
+    });
+    await waitFor(() =>
+      expect(within(toaster()).getByRole("alert").textContent).toContain("Could not hide the offer. Try again."),
+    );
+    expect(toaster().textContent).not.toContain("storage is full");
+    expect(screen.getByRole("region", { name: offerName })).toBeTruthy();
+  });
+
+  it("UPM-600 sends an expired session to sign in", async () => {
+    stubSession({ sign_in_method: "password", passkey_count: 0 });
+    const client = createStubApi();
+    vi.spyOn(client.passkeys, "add").mockRejectedValue(new BrainError(401, "unauthorized"));
+    const history = renderHome(client);
+    const offer = await screen.findByRole("region", { name: offerName });
+    act(() => {
+      within(offer).getByRole("button", { name: "Add passkey" }).click();
+    });
+    await waitFor(() => expect(history.location.pathname).toBe("/login"));
+    expect(document.querySelector(".upmo-toaster")?.textContent ?? "").toBe("");
   });
 
   /** A live brain for ada after a password sign-in; GET /api/passkeys gives `passkeys()`. The session sends no passkey count. */

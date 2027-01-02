@@ -138,6 +138,12 @@ function brain(overrides: { members?: Answer; teams?: Answer; postTeam?: Answer;
 }
 
 const dialogName = { name: "Confirm your password" };
+
+function toaster(): HTMLElement {
+  const root = document.querySelector<HTMLElement>(".upmo-toaster");
+  if (!root) throw new Error("no .upmo-toaster");
+  return root;
+}
 const stale = (): Response => Response.json({ error: "sign in again" }, { status: 403 });
 
 /** Submits a new team, which is stale, so the step-up opens. */
@@ -297,6 +303,7 @@ describe("teams page when the step-up asks for a password", () => {
     fireEvent.keyDown(within(dialog).getByLabelText("Password"), { key: "Enter" });
 
     await waitFor(() => expect(state.bodies["POST /api/teams"]).toHaveLength(2));
+    await waitFor(() => expect(toaster().textContent).toContain("Team created."));
     expect(state.bodies["POST /api/session/verify/password"]).toEqual([{ password: "correct horse" }]);
     await waitFor(() => expect(screen.queryByRole("dialog", dialogName)).toBeNull());
   });

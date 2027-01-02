@@ -15,7 +15,7 @@ import {
   type DataTableColumn,
 } from "@upmo-ai/components";
 
-import { BrainError, membersQueryKey, sessionQueryKey, useApi } from "../../app/api";
+import { BrainError, membersQueryKey, sessionQueryKey, useApi, useWrite } from "../../app/api";
 import { CaretIcon, ShellIcon, type ShellConcept } from "../../ui/icons";
 
 import "./memory.css";
@@ -148,10 +148,18 @@ export function PersonalizationPage() {
     };
   }, []);
 
-  const run = async (work: () => Promise<void>) => {
+  // Mutations, so the shell says when a change worked; the page shows its own error.
+  const write = useWrite((job: { action: () => Promise<void>; done: string | null }) => job.action(), [], {
+    shown: true,
+    done: (_data, job) => job.done,
+  });
+  const upload = useWrite((file: File) => api.me.uploadAvatar(file), [], { shown: true, done: "Photo updated." });
+  const unsetAvatar = useWrite(() => api.me.removeAvatar(), [], { shown: true, done: "Photo removed." });
+
+  const run = async (action: () => Promise<void>, done: string | null) => {
     setMessage("");
     try {
-      await work();
+      await write.mutateAsync({ action, done });
     } catch (err: unknown) {
       setMessage(err instanceof Error ? err.message : "Personalization could not be saved");
     }
@@ -179,7 +187,7 @@ export function PersonalizationPage() {
     }
     setAvatarBusy(true);
     try {
-      await api.me.uploadAvatar(file);
+      await upload.mutateAsync(file);
       setFailedAvatarUrl(null);
       await refreshIdentity();
     } catch (err: unknown) {
@@ -193,7 +201,7 @@ export function PersonalizationPage() {
     setAvatarError("");
     setAvatarBusy(true);
     try {
-      await api.me.removeAvatar();
+      await unsetAvatar.mutateAsync();
       setFailedAvatarUrl(null);
       await refreshIdentity();
     } catch (err: unknown) {
@@ -226,7 +234,7 @@ export function PersonalizationPage() {
                     await read(await send(`/api/personalization/facts/${fact.id}`, "PUT", { claim }));
                     setEditId(null);
                     await load();
-                  });
+                  }, "Fact saved.");
                 }}
               >
                 Save
@@ -360,7 +368,7 @@ export function PersonalizationPage() {
                       await read(await send("/api/personalization/profile", "PUT", { body }));
                       setProfile(body);
                       setEditingProfile(false);
-                    });
+                    }, "Profile saved.");
                   }}
                 >
                   Save
@@ -397,7 +405,7 @@ export function PersonalizationPage() {
               await read(await send("/api/personalization/facts", "POST", { claim }));
               setDraft("");
               await load();
-            });
+            }, "Fact added.");
           }}
         >
           <Input
@@ -442,7 +450,7 @@ export function PersonalizationPage() {
           void run(async () => {
             await read(await send(`/api/personalization/facts/${id}`, "DELETE"));
             await load();
-          });
+          }, "Fact forgotten.");
         }}
       />
     </Stack>

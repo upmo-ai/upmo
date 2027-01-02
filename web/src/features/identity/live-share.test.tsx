@@ -189,6 +189,16 @@ function accessRow(dialog: HTMLElement, name: string) {
   return row;
 }
 
+function toaster(): HTMLElement {
+  const root = document.querySelector<HTMLElement>(".upmo-toaster");
+  if (!root) throw new Error("no .upmo-toaster");
+  return root;
+}
+
+async function toastSays(text: string) {
+  await waitFor(() => expect(toaster().textContent).toContain(text));
+}
+
 function putBodies(calls: Call[]) {
   return calls
     .filter((call) => call.method === "PUT" && call.path === `/api/tasks/${taskId}/share`)
@@ -234,6 +244,7 @@ describe("task shares from the brain", () => {
     await waitFor(() => {
       expect(accessRow(dialog, "Lee Chen")).toBeTruthy();
     });
+    await toastSays("Sharing saved.");
     expect(putBodies(calls)).toEqual([
       {
         visibility: "private",

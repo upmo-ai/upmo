@@ -3,7 +3,7 @@ import { useQuery, useQueryClient } from "@tanstack/react-query";
 import { useState } from "react";
 import { Badge, Button, Checkbox, ConfirmDialog, Input, LoadError, PageHeader, Table } from "@upmo-ai/components";
 
-import { useApi } from "../../app/api";
+import { useApi, useWrite } from "../../app/api";
 import { readFailed } from "../../app/read-failed";
 import { adminRolesQuery } from "../../app/shell";
 import { RowAction } from "../../ui/icons";
@@ -71,7 +71,7 @@ export function RolesCard({
   held: Set<string>;
   canManage: boolean;
   onChanged: () => Promise<void>;
-  run: (action: () => Promise<void>) => Promise<void>;
+  run: (action: () => Promise<void>, done: string | null) => Promise<void>;
 }) {
   const [open, setOpen] = useState(false);
   const [name, setName] = useState("");
@@ -145,7 +145,7 @@ export function RolesCard({
                               { name: `${role.name} copy` },
                             );
                             await onChanged();
-                          });
+                          }, "Role duplicated.");
                         }}
                       >
                         Duplicate {role.name}
@@ -192,7 +192,7 @@ export function RolesCard({
             else await memberWrite("/api/roles", "POST", payload);
             setOpen(false);
             await onChanged();
-          }).finally(() => setSaving(false));
+          }, "Role saved.").finally(() => setSaving(false));
         }}
       >
         <Input label="Role name" value={name} onChange={(event) => setName(event.currentTarget.value)} />
@@ -234,7 +234,7 @@ export function RolesCard({
           void run(async () => {
             await memberWrite(`/api/roles/${role.id}`, "DELETE", null);
             await onChanged();
-          });
+          }, "Role deleted.");
         }}
       />
     </Stack>
@@ -268,10 +268,16 @@ export function RolesPage() {
   const held = choicesFor(actorRoleId, roleList);
   const canManage = canManageRoles(actorRoleId, roleList);
 
-  async function run(action: () => Promise<void>) {
+  // A mutation, so the shell says when it worked; the page shows its own error.
+  const write = useWrite((job: { action: () => Promise<void>; done: string | null }) => job.action(), [], {
+    shown: true,
+    done: (_data, job) => job.done,
+  });
+
+  async function run(action: () => Promise<void>, done: string | null) {
     try {
       setError("");
-      await action();
+      await write.mutateAsync({ action, done });
     } catch (err) {
       setError(err instanceof Error ? err.message : String(err));
     }

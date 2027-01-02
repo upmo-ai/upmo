@@ -20,6 +20,16 @@ function renderAt(path: string, client: ApiClient = createStubApi()) {
   );
 }
 
+function toaster(): HTMLElement {
+  const root = document.querySelector<HTMLElement>(".upmo-toaster");
+  if (!root) throw new Error("no .upmo-toaster");
+  return root;
+}
+
+async function toastSays(text: string) {
+  await waitFor(() => expect(toaster().textContent).toContain(text));
+}
+
 describe("security", () => {
   beforeEach(() => {
     localStorage.clear();
@@ -58,6 +68,7 @@ describe("security", () => {
     await waitFor(() => {
       expect(within(passkeyItem).getByRole("button", { name: "Remove" }).getAttribute("aria-disabled")).toBeNull();
     });
+    await toastSays("Password saved.");
     expect(screen.queryByText(lastPasskeyReason)).toBeNull();
 
     act(() => {
@@ -70,6 +81,7 @@ describe("security", () => {
     await waitFor(() => {
       expect(screen.queryByText("Laptop")).toBeNull();
     });
+    await toastSays("Passkey removed.");
 
     const removePassword = screen.getByRole("button", { name: "Remove password" }) as HTMLButtonElement;
     expect(removePassword.disabled).toBe(true);
@@ -88,6 +100,7 @@ describe("security", () => {
       screen.getByRole("button", { name: "Confirm passkey" }).click();
     });
     expect(await screen.findByText("Phone")).toBeTruthy();
+    await toastSays("Passkey added.");
 
     const phoneItem = (await screen.findByText("Phone")).closest("li")!;
     act(() => {
@@ -98,6 +111,23 @@ describe("security", () => {
       screen.getByRole("button", { name: "Save name" }).click();
     });
     expect(await screen.findByText("Pocket")).toBeTruthy();
+    await toastSays("Passkey renamed.");
+  });
+
+  it("UPM-600 says when the password is removed", async () => {
+    renderAt("/security");
+    expect(await screen.findByText("Laptop")).toBeTruthy();
+    fireEvent.click(screen.getByRole("button", { name: "Set password" }));
+    const setDialog = await screen.findByRole("dialog", { name: "Set a password?" });
+    fireEvent.change(within(setDialog).getByLabelText("New password"), { target: { value: "correct horse battery" } });
+    fireEvent.click(within(setDialog).getByRole("button", { name: "Set password" }));
+    await toastSays("Password saved.");
+
+    fireEvent.click(await screen.findByRole("button", { name: "Remove password" }));
+    const removeDialog = await screen.findByRole("dialog", { name: "Remove your password?" });
+    fireEvent.click(within(removeDialog).getByRole("button", { name: "Remove password" }));
+    await toastSays("Password removed.");
+    expect(await screen.findByText("No password is set.")).toBeTruthy();
   });
 
   it("returns passkey copies and keeps the last way to sign in", async () => {
@@ -467,6 +497,7 @@ describe("security on the brain, ending sessions", () => {
     expect(history.location.pathname).toBe("/login");
     // Any read that was still on its way answers 401 now; give it the time to land.
     await act(() => new Promise((resolve) => setTimeout(resolve, 50)));
+    expect(document.body.textContent).not.toContain("Session ended.");
     expect(sessionStorage.getItem("upmo.return")).toBeNull();
     expect(sessionStorage.getItem("upmo.clip.return")).toBeNull();
 
@@ -549,6 +580,15 @@ describe("security on the brain, ending sessions", () => {
     expect(history.location.pathname).toBe("/security");
     expect(sessionStorage.getItem("upmo.return")).toBeNull();
     expect(isSigningOut()).toBe(false);
+  });
+
+  it("UPM-600 logging out another session says Session ended.", async () => {
+    const fetcher = stubSessions({});
+    const history = renderSecurity();
+    fireEvent.click(within(await sessionRow("Phone")).getByRole("button", { name: "Log out" }));
+    await toastSays("Session ended.");
+    expect(history.location.pathname).toBe("/security");
+    expect(deletes(fetcher)).toEqual(["/api/sessions/s-phone"]);
   });
 
   it("UPM-535 shows an error and keeps the list when a session cannot be logged out", async () => {
@@ -689,6 +729,7 @@ describe("UPM-532 security on the brain, when the step-up is canceled", () => {
     fireEvent.click(within(password).getByRole("button", { name: "Confirm password" }));
 
     await waitFor(() => expect(screen.queryByRole("dialog")).toBeNull());
+    await toastSays("Password saved.");
     expect(calls.filter((call) => call.path === "/api/password")).toEqual([
       { method: "PUT", path: "/api/password", body: { password: "a much longer password" } },
       { method: "PUT", path: "/api/password", body: { password: "a much longer password" } },
@@ -723,6 +764,81 @@ describe("UPM-532 security on the brain, when the step-up is canceled", () => {
     await screen.findByText("Desk key");
     fireEvent.click(addPasskeyButton());
     expect(await notice()).toBe("The passkey prompt was canceled. Try again.");
+  });
+});
+
+describe("UPM-600 security messages on the brain", () => {
+  /** ada with Desk key and a password on a fresh session; `change` answers PATCH and DELETE /api/passkeys/pk-1. */
+  function stubPasskeys(change: () => Response) {
+    vi.stubGlobal("PublicKeyCredential", {
+      parseRequestOptionsFromJSON: (value: unknown) => value,
+      parseCreationOptionsFromJSON: (value: unknown) => value,
+    });
+    const { platform, userAgent } = navigator;
+    const create = vi.fn<() => Promise<unknown>>(async () => ({ toJSON: () => ({ id: "cred-2" }) }));
+    vi.stubGlobal("navigator", { platform, userAgent, credentials: { get: create, create } });
+    vi.stubGlobal(
+      "fetch",
+      vi.fn<typeof fetch>(async (input, init) => {
+        const path = String(input);
+        const method = init?.method ?? "GET";
+        if (path === "/api/passkeys" && method === "GET") {
+          return Response.json([{ id: "pk-1", name: "Desk key", added: "2026-12-01T10:00:00Z", last_used: null }]);
+        }
+        if (path === "/api/sessions") return Response.json([]);
+        if (path === "/api/session") {
+          return Response.json({ user_id: "ada", has_password: true, sign_in_method: "passkey", passkey_count: 1 });
+        }
+        if (path === "/api/passkeys/options") return Response.json({ publicKey: {} });
+        if (path === "/api/passkeys/finish") return new Response(null, { status: 204 });
+        if (path === "/api/passkeys/pk-1") return change();
+        return shellRead(path) ?? new Response(null, { status: 404 });
+      }),
+    );
+  }
+
+  async function renameDeskKey() {
+    const item = (await screen.findByText("Desk key")).closest("li")!;
+    fireEvent.click(within(item).getByRole("button", { name: "Edit" }));
+    fireEvent.change(screen.getByLabelText("New name for Desk key"), { target: { value: "Desk" } });
+    fireEvent.click(screen.getByRole("button", { name: "Save name" }));
+  }
+
+  beforeEach(() => {
+    localStorage.clear();
+  });
+
+  afterEach(() => {
+    cleanup();
+    vi.unstubAllGlobals();
+  });
+
+  it("UPM-600 says when a live passkey is added or renamed", async () => {
+    stubPasskeys(() => new Response(null, { status: 204 }));
+    renderLive();
+    expect(await screen.findByText("Desk key")).toBeTruthy();
+    const section = screen.getByRole("list", { name: "Passkeys" }).parentElement!;
+    fireEvent.click(within(section).getByRole("button", { name: "Add passkey" }));
+    await toastSays("Passkey added.");
+
+    await renameDeskKey();
+    await toastSays("Passkey renamed.");
+  });
+
+  it("UPM-600 words a failed passkey rename or remove", async () => {
+    stubPasskeys(() => Response.json({ error: "conflict" }, { status: 409 }));
+    renderLive();
+    await renameDeskKey();
+    await toastSays("Could not rename the passkey. Try again.");
+
+    const item = screen.getByRole("list", { name: "Passkeys" }).querySelector("li")!;
+    fireEvent.click(within(item).getByRole("button", { name: "Cancel" }));
+    const row = (await screen.findByText("Desk key")).closest("li")!;
+    fireEvent.click(within(row).getByRole("button", { name: "Remove" }));
+    const dialog = await screen.findByRole("dialog", { name: "Remove the Desk key passkey?" });
+    fireEvent.click(within(dialog).getByRole("button", { name: "Remove passkey" }));
+    await toastSays("Could not remove the passkey. Try again.");
+    expect(toaster().textContent).not.toContain("passkey 409");
   });
 });
 

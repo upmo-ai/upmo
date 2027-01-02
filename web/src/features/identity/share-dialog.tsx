@@ -163,6 +163,7 @@ function ShareDialogBody({
 
   const save = useWrite((update: ShareUpdate) => saveFn(objectId, update), [key], {
     shown: true,
+    done: "Sharing saved.",
     onSuccess: () => setProblem(""),
     onError: (cause) => setProblem(problemText(cause, "save", objectLabel)),
   });

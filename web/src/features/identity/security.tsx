@@ -38,6 +38,22 @@ type PasswordMode = "set" | "change" | "remove";
 const sessionNotEnded = "Could not log out that session. Try again.";
 const sessionsNotEnded = "Could not log out everywhere. Try again.";
 
+/** What a failed passkey change says: the step-up's own sentence, a canceled or unsupported prompt, else the fallback. */
+export function passkeyProblem(err: unknown, fallback = "Try again."): string {
+  return err instanceof StepUpCanceled || err instanceof StepUpRefused
+    ? err.message
+    : isCanceled(err)
+      ? "The passkey prompt was canceled. Try again."
+      : isUnsupported(err)
+        ? unsupportedSentence
+        : fallback;
+}
+
+/** The same failure with a worded message. A BrainError keeps its status and code, so a signed-out session still goes to sign in. */
+export function reworded(cause: unknown, sentence: string): Error {
+  return cause instanceof BrainError ? new BrainError(cause.status, cause.error, sentence) : new Error(sentence);
+}
+
 const passwordCopy: Record<PasswordMode, { title: string; body: string; action: string }> = {
   set: {
     title: "Set a password?",
@@ -103,7 +119,8 @@ export function SecurityPage() {
     }
   };
   const endSession = useMutation({
-    meta: { shown: true },
+    // This device's own session leaves for /login and says nothing.
+    meta: { shown: true, done: (result: unknown) => (result === "ended" ? "Session ended." : null) },
     mutationFn: async (item: LiveSession) => {
       const response = await fetch(`/api/sessions/${item.id}`, { method: "DELETE", credentials: "include" });
       if (response.status === 401 || (response.ok && item.current)) return "signed out";
@@ -161,6 +178,7 @@ export function SecurityPage() {
     [PASSKEYS_KEY, SESSION_KEY],
     {
       shown: true,
+      done: "Passkey added.",
       onSuccess: async () => {
         setAdding(false);
         setAddName("Passkey");
@@ -169,29 +187,23 @@ export function SecurityPage() {
         await queryClient.invalidateQueries({ queryKey: ["live-sessions"] });
       },
       onError: (err) => {
-        setNotice(
-          err instanceof StepUpCanceled || err instanceof StepUpRefused
-            ? err.message
-            : isCanceled(err)
-              ? "The passkey prompt was canceled. Try again."
-              : isUnsupported(err)
-                ? unsupportedSentence
-                : "Try again.",
-        );
+        setNotice(passkeyProblem(err));
       },
     },
   );
   const rename = useWrite(
     async () => {
       if (!renameId) throw new Error("Passkey missing.");
-      if (live) {
-        await renamePasskey(renameId, renameName);
-        return;
+      try {
+        if (live) await renamePasskey(renameId, renameName);
+        else await api.passkeys.rename(renameId, renameName);
+      } catch (cause) {
+        throw reworded(cause, passkeyProblem(cause, "Could not rename the passkey. Try again."));
       }
-      await api.passkeys.rename(renameId, renameName);
     },
     [PASSKEYS_KEY],
     {
+      done: "Passkey renamed.",
       onSuccess: async () => {
         setRenameId(null);
         await queryClient.invalidateQueries({ queryKey: ["live-passkeys"] });
@@ -201,14 +213,16 @@ export function SecurityPage() {
   const remove = useWrite(
     async () => {
       if (!removeId) throw new Error("Passkey missing.");
-      if (live) {
-        await removePasskey(removeId);
-        return;
+      try {
+        if (live) await removePasskey(removeId);
+        else await api.passkeys.remove(removeId);
+      } catch (cause) {
+        throw reworded(cause, passkeyProblem(cause, "Could not remove the passkey. Try again."));
       }
-      await api.passkeys.remove(removeId);
     },
     [PASSKEYS_KEY, SESSION_KEY],
     {
+      done: "Passkey removed.",
       onSuccess: async () => {
         setRemoveId(null);
         await queryClient.invalidateQueries({ queryKey: ["live-passkeys"] });
@@ -224,12 +238,13 @@ export function SecurityPage() {
         lastUsed: item.last_used ?? item.added,
       }))
     : (passkeys.data ?? []);
+  // The mode is the variable, so the message reads the mode the save ran with.
   const savePassword = useMutation({
-    meta: { shown: true },
-    mutationFn: async () => {
-      if (live) return saveLivePassword(passwordMode, passwordDraft);
-      if (passwordMode === "set") return api.password.set();
-      if (passwordMode === "change") return api.password.change();
+    meta: { shown: true, done: (_data: unknown, mode: unknown) => (mode === "remove" ? "Password removed." : "Password saved.") },
+    mutationFn: async (mode: PasswordMode | null) => {
+      if (live) return saveLivePassword(mode, passwordDraft);
+      if (mode === "set") return api.password.set();
+      if (mode === "change") return api.password.change();
       return api.password.remove();
     },
     onSuccess: async () => {
@@ -410,7 +425,7 @@ export function SecurityPage() {
           setPasswordMode(null);
           setPasswordDraft("");
         }}
-        onConfirm={() => savePassword.mutate()}
+        onConfirm={() => savePassword.mutate(passwordMode)}
       >
         {passwordNeedsValue ? (
           <Input

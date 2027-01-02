@@ -3,7 +3,7 @@ import { useQuery } from "@tanstack/react-query";
 import { useState } from "react";
 import { Button, Input, LoadError, PageHeader, Table } from "@upmo-ai/components";
 
-import { useApi } from "../../app/api";
+import { useApi, useWrite } from "../../app/api";
 import { readFailed } from "../../app/read-failed";
 import {
   type LiveMember,
@@ -67,10 +67,16 @@ export function TeamsPage() {
   const teamList: LiveTeam[] = live ? (teams.data ?? []) : (stubTeams.data ?? []);
   const failed = [teams, members].filter(readFailed);
 
-  async function run(action: () => Promise<void>) {
+  // A mutation, so the shell says when it worked; the page shows its own error.
+  const write = useWrite((job: { action: () => Promise<void>; done: string | null }) => job.action(), [], {
+    shown: true,
+    done: (_data, job) => job.done,
+  });
+
+  async function run(action: () => Promise<void>, done: string | null) {
     try {
       setError("");
-      await action();
+      await write.mutateAsync({ action, done });
     } catch (err) {
       setError(err instanceof Error ? err.message : String(err));
     }
@@ -103,7 +109,7 @@ export function TeamsPage() {
               await memberWrite("/api/teams", "POST", { name: teamName.trim() });
               setTeamName("");
               await teams.refetch();
-            });
+            }, "Team created.");
           }}
         >
           <Group gap="sm" align="flex-end">
