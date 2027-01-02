@@ -1268,11 +1268,14 @@ export function createStubApi(options: StubOptions = {}): ApiClient {
         },
         async put(connector, input) {
           const grant = ownConnectorFor(connector);
-          if (!rulePolicies.includes(input.read) || !rulePolicies.includes(input.change)) {
+          // A rule that is not sent stays as stored; neither, or an unknown one, is refused.
+          const { read, change } = input;
+          const valid = (rule: RulePolicy | undefined) => rule === undefined || rulePolicies.includes(rule);
+          if ((read === undefined && change === undefined) || !valid(read) || !valid(change)) {
             throw new BrainError(400, "bad_request", "Choose allow, ask or block.");
           }
-          connectorReadRules.set(connector, input.read);
-          grant.changes = input.change;
+          if (read !== undefined) connectorReadRules.set(connector, read);
+          if (change !== undefined) grant.changes = change;
           return connectorRulesFor(connector);
         },
       },

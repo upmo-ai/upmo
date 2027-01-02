@@ -2162,3 +2162,37 @@ describe("createBrainApi session", () => {
     await expect(createBrainApi().session.get()).rejects.toMatchObject({ name: "BrainError", status: 0 });
   });
 });
+
+describe("connector rules", () => {
+  it("UPM-219 reads and saves connector rules on the brain", async () => {
+    const requests: Array<{ path: string; method?: string; body: BodyInit | null | undefined }> = [];
+    let answer: unknown = { read: "allow", change: "ask", delete: "ask" };
+    vi.stubGlobal(
+      "fetch",
+      vi.fn<typeof fetch>(async (input: RequestInfo | URL, init?: RequestInit) => {
+        const path = String(input);
+        if (path.startsWith("/api/connectors/")) requests.push({ path, method: init?.method, body: init?.body });
+        return Response.json(answer);
+      }),
+    );
+    try {
+      const api = createBrainApi();
+      expect(await api.connectors.rules.get("github")).toEqual({ read: "allow", change: "ask", delete: "ask" });
+      answer = { read: "allow", change: "block", delete: "ask" };
+      expect(await api.connectors.rules.put("github", { change: "block" })).toEqual({
+        read: "allow",
+        change: "block",
+        delete: "ask",
+      });
+      expect(requests).toEqual([
+        { path: "/api/connectors/github/rules", method: undefined, body: undefined },
+        { path: "/api/connectors/github/rules", method: "PUT", body: '{"change":"block"}' },
+      ]);
+
+      answer = { read: "allow", change: "ask", delete: "allow" };
+      await expect(api.connectors.rules.get("github")).rejects.toThrow("The brain sent an unknown delete.");
+    } finally {
+      vi.unstubAllGlobals();
+    }
+  });
+});

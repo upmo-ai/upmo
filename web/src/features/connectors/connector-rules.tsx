@@ -1,5 +1,5 @@
 import { Group, Stack, Text } from "@mantine/core";
-import { useQuery } from "@tanstack/react-query";
+import { useQuery, useQueryClient } from "@tanstack/react-query";
 import { useId, useState } from "react";
 import { Badge, Button, Dialog, SegmentedControl, StatusAlert } from "@upmo-ai/components";
 
@@ -68,6 +68,10 @@ export function saveProblem(error: Error): string {
   return error.message === "" ? rulesNotSaved : error.message;
 }
 
+// The card's change policy and the rules are one value, so a rules write reads
+// both again: the connectors tree and the live grant list.
+const rulesWriteKeys = [CONNECTORS_KEY, ["connectors-live-data"]] as const;
+
 /**
  * The current rule for each action class of one connector, with an icon button
  * that opens the editor. Rules come from the API only; nothing is assumed
@@ -77,18 +81,33 @@ export function ConnectorRulesRow({
   connector,
   name,
   readOnly = false,
+  locked = false,
 }: {
   connector: string;
   name: string;
   /** A global connector: its rules are shown with a Global marker and no editor. */
   readOnly?: boolean;
+  /** The person may not change connectors now: no editor, and an open one closes. */
+  locked?: boolean;
 }) {
   const api = useApi();
+  const queryClient = useQueryClient();
   const [editing, setEditing] = useState(false);
+  // The connector was gone when a save was tried: closing the editor reads the grants again.
+  const [gone, setGone] = useState(false);
+  // Closed for good, so the editor does not reopen when the lock lifts.
+  if (locked && editing) setEditing(false);
   const rules = useQuery({
     queryKey: connectorRulesQueryKey(connector),
     queryFn: () => api.connectors.rules.get(connector),
   });
+
+  const close = () => {
+    setEditing(false);
+    if (!gone) return;
+    setGone(false);
+    for (const key of rulesWriteKeys) void queryClient.invalidateQueries({ queryKey: key });
+  };
 
   if (rules.isPending) {
     return (
@@ -119,7 +138,7 @@ export function ConnectorRulesRow({
             </Badge>
           ) : null}
         </Group>
-        {readOnly ? null : (
+        {readOnly || locked ? null : (
           <RowAction
             label={`Edit rules for ${name}`}
             concept="action.edit"
@@ -132,13 +151,14 @@ export function ConnectorRulesRow({
           Global connector. The workspace manages its rules, so they are read only.
         </Text>
       ) : null}
-      {editing && !readOnly ? (
-        <Dialog opened onClose={() => setEditing(false)} title={`${name} rules`}>
+      {editing && !readOnly && !locked ? (
+        <Dialog opened onClose={close} title={`${name} rules`}>
           <RulesForm
             connector={connector}
             name={name}
             saved={current}
-            onClose={() => setEditing(false)}
+            onClose={close}
+            onGone={() => setGone(true)}
           />
         </Dialog>
       ) : null}
@@ -159,30 +179,41 @@ function RulesForm({
   name,
   saved,
   onClose,
+  onGone,
 }: {
   connector: string;
   name: string;
   saved: ConnectorRules;
   onClose: () => void;
+  /** The save answered 404: the connector was removed meanwhile. */
+  onGone: () => void;
 }) {
   const api = useApi();
   const hintId = useId();
-  const [draft, setDraft] = useState<ConnectorRulesInput>({ read: saved.read, change: saved.change });
+  // Only the rules the person touched. An untouched rule shows the saved one,
+  // so a rule read again in the background is never sent back.
+  const [draft, setDraft] = useState<ConnectorRulesInput>({});
   const [failure, setFailure] = useState("");
 
   const save = useWrite(
     (input: ConnectorRulesInput) => api.connectors.rules.put(connector, input),
-    // The whole connectors tree, so the card's change policy and the rules
-    // are read again together.
-    [CONNECTORS_KEY],
+    rulesWriteKeys,
     {
       shown: true,
       onSuccess: onClose,
-      onError: (cause) => setFailure(saveProblem(cause)),
+      onError: (cause) => {
+        if (cause instanceof BrainError && cause.status === 404) onGone();
+        setFailure(saveProblem(cause));
+      },
     },
   );
 
-  const dirty = draft.read !== saved.read || draft.change !== saved.change;
+  // A touched rule that matches the saved one is not sent.
+  const changes: ConnectorRulesInput = {
+    ...(draft.read !== undefined && draft.read !== saved.read ? { read: draft.read } : {}),
+    ...(draft.change !== undefined && draft.change !== saved.change ? { change: draft.change } : {}),
+  };
+  const dirty = Object.keys(changes).length > 0;
 
   return (
     <form
@@ -191,7 +222,7 @@ function RulesForm({
         event.preventDefault();
         if (!dirty || save.isPending) return;
         setFailure("");
-        save.mutate(draft);
+        save.mutate(changes);
       }}
     >
       <Stack gap="md">
@@ -212,12 +243,12 @@ function RulesForm({
               aria-describedby={`${hintId}-${item.key}`}
               fullWidth
               data={policyChoices}
-              value={draft[item.key]}
+              value={draft[item.key] ?? saved[item.key]}
               disabled={save.isPending}
               onChange={(value) => {
                 if (!isPolicy(value)) return;
                 setFailure("");
-                setDraft({ ...draft, [item.key]: value });
+                setDraft({ ...draft, [item.key]: value === saved[item.key] ? undefined : value });
               }}
             />
           </Stack>

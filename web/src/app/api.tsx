@@ -121,9 +121,10 @@ export type ConnectorRules = {
   delete: "ask";
 };
 
+/** The rules to save. A rule that is not sent stays as stored. */
 export type ConnectorRulesInput = {
-  read: RulePolicy;
-  change: RulePolicy;
+  read?: RulePolicy;
+  change?: RulePolicy;
 };
 
 export type ProviderPlanKind = "metered" | "subscription" | "local";
@@ -793,10 +794,12 @@ export interface ApiClient {
       /** GET /api/connectors/{id}/rules. 404 when the connector is not connected. */
       get(connector: string): Promise<ConnectorRules>;
       /**
-       * PUT /api/connectors/{id}/rules {read, change}. Delete is not sent: it
-       * stays at ask. 404 when the connector is not connected, 403 for a global
-       * connector, 400 for an unknown policy. A refusal is a BrainError and
-       * does not end the session.
+       * PUT /api/connectors/{id}/rules {read?, change?}. A rule that is not
+       * sent stays as stored; delete is never sent and stays at ask. 404 when
+       * the connector is not connected, 403 for any refused write (a global
+       * connector, the member connectors switch, an ended session), 400 for an
+       * unknown policy or neither rule. A refusal is a BrainError and does not
+       * end the session.
        */
       put(connector: string, rules: ConnectorRulesInput): Promise<ConnectorRules>;
     };

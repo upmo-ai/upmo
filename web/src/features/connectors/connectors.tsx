@@ -226,14 +226,12 @@ function ConnectorsView({ live }: { live: boolean }) {
                   }
                   onDisconnect={locked ? undefined : () => setDisconnectTarget(grant)}
                 />
-                {live ? (
-                  // Rules are not served by the live API yet, so none are shown.
-                  <Text size="xs" c="dimmed">
-                    Rules are not available.
-                  </Text>
-                ) : (
-                  <ConnectorRulesRow connector={grant.connector} name={tool.name} readOnly={global} />
-                )}
+                <ConnectorRulesRow
+                  connector={grant.connector}
+                  name={tool.name}
+                  readOnly={global}
+                  locked={connectorsOff}
+                />
               </Stack>
             );
           })}
