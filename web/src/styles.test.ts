@@ -1,5 +1,6 @@
 import { readdirSync, readFileSync } from "node:fs";
 import { join } from "node:path";
+import * as ds from "@upmo-ai/components";
 import { describe, expect, it } from "vitest";
 
 const src = "src";
@@ -44,5 +45,16 @@ describe("styles", () => {
       const hit = readFileSync(path, "utf8").match(color);
       expect(hit ? `${path} ${hit[0]}` : "").toBe("");
     }
+  });
+
+  it("TestWebDesignSystem230Version", () => {
+    for (const name of ["brand", "brands", "components", "icons", "theme", "tokens"]) {
+      const pkg = JSON.parse(readFileSync(join("node_modules", "@upmo-ai", name, "package.json"), "utf8"));
+      expect(`${name} ${pkg.version}`).toBe(`${name} 2.3.0`);
+    }
+  });
+
+  it("TestWebLoadErrorExported", () => {
+    expect(typeof (ds as Record<string, unknown>).LoadError).toBe("function");
   });
 });
