@@ -294,6 +294,9 @@ func NewUsage(pool *pgxpool.Pool) app.UsageService {
 	return app.UsageService{Store: postgres.Usage{Pool: pool}}
 }
 
+// EmbedSizeHeader carries the refused vector size on a test RPC.
+const EmbedSizeHeader = httpapi.EmbedSizeHeader
+
 // NewEmbeddingSettings is the use case behind the embedding-model setting.
 func NewEmbeddingSettings(pool *pgxpool.Pool) app.EmbeddingSettings {
 	return app.EmbeddingSettings{

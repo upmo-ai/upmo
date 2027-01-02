@@ -8,7 +8,7 @@ import (
 )
 
 // EmbedDim is the only vector length the embed route returns. Facts store
-// halfvec(1024); any other length is refused.
+// halfvec(1024), with shorter vectors padded with zeros.
 const EmbedDim = 1024
 
 // MaxEmbedInputs is the most texts one embed call accepts.
@@ -64,12 +64,24 @@ func CheckEmbedInputs(inputs []string) error {
 	return nil
 }
 
+// EmbedTooWide records the provider's actual vector size.
+type EmbedTooWide int
+
+func (e EmbedTooWide) Error() string {
+	return fmt.Sprintf("%s: dimension %d, want %d", ErrEmbedVector, e, EmbedDim)
+}
+
+func (e EmbedTooWide) Unwrap() error { return ErrEmbedVector }
+
 // CheckEmbeddings requires one finite, non-zero vector of EmbedDim per input.
 func CheckEmbeddings(n int, vectors [][]float32) error {
 	if len(vectors) != n {
 		return fmt.Errorf("%w: count %d, want %d", ErrEmbedVector, len(vectors), n)
 	}
 	for _, v := range vectors {
+		if len(v) > EmbedDim {
+			return EmbedTooWide(len(v))
+		}
 		if len(v) != EmbedDim {
 			return fmt.Errorf("%w: dimension %d, want %d", ErrEmbedVector, len(v), EmbedDim)
 		}

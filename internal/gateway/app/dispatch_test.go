@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"net/http"
 	"net/http/httptest"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -316,6 +317,47 @@ func TestDispatchEmbedReturnsModelAndVectors(t *testing.T) {
 	}
 }
 
+func TestDispatchEmbedSizes(t *testing.T) {
+	house := domain.Account{ID: "h", Adapter: "fake", CredentialRef: "house", House: true}
+	r := domain.Route{Name: "embed", Capability: domain.CapEmbed,
+		Links: []domain.Link{{Position: 1, Account: house, Model: "m"}}}
+	e := &scriptEmbedder{}
+	disp := Dispatch{
+		Routes:  memRoutes{r},
+		Secrets: memSecrets{map[string]string{"house": "secret"}},
+		Embed:   map[string]Embedder{"fake": e},
+	}
+	want := make([]float32, 1024)
+	want[0], want[1] = 3, 4
+	wide := make([]float32, 1536)
+	wide[0] = 1
+	for _, tc := range []struct {
+		name   string
+		vector []float32
+		valid  bool
+	}{
+		{"short", []float32{3, 4, 0}, true},
+		{"full", slices.Clone(want), true},
+		{"wide", wide, false},
+		{"empty", []float32{}, false},
+		{"zero", []float32{0, 0, 0}, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			e.vectors = [][]float32{tc.vector, slices.Clone(tc.vector)}
+			model, got, err := disp.EmbedCall(t.Context(), "embed", "", domain.Principal{}, []string{"a", "b"})
+			if !tc.valid {
+				if !errors.Is(err, domain.ErrEmbedVector) {
+					t.Fatalf("got %v, want ErrEmbedVector", err)
+				}
+				return
+			}
+			if err != nil || model != "m" || len(got) != 2 || !slices.Equal(got[0], want) || !slices.Equal(got[1], want) {
+				t.Fatalf("model=%q vectors=%d err=%v, want two padded vectors", model, len(got), err)
+			}
+		})
+	}
+}
+
 func TestDispatchEmbedSkipsWrongDimension(t *testing.T) {
 	first := domain.Account{ID: "1", Adapter: "wide", CredentialRef: "house", House: true}
 	second := domain.Account{ID: "2", Adapter: "ok", CredentialRef: "house", House: true}
@@ -326,7 +368,8 @@ func TestDispatchEmbedSkipsWrongDimension(t *testing.T) {
 			{Position: 2, Account: second, Model: "model-a", RetryBudget: 0},
 		},
 	}
-	wide := &scriptEmbedder{vectors: [][]float32{{1, 0, 0}}}
+	wide := &scriptEmbedder{vectors: [][]float32{make([]float32, 1536)}}
+	wide.vectors[0][0] = 1
 	good := &scriptEmbedder{vectors: [][]float32{unitVector()}}
 	disp := Dispatch{
 		Routes:  memRoutes{r},

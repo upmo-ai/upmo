@@ -1577,6 +1577,7 @@ func TestEmbedDimensions(t *testing.T) {
 	}{
 		{"gemini", "https://generativelanguage.googleapis.com/v1beta/openai", true},
 		{"openai", "https://api.openai.com", true},
+		{"azure", "https://x.openai.azure.com", true},
 		{"custom", server.URL, false},
 		{"mistral", "https://api.mistral.ai", false},
 	} {

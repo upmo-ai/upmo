@@ -11,6 +11,7 @@ import (
 	"io"
 	"net/http"
 	"net/url"
+	"strconv"
 	"strings"
 
 	gatewayapi "github.com/upmo-ai/upmo/internal/gateway"
@@ -45,7 +46,12 @@ type ReindexCall struct{ client Client }
 
 // HTTPError keeps the gateway status for worker jobs that have distinct
 // failure handling for a refused reindex account.
-type HTTPError struct{ Status int }
+type HTTPError struct {
+	Status    int
+	embedSize int
+}
+
+func (e HTTPError) EmbedSize() int { return e.embedSize }
 
 func (e HTTPError) Error() string { return fmt.Sprintf("knowledge: gateway %d", e.Status) }
 
@@ -203,7 +209,11 @@ func (c Client) send(ctx context.Context, path string, body any, limit int64) ([
 	}
 	defer func() { _ = res.Body.Close() }()
 	if res.StatusCode != http.StatusOK {
-		return nil, HTTPError{Status: res.StatusCode}
+		refused := HTTPError{Status: res.StatusCode}
+		if path == pathEmbed && res.StatusCode == http.StatusUnprocessableEntity {
+			refused.embedSize, _ = strconv.Atoi(res.Header.Get(gatewayapi.EmbedSizeHeader))
+		}
+		return nil, refused
 	}
 	payload, err := io.ReadAll(io.LimitReader(res.Body, limit))
 	if err != nil {

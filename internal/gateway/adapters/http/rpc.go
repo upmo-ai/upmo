@@ -795,7 +795,11 @@ func (h Handler) embed(w http.ResponseWriter, r *http.Request) {
 			if h.Log != nil {
 				h.Log.Warn("gateway embedding test failed", "status", http.StatusUnprocessableEntity)
 			}
-			httpserver.Fail(w, nil, err.Error(), http.StatusUnprocessableEntity, err)
+			var wide domain.EmbedTooWide
+			if errors.As(err, &wide) {
+				w.Header().Set(EmbedSizeHeader, fmt.Sprint(int(wide)))
+			}
+			httpserver.Fail(w, nil, domain.ErrTestEmbedding.Error(), http.StatusUnprocessableEntity, err)
 			return
 		}
 		if body.Test != nil && h.Log != nil {
