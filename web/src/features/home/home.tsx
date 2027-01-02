@@ -15,7 +15,7 @@ import {
   useWrite,
 } from "../../app/api";
 import { useLivePollMs } from "../../app/account-stream";
-import { readFailed } from "../../app/shell";
+import { readFailed } from "../../app/read-failed";
 import { Section } from "../../ui/section";
 import { pickableAgents } from "../chat/picks";
 import { NOTIFICATION_LIMIT } from "../notifications/types";

@@ -27,7 +27,8 @@ import {
   type ChatPicks,
   type ChatSummary,
 } from "../../app/api";
-import { adminRolesQuery, membersQuery, readFailed, signedInRow } from "../../app/shell";
+import { readFailed } from "../../app/read-failed";
+import { adminRolesQuery, membersQuery, signedInRow } from "../../app/shell";
 import { choicesFor } from "../identity/members";
 import { canAccessAdminPath, sampleAdminPermissions } from "../identity/rules";
 import { ShareDialog } from "../identity/share-dialog";

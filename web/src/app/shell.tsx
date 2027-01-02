@@ -36,6 +36,7 @@ import {
 
 import { AccountStreamProvider } from "./account-stream";
 import { membersQueryKey, sessionQueryKey, useApi, type ApiClient } from "./api";
+import { readFailed } from "./read-failed";
 import { choicesFor, liveJSON, type LiveRole } from "../features/identity/members";
 import { PasskeyOffer } from "../features/identity/passkey-offer";
 import { adminPathsFor, sampleAdminPermissions } from "../features/identity/rules";
@@ -106,11 +107,6 @@ export function adminRolesQuery() {
 export function signedInRow(members: Member[] | undefined, memberId: string | undefined): Member | null {
   const row = members?.find((member) => member.id === memberId);
   return row?.roleName ? row : null;
-}
-
-/** A read has failed until one succeeds. A retry with no cached data sets the query back to pending, so isError alone drops the error while it is read again. */
-export function readFailed(query: { isFetched: boolean; isSuccess: boolean }) {
-  return query.isFetched && !query.isSuccess;
 }
 
 function isCurrent(pathname: string, to: string) {
