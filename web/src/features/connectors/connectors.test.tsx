@@ -30,6 +30,17 @@ const NOTICE = "Not enforced yet. Agents do not use connectors yet, so these per
 const SUBTITLE = "GitHub, email, calendar and any MCP server. Choose what agents may do with each connector.";
 
 // A picker tile's accessible description: its adapter label, then its description (BrandTileGrid).
+function toaster(): HTMLElement {
+  const root = document.querySelector<HTMLElement>(".upmo-toaster");
+  if (!root) throw new Error("no .upmo-toaster");
+  return root;
+}
+
+/** The text shows in the shell's messages (.upmo-toaster). */
+async function toastSays(text: string) {
+  await waitFor(() => expect(within(toaster()).getByText(text)).toBeTruthy());
+}
+
 function tileDescription(name: string): string {
   const ids = screen.getByRole("button", { name }).getAttribute("aria-describedby") ?? "";
   return ids
@@ -159,6 +170,7 @@ describe("connectors", () => {
       expect(screen.getByTestId("connector-card-notion")).toBeTruthy();
       expect(screen.getByText("workspace/engineering")).toBeTruthy();
     });
+    await toastSays("Connector saved.");
   });
 
   it("can edit connector permissions via multi-step wizard", async () => {
@@ -199,6 +211,7 @@ describe("connectors", () => {
       expect(screen.getByRole("heading", { level: 1, name: "Connectors" })).toBeTruthy();
       expect(within(screen.getByTestId("connector-card-github")).getByText("Allow")).toBeTruthy();
     });
+    await toastSays("Connector saved.");
   });
 
   it("can disconnect a connector", async () => {
@@ -221,6 +234,7 @@ describe("connectors", () => {
     await waitFor(() => {
       expect(screen.queryByTestId("connector-card-slack")).toBeNull();
     });
+    await toastSays("Connector disconnected.");
   });
 
   it("keeps the first step locked and starts at Permissions in edit mode", async () => {
@@ -377,6 +391,7 @@ describe("connectors", () => {
     await waitFor(() => {
       expect(screen.queryByRole("dialog", { name: "GitHub rules" })).toBeNull();
     });
+    await toastSays("Rules saved.");
     const group = await screen.findByRole("group", { name: "GitHub rules" });
     await waitFor(() => {
       expect(within(group).getByText("Read: Block")).toBeTruthy();
@@ -1000,10 +1015,11 @@ describe("connectors", () => {
       screen.getByRole("button", { name: "Connect tool" }).click();
     });
 
-    // The wizard's own Error alert; the shell repeats the message in its own alert.
     expect((await screen.findByRole("alert", { name: "Error" })).textContent).toContain(
       "This connector is already added. Open it from Connectors to change its permissions.",
     );
+    expect(screen.getAllByText(/This connector is already added\./)).toHaveLength(1);
+    expect(toaster().children).toHaveLength(0);
     expect(history.location.pathname).toBe("/connectors/new");
   });
 
@@ -1024,10 +1040,11 @@ describe("connectors", () => {
       screen.getByRole("button", { name: "Save permissions" }).click();
     });
 
-    // The wizard's own Error alert; the shell repeats the message in its own alert.
     expect((await screen.findByRole("alert", { name: "Error" })).textContent).toContain(
       "This connector is no longer added. Add it again from Connectors.",
     );
+    expect(screen.getAllByText(/This connector is no longer added\./)).toHaveLength(1);
+    expect(toaster().children).toHaveLength(0);
     expect(history.location.pathname).toBe("/connectors/github/edit");
   });
 

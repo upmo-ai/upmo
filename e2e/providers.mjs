@@ -333,6 +333,7 @@ try {
   await priceDialog.getByLabel("Output (USD per 1M tokens)").fill("10");
   await priceDialog.getByRole("button", { name: "Save price" }).click();
   await priceDialog.waitFor({ state: "hidden" });
+  await page.locator(".upmo-toaster").getByText("Price saved.", { exact: true }).first().waitFor();
   await priceRow.getByText("Your price").first().waitFor();
   await priceRow.getByText("$2.50", { exact: true }).waitFor();
   await priceRow.getByText(/^Set by .+ on /).waitFor();

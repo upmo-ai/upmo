@@ -74,6 +74,7 @@ export function AgentsPage() {
 
   const remove = useWrite((id: string) => api.agents.remove(id), [AGENTS_KEY], {
     shown: true,
+    done: "Agent deleted.",
     onSuccess: () => setRemoving(null),
     onError: (cause) => setRemoveError(agentProblem(cause)),
   });
@@ -378,6 +379,7 @@ function AgentDialog({ agent, onClose }: { agent?: AgentProfile; onClose: () => 
     [AGENTS_KEY],
     {
       shown: true,
+      done: "Agent saved.",
       onSuccess: onClose,
       onError: (cause) => setFailure(agentProblem(cause)),
     },

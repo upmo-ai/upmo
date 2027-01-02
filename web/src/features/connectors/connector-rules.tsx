@@ -200,6 +200,7 @@ function RulesForm({
     rulesWriteKeys,
     {
       shown: true,
+      done: "Rules saved.",
       onSuccess: onClose,
       onError: (cause) => {
         if (cause instanceof BrainError && cause.status === 404) onGone();

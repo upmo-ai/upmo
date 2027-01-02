@@ -146,6 +146,7 @@ export function ConnectorForm({ mode, existing, grants, live }: ConnectorFormPro
   };
 
   const saveMutation = useMutation({
+    meta: { shown: true, done: "Connector saved." },
     mutationFn: async () => {
       setSubmitError("");
       const ids = resourceIdsInput

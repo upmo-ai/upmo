@@ -5,6 +5,7 @@ import { useState } from "react";
 import { Badge, Button, Dialog, Input, StatusAlert, Table } from "@upmo-ai/components";
 
 import {
+  BrainError,
   MEMBERS_KEY,
   PROVIDERS_KEY,
   providerPricingQueryKey,
@@ -19,6 +20,15 @@ import { formatDate } from "../identity/format";
 import { formatMicro, microToUsdText, sourceLabel, usdToMicro } from "./models";
 import { providerProblem } from "./rules";
 import { fetchCanShare, type ListedProvider } from "./sharing";
+
+/**
+ * A failed pricing-map save in providerProblem's words, for the shell's message.
+ * A BrainError keeps its status and error, so a lost session still goes to sign-in.
+ */
+function worded(cause: unknown): never {
+  if (cause instanceof BrainError) throw new BrainError(cause.status, cause.error, providerProblem(cause));
+  throw new Error(providerProblem(cause));
+}
 
 const rateNames: ReadonlyArray<{ rate: PriceRate; label: string }> = [
   { rate: "input", label: "Input" },
@@ -85,13 +95,13 @@ function PriceDialog({
 
   // meta.shown: the dialog words a failure itself.
   const save = useMutation({
-    meta: { shown: true },
+    meta: { shown: true, done: "Price saved." },
     mutationFn: (rates: MicroRates) => api.providers.setPrice(account.id, pricing.model, rates),
     onSuccess: done,
     onError: (error: unknown) => setProblem(providerProblem(error)),
   });
   const clear = useMutation({
-    meta: { shown: true },
+    meta: { shown: true, done: "Price cleared." },
     mutationFn: () => api.providers.clearPrice(account.id, pricing.model),
     onSuccess: done,
     onError: (error: unknown) => setProblem(providerProblem(error)),
@@ -175,8 +185,8 @@ function PriceRow({
   const [pricingModel, setPricingModel] = useState(account.pricing_models?.[model] ?? "");
   const queryClient = useQueryClient();
   const mapMutation = useMutation({
-    meta: { shown: true },
-    mutationFn: () => api.providers.setPricingMap(account.id, undefined, { [model]: pricingModel.trim() || null }),
+    meta: { done: "Price mapping saved." },
+    mutationFn: () => api.providers.setPricingMap(account.id, undefined, { [model]: pricingModel.trim() || null }).catch(worded),
     onSuccess: () => queryClient.invalidateQueries({ queryKey: providersQueryKey() }),
   });
   const override = view?.override;
@@ -277,8 +287,8 @@ export function ProviderPricesPage() {
   const vendors = useQuery({ queryKey: [...PROVIDERS_KEY, "vendors"], queryFn: () => api.providers.vendors() });
   const queryClient = useQueryClient();
   const saveProvider = useMutation({
-    meta: { shown: true },
-    mutationFn: () => api.providers.setPricingMap(providerId ?? "", pricingProvider, {}),
+    meta: { done: "Pricing provider saved." },
+    mutationFn: () => api.providers.setPricingMap(providerId ?? "", pricingProvider, {}).catch(worded),
     onSuccess: () => queryClient.invalidateQueries({ queryKey: providersQueryKey() }),
   });
 

@@ -265,7 +265,7 @@ function ProviderForm({ mode, vendors, existing }: ProviderFormProps) {
   // meta.shown: the form words a failure itself, so the shell banner does not
   // also print the brain's text.
   const saveMutation = useMutation({
-    meta: { shown: true },
+    meta: { shown: true, done: "Provider saved." },
     mutationFn: async () => {
       setSubmitError("");
 

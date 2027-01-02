@@ -18,6 +18,17 @@ function renderAgents(path = "/agents") {
   return history;
 }
 
+function toaster(): HTMLElement {
+  const root = document.querySelector<HTMLElement>(".upmo-toaster");
+  if (!root) throw new Error("no .upmo-toaster");
+  return root;
+}
+
+/** The text shows in the shell's messages (.upmo-toaster). */
+async function toastSays(text: string) {
+  await waitFor(() => expect(within(toaster()).getByText(text)).toBeTruthy());
+}
+
 /** The page on the brain client, for a test whose fetch is a brain. */
 function renderLive(path = "/agents") {
   const history = createMemoryHistory({ initialEntries: [path] });
@@ -236,6 +247,7 @@ describe("agents page", () => {
     });
     expect(await screen.findByTestId("agent-card-new1")).toBeTruthy();
     await waitFor(() => expect(screen.queryByRole("dialog")).toBeNull());
+    await toastSays("Agent saved.");
   });
 
   it("shows the brain's plain sentence when a name is taken and keeps the dialog open", async () => {
@@ -253,6 +265,7 @@ describe("agents page", () => {
 
     expect((await within(dialog).findByRole("alert")).textContent).toBe("An agent with that name already exists.");
     expect(screen.getByRole("dialog")).toBeTruthy();
+    expect(within(toaster()).queryByText("Agent saved.")).toBeNull();
   });
 
   it("edits an agent by sending only the fields that changed", async () => {
@@ -284,6 +297,7 @@ describe("agents page", () => {
     await waitFor(() => expect(calls.some((c) => c.method === "DELETE")).toBe(true));
     expect(calls.find((c) => c.method === "DELETE")?.path).toBe("/api/agents/a1");
     await waitFor(() => expect(screen.queryByTestId("agent-card-a1")).toBeNull());
+    await toastSays("Agent deleted.");
   });
 
   it("filters the list by what the person types", async () => {

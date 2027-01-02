@@ -141,6 +141,7 @@ function stubProviderApi(
     uses?: object;
     usesFail?: string[];
     pricing?: (url: string, method: string, body: Record<string, unknown> | null) => object;
+    pricingMapAnswer?: () => Response;
   } = {},
 ) {
   const accounts = (options.accounts ?? [anthropicAccount, localAccount]).map((account) => ({ ...account }));
@@ -187,6 +188,7 @@ function stubProviderApi(
         }
         if (rest === "/models") return Response.json(listedModels.slice(0, 1));
         if (rest === "/pricing-map" && method === "PUT") {
+          if (options.pricingMapAnswer) return options.pricingMapAnswer();
           if (Object.hasOwn(body ?? {}, "pricing_provider")) account.pricing_provider = String(body?.pricing_provider ?? "");
           account.pricing_models = { ...(account.pricing_models ?? {}) };
           const models = body?.models as Record<string, string | null> | undefined;
@@ -232,6 +234,17 @@ function continueButton() {
 
 function isDisabled(element: HTMLElement) {
   return element.getAttribute("disabled") !== null;
+}
+
+function toaster(): HTMLElement {
+  const root = document.querySelector<HTMLElement>(".upmo-toaster");
+  if (!root) throw new Error("no .upmo-toaster");
+  return root;
+}
+
+/** The text shows in the shell's messages (.upmo-toaster). */
+async function toastSays(text: string) {
+  await waitFor(() => expect(within(toaster()).getByText(text)).toBeTruthy());
 }
 
 /** Walks the wizard for a vendor to the Test step. */
@@ -448,6 +461,7 @@ describe("providers", () => {
       expect(probes.at(-1)?.body).toEqual({ provider: "openai", id: "made-1" });
     });
     expect(await screen.findByRole("heading", { level: 1, name: "Providers" })).toBeTruthy();
+    await toastSays("Provider saved.");
   });
 
   it("searches the listed models", async () => {
@@ -835,6 +849,7 @@ describe("providers", () => {
 
       expect(await sentBody(requests, "PUT", "/api/providers/p1")).toEqual({ enabled: false });
       expect(await screen.findByText("Turned off")).toBeTruthy();
+      await toastSays("Provider turned off.");
     });
 
     it("keeps the account on when the person cancels", async () => {
@@ -876,6 +891,7 @@ describe("providers", () => {
 
       click(await screen.findByRole("switch", { name: "Claude Team on" }));
       expect(await sentBody(requests, "PUT", "/api/providers/p1")).toEqual({ enabled: true });
+      await toastSays("Provider turned on.");
     });
   });
 
@@ -906,6 +922,7 @@ describe("providers", () => {
       fireEvent.keyDown(pricingProvider, { key: "Enter" });
       click(screen.getByRole("button", { name: "Save pricing provider" }));
       expect(await sentBody(requests, "PUT", "/api/providers/p1/pricing-map")).toEqual({ pricing_provider: "openai", models: {} });
+      await toastSays("Pricing provider saved.");
 
       click(screen.getByRole("button", { name: "Clear pricing provider" }));
       click(screen.getByRole("button", { name: "Save pricing provider" }));
@@ -929,6 +946,7 @@ describe("providers", () => {
       expect(requests.filter((request) => request.url === "/api/providers/p1/pricing-map").at(-1)?.body).toEqual({
         models: { "model-a": "upstream/model-a" },
       });
+      await toastSays("Price mapping saved.");
       await waitFor(() => expect((screen.getByLabelText("Pricing model for model-a") as HTMLInputElement).value).toBe("upstream/model-a"));
 
       fireEvent.change(await screen.findByLabelText("Pricing model for model-a"), { target: { value: "   " } });
@@ -974,6 +992,7 @@ describe("providers", () => {
       expect(within(row).getByText("$0.29")).toBeTruthy();
       expect(within(row).getByText("Set by Ada on 10 Nov 2026")).toBeTruthy();
       expect(within(row).getByText("Input $0.29 is more than 20% away from the provider's price of $3.00.")).toBeTruthy();
+      await toastSays("Price saved.");
     });
 
     it("refuses a price that is not one, and removes a price that was set", async () => {
@@ -997,6 +1016,39 @@ describe("providers", () => {
       expect(await sentBody(requests, "DELETE", "/api/providers/p1/overrides")).toEqual({ model: "model-a" });
       const row = screen.getByTestId("price-row-model-a");
       await waitFor(() => expect(within(row).queryByText("Your price")).toBeNull());
+      await toastSays("Price cleared.");
+    });
+
+    it("says when a price mapping or pricing provider was not saved", async () => {
+      stubProviderApi({ canShare: true, pricingMapAnswer: () => Response.json({ error: "pq: raw brain text" }, { status: 500 }) });
+      renderAt("/settings/providers/p1/prices");
+
+      fireEvent.change(await screen.findByLabelText("Pricing model for model-a"), { target: { value: "upstream/model-a" } });
+      click(screen.getByRole("button", { name: "Save mapping for model-a" }));
+      await toastSays("Something went wrong. Try again.");
+      expect(screen.queryByText(/raw brain text/)).toBeNull();
+      expect(within(toaster()).queryByText("Price mapping saved.")).toBeNull();
+      click(within(toaster()).getByRole("button", { name: "Dismiss" }));
+      await waitFor(() => expect(toaster().children).toHaveLength(0));
+
+      click(screen.getByRole("button", { name: "Save pricing provider" }));
+      await toastSays("Something went wrong. Try again.");
+      expect(screen.queryByText(/raw brain text/)).toBeNull();
+      expect(within(toaster()).queryByText("Pricing provider saved.")).toBeNull();
+    });
+
+    it.each([
+      ["mapping", "Save mapping for model-a"],
+      ["pricing provider", "Save pricing provider"],
+    ])("goes to sign-in when a pricing save finds no session (%s)", async (_write, button) => {
+      sessionStorage.clear();
+      stubProviderApi({ canShare: true, pricingMapAnswer: () => Response.json({ error: "unauthorized" }, { status: 401 }) });
+      renderAt("/settings/providers/p1/prices");
+
+      await screen.findByLabelText("Pricing model for model-a");
+      click(screen.getByRole("button", { name: button }));
+      expect(await screen.findByLabelText("Email")).toBeTruthy();
+      expect(sessionStorage.getItem("upmo.return")).toBe("/settings/providers/p1/prices");
     });
   });
 
@@ -1013,6 +1065,7 @@ describe("providers", () => {
     await waitFor(() => {
       expect(screen.queryByTestId("provider-card-p2")).toBeNull();
     });
+    await toastSays("Provider disconnected.");
   });
 
   it("gives each provider card the brand mark of its provider, not the generic glyph", async () => {
