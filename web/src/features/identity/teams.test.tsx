@@ -6,6 +6,7 @@ import { App } from "../../App";
 import { type ApiClient } from "../../app/api";
 import { createBrainApi } from "../../app/brain-api";
 import { AppProviders } from "../../theme";
+import { failThenRecover, failingRead, findLoadError, holdTryAgain, loadError } from "../../test/failing-read";
 import { createStubApi } from "../../test/stub-api";
 
 function renderAt(path: string, client: ApiClient = createStubApi()) {
@@ -28,7 +29,7 @@ describe("teams page", () => {
     vi.unstubAllGlobals();
   });
 
-  it("UPM-498 shows the error and Retry when the brain cannot list teams, never the sample teams", async () => {
+  it("UPM-498 shows the error and Try again when the brain cannot list teams, never the sample teams", async () => {
     let reads = 0;
     let failing = true;
     vi.stubGlobal(
@@ -72,7 +73,7 @@ describe("teams page", () => {
     expect(reads).toBe(3);
 
     failing = false;
-    fireEvent.click(screen.getByRole("button", { name: "Retry" }));
+    fireEvent.click(screen.getByRole("button", { name: "Try again" }));
     expect(await within(table).findByText("Design")).toBeTruthy();
     expect(within(table).getByText("Ada")).toBeTruthy();
     expect(screen.queryByText("Failed to load teams.")).toBeNull();
@@ -98,7 +99,7 @@ type Answer = (init?: RequestInit) => Response | Promise<Response>;
  * The Teams page on a live brain for ada, who has a password and no passkey.
  * The first new team is stale; answers can change while a test runs.
  */
-function brain(overrides: { postTeam?: Answer; verify?: Answer } = {}) {
+function brain(overrides: { members?: Answer; teams?: Answer; postTeam?: Answer; verify?: Answer } = {}) {
   const state = { log: [] as string[], bodies: {} as Record<string, unknown[]>, ...overrides };
   vi.stubGlobal(
     "fetch",
@@ -109,6 +110,7 @@ function brain(overrides: { postTeam?: Answer; verify?: Answer } = {}) {
       if (typeof init?.body === "string") (state.bodies[`${method} ${path}`] ??= []).push(JSON.parse(init.body));
       if (path === "/api/session") return Response.json({ user_id: "ada", sign_in_method: "password", has_password: true });
       if (path === "/api/members") {
+        if (state.members) return state.members();
         return Response.json([
           { id: "ada", name: "Ada Lovelace", email: "ada@example.com", invited: false, teams: [], role: { id: "role-owner", name: "Owner", system: "owner" } },
         ]);
@@ -120,7 +122,7 @@ function brain(overrides: { postTeam?: Answer; verify?: Answer } = {}) {
         const first = state.bodies["POST /api/teams"]?.length === 1;
         return state.postTeam ? state.postTeam(init) : first ? stale() : Response.json({ id: "team-platform" });
       }
-      if (path === "/api/teams") return Response.json([]);
+      if (path === "/api/teams") return state.teams ? state.teams() : Response.json([]);
       if (path === "/api/passkeys") return Response.json([]);
       // The server decides: with no passkey to prompt for, it names the password.
       if (path === "/api/passkeys/step-up/options") return Response.json({ error: "use password" }, { status: 409 });
@@ -150,6 +152,69 @@ function confirm(dialog: HTMLElement) {
   fireEvent.change(within(dialog).getByLabelText("Password"), { target: { value: "correct horse" } });
   fireEvent.click(within(dialog).getByRole("button", { name: "Confirm password" }));
 }
+
+describe("teams page when a read is tried again", () => {
+  const design = () => Response.json([{ id: "team-design", name: "Design" }]);
+  const adaInDesign = () =>
+    Response.json([
+      { id: "ada", name: "Ada", email: "ada@example.com", invited: false, teams: ["Design"], role: { id: "role-owner", name: "Owner", system: "owner" } },
+    ]);
+  const table = () => within(screen.getByRole("table", { name: "Teams" }));
+
+  beforeEach(() => {
+    localStorage.clear();
+  });
+
+  afterEach(() => {
+    cleanup();
+    vi.unstubAllGlobals();
+  });
+
+  it("UPM-593 keeps the teams error while Try again reads", async () => {
+    const teams = failingRead();
+    const state = brain({ teams: teams.answer, members: adaInDesign });
+    const memberReads = () => state.log.filter((line) => line === "GET /api/members").length;
+    renderAt("/admin/teams", createBrainApi());
+    await findLoadError("Failed to load teams.");
+    const before = memberReads();
+
+    await failThenRecover("Failed to load teams.", teams, design, () => {
+      expect(table().queryByText("Design")).toBeNull();
+      expect(memberReads()).toBe(before);
+    });
+    expect(table().getByText("Design")).toBeTruthy();
+    expect(table().getByText("Ada")).toBeTruthy();
+    expect(memberReads()).toBe(before);
+  });
+
+  it("UPM-593 keeps the teams error until both failed reads succeed", async () => {
+    const teams = failingRead();
+    const members = failingRead();
+    let guarded = false;
+    brain({
+      teams: teams.answer,
+      // The /admin guard's read, shared with the shell, comes first and succeeds.
+      members: () => {
+        if (guarded) return members.answer();
+        guarded = true;
+        return adaInDesign();
+      },
+    });
+    renderAt("/admin/teams", createBrainApi());
+    await waitFor(() => expect([teams.count, members.count]).toEqual([3, 3]), { timeout: 3000 });
+    await findLoadError("Failed to load teams.");
+
+    teams.next = design;
+    const release = await holdTryAgain("Failed to load teams.", members);
+    expect(table().getByText("Design")).toBeTruthy();
+    expect(table().queryByText("Ada")).toBeNull();
+
+    release(adaInDesign());
+    expect(await table().findByText("Ada")).toBeTruthy();
+    expect(loadError("Failed to load teams.").text).toBeUndefined();
+    expect([teams.count, members.count]).toEqual([4, 4]);
+  });
+});
 
 describe("teams page when the step-up asks for a password", () => {
   beforeEach(() => {

@@ -4,17 +4,18 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
 import { App } from "../../App";
 import { type ApiClient } from "../../app/api";
+import { failThenRecover, failingRead } from "../../test/failing-read";
 import { createStubApi } from "../../test/stub-api";
 import { createBrainApi } from "../../app/brain-api";
 import { AppProviders } from "../../theme";
 import { isSigningOut } from "../knowledge/clip";
 import { lastPasskeyReason, lastPasswordReason } from "./rules";
 
-function renderAt(path: string) {
+function renderAt(path: string, client: ApiClient = createStubApi()) {
   const history = createMemoryHistory({ initialEntries: [path] });
   render(
     <AppProviders>
-      <App history={history} client={createStubApi()} />
+      <App history={history} client={client} />
     </AppProviders>,
   );
 }
@@ -162,6 +163,18 @@ describe("security", () => {
     expect(passkeyListCalls).toBe(initialPasskeyListCalls + 1);
     expect(sessionCalls).toBe(initialSessionCalls);
   });
+
+  it("UPM-593 the sample passkeys error has no Try again", async () => {
+    const base = createStubApi();
+    renderAt("/security", {
+      ...base,
+      passkeys: { ...base.passkeys, list: () => Promise.reject(new Error("Failed to load passkeys.")) },
+    });
+    const message = await screen.findByText("Failed to load passkeys.", undefined, { timeout: 3000 });
+    const alert = message.closest<HTMLElement>('[role="alert"]')!;
+    expect(alert.textContent).toBe("Failed to load passkeys.");
+    expect(within(alert).queryByRole("button")).toBeNull();
+  });
 });
 
 const refusedSentence = "That passkey was not accepted. Use a passkey saved for this account.";
@@ -298,7 +311,7 @@ describe("security on the brain, when a read fails", () => {
     vi.unstubAllGlobals();
   });
 
-  it("UPM-498 shows the error and Retry when the brain cannot list passkeys, never the sample passkey", async () => {
+  it("UPM-498 shows the error and Try again when the brain cannot list passkeys, never the sample passkey", async () => {
     let reads = 0;
     let failing = true;
     vi.stubGlobal(
@@ -326,10 +339,37 @@ describe("security on the brain, when a read fails", () => {
     expect(reads).toBe(3);
 
     failing = false;
-    fireEvent.click(screen.getByRole("button", { name: "Retry" }));
+    fireEvent.click(screen.getByRole("button", { name: "Try again" }));
     expect(await screen.findByText("Desk key")).toBeTruthy();
     expect(screen.queryByText("Failed to load passkeys.")).toBeNull();
     expect(reads).toBe(4);
+  });
+
+  it("UPM-593 keeps the passkeys error while Try again reads", async () => {
+    const read = failingRead();
+    vi.stubGlobal(
+      "fetch",
+      vi.fn<typeof fetch>(async (input) => {
+        const path = String(input);
+        if (path === "/api/passkeys") return read.answer();
+        if (path === "/api/sessions") return Response.json([]);
+        if (path === "/api/session") {
+          return Response.json({ user_id: "ada", has_password: true, sign_in_method: "passkey", passkey_count: 1 });
+        }
+        return shellRead(path) ?? new Response(null, { status: 404 });
+      }),
+    );
+    const deskKey = () => Response.json([{ id: "pk-1", name: "Desk key", added: "2026-12-01T10:00:00Z", last_used: null }]);
+    renderLive();
+
+    await failThenRecover("Failed to load passkeys.", read, deskKey, () => {
+      expect(screen.queryByRole("list", { name: "Passkeys" })).toBeNull();
+      for (const name of ["Passkeys", "Sessions", "Password"]) {
+        expect(screen.queryByRole("heading", { level: 2, name })).toBeNull();
+      }
+    });
+    expect(await screen.findByText("Desk key")).toBeTruthy();
+    expect(screen.getByRole("heading", { level: 2, name: "Password" })).toBeTruthy();
   });
 });
 

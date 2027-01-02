@@ -4,6 +4,7 @@ import { afterEach, beforeEach, describe, expect, it } from "vitest";
 
 import { App } from "../../App";
 import { createBrainApi } from "../../app/brain-api";
+import { failThenRecover, failingRead } from "../../test/failing-read";
 import { AppProviders } from "../../theme";
 
 function renderAt(path: string) {
@@ -287,7 +288,7 @@ describe("roles page", () => {
     expect(writes.filter((write) => write.method === "PUT")).toHaveLength(1);
   });
 
-  it("UPM-498 shows the error and Retry when the brain cannot list roles, never the default roles", async () => {
+  it("UPM-498 shows the error and Try again when the brain cannot list roles, never the default roles", async () => {
     let reads = 0;
     let failing = true;
     const { fetcher } = live(["roles:manage", "task:view"]);
@@ -311,10 +312,36 @@ describe("roles page", () => {
     expect(reads).toBe(4);
 
     failing = false;
-    fireEvent.click(screen.getByRole("button", { name: "Retry" }));
+    fireEvent.click(screen.getByRole("button", { name: "Try again" }));
     await settled();
     expect(screen.queryByText("Failed to load roles.")).toBeNull();
     expect(reads).toBe(5);
+  });
+
+  it("UPM-593 keeps the roles error while Try again reads", async () => {
+    const read = failingRead();
+    const { fetcher } = live(["roles:manage", "task:view"]);
+    let guarded = false;
+    globalThis.fetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
+      if (String(input).endsWith("/api/roles")) {
+        if (guarded) return read.answer();
+        // The /admin guard's read, shared with the shell, comes first and succeeds.
+        guarded = true;
+      }
+      return fetcher(input, init);
+    }) as typeof fetch;
+    renderAt("/admin/roles");
+
+    const good = () => Response.json(roles(["roles:manage", "task:view"], []));
+    await failThenRecover("Failed to load roles.", read, good, () => {
+      const table = screen.getByRole("table", { name: "Roles" });
+      for (const name of ["Owner", "Admin", "Member", "Viewer"]) {
+        expect(within(table).queryByText(name)).toBeNull();
+      }
+      expect(screen.queryByRole("button", { name: "New role" })).toBeNull();
+    });
+    expect(within(screen.getByRole("table", { name: "Roles" })).getByText("Admin")).toBeTruthy();
+    expect(await screen.findByRole("button", { name: "New role" })).toBeTruthy();
   });
 });
 

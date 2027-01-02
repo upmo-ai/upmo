@@ -4,6 +4,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
 import { App } from "../../App";
 import { createBrainApi } from "../../app/brain-api";
+import { failThenRecover, failingRead, findLoadError, holdTryAgain, loadError, serverError } from "../../test/failing-read";
 import { AppProviders } from "../../theme";
 
 function event(uid: string, sequence: number, action: string, extra: Record<string, unknown> = {}) {
@@ -162,6 +163,7 @@ describe("audit log on a live brain", () => {
     await waitFor(() => {
       expect(queries).toHaveLength(1);
     });
+    expect(screen.queryByRole("alert")).toBeNull();
 
     fireEvent.change(screen.getByLabelText("Action"), { target: { value: "member.invite" } });
     fireEvent.click(screen.getByRole("button", { name: "Apply" }));
@@ -179,7 +181,7 @@ describe("audit log on a live brain", () => {
     expect(queries.at(-1)).toBe("after=0&limit=50");
   });
 
-  it("shows the error and Retry when the read answers a plain-text 500", async () => {
+  it("shows the error and Try again when the read answers a plain-text 500", async () => {
     let up = false;
     brain(() =>
       up ? page([update], 1, false) : new Response("audit", { status: 500, headers: { "content-type": "text/plain" } }),
@@ -188,8 +190,59 @@ describe("audit log on a live brain", () => {
     expect(await screen.findByText("Could not load audit events.", undefined, { timeout: 3000 })).toBeTruthy();
 
     up = true;
-    fireEvent.click(screen.getByRole("button", { name: "Retry" }));
+    fireEvent.click(screen.getByRole("button", { name: "Try again" }));
     expect(await screen.findByText("workspace.update")).toBeTruthy();
     expect(screen.queryByText("Could not load audit events.")).toBeNull();
+  });
+
+  it("UPM-593 keeps the audit error while Try again reads", async () => {
+    const reads = failingRead();
+    brain(reads.answer);
+    renderAt("/admin/audit");
+    await failThenRecover("Could not load audit events.", reads, () => page([update], 1, false), () => {
+      expect(screen.queryByRole("table", { name: "Audit log" })).toBeNull();
+      expect(screen.queryByText("No audit events found.")).toBeNull();
+      expect(screen.queryByRole("button", { name: "Load more" })).toBeNull();
+    });
+    expect(await screen.findByText("workspace.update")).toBeTruthy();
+  });
+
+  it("UPM-593 hides Load more while Try again reads", async () => {
+    const reads = failingRead();
+    reads.next = () => page([update, read], 2, true);
+    brain((query) => (query === "after=0&limit=50" ? reads.answer() : serverError()));
+    renderAt("/admin/audit");
+    fireEvent.click(await screen.findByRole("button", { name: "Load more" }));
+    await findLoadError("Could not load audit events.");
+    const release = await holdTryAgain("Could not load audit events.", reads);
+    expect(tableRows()).toHaveLength(2);
+    expect(screen.queryByRole("button", { name: "Load more" })).toBeNull();
+
+    release(page([update, read], 2, true));
+    expect(await screen.findByRole("button", { name: "Load more" })).toBeTruthy();
+    expect(loadError("Could not load audit events.").text).toBeUndefined();
+  });
+
+  it("UPM-593 a held Try again does not reach a new filter", async () => {
+    const reads = failingRead();
+    brain((query) =>
+      query === "after=0&limit=50&action=member.invite" ? page([event("uid-9", 9, "member.invite")], 9, false) : reads.answer(),
+    );
+    renderAt("/admin/audit");
+    await findLoadError("Could not load audit events.");
+    const release = reads.hold();
+    fireEvent.click(loadError("Could not load audit events.").button!);
+    await waitFor(() => expect(reads.count).toBe(4));
+
+    fireEvent.change(screen.getByLabelText("Action"), { target: { value: "member.invite" } });
+    fireEvent.click(screen.getByRole("button", { name: "Apply" }));
+    expect(await screen.findByText("member.invite")).toBeTruthy();
+    expect(loadError("Could not load audit events.").text).toBeUndefined();
+
+    release(page([update], 1, false));
+    await new Promise((resolve) => setTimeout(resolve, 50));
+    expect(screen.queryByText("workspace.update")).toBeNull();
+    expect(tableRows()).toHaveLength(1);
+    expect(loadError("Could not load audit events.").text).toBeUndefined();
   });
 });

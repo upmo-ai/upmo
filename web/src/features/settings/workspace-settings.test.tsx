@@ -4,6 +4,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
 import { App } from "../../App";
 import { createBrainApi } from "../../app/brain-api";
+import { failThenRecover, failingRead, findLoadError, holdTryAgain, loadError, serverError } from "../../test/failing-read";
 import { AppProviders } from "../../theme";
 
 const helperId = "11111111-1111-4111-8111-111111111111";
@@ -54,9 +55,12 @@ const withoutRows = {
 
 type Answer = (init?: RequestInit) => Response | Promise<Response>;
 
-/** A live brain for ada as Owner with settings:manage. Answers can change while a test runs; `log` records each call. */
+/**
+ * A live brain for ada as Owner with settings:manage. Answers can change while a test runs; `log` records each call.
+ * `workspace` answers GET /api/workspace, which the shell reads too.
+ */
 function brain(
-  overrides: Partial<Record<"agents" | "limits" | "passkeys" | "putWorkspace" | "putLimit" | "verify" | "options", Answer>> = {},
+  { workspace, ...overrides }: Partial<Record<"workspace" | "agents" | "limits" | "passkeys" | "putWorkspace" | "putLimit" | "verify" | "options", Answer>> = {},
 ) {
   const state = { workspace: { ...stored }, log: [] as string[], bodies: {} as Record<string, unknown[]>, ...overrides };
   vi.stubGlobal(
@@ -83,7 +87,7 @@ function brain(
         state.workspace = { ...sent, updated_at: "2026-12-23T10:00:00Z" };
         return Response.json(state.workspace);
       }
-      if (path === "/api/workspace") return Response.json(state.workspace);
+      if (path === "/api/workspace") return workspace ? workspace() : Response.json(state.workspace);
       if (path === "/api/agents") return state.agents ? state.agents() : Response.json([helper]);
       if (path === "/api/usage/limits" && method === "PUT") {
         if (state.putLimit) return state.putLimit(init);
@@ -364,7 +368,7 @@ describe("workspace settings on a live brain", () => {
     expect((state.bodies["PUT /api/workspace"]![0] as { audit_client_details: boolean }).audit_client_details).toBe(false);
   });
 
-  it("shows the agents error with Retry and disables Save workspace until the agents load", async () => {
+  it("shows the agents error with Try again and disables Save workspace until the agents load", async () => {
     let up = false;
     brain({ agents: () => (up ? Response.json([helper]) : Response.json({ error: "unavailable" }, { status: 500 })) });
     renderAt("/admin/workspace");
@@ -373,11 +377,78 @@ describe("workspace settings on a live brain", () => {
     expect((screen.getByRole("button", { name: "Save workspace" }) as HTMLButtonElement).disabled).toBe(true);
 
     up = true;
-    fireEvent.click(screen.getByRole("button", { name: "Retry" }));
+    fireEvent.click(screen.getByRole("button", { name: "Try again" }));
     await waitFor(() => {
       expect((screen.getByRole("button", { name: "Save workspace" }) as HTMLButtonElement).disabled).toBe(false);
     });
     expect(screen.queryByText("Could not load agents.")).toBeNull();
+  });
+
+  const saveWorkspace = () => screen.queryByRole<HTMLButtonElement>("button", { name: "Save workspace" });
+  const limitsPanel = () => screen.queryByRole("heading", { level: 2, name: "Monthly limits" });
+
+  it.each([
+    {
+      name: "settings",
+      override: "workspace",
+      message: "Could not load workspace settings.",
+      // The page's three attempts and the shell's three for the workspace name.
+      reads: 6,
+      good: () => Response.json(stored),
+      whileHeld: () => expect(saveWorkspace()).toBeNull(),
+      after: () => expect(input("Name").value).toBe("Northwind"),
+    },
+    {
+      name: "agents",
+      override: "agents",
+      message: "Could not load agents.",
+      reads: 3,
+      good: () => Response.json([helper]),
+      whileHeld: () => {
+        expect(input("Name").value).toBe("Northwind");
+        expect(saveWorkspace()?.disabled).toBe(true);
+      },
+      after: () => expect(saveWorkspace()?.disabled).toBe(false),
+    },
+    {
+      name: "monthly limits",
+      override: "limits",
+      message: "Could not load monthly limits.",
+      reads: 3,
+      good: () => Response.json(withRows),
+      whileHeld: () => {
+        expect(limitsPanel()).toBeNull();
+        expect(saveWorkspace()?.disabled).toBe(false);
+      },
+      after: () => expect(limitsPanel()).toBeTruthy(),
+    },
+  ])("UPM-593 keeps the $name error while Try again reads", async ({ override, message, reads, good, whileHeld, after }) => {
+    const read = failingRead();
+    brain({ [override]: read.answer });
+    renderAt("/admin/workspace");
+    await waitFor(() => expect(read.count).toBe(reads), { timeout: 3000 });
+    await failThenRecover(message, read, good, whileHeld);
+    await waitFor(after);
+  });
+
+  it("UPM-593 keeps a later monthly limits error while Try again reads", async () => {
+    const read = failingRead();
+    read.next = () => Response.json(withRows);
+    brain({ limits: read.answer });
+    renderAt("/admin/workspace");
+    await loaded();
+    await waitFor(() => expect(input("Workspace limit").value).toBe("200"));
+
+    read.next = serverError;
+    type("Workspace limit", "25");
+    fireEvent.click(screen.getByRole("button", { name: "Save workspace limit" }));
+    await findLoadError("Could not load monthly limits.");
+    const release = await holdTryAgain("Could not load monthly limits.", read);
+    expect(limitsPanel()).toBeTruthy();
+
+    release(Response.json(withRows));
+    await waitFor(() => expect(loadError("Could not load monthly limits.").text).toBeUndefined());
+    expect(limitsPanel()).toBeTruthy();
   });
 
   it("keeps a default agent missing from the agents list selected as Current agent (unavailable)", async () => {

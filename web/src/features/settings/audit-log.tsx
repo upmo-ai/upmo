@@ -1,9 +1,10 @@
 import { Group, Stack, Text } from "@mantine/core";
 import { useInfiniteQuery } from "@tanstack/react-query";
 import { useState } from "react";
-import { Button, Input, PageHeader, Select, Table } from "@upmo-ai/components";
+import { Button, Input, LoadError, PageHeader, Select, Table } from "@upmo-ai/components";
 
 import { useApi, type AuditEvent, type AuditFilter } from "../../app/api";
+import { readFailed } from "../../app/read-failed";
 
 const outcomes = [
   { value: "", label: "All" },
@@ -71,15 +72,10 @@ export function AuditLogPage() {
           </Button>
         </Group>
       </form>
-      {events.isError ? (
-        <Group gap="xs">
-          <Text role="alert" c="red">
-            Could not load audit events.
-          </Text>
-          <Button type="button" variant="default" size="xs" onClick={() => void events.refetch()}>
-            Retry
-          </Button>
-        </Group>
+      {readFailed(events) ? (
+        <LoadError onRetry={() => void events.refetch()} retrying={events.isFetching}>
+          Could not load audit events.
+        </LoadError>
       ) : null}
       {events.isSuccess && rows.length === 0 ? <Text c="dimmed">No audit events found.</Text> : null}
       {rows.length > 0 ? (
