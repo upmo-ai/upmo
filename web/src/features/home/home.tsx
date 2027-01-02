@@ -2,7 +2,7 @@ import { Anchor, Group, Stack, Text, Title } from "@mantine/core";
 import { useQuery } from "@tanstack/react-query";
 import { Link } from "@tanstack/react-router";
 import { useEffect, useId, useRef, useState, type ReactNode } from "react";
-import { Button, StatusAlert } from "@upmo-ai/components";
+import { Button, LoadError, StatusAlert } from "@upmo-ai/components";
 
 import {
   NOTIFICATIONS_KEY,
@@ -15,6 +15,7 @@ import {
   useWrite,
 } from "../../app/api";
 import { useLivePollMs } from "../../app/account-stream";
+import { readFailed } from "../../app/shell";
 import { Section } from "../../ui/section";
 import { pickableAgents } from "../chat/picks";
 import { NOTIFICATION_LIMIT } from "../notifications/types";
@@ -31,21 +32,6 @@ function Part({ title, children }: { title: string; children: ReactNode }) {
       <Title order={2} id={id}>{title}</Title>
       {children}
     </Stack>
-  );
-}
-
-function ReadFailed({ message, onRetry }: { message: string; onRetry: () => void }) {
-  return (
-    <StatusAlert
-      tone="critical"
-      actions={
-        <Button type="button" size="xs" variant="default" onClick={onRetry}>
-          Retry
-        </Button>
-      }
-    >
-      {message}
-    </StatusAlert>
   );
 }
 
@@ -106,7 +92,7 @@ export function HomePage() {
       </Stack>
     );
   }
-  if (!tasks.data || approvals.isPending || notifications.isPending) {
+  if (!tasks.data || !approvals.isFetched || !notifications.isFetched) {
     return <Stack gap="md">{h1}</Stack>;
   }
 
@@ -161,9 +147,11 @@ export function HomePage() {
       {h1}
       <NewTaskDialog opened={starting !== undefined} onClose={() => setStarting(undefined)} proposal={starting} />
       <ApprovalAnnouncer pending={approvals.data ? pending : undefined} />
-      {approvals.isError ? (
+      {readFailed(approvals) ? (
         <Part title="Needs your approval">
-          <ReadFailed message="Approvals could not be loaded." onRetry={() => void approvals.refetch()} />
+          <LoadError onRetry={() => void approvals.refetch()} retrying={approvals.isFetching}>
+            Approvals could not be loaded.
+          </LoadError>
         </Part>
       ) : pending.length > 0 ? (
         <Part title="Needs your approval">
@@ -177,9 +165,11 @@ export function HomePage() {
           ))}
         </Part>
       ) : null}
-      {notifications.isError ? (
+      {readFailed(notifications) ? (
         <Part title="Proposed for you">
-          <ReadFailed message="Proposals could not be loaded." onRetry={() => void notifications.refetch()} />
+          <LoadError onRetry={() => void notifications.refetch()} retrying={notifications.isFetching}>
+            Proposals could not be loaded.
+          </LoadError>
         </Part>
       ) : proposals.length > 0 ? (
         <Part title="Proposed for you">
