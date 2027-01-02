@@ -359,6 +359,7 @@ func TestConnectorGrantsDownUp(t *testing.T) {
 		"identity.member_connectors_allowed()",
 		"identity.member_agents_allowed()",
 		"identity.may_manage_agent(uuid, text)",
+		"identity.recheck_session(bytea)",
 	} {
 		var proc *string
 		if err := owner.QueryRow(ctx, `SELECT to_regprocedure($1)::text`, fn).Scan(&proc); err != nil || proc != nil {
@@ -482,6 +483,7 @@ func grantOwnerHeldToForce(t *testing.T, r *passkeyRig) {
 		`GRANT SELECT ON identity.sessions TO ` + role,
 		`GRANT SELECT, UPDATE ON identity.users TO ` + role,
 		`GRANT EXECUTE ON FUNCTION identity.member_connectors_allowed_for(uuid) TO ` + role,
+		`GRANT EXECUTE ON FUNCTION identity.recheck_session(bytea) TO ` + role,
 	} {
 		if _, err := r.owner.Exec(r.ctx, stmt); err != nil {
 			t.Fatalf("%s: %v", stmt, err)

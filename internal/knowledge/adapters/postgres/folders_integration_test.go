@@ -648,3 +648,109 @@ func TestFolderShareEditorRefused(t *testing.T) {
 		t.Fatalf("after the owner = %s %v, want everyone and five grants", visibility, after)
 	}
 }
+
+// A folder owner's session that expires or ends while share_set waits for
+// the folder's grant lock changes nothing and is refused; a live one shares.
+func TestShareSetRechecksTheSession(t *testing.T) {
+	for _, act := range []string{"expired", "deleted", "live"} {
+		t.Run(act, func(t *testing.T) {
+			w := newShareWorld(t)
+			ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+			defer cancel()
+			folder := w.folder(t, "Tea")
+			if visibility, team, grants := w.stored(t, folder); visibility != "private" || team != "" || len(grants) != 0 {
+				t.Fatalf("new folder = %s %q %v, want private with no grants", visibility, team, grants)
+			}
+			owner, err := w.access(ctx, "owner")
+			if err != nil {
+				t.Fatal(err)
+			}
+			orNone := func(s string) string {
+				if s == "" {
+					return "{}"
+				}
+				return s
+			}
+
+			blocker, err := w.owner.Begin(ctx)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer func() { _ = blocker.Rollback(ctx) }()
+			if _, err := blocker.Exec(ctx, `SELECT pg_advisory_xact_lock(hashtextextended($1::uuid::text, 0))`, folder); err != nil {
+				t.Fatal(err)
+			}
+			var pid int32
+			if err := blocker.QueryRow(ctx, `SELECT pg_backend_pid()`).Scan(&pid); err != nil {
+				t.Fatal(err)
+			}
+
+			tx, err := w.store.Pool.Begin(ctx)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer func() { _ = tx.Rollback(ctx) }()
+			if _, err := tx.Exec(ctx, `
+				SELECT set_config('upmo.user_id', $1, true), set_config('upmo.allow', $2, true),
+				       set_config('upmo.teams', '{}', true), set_config('upmo.shared_view', $3, true),
+				       set_config('upmo.shared_edit', $4, true)`, owner.UserID, owner.Allow, orNone(owner.SharedView), orNone(owner.SharedEdit)); err != nil {
+				t.Fatal(err)
+			}
+			grants := `[{"subject_type": "person", "subject_id": "` + otherUser + `", "level": "viewer"}]`
+			done := make(chan error, 1)
+			go func() {
+				_, err := tx.Exec(ctx, `SELECT identity.share_set($1, 'folder', $2::uuid, 'everyone', NULL, $3::jsonb)`, w.hashes["owner"], folder, grants)
+				done <- err
+			}()
+			for {
+				select {
+				case err := <-done:
+					t.Fatalf("share_set did not wait on the grant lock: %v", err)
+				default:
+				}
+				blocked, err := pgtest.BlockedBy(ctx, w.owner, pid)
+				if err != nil {
+					t.Fatal(err)
+				}
+				if blocked {
+					break
+				}
+				time.Sleep(10 * time.Millisecond)
+			}
+			switch act {
+			case "expired":
+				_, err = w.owner.Exec(ctx, `UPDATE identity.sessions SET expires_at = clock_timestamp() WHERE token_hash = $1`, w.hashes["owner"])
+			case "deleted":
+				_, err = w.owner.Exec(ctx, `DELETE FROM identity.sessions WHERE token_hash = $1`, w.hashes["owner"])
+			}
+			if err != nil {
+				t.Fatal(err)
+			}
+			if err := blocker.Rollback(ctx); err != nil {
+				t.Fatal(err)
+			}
+			err = <-done
+
+			if act == "live" {
+				if err != nil {
+					t.Fatalf("live share_set: %v", err)
+				}
+				if err := tx.Commit(ctx); err != nil {
+					t.Fatal(err)
+				}
+				if visibility, team, after := w.stored(t, folder); visibility != "everyone" || team != "" || !reflect.DeepEqual(after, []string{otherUser + ":viewer"}) {
+					t.Fatalf("after a live share_set = %s %q %v, want everyone [%s:viewer]", visibility, team, after, otherUser)
+				}
+				return
+			}
+			var pgErr *pgconn.PgError
+			if !errors.As(err, &pgErr) || pgErr.Code != "42501" || pgErr.Message != "identity: invalid actor session" {
+				t.Fatalf("%s share_set = %v, want SQLSTATE 42501 identity: invalid actor session", act, err)
+			}
+			_ = tx.Rollback(ctx)
+			if visibility, team, after := w.stored(t, folder); visibility != "private" || team != "" || len(after) != 0 {
+				t.Fatalf("after a %s share_set = %s %q %v, want private with no grants", act, visibility, team, after)
+			}
+		})
+	}
+}
