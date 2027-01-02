@@ -119,6 +119,7 @@ function RoutesTable({ routes, routesOff }: { routes: GatewayRoute[]; routesOff:
   const [removeProblem, setRemoveProblem] = useState("");
 
   const remove = useMutation({
+    meta: { shown: true, done: "Route removed." },
     mutationFn: (id: string) => api.gateway.removeRoute(id),
     onMutate: () => setRemoveProblem(""),
     onSuccess: async () => {
@@ -402,14 +403,23 @@ export function ModelsPage() {
   const routesOff = useMemberRoutesOff();
 
   const save = useMutation({
+    meta: {
+      shown: true,
+      done: (_data: unknown, choice: ChatDefaultChoice | null) =>
+        choice === null ? "Chat default cleared." : "Chat default saved.",
+    },
     mutationFn: (choice: ChatDefaultChoice | null) =>
       choice === null ? api.models.clearChatDefault() : api.models.setChatDefault(choice),
     onMutate: () => setProblem(""),
     onSuccess: () => queryClient.invalidateQueries({ queryKey: modelRolesQueryKey() }),
     onError: (error: Error) => setProblem(saveProblem(error)),
   });
-  const estimate = useMutation({ mutationFn: (input: { account_id: string; model: string }) => api.embedding.estimate(input) });
+  const estimate = useMutation({
+    meta: { shown: true },
+    mutationFn: (input: { account_id: string; model: string }) => api.embedding.estimate(input),
+  });
   const updateEmbedding = useMutation({
+    meta: { shown: true, done: "Embedding model change started." },
     mutationFn: (input: { account_id: string; model: string }) => api.embedding.update(input),
     onSuccess: async () => {
       await queryClient.invalidateQueries({ queryKey: embeddingSettingQueryKey() });

@@ -27,11 +27,60 @@ function rowFor(table: HTMLElement, first: string): HTMLTableRowElement {
   return row as HTMLTableRowElement;
 }
 
-/** The page's own alert reads the text; the shell banner (.shell-message) does not count. */
+/** The page's own alert reads the text; the shell's messages (.upmo-toaster) do not count. */
 async function pageSays(text: string) {
   await waitFor(() =>
-    expect(screen.getAllByText(text).filter((element) => !element.closest(".shell-message"))).toHaveLength(1),
+    expect(screen.getAllByText(text).filter((element) => !element.closest(".upmo-toaster"))).toHaveLength(1),
   );
+}
+
+function toaster(): HTMLElement {
+  const root = document.querySelector<HTMLElement>(".upmo-toaster");
+  if (!root) throw new Error("no .upmo-toaster");
+  return root;
+}
+
+async function toastSays(text: string) {
+  await waitFor(() => expect(within(toaster()).getByText(text)).toBeTruthy());
+}
+
+/** A route the signed-in person owns and may delete. */
+const ownRoute: GatewayRoute = {
+  id: "r-mine",
+  name: "mine",
+  scope: "global",
+  capability: "chat",
+  decision: "",
+  usable: true,
+  hops: [],
+  installed: false,
+  can_manage: true,
+  is_owner: true,
+  visibility: "private",
+  team_ids: [],
+  team_names: [],
+};
+
+async function deleteOwnRoute() {
+  const table = await screen.findByRole("table", { name: "Routes" });
+  act(() => {
+    fireEvent.click(within(rowFor(table, "mine")).getByRole("button", { name: "Delete mine" }));
+  });
+  const dialog = await screen.findByRole("dialog", { name: "Delete route mine?" });
+  act(() => {
+    fireEvent.click(within(dialog).getByRole("button", { name: "Delete route" }));
+  });
+  return dialog;
+}
+
+async function confirmEmbeddingChange() {
+  const section = await screen.findByRole("region", { name: "Embeddings" });
+  const changeButton = await within(section).findByRole("button", { name: "Change embedding model" });
+  await waitFor(() => expect((changeButton as HTMLButtonElement).disabled).toBe(false));
+  fireEvent.click(changeButton);
+  const confirm = await screen.findByRole("dialog", { name: "Change embedding model" });
+  fireEvent.click(within(confirm).getByRole("button", { name: "Confirm" }));
+  return section;
 }
 
 function cellTexts(row: HTMLTableRowElement): string[] {
@@ -582,6 +631,138 @@ describe("UPM-483 Models settings", () => {
     });
     await pageSays("That passkey was not accepted. Use a passkey saved for this account.");
     expect(screen.queryByText("Could not save your chat default.")).toBeNull();
+  });
+
+  it("says the chat default was saved", async () => {
+    const { client, saves } = settingsClient();
+    renderAt("/settings/models", client);
+    await screen.findByRole("list", { name: "Roles" });
+    const listbox = await waitFor(() => screen.getByRole("listbox", { name: "Chat default", hidden: true }));
+    act(() => {
+      fireEvent.click(within(listbox).getByRole("option", { name: /^m1 on Own/, hidden: true }));
+    });
+    await toastSays("Chat default saved.");
+    expect(saves).toEqual([{ account_id: "own", model_id: "m1" }]);
+  });
+
+  it("says the chat default was cleared", async () => {
+    const { client, saves } = settingsClient();
+    renderAt("/settings/models", client);
+    const table = await screen.findByRole("table", { name: "Models" });
+    await screen.findByRole("list", { name: "Roles" });
+    act(() => {
+      fireEvent.click(within(table).getByRole("button", { name: "Set m1 on Own as default" }));
+    });
+    const clear = await screen.findByRole("button", { name: "Clear" });
+    act(() => {
+      fireEvent.click(clear);
+    });
+    await toastSays("Chat default cleared.");
+    expect(saves).toEqual([{ account_id: "own", model_id: "m1" }, null]);
+  });
+
+  it("says a default set from the table was saved", async () => {
+    const { client } = settingsClient();
+    renderAt("/settings/models", client);
+    const table = await screen.findByRole("table", { name: "Models" });
+    await screen.findByRole("list", { name: "Roles" });
+    act(() => {
+      fireEvent.click(within(table).getByRole("button", { name: "Set m1 on Own as default" }));
+    });
+    await toastSays("Chat default saved.");
+    expect(within(toaster()).queryByText("Chat default cleared.")).toBeNull();
+  });
+
+  it("shows a failed chat default once", async () => {
+    const { client } = settingsClient("You cannot use that model for chat.");
+    renderAt("/settings/models", client);
+    const table = await screen.findByRole("table", { name: "Models" });
+    await screen.findByRole("list", { name: "Roles" });
+    act(() => {
+      fireEvent.click(within(table).getByRole("button", { name: "Set m1 on Own as default" }));
+    });
+    await pageSays("You cannot use that model for chat.");
+    expect(toaster().children).toHaveLength(0);
+  });
+
+  it("shows a failed Models action once", async () => {
+    // A route delete the brain refuses.
+    const stub = createStubApi();
+    renderAt("/settings/models", {
+      ...stub,
+      gateway: {
+        ...stub.gateway,
+        async routes() {
+          return [{ ...ownRoute }];
+        },
+        async removeRoute() {
+          throw new BrainError(409, "The route is in use.");
+        },
+      },
+    });
+    await deleteOwnRoute();
+    await pageSays("The route is in use.");
+    expect(toaster().children).toHaveLength(0);
+    cleanup();
+
+    // An embedding estimate that fails.
+    const noEstimate = createStubApi();
+    renderAt("/settings/models", {
+      ...noEstimate,
+      embedding: {
+        ...noEstimate.embedding,
+        async estimate() {
+          throw new BrainError(500, "estimate down");
+        },
+      },
+    });
+    await pageSays("Embedding estimate could not be loaded.");
+    expect(toaster().children).toHaveLength(0);
+    cleanup();
+
+    // An embedding change the brain refuses.
+    const noChange = createStubApi();
+    renderAt("/settings/models", {
+      ...noChange,
+      embedding: {
+        ...noChange.embedding,
+        async update() {
+          throw new BrainError(409, "A reindex is already running.");
+        },
+      },
+    });
+    await confirmEmbeddingChange();
+    await pageSays("A reindex is already running.");
+    expect(toaster().children).toHaveLength(0);
+  });
+
+  it("says a route was removed", async () => {
+    const stub = createStubApi();
+    const routes = [{ ...ownRoute }];
+    const removed: string[] = [];
+    renderAt("/settings/models", {
+      ...stub,
+      gateway: {
+        ...stub.gateway,
+        async routes() {
+          return routes.map((route) => ({ ...route }));
+        },
+        async removeRoute(id) {
+          removed.push(id);
+          routes.splice(0, 1);
+        },
+      },
+    });
+    await deleteOwnRoute();
+    await toastSays("Route removed.");
+    expect(removed).toEqual(["r-mine"]);
+  });
+
+  it("says an embedding change started", async () => {
+    renderAt("/settings/models", createStubApi());
+    const section = await confirmEmbeddingChange();
+    expect(await within(section).findByText(/Reindexing/)).toBeTruthy();
+    await toastSays("Embedding model change started.");
   });
 
   it("UPM-483 keeps the routes and their hops under Advanced, after the models", async () => {

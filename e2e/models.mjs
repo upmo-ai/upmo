@@ -25,6 +25,11 @@ const browser = await chromium.launch({
 const db = new Client({ connectionString: databaseUrl });
 await db.connect();
 
+// A message in the shell's message area; an earlier toast with the same text may still be there.
+async function toast(on, text) {
+  await on.locator(".upmo-toaster").getByText(text, { exact: true }).first().waitFor();
+}
+
 // The routes and accounts these checks make; removed at the end, and before they are made again.
 const orderName = "e2e-order";
 const madeName = "e2e-made";
@@ -228,6 +233,8 @@ try {
   await picker.click();
   await page.getByRole("option", { name: "Route e2e-spare", exact: true }).click();
   await chatLine.getByText("Chat: route e2e-spare", { exact: true }).waitFor();
+  // The shell's message area (the design system 2.4.0 Toaster) says the save happened.
+  await toast(page, "Chat default saved.");
   await openModels();
   await expectPicked("Route e2e-spare");
   // A model with no script answers with the fake adapter's plain reply.
@@ -300,7 +307,7 @@ try {
   if (keys !== "hops,name" || hopKeys !== "link_id+position,link_id+position" || positions !== "1,2") {
     throw new Error(`the save sent ${JSON.stringify(sent)}`);
   }
-  await page.getByText("Route saved.", { exact: true }).waitFor();
+  await toast(page, "Route saved.");
   if ((await storedOrder()) !== "plain-2,plain-1") throw new Error(`the stored order is ${await storedOrder()}`);
   await page.reload({ waitUntil: "domcontentloaded" });
   await page.getByRole("heading", { level: 1, name: `Edit route ${orderName}` }).waitFor();
@@ -339,7 +346,7 @@ try {
   await page.getByRole("heading", { level: 1, name: `Edit route ${madeName}` }).waitFor();
   await page.getByRole("radio", { name: "Everyone", exact: true }).check();
   await page.getByRole("button", { name: "Save sharing", exact: true }).click();
-  await page.getByText("Sharing saved.", { exact: true }).waitFor();
+  await toast(page, "Sharing saved.");
   const sharedRoute = (await (await context.request.get(routesUrl)).json()).find((route) => route.name === madeName);
   if (sharedRoute?.visibility !== "everyone") {
     throw new Error(`after Save sharing the route reads ${JSON.stringify(sharedRoute?.visibility)}`);
@@ -407,7 +414,7 @@ try {
   }
   await member.getByRole("textbox", { name: "Name", exact: true }).fill(`${hiddenName}-kept`);
   await member.getByRole("button", { name: "Save", exact: true }).click();
-  await member.getByText("Route saved.", { exact: true }).waitFor();
+  await toast(member, "Route saved.");
 
   const kept = (await (await member.request.get(routesUrl)).json()).find((route) => route.id === hiddenRouteId);
   if (kept?.name !== `${hiddenName}-kept` || kept.hops.length !== 2) {

@@ -131,11 +131,23 @@ function clientWith(routes: GatewayRoute[], refusal?: Error) {
   return { client, saves, creates, shares, removed };
 }
 
-/** The page's own alert reads the text; the shell banner (.shell-message) does not count. */
+/** The page's own alert reads the text; the shell's messages (.upmo-toaster) do not count. */
 async function pageSays(text: string) {
   await waitFor(() =>
-    expect(screen.getAllByText(text).filter((element) => !element.closest(".shell-message"))).toHaveLength(1),
+    expect(screen.getAllByText(text).filter((element) => !element.closest(".upmo-toaster"))).toHaveLength(1),
   );
+}
+
+function toaster(): HTMLElement {
+  const root = document.querySelector<HTMLElement>(".upmo-toaster");
+  if (!root) throw new Error("no .upmo-toaster");
+  return root;
+}
+
+/** The text shows in a toast and nowhere else on the page. */
+async function toastSays(text: string) {
+  await waitFor(() => expect(within(toaster()).getByText(text)).toBeTruthy());
+  expect(screen.getAllByText(text)).toHaveLength(1);
 }
 
 /** Picks a model in a step row's searchable picker. */
@@ -212,7 +224,7 @@ describe("UPM-477 route form", () => {
     act(() => {
       fireEvent.click(screen.getByRole("button", { name: "Save" }));
     });
-    await screen.findByText("Route saved.");
+    await toastSays("Route saved.");
     expect(saves[0]).toEqual({
       name: "mine",
       hops: [
@@ -307,6 +319,7 @@ describe("UPM-477 route form", () => {
     });
     expect(await screen.findByText("This route changed since you opened it. Review the steps and save again.")).toBeTruthy();
     expect(saves).toHaveLength(0);
+    expect(screen.queryByText("Route saved.")).toBeNull();
     await waitFor(() => {
       const step2 = screen.getByRole("combobox", { name: "Step 2" }) as HTMLInputElement;
       expect(step2.value).toBe("claude-3-5-haiku on Anthropic Claude");
@@ -326,7 +339,25 @@ describe("UPM-477 route form", () => {
     });
     expect(await screen.findByText("This route changed since you opened it. Review the steps and save again.")).toBeTruthy();
     expect(saves).toHaveLength(0);
+    expect(screen.queryByText("Route saved.")).toBeNull();
     await waitFor(() => expect((screen.getByRole("textbox", { name: "Name" }) as HTMLInputElement).value).toBe("renamed"));
+  });
+
+  it("says nothing was saved when the route is gone", async () => {
+    const routes = [clone(mine)];
+    const { client, saves } = clientWith(routes);
+    renderAt("/settings/models/routes/route-mine/edit", client);
+    expect(await screen.findByRole("heading", { level: 1, name: "Edit route mine" })).toBeTruthy();
+
+    // Someone else deleted the route while the form was open.
+    routes.splice(0, 1);
+    act(() => {
+      fireEvent.click(screen.getByRole("button", { name: "Save" }));
+    });
+    expect(await screen.findByText("This route no longer exists.")).toBeTruthy();
+    expect(saves).toHaveLength(0);
+    expect(screen.queryByText("Route saved.")).toBeNull();
+    expect(toaster().children).toHaveLength(0);
   });
 
   it("UPM-477 a refusal shows the server text and keeps the form", async () => {
@@ -341,7 +372,8 @@ describe("UPM-477 route form", () => {
     act(() => {
       fireEvent.click(screen.getByRole("button", { name: "Save" }));
     });
-    expect(await screen.findByText("A kept step takes only its position.")).toBeTruthy();
+    await pageSays("A kept step takes only its position.");
+    expect(toaster().children).toHaveLength(0);
     expect(saves).toHaveLength(1);
     expect((screen.getByRole("combobox", { name: "Step 1" }) as HTMLInputElement).value).toBe(before);
     expect(screen.queryByText("Route saved.")).toBeNull();
@@ -358,6 +390,7 @@ describe("UPM-477 route form", () => {
       fireEvent.click(screen.getByRole("button", { name: "Save" }));
     });
     await pageSays("That passkey was not accepted. Use a passkey saved for this account.");
+    expect(toaster().children).toHaveLength(0);
     expect(saves).toHaveLength(1);
     expect(screen.queryByText("Could not save the route.")).toBeNull();
   });
@@ -374,8 +407,24 @@ describe("UPM-477 route form", () => {
       fireEvent.click(screen.getByRole("button", { name: "Save sharing" }));
     });
     await pageSays("That passkey was not accepted. Use a passkey saved for this account.");
+    expect(toaster().children).toHaveLength(0);
     expect(shares).toEqual([{ visibility: "everyone", team_ids: [] }]);
     expect(screen.queryByText("Could not share the route.")).toBeNull();
+  });
+
+  it("says sharing was saved in a toast", async () => {
+    sharingAnswers(true);
+    const { client, shares } = clientWith([clone(mine)]);
+    renderAt("/settings/models/routes/route-mine/edit", client);
+    const everyone = await screen.findByRole("radio", { name: "Everyone" });
+    act(() => {
+      fireEvent.click(everyone);
+    });
+    act(() => {
+      fireEvent.click(screen.getByRole("button", { name: "Save sharing" }));
+    });
+    await toastSays("Sharing saved.");
+    expect(shares).toEqual([{ visibility: "everyone", team_ids: [] }]);
   });
 
   it("UPM-477 create sends chat and no decision, edit sends neither", async () => {
