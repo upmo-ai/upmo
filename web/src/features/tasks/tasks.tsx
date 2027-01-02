@@ -289,7 +289,7 @@ function FundTaskDialog({ task, onClose }: { task: Task; onClose: () => void }) 
   const fund = useWrite(
     (add: number) => api.fundTask(task.id, add),
     [TASKS_KEY],
-    { shown: true, onSuccess: onClose },
+    { shown: true, done: "Funds added.", onSuccess: onClose },
   );
   const addition = usdToMicro(amount);
   const current = task.budgetMicroUsd;
@@ -384,13 +384,15 @@ export function TaskPage() {
   });
   const fail = useWrite((id: string) => api.failTask(id), [TASKS_KEY, APPROVALS_KEY], {
     shown: true,
+    done: "Task marked failed.",
     onSuccess: () => setFailTaskId(null),
   });
   const end = useWrite(() => api.endTask(taskId), [TASKS_KEY], {
     shown: true,
+    done: "Task ended.",
     onSuccess: () => setEndTaskId(null),
   });
-  const steer = useWrite(() => api.resumeTask(taskId), [TASKS_KEY]);
+  const steer = useWrite(() => api.resumeTask(taskId), [TASKS_KEY], { done: "Task resumed." });
   // The draft is cleared when the message is sent, so anything typed while the post is in
   // flight is a new draft. A failed post puts the unsent text back in front of it.
   const post = useWrite((body: string) => api.postTaskMessage(taskId, body), [TASKS_KEY], {

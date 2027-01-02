@@ -22,6 +22,11 @@ const allowLabel = "Also allow these actions for this chat";
 const opened = 'tool_result: {"id":"';
 const decisionPath = /^\/api\/chats\/([^/]+)\/holds\/([^/]+)\/(approve|deny)$/;
 
+// A message in the shell's message area; an earlier toast with the same text may still be there.
+async function toast(on, text) {
+  await on.locator(".upmo-toaster").getByText(text, { exact: true }).first().waitFor();
+}
+
 const browser = await chromium.launch({
   args: ["--no-sandbox", "--disable-dev-shm-usage"],
 });
@@ -141,6 +146,7 @@ try {
   );
   await card.getByRole("button", { name: "Deny", exact: true }).click();
   await denied;
+  await toast(page, "Tool call denied.");
   await card.waitFor({ state: "detached" });
   await log.getByText(/tool_error: denied by user/).first().waitFor({ timeout: 15_000 });
   const denies = decisions("deny");
@@ -178,6 +184,7 @@ try {
   );
   await card.getByRole("button", { name: "Approve", exact: true }).click();
   await approved;
+  await toast(page, "Tool call approved.");
 
   // 6. The stale session: 403, the passkey, then the same approve again.
   const steps = answers.filter((answer) => answer.kind === "approve" || answer.kind === "step-up");

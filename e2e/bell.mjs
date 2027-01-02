@@ -30,6 +30,11 @@ const seeded = [
   ["The weekly close failed", "Failed", "Dismiss"],
 ];
 
+// A message in the shell's message area; an earlier toast with the same text may still be there.
+async function toast(on, text) {
+  await on.locator(".upmo-toaster").getByText(text, { exact: true }).first().waitFor();
+}
+
 async function openBell(page, name) {
   await page.getByRole("button", { name }).click();
   // The popover animates in; the list or empty state is the positive signal.
@@ -156,6 +161,7 @@ try {
     // and the dismissal survives a reload.
     await openBell(page, `Notifications, ${seeded.length} unread`);
     await press(page, "Renew the domain before Friday?", "Dismiss");
+    await toast(page, "Notification dismissed.");
     await expectUnread(page, seeded.length - 1);
     await expectRowButtonFocused(page, limitTitle);
 

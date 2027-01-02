@@ -159,6 +159,17 @@ function renderAt(path: string) {
   return history;
 }
 
+/** The shell's messages (.upmo-toaster); "empty" means it has no children. */
+function toaster(): HTMLElement {
+  const root = document.querySelector<HTMLElement>(".upmo-toaster");
+  if (!root) throw new Error("no .upmo-toaster");
+  return root;
+}
+
+async function toastSays(text: string) {
+  await waitFor(() => expect(within(toaster()).getByText(text)).toBeTruthy());
+}
+
 function badges() {
   return within(screen.getByRole("list", { name: "Tasks" }))
     .getAllByTestId("task-status")
@@ -484,6 +495,7 @@ describe("tasks from the brain", () => {
     expect(calls.filter((call) => call.method === "POST")).toHaveLength(0);
     fireEvent.click(fail);
     fireEvent.click(within(await screen.findByRole("dialog", { name: "Fail this task?" })).getByRole("button", { name: "Fail task" }));
+    await toastSays("Task marked failed.");
     await waitFor(() => {
       expect(document.querySelector(".task-header .upmo-status-badge")?.textContent).toBe("Failed");
       expect(screen.queryByRole("button", { name: "Fail" })).toBeNull();

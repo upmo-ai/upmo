@@ -418,6 +418,17 @@ function log() {
   return screen.getByRole("log", { name: "Messages" });
 }
 
+/** The shell's messages (.upmo-toaster); "empty" means it has no children. */
+function toaster(): HTMLElement {
+  const root = document.querySelector<HTMLElement>(".upmo-toaster");
+  if (!root) throw new Error("no .upmo-toaster");
+  return root;
+}
+
+async function toastSays(text: string) {
+  await waitFor(() => expect(within(toaster()).getByText(text)).toBeTruthy());
+}
+
 const threadReads = (calls: Call[], id: string) =>
   calls.filter((call) => call.method === "GET" && call.path === `/api/chats/${id}`).length;
 
@@ -1352,6 +1363,7 @@ describe("chat composer picks", () => {
     const section = await screen.findByRole("region", { name: "Allowed in this chat" });
     expect(within(section).getByText("open_task")).toBeTruthy();
     fireEvent.click(within(section).getByRole("button", { name: "Revoke" }));
+    await toastSays("Tool permission removed.");
     await waitFor(() => {
       expect(allowedHere()).toBeNull();
     });
@@ -1526,6 +1538,7 @@ describe("chat composer picks", () => {
       let card = await holdArrives(source, chats, wireHold(holdA));
       chats[0].hold = null;
       fireEvent.click(within(card).getByRole("button", { name: "Approve" }));
+      await toastSays("Tool call approved.");
       await waitFor(() => {
         expect(within(log()).queryByRole("group", { name: holdAction })).toBeNull();
       });
@@ -1653,6 +1666,7 @@ describe("chat composer picks", () => {
       chats[0].hold = null;
       fireEvent.click(within(card).getByRole("button", { name: "Deny" }));
       expect(screen.queryByRole("dialog")).toBeNull();
+      await toastSays("Tool call denied.");
       await waitFor(() => {
         expect(threadReads(calls, askedId)).toBeGreaterThan(reads);
       });
@@ -1688,7 +1702,8 @@ describe("chat composer picks", () => {
       await waitFor(() => {
         expect(within(log()).queryByRole("group", { name: holdAction })).toBeNull();
       });
-      expect(screen.getByText("This approval was already decided or has expired.")).toBeTruthy();
+      expect(screen.getAllByText("This approval was already decided or has expired.")).toHaveLength(1);
+      expect(toaster().children).toHaveLength(0);
     });
   });
 });

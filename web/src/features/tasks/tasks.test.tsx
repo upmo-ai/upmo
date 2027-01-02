@@ -21,6 +21,20 @@ function renderAt(path: string, client: ApiClient = createStubApi()) {
   );
 }
 
+/** The shell's messages (.upmo-toaster); "empty" means it has no children. */
+function toaster(): HTMLElement {
+  const root = document.querySelector<HTMLElement>(".upmo-toaster");
+  if (!root) throw new Error("no .upmo-toaster");
+  return root;
+}
+
+async function toastSays(text: string) {
+  await waitFor(() => expect(within(toaster()).getByText(text)).toBeTruthy());
+}
+
+// Lets a settled write reach the shell's messages.
+const settle = () => act(async () => new Promise<void>((resolve) => setTimeout(resolve, 50)));
+
 function sidebar() {
   return screen.getByRole("navigation", { name: "Main" });
 }
@@ -184,6 +198,7 @@ describe("tasks", () => {
     act(() => {
       within(alert).getByRole("button", { name: "Approve" }).click();
     });
+    await toastSays("Approved.");
 
     await waitFor(() => {
       expect(screen.queryByRole("group", { name: approvalName })).toBeNull();
@@ -205,6 +220,7 @@ describe("tasks", () => {
     act(() => {
       within(alert).getByRole("button", { name: "Deny" }).click();
     });
+    await toastSays("Denied.");
     await waitFor(() => {
       expect(screen.queryByRole("group", { name: approvalName })).toBeNull();
       expect(headerStatus()).toBe("Planning");
@@ -454,6 +470,7 @@ describe("tasks", () => {
     act(() => {
       within(dialog).getByRole("button", { name: "Create task" }).click();
     });
+    await toastSays("Task created.");
 
     expect(await screen.findByRole("heading", { level: 1, name: "Tidy the shared drive" })).toBeTruthy();
     expect(screen.queryByRole("dialog", { name: "New task" })).toBeNull();
@@ -707,6 +724,7 @@ describe("tasks", () => {
     expect((await stub.getTask(opened.id)).budgetMicroUsd).toBe(999_000_000);
     fireEvent.change(amount, { target: { value: "1.00" } });
     fireEvent.click(add);
+    await toastSays("Funds added.");
     await waitFor(() => expect(screen.queryByRole("dialog", { name: "Fund task" })).toBeNull());
     expect((await stub.getTask(opened.id)).budgetMicroUsd).toBe(1_000_000_000);
   });
@@ -727,6 +745,8 @@ describe("tasks", () => {
     expect((await dialog.findByRole("alert")).textContent).toBe("The budget cannot go above 1000.00 USD.");
     expect(fundTask).toHaveBeenCalledWith(opened.id, 1_250_000);
     expect(screen.getByRole("dialog", { name: "Fund task" })).toBeTruthy();
+    await settle();
+    expect(toaster().children).toHaveLength(0);
   });
 
   it("enforces owner access and keeps an ended task paused after funding in the stub", async () => {
@@ -806,10 +826,28 @@ describe("tasks", () => {
     ]);
     expect(dialog.getByText("It permanently fails 1 open subtask. You can resume this run later.")).toBeTruthy();
     fireEvent.click(dialog.getByRole("button", { name: "Stop run" }));
+    await toastSays("Task ended.");
     expect(await screen.findByText("Ended by the owner. Resume to continue.")).toBeTruthy();
     await waitFor(() => expect(screen.queryByRole("dialog", { name: "Stop this run?" })).toBeNull());
     expect(end).toHaveBeenCalledTimes(1);
     expect(end).toHaveBeenCalledWith(id);
+
+    fireEvent.click(screen.getByRole("button", { name: "Resume" }));
+    await toastSays("Task resumed.");
+    await waitFor(() => expect(screen.queryByText("Ended by the owner. Resume to continue.")).toBeNull());
+  });
+
+  it("UPM-599 says when a task was not resumed", async () => {
+    const stub = createStubApi();
+    const { id } = await stub.createTask("File the receipts", undefined, {
+      agentId: "agent-research", budgetMicroUsd: 2_000_000, idempotencyKey: "01990000-0000-7000-8000-000000000027",
+    });
+    // The page shows a pause the stub does not have, so the stub refuses the resume as the brain does.
+    renderAt(`/tasks/${id}`, { ...stub, getTask: async (taskId) => ({ ...await stub.getTask(taskId), pause_reason: "limit" }) });
+    fireEvent.click(await screen.findByRole("button", { name: "Resume" }));
+    await toastSays("the task cannot take that step");
+    await settle();
+    expect(within(toaster()).queryByText("Task resumed.")).toBeNull();
   });
 
   it("UPM-529 counts open subtasks at every depth", async () => {
@@ -834,6 +872,8 @@ describe("tasks", () => {
     expect(end).toHaveBeenCalledTimes(1);
     expect(screen.getByRole("dialog", { name: "Stop this run?" })).toBeTruthy();
     expect(screen.queryByText("Ended by the owner. Resume to continue.")).toBeNull();
+    await settle();
+    expect(toaster().children).toHaveLength(0);
   });
 
   it("blocks auto-run submission for an amount with more than two decimal places", async () => {
@@ -1010,6 +1050,8 @@ describe("tasks", () => {
     await waitFor(() => {
       expect(box.value).toBe("");
     });
+    await settle();
+    expect(toaster().children).toHaveLength(0);
 
     act(() => {
       screen.getByRole("radio", { name: "All events" }).click();
@@ -1439,6 +1481,27 @@ describe("UPM-540 task detail polish", () => {
     expect(await screen.findByText("File the receipts for Kodeeo Limited.")).toBeTruthy();
   });
 
+  it("UPM-599 says a question was answered or declined", async () => {
+    const base = client({ approval: {} });
+    const [first, ...rest] = await base.approvals.list();
+    const second: Approval = { ...first, id: "q-541", action: "Which bank should pay them?" };
+    const decide = (state: Approval["state"]) => async (id: string) => ({ ...(id === second.id ? second : first), state });
+    renderAt("/tasks/aster-mail", {
+      ...base,
+      approvals: { list: async () => [first, second, ...rest], approve: decide("approved"), deny: decide("denied") },
+    });
+
+    const asked = await screen.findByRole("group", { name: first.action });
+    fireEvent.change(within(asked).getByLabelText("Your answer"), { target: { value: "Use EUR" } });
+    fireEvent.click(within(asked).getByRole("button", { name: "Send answer" }));
+    await toastSays("Reply sent.");
+
+    const other = screen.getByRole("group", { name: second.action });
+    fireEvent.click(within(other).getByRole("button", { name: "Decline" }));
+    await toastSays("Question declined.");
+    expect(within(toaster()).getAllByText("Reply sent.")).toHaveLength(1);
+  });
+
   it("shows a question's preview without repeating the question", async () => {
     const question = "Which currency should the invoices use?";
     renderAt("/tasks/aster-mail", client({ approval: { preview: `${question}\nThe supplier quotes in EUR and USD.` } }));
@@ -1625,6 +1688,20 @@ describe("UPM-238 approval cards", () => {
       fireEvent.change(within(card).getByLabelText(noteLabel), { target: { value: "ignored" } });
       fireEvent.click(within(card).getByRole("button", { name: "Fail task" }));
       await waitFor(() => expect(calls).toEqual([["deny", "ask-238", undefined]]));
+    });
+
+    it("UPM-599 says a check hold was decided", async () => {
+      const base = client({ approval: { reason: "failing", action: holds[0][1] } });
+      const [hold] = await base.approvals.list();
+      const decide = (state: Approval["state"]) => async () => ({ ...hold, state });
+      renderAt("/tasks/aster-mail", { ...base, approvals: { ...base.approvals, approve: decide("approved"), deny: decide("denied") } });
+      const card = await screen.findByRole("group", { name: holds[0][1] });
+
+      fireEvent.click(within(card).getByRole("button", { name: "Try again" }));
+      await toastSays("Trying again.");
+      await waitFor(() => expect((within(card).getByRole("button", { name: "Fail task" }) as HTMLButtonElement).disabled).toBe(false));
+      fireEvent.click(within(card).getByRole("button", { name: "Fail task" }));
+      await toastSays("Task marked failed.");
     });
 
     it("10.b a plan card still says Approve and Deny", async () => {
