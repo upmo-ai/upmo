@@ -179,6 +179,7 @@ try {
   await page.getByRole("dialog").getByRole("button", { name: "Disconnect connector" }).click();
   await page.getByRole("dialog").waitFor({ state: "hidden" });
   await page.getByTestId("connector-card-github").waitFor({ state: "detached" });
+  await page.locator(".upmo-toaster").getByText("Connector disconnected.", { exact: true }).first().waitFor();
   // The step-up is fresh for ten minutes, so the gated delete needed no second prompt.
   if (stepUps.length !== 1) {
     throw new Error(`Disconnect ran the step-up prompt again: ${stepUps.length} step-ups, want 1`);

@@ -95,6 +95,7 @@ function ConnectorsView({ live }: { live: boolean }) {
   });
 
   const removeMutation = useMutation({
+    meta: { done: "Connector disconnected." },
     mutationFn: async (connector: string) => {
       if (live) {
         await withStepUp(async () => {

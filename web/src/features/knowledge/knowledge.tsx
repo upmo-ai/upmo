@@ -39,6 +39,7 @@ export function KnowledgePage() {
 
   const create = useWrite((name: string) => api.knowledge.folders.create(name), [KNOWLEDGE_FOLDERS_KEY], {
     shown: true,
+    done: "Folder created.",
     onSuccess: async (folder) => {
       setCreating(false);
       await navigate({ to: "/knowledge/$folderId", params: { folderId: folder.id } });

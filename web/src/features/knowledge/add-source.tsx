@@ -31,6 +31,7 @@ function FilePanel({ folderId }: { folderId: string }) {
     sourceKeys(folderId),
     {
       shown: true,
+      done: "Source added.",
       onSuccess: () => {
         setFile(null);
         setTitle("");
@@ -143,6 +144,7 @@ function UrlPanel({ folderId }: { folderId: string }) {
     sourceKeys(folderId),
     {
       shown: true,
+      done: "Source added.",
       onSuccess: () => {
         setUrl("");
         setTitle("");
@@ -200,6 +202,7 @@ function MarkdownPanel({ folderId }: { folderId: string }) {
     sourceKeys(folderId),
     {
       shown: true,
+      done: "Source added.",
       onSuccess: () => {
         setTitle("");
         setBody("");

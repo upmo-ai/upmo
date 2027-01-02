@@ -125,11 +125,13 @@ export function KnowledgeFolderPage() {
 
   const rename = useWrite((name: string) => api.knowledge.folders.rename(folderId, name), [KNOWLEDGE_FOLDERS_KEY], {
     shown: true,
+    done: "Folder renamed.",
     onSuccess: () => setRenaming(false),
     onError: (cause) => setRenameError(cause.message),
   });
 
   const removeFolder = useWrite(() => api.knowledge.folders.remove(folderId), [], {
+    done: "Folder deleted.",
     onSuccess: async () => {
       setLeaving(true);
       queryClient.setQueryData<KnowledgeFolder[]>(knowledgeFoldersQueryKey(), (current) =>
@@ -141,9 +143,12 @@ export function KnowledgeFolderPage() {
     },
   });
 
-  const reingest = useWrite((sourceId: string) => api.knowledge.sources.reingest(folderId, sourceId), sourceKeys);
+  const reingest = useWrite((sourceId: string) => api.knowledge.sources.reingest(folderId, sourceId), sourceKeys, {
+    done: "Re-ingest started.",
+  });
 
   const removeSource = useWrite((sourceId: string) => api.knowledge.sources.remove(folderId, sourceId), sourceKeys, {
+    done: "Source removed.",
     onSuccess: () => setDeleteSourceId(null),
   });
 

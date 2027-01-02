@@ -25,6 +25,17 @@ function renderAt(path: string, client: ApiClient = createStubApi({ knowledgeIng
   return client;
 }
 
+function toaster(): HTMLElement {
+  const root = document.querySelector<HTMLElement>(".upmo-toaster");
+  if (!root) throw new Error("no .upmo-toaster");
+  return root;
+}
+
+/** The text shows in the shell's messages (.upmo-toaster). */
+async function toastSays(text: string) {
+  await waitFor(() => expect(within(toaster()).getByText(text)).toBeTruthy());
+}
+
 function click(element: HTMLElement) {
   act(() => {
     element.click();
@@ -134,6 +145,7 @@ describe("Knowledge page", () => {
     expect(await screen.findByRole("heading", { level: 1, name: "Handbook" })).toBeTruthy();
     expect(await screen.findByRole("heading", { level: 3, name: "Nothing in this folder yet" })).toBeTruthy();
     expect(screen.getByText("0 sources")).toBeTruthy();
+    await toastSays("Folder created.");
   });
 
   it("UPM-139 keeps Create folder disabled until the folder has a name", async () => {
@@ -177,6 +189,7 @@ describe("Knowledge page", () => {
     await waitFor(() => {
       expect(within(row(/Market scan/)).getByText("Pending")).toBeTruthy();
     });
+    await toastSays("Re-ingest started.");
     expect(screen.getByText("1 source is still being added.").getAttribute("role")).toBe("status");
     expect(within(row(/Market scan/)).queryByText("Upmo could not fetch that address.")).toBeNull();
     expect(within(row(/Market scan/)).getByRole("button", { name: "Retry Market scan" })).toBeTruthy();
@@ -221,6 +234,7 @@ describe("Knowledge page", () => {
     expect(within(added).getByText("Web page")).toBeTruthy();
     expect(screen.getByText("2 sources")).toBeTruthy();
     expect((screen.getByRole("textbox", { name: "Web address" }) as HTMLInputElement).value).toBe("");
+    await toastSays("Source added.");
 
     await waitFor(() => {
       expect(within(row(/Starter guide/)).getByText("Ready")).toBeTruthy();
@@ -271,6 +285,7 @@ describe("Knowledge page", () => {
     expect(within(added).getByText("Markdown")).toBeTruthy();
     expect(within(added).getByText("1")).toBeTruthy();
     expect((screen.getByRole("textbox", { name: "Title" }) as HTMLInputElement).value).toBe("");
+    await toastSays("Source added.");
   });
 
   it("UPM-139 shows the file size limit and adds a chosen file as pending", async () => {
@@ -290,6 +305,7 @@ describe("Knowledge page", () => {
     expect(within(added).getByText("Pending")).toBeTruthy();
     expect(within(added).getByText("File")).toBeTruthy();
     expect(screen.queryByText("Clear file")).toBeNull();
+    await toastSays("Source added.");
 
     await waitFor(() => {
       expect(within(row(/Onboarding guide/)).getByText("Ready")).toBeTruthy();
@@ -357,6 +373,7 @@ describe("Knowledge page", () => {
       expect(screen.queryByRole("row", { name: /Pricing\.md/ })).toBeNull();
     });
     expect(screen.getByText("1 source")).toBeTruthy();
+    await toastSays("Source removed.");
   });
 
   it("UPM-139 shows the empty state once the last source is deleted", async () => {
@@ -406,6 +423,7 @@ describe("Knowledge page", () => {
     click(within(dialog).getByRole("button", { name: "Save name" }));
 
     expect(await screen.findByRole("heading", { level: 1, name: "Product docs" })).toBeTruthy();
+    await toastSays("Folder renamed.");
     click(screen.getByRole("link", { name: "All folders" }));
     expect(await screen.findByRole("heading", { level: 2, name: "Product docs" })).toBeTruthy();
     expect(screen.queryByRole("heading", { level: 2, name: "Product" })).toBeNull();
@@ -421,6 +439,7 @@ describe("Knowledge page", () => {
 
     expect(await screen.findByText("Folders · 5")).toBeTruthy();
     expect(screen.queryByRole("heading", { level: 2, name: "Legal" })).toBeNull();
+    await toastSays("Folder deleted.");
     expect(screen.queryByText("Folder not found")).toBeNull();
   });
 

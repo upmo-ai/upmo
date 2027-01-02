@@ -51,6 +51,7 @@ try {
   await naming.getByRole("textbox", { name: "Folder name" }).fill(folderName);
   await naming.getByRole("button", { name: "Create folder" }).click();
   await page.getByRole("heading", { level: 1, name: folderName }).waitFor();
+  await page.locator(".upmo-toaster").getByText("Folder created.", { exact: true }).first().waitFor();
   await page.getByRole("heading", { level: 3, name: "Nothing in this folder yet" }).waitFor();
 
   // Markdown paste is ready at once.

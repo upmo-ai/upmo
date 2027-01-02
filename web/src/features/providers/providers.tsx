@@ -38,7 +38,7 @@ export function ProvidersPage() {
   // meta.shown: the dialog words a failure itself, so the shell banner does not
   // also print the brain's text.
   const removeMutation = useMutation({
-    meta: { shown: true },
+    meta: { shown: true, done: "Provider disconnected." },
     mutationFn: (id: string) => api.providers.remove(id),
     onSuccess: async () => {
       await queryClient.invalidateQueries({ queryKey: PROVIDERS_KEY });
@@ -61,7 +61,10 @@ export function ProvidersPage() {
     enabled: offTarget !== null,
   });
   const switchMutation = useMutation({
-    meta: { shown: true },
+    meta: {
+      shown: true,
+      done: (_data: unknown, input: { enabled: boolean }) => (input.enabled ? "Provider turned on." : "Provider turned off."),
+    },
     mutationFn: (input: { id: string; enabled: boolean }) => api.providers.update(input.id, { enabled: input.enabled }),
     onSuccess: async () => {
       await queryClient.invalidateQueries({ queryKey: PROVIDERS_KEY });
