@@ -43,7 +43,7 @@ function roles(custom: Record<string, string[]> = {}) {
 
 /** A brain whose GET /api/session gives `session()`, GET /api/members `members()` and GET /api/roles `roleList()`; the rest is empty. */
 function brain(
-  session: () => Response,
+  session: () => Response | Promise<Response>,
   members: () => Response = () => Response.json([ada]),
   roleList: () => Response = roles(),
 ) {
@@ -88,7 +88,7 @@ describe("the session read on a live brain", () => {
     vi.unstubAllGlobals();
   });
 
-  it("UPM-498 shows an error page with Retry when the session read fails, then the person after Retry", async () => {
+  it("UPM-498 shows an error page with Try again when the session read fails, then the person after Try again", async () => {
     let up = false;
     const fetcher = brain(() =>
       up
@@ -98,11 +98,12 @@ describe("the session read on a live brain", () => {
     renderAt("/tasks");
 
     expect(await screen.findByText("Upmo can't reach the server.")).toBeTruthy();
+    expect(screen.getByRole("alert").textContent).toBe("Upmo can't reach the server.Try again");
     expect(screen.queryByText("You")).toBeNull();
     expect(screen.queryByRole("navigation", { name: "Main" })).toBeNull();
 
     up = true;
-    fireEvent.click(screen.getByRole("button", { name: "Retry" }));
+    fireEvent.click(screen.getByRole("button", { name: "Try again" }));
     expect(await screen.findByRole("button", { name: "User account: Ada Lovelace" })).toBeTruthy();
     expect(screen.queryByText("Upmo can't reach the server.")).toBeNull();
     expect(fetcher.mock.calls.filter(([input]) => String(input) === "/api/session").length).toBeGreaterThanOrEqual(2);
@@ -113,9 +114,74 @@ describe("the session read on a live brain", () => {
     renderAt("/tasks");
 
     expect(await screen.findByText("Upmo can't reach the server.")).toBeTruthy();
-    expect(screen.getByRole("button", { name: "Retry" })).toBeTruthy();
+    expect(screen.getByRole("button", { name: "Try again" })).toBeTruthy();
     expect(screen.queryByText("You")).toBeNull();
     expect(screen.queryByRole("navigation", { name: "Main" })).toBeNull();
+  });
+
+  const sessionCalls = (fetcher: ReturnType<typeof brain>) =>
+    fetcher.mock.calls.filter(([input]) => String(input) === "/api/session").length;
+
+  it("UPM-592 keeps the session error page mounted while Try again reads the session", async () => {
+    let shown = false;
+    let release: (res: Response) => void = () => {};
+    const held = new Promise<Response>((resolve) => {
+      release = resolve;
+    });
+    const fetcher = brain(() => (shown ? held : Response.json({ error: "unavailable" }, { status: 503 })));
+    renderAt("/tasks");
+
+    expect(await screen.findByText("Upmo can't reach the server.", {}, { timeout: 3000 })).toBeTruthy();
+    shown = true;
+    const before = sessionCalls(fetcher);
+    fireEvent.click(screen.getByRole("button", { name: "Try again" }));
+    await waitFor(() => expect(sessionCalls(fetcher)).toBe(before + 1));
+
+    expect(screen.getByRole("alert").textContent).toBe("Upmo can't reach the server.Try again");
+    expect((screen.getByRole("button", { name: "Try again" }) as HTMLButtonElement).disabled).toBe(true);
+    expect(screen.queryByRole("navigation", { name: "Main" })).toBeNull();
+
+    fireEvent.click(screen.getByRole("button", { name: "Try again" }));
+    expect(sessionCalls(fetcher)).toBe(before + 1);
+
+    await act(async () => {
+      release(Response.json({ user_id: "ada", sign_in_method: "password", has_password: true }));
+    });
+    expect(await screen.findByRole("button", { name: "User account: Ada Lovelace" })).toBeTruthy();
+    expect(screen.queryByText("Upmo can't reach the server.")).toBeNull();
+  });
+
+  it("UPM-592 stays on the session error page when Try again fails again", async () => {
+    const fetcher = brain(() => Response.json({ error: "unavailable" }, { status: 503 }));
+    renderAt("/tasks");
+
+    expect(await screen.findByText("Upmo can't reach the server.", {}, { timeout: 3000 })).toBeTruthy();
+    const before = sessionCalls(fetcher);
+    fireEvent.click(screen.getByRole("button", { name: "Try again" }));
+    await waitFor(
+      () => expect((screen.getByRole("button", { name: "Try again" }) as HTMLButtonElement).disabled).toBe(false),
+      { timeout: 3000 },
+    );
+
+    expect(sessionCalls(fetcher)).toBeGreaterThan(before);
+    expect(screen.getByText("Upmo can't reach the server.")).toBeTruthy();
+    expect(screen.getByRole("alert").textContent).toBe("Upmo can't reach the server.Try again");
+    expect(screen.queryByRole("navigation", { name: "Main" })).toBeNull();
+  });
+
+  it("UPM-592 session Try again that answers 401 unauthorized goes to /login", async () => {
+    let shown = false;
+    brain(() =>
+      shown
+        ? Response.json({ error: "unauthorized" }, { status: 401 })
+        : Response.json({ error: "unavailable" }, { status: 503 }),
+    );
+    const history = renderAt("/tasks");
+
+    expect(await screen.findByText("Upmo can't reach the server.", {}, { timeout: 3000 })).toBeTruthy();
+    shown = true;
+    fireEvent.click(screen.getByRole("button", { name: "Try again" }));
+    await waitFor(() => expect(history.location.pathname).toBe("/login"), { timeout: 3000 });
   });
 });
 

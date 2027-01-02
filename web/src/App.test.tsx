@@ -280,7 +280,7 @@ describe("UPM-390 the app without a client", () => {
     );
     renderTasks();
 
-    expect((await screen.findByRole("alert")).textContent).toBe("Upmo can't reach the server.");
+    expect((await screen.findByRole("alert")).textContent).toBe("Upmo can't reach the server.Try again");
     expect(screen.queryByText("Daily finance digest")).toBeNull();
   });
 });
