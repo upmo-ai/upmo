@@ -1,7 +1,7 @@
 import { Group, Stack, Text, Title } from "@mantine/core";
 import { useQuery, useQueryClient } from "@tanstack/react-query";
 import { useState } from "react";
-import { Button, Input, PageHeader, Panel, Select, Switch } from "@upmo-ai/components";
+import { Button, Input, LoadError, PageHeader, Panel, Select, Switch } from "@upmo-ai/components";
 
 import {
   agentsQueryKey,
@@ -12,6 +12,7 @@ import {
   type UsageLimits,
 } from "../../app/api";
 import { workspaceUpdate, type WorkspaceSwitches } from "../../app/brain-api";
+import { readFailed } from "../../app/read-failed";
 import { WORKSPACE_KEY } from "../../app/shell";
 import { memberWrite } from "../identity/members";
 import { WORKSPACE_SETTINGS_KEY } from "../models/member-routes";
@@ -34,19 +35,6 @@ const readOnlyNote = "Viewing and editing raw monthly limits requires usage:view
 
 function message(cause: unknown) {
   return cause instanceof Error ? cause.message : "Try again.";
-}
-
-function LoadError({ text, retry }: { text: string; retry: () => void }) {
-  return (
-    <Group gap="xs">
-      <Text role="alert" c="red">
-        {text}
-      </Text>
-      <Button type="button" variant="default" size="xs" onClick={retry}>
-        Retry
-      </Button>
-    </Group>
-  );
 }
 
 export function WorkspaceSettingsPage() {
@@ -103,8 +91,16 @@ export function WorkspaceSettingsPage() {
   return (
     <Stack gap="lg" className="settings-content">
       <PageHeader title="Workspace" />
-      {settings.isError ? <LoadError text="Could not load workspace settings." retry={() => void settings.refetch()} /> : null}
-      {agents.isError ? <LoadError text="Could not load agents." retry={() => void agents.refetch()} /> : null}
+      {readFailed(settings) ? (
+        <LoadError onRetry={() => void settings.refetch()} retrying={settings.isFetching}>
+          Could not load workspace settings.
+        </LoadError>
+      ) : null}
+      {readFailed(agents) ? (
+        <LoadError onRetry={() => void agents.refetch()} retrying={agents.isFetching}>
+          Could not load agents.
+        </LoadError>
+      ) : null}
       {form ? (
         <form
           onSubmit={(event) => {
@@ -151,7 +147,11 @@ export function WorkspaceSettingsPage() {
           </Stack>
         </form>
       ) : null}
-      {limits.isError ? <LoadError text="Could not load monthly limits." retry={() => void limits.refetch()} /> : null}
+      {readFailed(limits) ? (
+        <LoadError onRetry={() => void limits.refetch()} retrying={limits.isFetching}>
+          Could not load monthly limits.
+        </LoadError>
+      ) : null}
       {limits.data ? <MonthlyLimits limits={limits.data} /> : null}
     </Stack>
   );

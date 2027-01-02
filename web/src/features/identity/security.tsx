@@ -2,7 +2,7 @@ import { Group, Stack, Text, Title } from "@mantine/core";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { useNavigate } from "@tanstack/react-router";
 import { useState } from "react";
-import { Button, ConfirmDialog, Input, PageHeader, StatusAlert } from "@upmo-ai/components";
+import { Button, ConfirmDialog, Input, LoadError, PageHeader, StatusAlert } from "@upmo-ai/components";
 
 import {
   BrainError,
@@ -25,6 +25,7 @@ import {
   unsupportedSentence,
   withStepUp,
 } from "../../app/passkeys";
+import { readFailed } from "../../app/read-failed";
 import { beginSignOut, clearSignInReturn, endSignOut } from "../knowledge/clip";
 import { formatDate } from "./format";
 import { canRemovePasskey, canRemovePassword, lastPasskeyReason, lastPasswordReason } from "./rules";
@@ -255,17 +256,15 @@ export function SecurityPage() {
   return (
     <Stack gap="lg">
       <PageHeader title="Security" />
-      {passkeyRead.isError ? (
-        <Group gap="xs">
-          <Text role="alert" c="red">
-            {passkeyRead.error?.message ?? "Failed to load passkeys."}
-          </Text>
-          {live ? (
-            <Button type="button" variant="default" size="xs" onClick={() => void livePasskeys.refetch()}>
-              Retry
-            </Button>
-          ) : null}
-        </Group>
+      {live && readFailed(livePasskeys) ? (
+        <LoadError onRetry={() => void livePasskeys.refetch()} retrying={livePasskeys.isFetching}>
+          {livePasskeys.error?.message ?? "Failed to load passkeys."}
+        </LoadError>
+      ) : null}
+      {passkeys.isError ? (
+        <Text role="alert" c="red">
+          {passkeys.error?.message ?? "Failed to load passkeys."}
+        </Text>
       ) : null}
       {me.data && passkeyRead.data ? (
         <>

@@ -4,6 +4,7 @@ import { afterEach, beforeEach, describe, expect, it } from "vitest";
 
 import { App } from "../../App";
 import { type ApiClient } from "../../app/api";
+import { failThenRecover, failingRead } from "../../test/failing-read";
 import { createStubApi } from "../../test/stub-api";
 import { createBrainApi } from "../../app/brain-api";
 import { AppProviders } from "../../theme";
@@ -247,7 +248,7 @@ describe("live tokens", () => {
     expect(posts).toBe(1);
   });
 
-  it("UPM-498 shows the error and Retry when the brain cannot list tokens, never a sample token", async () => {
+  it("UPM-498 shows the error and Try again when the brain cannot list tokens, never a sample token", async () => {
     let reads = 0;
     let failing = true;
     globalThis.fetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
@@ -282,10 +283,39 @@ describe("live tokens", () => {
     expect(reads).toBe(3);
 
     failing = false;
-    fireEvent.click(screen.getByRole("button", { name: "Retry" }));
+    fireEvent.click(screen.getByRole("button", { name: "Try again" }));
     expect(await screen.findByText("Ship")).toBeTruthy();
     expect(screen.queryByText("Failed to load tokens.")).toBeNull();
     expect(reads).toBe(4);
+  });
+
+  it("UPM-593 keeps the tokens error while Try again reads", async () => {
+    const read = failingRead();
+    globalThis.fetch = (async (input: RequestInfo | URL) => {
+      const url = String(input);
+      if (url.endsWith("/api/tokens")) return read.answer();
+      if (url.endsWith("/api/session")) return Response.json({ user_id: "ada" });
+      if (url.endsWith("/api/roles")) return Response.json([{ id: "role-owner", permissions: ["task:view"] }]);
+      return shellRead(url) ?? new Response("missing", { status: 404 });
+    }) as typeof fetch;
+    const ship = () =>
+      Response.json([
+        {
+          id: "tok-1",
+          name: "Ship",
+          scope: ["task:view"],
+          created_at: "2026-10-01T00:00:00Z",
+          expires_at: "2026-12-30T00:00:00Z",
+          last_used_at: null,
+        },
+      ]);
+
+    renderAt("/tokens", createBrainApi());
+    await failThenRecover("Failed to load tokens.", read, ship, () => {
+      expect(screen.queryByRole("list", { name: "API tokens" })).toBeNull();
+      expect(screen.queryByText("No API tokens yet.")).toBeNull();
+    });
+    expect(await screen.findByText("Ship")).toBeTruthy();
   });
 });
 

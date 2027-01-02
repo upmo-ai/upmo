@@ -4,6 +4,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
 import { App } from "../../App";
 import { type ApiClient } from "../../app/api";
+import { failThenRecover, failingRead, findLoadError, holdTryAgain } from "../../test/failing-read";
 import { createStubApi } from "../../test/stub-api";
 import { createBrainApi } from "../../app/brain-api";
 import { AppProviders } from "../../theme";
@@ -405,7 +406,7 @@ describe("live members", () => {
     expect(selectOptions("Role for Bob")).toEqual(["Owner", "Admin", "Member"]);
   });
 
-  it("UPM-498 shows the error and Retry when the brain cannot list members, never the sample members", async () => {
+  it("UPM-498 shows the error and Try again when the brain cannot list members, never the sample members", async () => {
     let reads = 0;
     let failing = true;
     globalThis.fetch = (async (input: RequestInfo | URL) => {
@@ -444,7 +445,7 @@ describe("live members", () => {
     const before = reads;
 
     failing = false;
-    fireEvent.click(screen.getByRole("button", { name: "Retry" }));
+    fireEvent.click(screen.getByRole("button", { name: "Try again" }));
     expect(await screen.findByText("ada@example.com")).toBeTruthy();
     expect(screen.queryByText("Failed to load members.")).toBeNull();
     expect(reads).toBe(before + 1);
@@ -453,12 +454,18 @@ describe("live members", () => {
 
 type Answer = () => Response | Promise<Response>;
 
+const people = () =>
+  Response.json([
+    { id: "ada", name: "Ada", email: "ada@example.com", invited: false, teams: [], role: { id: "role-owner", name: "Owner", system: "owner" } },
+    { id: "bob", name: "Bob", email: "bob@example.com", invited: false, teams: [], role: { id: "role-member", name: "Member", system: "member" } },
+  ]);
+
 /**
- * Members on a live brain for ada, the Owner, with Bob joined. `invite` answers
- * POST /api/members and `reset` POST /api/members/bob/reset-link. With a passkey
+ * Members on a live brain for ada, the Owner, with Bob joined. `members` answers
+ * GET /api/members, `invite` POST /api/members and `reset` POST /api/members/bob/reset-link. With a passkey
  * the step-up prompts for it, else the server names the password.
  */
-function linkBrain(answers: { invite?: Answer; reset?: Answer; passkey?: boolean }) {
+function linkBrain(answers: { members?: Answer; invite?: Answer; reset?: Answer; passkey?: boolean }) {
   const posts: string[] = [];
   vi.stubGlobal(
     "fetch",
@@ -476,12 +483,7 @@ function linkBrain(answers: { invite?: Answer; reset?: Answer; passkey?: boolean
       if (path === "/api/teams") return Response.json([]);
       if (path === "/api/members" && method === "POST") return (answers.invite ?? (() => Response.json({ token: "invite-token" })))();
       if (path === "/api/members/bob/reset-link") return (answers.reset ?? (() => Response.json({ token: "reset-token" })))();
-      if (path === "/api/members") {
-        return Response.json([
-          { id: "ada", name: "Ada", email: "ada@example.com", invited: false, teams: [], role: { id: "role-owner", name: "Owner", system: "owner" } },
-          { id: "bob", name: "Bob", email: "bob@example.com", invited: false, teams: [], role: { id: "role-member", name: "Member", system: "member" } },
-        ]);
-      }
+      if (path === "/api/members") return (answers.members ?? people)();
       if (path === "/api/passkeys/step-up/options") {
         return answers.passkey ? Response.json({ publicKey: {} }) : Response.json({ error: "use password" }, { status: 409 });
       }
@@ -513,6 +515,57 @@ function expectInviteKept() {
   expect((screen.getByLabelText("Email") as HTMLInputElement).value).toBe("ned@example.com");
   expect((screen.getByLabelText("Name") as HTMLInputElement).value).toBe("Ned");
 }
+
+describe("live members when the read is tried again", () => {
+  beforeEach(() => {
+    localStorage.clear();
+  });
+
+  afterEach(() => {
+    cleanup();
+    vi.unstubAllGlobals();
+  });
+
+  /** The /admin guard's read, shared with the shell, comes first and succeeds; the page's own reads are the returned one. */
+  function failingMembers() {
+    const read = failingRead();
+    let guarded = false;
+    linkBrain({
+      members: () => {
+        if (guarded) return read.answer();
+        guarded = true;
+        return people();
+      },
+    });
+    return read;
+  }
+
+  function expectNoMembers() {
+    expect(screen.queryByText("ada@example.com")).toBeNull();
+    expect(screen.queryByRole("button", { name: "Invite" })).toBeNull();
+  }
+
+  it("UPM-593 keeps the members error while Try again reads", async () => {
+    const read = failingMembers();
+    renderAt("/admin", createBrainApi());
+    await failThenRecover("Failed to load members.", read, people, expectNoMembers);
+    expect(await screen.findByText("ada@example.com")).toBeTruthy();
+    expect(await screen.findByRole("button", { name: "Invite" })).toBeTruthy();
+  });
+
+  it("UPM-593 keeps a members error when there is no network", async () => {
+    const read = failingMembers();
+    read.next = () => Promise.reject(new TypeError("Failed to fetch"));
+    renderAt("/admin", createBrainApi());
+    await findLoadError("Failed to fetch");
+    const release = await holdTryAgain("Failed to fetch", read, "Failed to load members.");
+    expectNoMembers();
+
+    release(people());
+    expect(await screen.findByText("ada@example.com")).toBeTruthy();
+    expect(screen.queryByText("Failed to load members.")).toBeNull();
+  });
+});
 
 describe("UPM-532 live members when the step-up is canceled or no link comes back", () => {
   beforeEach(() => {

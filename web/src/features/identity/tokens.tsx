@@ -3,7 +3,7 @@ import { DateInput } from "@mantine/dates";
 import { IconCalendar } from "@tabler/icons-react";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { useState } from "react";
-import { Button, Checkbox, ConfirmDialog, Dialog, Input, PageHeader } from "@upmo-ai/components";
+import { Button, Checkbox, ConfirmDialog, Dialog, Input, LoadError, PageHeader } from "@upmo-ai/components";
 
 import {
   TOKENS_KEY,
@@ -15,6 +15,7 @@ import {
   type ApiToken,
 } from "../../app/api";
 import { withStepUp } from "../../app/passkeys";
+import { readFailed } from "../../app/read-failed";
 import { formatDate } from "./format";
 import { actionsForRole, scopeActions, scopeObjects } from "./rules";
 import type { ScopeAction, ScopeObject } from "./types";
@@ -372,15 +373,10 @@ function LiveTokens() {
   return (
     <Stack gap="lg" className="settings-content">
       <PageHeader title="API tokens" />
-      {tokens.isError ? (
-        <Group gap="xs">
-          <Text role="alert" c="red">
-            {tokens.error instanceof Error ? tokens.error.message : "Failed to load tokens."}
-          </Text>
-          <Button type="button" variant="default" size="xs" onClick={() => void tokens.refetch()}>
-            Retry
-          </Button>
-        </Group>
+      {readFailed(tokens) ? (
+        <LoadError onRetry={() => void tokens.refetch()} retrying={tokens.isFetching}>
+          {tokens.error instanceof Error ? tokens.error.message : "Failed to load tokens."}
+        </LoadError>
       ) : null}
       <div>
         <Button type="button" onClick={() => setOpened(true)}>

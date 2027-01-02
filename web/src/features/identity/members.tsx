@@ -1,7 +1,7 @@
 import { Group, Stack, Text } from "@mantine/core";
 import { useQuery, useQueryClient } from "@tanstack/react-query";
 import { useState } from "react";
-import { Badge, Button, Checkbox, ConfirmDialog, Input, PageHeader, Select, Table } from "@upmo-ai/components";
+import { Badge, Button, Checkbox, ConfirmDialog, Input, LoadError, PageHeader, Select, Table } from "@upmo-ai/components";
 
 import {
   BrainError,
@@ -18,6 +18,7 @@ import {
   type WorkspaceRole,
 } from "../../app/api";
 import { withStepUp } from "../../app/passkeys";
+import { readFailed } from "../../app/read-failed";
 import { RowAction } from "../../ui/icons";
 import {
   canManageMembers,
@@ -357,15 +358,10 @@ function LiveMembers() {
   return (
     <Stack gap="lg" className="settings-content">
       <PageHeader title="Members" />
-      {members.isError ? (
-        <Group gap="xs">
-          <Text role="alert" c="red">
-            {members.error.message}
-          </Text>
-          <Button type="button" variant="default" size="xs" onClick={() => void members.refetch()}>
-            Retry
-          </Button>
-        </Group>
+      {readFailed(members) ? (
+        <LoadError onRetry={() => void members.refetch()} retrying={members.isFetching}>
+          {members.error?.message ?? "Failed to load members."}
+        </LoadError>
       ) : null}
       {error ? (
         <Text role="alert" c="red">

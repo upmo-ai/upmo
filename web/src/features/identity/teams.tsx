@@ -1,9 +1,10 @@
 import { Group, Stack, Text } from "@mantine/core";
 import { useQuery } from "@tanstack/react-query";
 import { useState } from "react";
-import { Button, Input, PageHeader, Table } from "@upmo-ai/components";
+import { Button, Input, LoadError, PageHeader, Table } from "@upmo-ai/components";
 
 import { useApi } from "../../app/api";
+import { readFailed } from "../../app/read-failed";
 import {
   type LiveMember,
   type LiveRole,
@@ -64,7 +65,7 @@ export function TeamsPage() {
   const canTeams = !live || held.includes("teams:manage");
 
   const teamList: LiveTeam[] = live ? (teams.data ?? []) : (stubTeams.data ?? []);
-  const failed = [teams, members].filter((read) => read.isError);
+  const failed = [teams, members].filter(readFailed);
 
   async function run(action: () => Promise<void>) {
     try {
@@ -79,21 +80,14 @@ export function TeamsPage() {
     <Stack gap="lg" className="settings-content">
       <PageHeader title="Teams" />
       {failed.length > 0 ? (
-        <Group gap="xs">
-          <Text role="alert" c="red">
-            Failed to load teams.
-          </Text>
-          <Button
-            type="button"
-            variant="default"
-            size="xs"
-            onClick={() => {
-              for (const read of failed) void read.refetch();
-            }}
-          >
-            Retry
-          </Button>
-        </Group>
+        <LoadError
+          onRetry={() => {
+            for (const read of failed) void read.refetch();
+          }}
+          retrying={failed.some((read) => read.isFetching)}
+        >
+          Failed to load teams.
+        </LoadError>
       ) : null}
       {error ? (
         <Text role="alert" c="red">

@@ -1,9 +1,10 @@
 import { Group, Stack, Text } from "@mantine/core";
 import { useQuery, useQueryClient } from "@tanstack/react-query";
 import { useState } from "react";
-import { Badge, Button, Checkbox, ConfirmDialog, Input, PageHeader, Table } from "@upmo-ai/components";
+import { Badge, Button, Checkbox, ConfirmDialog, Input, LoadError, PageHeader, Table } from "@upmo-ai/components";
 
 import { useApi } from "../../app/api";
+import { readFailed } from "../../app/read-failed";
 import { adminRolesQuery } from "../../app/shell";
 import { RowAction } from "../../ui/icons";
 import {
@@ -278,15 +279,10 @@ export function RolesPage() {
 
   return (
     <Stack gap="lg" className="settings-content">
-      {roles.isError ? (
-        <Group gap="xs">
-          <Text role="alert" c="red">
-            Failed to load roles.
-          </Text>
-          <Button type="button" variant="default" size="xs" onClick={() => void roles.refetch()}>
-            Retry
-          </Button>
-        </Group>
+      {readFailed(roles) ? (
+        <LoadError onRetry={() => void roles.refetch()} retrying={roles.isFetching}>
+          Failed to load roles.
+        </LoadError>
       ) : null}
       {error ? (
         <Text role="alert" c="red">
