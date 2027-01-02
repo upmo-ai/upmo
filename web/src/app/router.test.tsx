@@ -207,23 +207,23 @@ describe("the /admin guard on a live brain", () => {
     expect(screen.getByText(notice)).toBeTruthy();
   });
 
-  it("UPM-499 sends a person to Home when the members read fails on /admin, with the error and Retry", async () => {
+  it("UPM-499 sends a person to Home when the members read fails on /admin, with the error and Try again", async () => {
     brain(signedIn, () => Response.json({ error: "unavailable" }, { status: 500 }));
     renderAt("/admin");
     expect(await screen.findByRole("heading", { level: 1, name: "Home" })).toBeTruthy();
     expect(await screen.findByText("Failed to load members.")).toBeTruthy();
-    expect(screen.getByRole("button", { name: "Retry" })).toBeTruthy();
+    expect(screen.getByRole("button", { name: "Try again" })).toBeTruthy();
     expect(screen.queryByRole("heading", { level: 1, name: "Members" })).toBeNull();
     expect(screen.queryByText(notice)).toBeNull();
   });
 
-  it("sends a person to Home when the roles read fails on /admin, with the error and Retry and no notice", async () => {
+  it("sends a person to Home when the roles read fails on /admin, with the error and Try again and no notice", async () => {
     brain(signedIn, () => Response.json([ada]), () => Response.json({ error: "unavailable" }, { status: 500 }));
     const history = renderAt("/admin");
     expect(await screen.findByRole("heading", { level: 1, name: "Home" }, { timeout: 3000 })).toBeTruthy();
     expect(history.location.pathname).toBe("/");
     expect(await screen.findByText("Failed to load roles.")).toBeTruthy();
-    expect(screen.getByRole("button", { name: "Retry" })).toBeTruthy();
+    expect(screen.getByRole("button", { name: "Try again" })).toBeTruthy();
     expect(screen.queryByRole("heading", { level: 1, name: "Members" })).toBeNull();
     expect(screen.queryByText(notice)).toBeNull();
   });

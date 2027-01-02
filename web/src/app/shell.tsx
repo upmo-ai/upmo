@@ -1,4 +1,4 @@
-import { Group, Text, UnstyledButton, useMantineTheme } from "@mantine/core";
+import { Text, UnstyledButton, useMantineTheme } from "@mantine/core";
 import { useMediaQuery } from "@mantine/hooks";
 import { useMutationState, useQuery, useQueryClient } from "@tanstack/react-query";
 import { Link, Outlet, useNavigate, useRouterState } from "@tanstack/react-router";
@@ -19,8 +19,8 @@ import {
   AppFrame,
   Breadcrumbs,
   Button,
-  Icon,
   IconButton,
+  LoadError,
   Menu,
   NavItem,
   NavSection,
@@ -36,6 +36,7 @@ import {
 
 import { AccountStreamProvider } from "./account-stream";
 import { membersQueryKey, sessionQueryKey, useApi, type ApiClient } from "./api";
+import { readFailed } from "./read-failed";
 import { choicesFor, liveJSON, type LiveRole } from "../features/identity/members";
 import { PasskeyOffer } from "../features/identity/passkey-offer";
 import { adminPathsFor, sampleAdminPermissions } from "../features/identity/rules";
@@ -325,26 +326,6 @@ function ShellTopBar({ pathname, adminPaths }: { pathname: string; adminPaths: s
   );
 }
 
-/** A failed live read: the shell stays, and Retry reads it again. */
-function ReadError({ message, onRetry }: { message: string; onRetry: () => void }) {
-  const [dismissed, setDismissed] = useState(false);
-  if (dismissed) return null;
-  return (
-    <StatusAlert
-      tone="critical"
-      className="shell-message"
-      onDismiss={() => setDismissed(true)}
-    >
-      <Group justify="space-between" align="center" gap="sm" wrap="nowrap">
-        <span>{message}</span>
-        <IconButton aria-label="Retry" variant="subtle" size={28} onClick={onRetry}>
-          <Icon concept="action.retry" size={16} />
-        </IconButton>
-      </Group>
-    </StatusAlert>
-  );
-}
-
 function ShellFooter({ user, workspace, onLogout }: { user: ShellUser; workspace: string; onLogout: () => void }) {
   const { rail, closeDrawer } = useAppFrame();
   const { setChoice } = useThemeChoice();
@@ -584,7 +565,7 @@ export function Shell() {
   // Live, the role comes from the member row and never from session.view. A failed
   // read drops what it cached: no role name, no Management, no workspace name.
   const liveRow = members.isError ? null : signedInRow(members.data, memberId);
-  const membersFailed = api.live && (members.isError || (members.isSuccess && liveRow === null));
+  const membersFailed = api.live && (readFailed(members) || (members.isSuccess && liveRow === null));
   const currentMember = api.live ? liveRow : members.data?.find((m) => m.id === memberId);
   const userName = currentMember?.name ?? "You";
   const stubRole = session.data?.view ?? currentMember?.role ?? "owner";
@@ -592,7 +573,7 @@ export function Shell() {
   // Live, the role's permissions in GET /api/roles open each admin page; a failed read opens none.
   const held = !api.live
     ? sampleAdminPermissions(stubRole)
-    : workspace.isError || roles.isError || liveRow === null
+    : readFailed(workspace) || readFailed(roles) || liveRow === null
       ? []
       : choicesFor(liveRow.roleId, roles.data ?? []);
   const [denied, dismissDenied] = useRedirectNotice();
@@ -659,12 +640,20 @@ export function Shell() {
             {redirectNotice}
           </StatusAlert>
         ) : null}
-        {membersFailed ? <ReadError message="Failed to load members." onRetry={() => void members.refetch()} /> : null}
-        {api.live && roles.isError ? (
-          <ReadError message="Failed to load roles." onRetry={() => void roles.refetch()} />
+        {membersFailed ? (
+          <LoadError className="shell-message" onRetry={() => void members.refetch()} retrying={members.isFetching}>
+            Failed to load members.
+          </LoadError>
         ) : null}
-        {api.live && workspace.isError ? (
-          <ReadError message="Failed to load workspace." onRetry={() => void workspace.refetch()} />
+        {api.live && readFailed(roles) ? (
+          <LoadError className="shell-message" onRetry={() => void roles.refetch()} retrying={roles.isFetching}>
+            Failed to load roles.
+          </LoadError>
+        ) : null}
+        {api.live && readFailed(workspace) ? (
+          <LoadError className="shell-message" onRetry={() => void workspace.refetch()} retrying={workspace.isFetching}>
+            Failed to load workspace.
+          </LoadError>
         ) : null}
         <PasskeyOffer />
         <PasswordConfirm />

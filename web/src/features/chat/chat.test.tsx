@@ -2025,10 +2025,11 @@ describe("UPM-531 chat reads that fail", () => {
     expect(await screen.findByRole("heading", { level: 2, name: "Roadmap priorities" })).toBeTruthy();
     expect(within(messageLog()).getByText("Loading chat")).toBeTruthy();
     expect(screen.queryByText(emptyText)).toBeNull();
+    expect(within(messageLog()).queryByRole("alert")).toBeNull();
     expect(await sendDisabled()).toBe(true);
   });
 
-  it("says a chat that is not found could not be loaded, blocks Send, and Retry loads it", async () => {
+  it("says a chat that is not found could not be loaded, blocks Send, and Try again loads it", async () => {
     const base = quick();
     let failing = true;
     const get: ApiClient["chats"]["get"] = async (id) => {
@@ -2037,12 +2038,12 @@ describe("UPM-531 chat reads that fail", () => {
     };
     renderChat("/chat", { ...base, chats: { ...base.chats, get } });
     const alert = await within(await screen.findByRole("log", { name: "Messages" })).findByRole("alert");
-    expect(alert.textContent).toBe("This chat could not be loaded.Retry");
+    expect(alert.textContent).toBe("This chat could not be loaded.Try again");
     expect(screen.queryByText(emptyText)).toBeNull();
     expect(await sendDisabled()).toBe(true);
 
     failing = false;
-    fireEvent.click(within(alert).getByRole("button", { name: "Retry" }));
+    fireEvent.click(within(alert).getByRole("button", { name: "Try again" }));
     await waitFor(() => expect(within(messageLog()).queryByRole("alert")).toBeNull());
     expect(
       within(messageLog()).getByText("Summarize the launch notes and highlight anything that needs a decision."),
@@ -2050,7 +2051,7 @@ describe("UPM-531 chat reads that fail", () => {
     expect(screen.getByRole("button", { name: "Send" }).getAttribute("aria-disabled")).toBeNull();
   });
 
-  it("says chat is not available when the list fails, blocks Send, and Retry recovers", async () => {
+  it("says chat is not available when the list fails, blocks Send, and Try again recovers", async () => {
     const base = quick();
     let failing = true;
     const list: ApiClient["chats"]["list"] = async (query) => {
@@ -2059,14 +2060,126 @@ describe("UPM-531 chat reads that fail", () => {
     };
     renderChat("/chat", { ...base, chats: { ...base.chats, list } });
     const alert = await within(await screen.findByRole("log", { name: "Messages" })).findByRole("alert");
-    expect(alert.textContent).toBe("Chat is not available right now.Retry");
+    expect(alert.textContent).toBe("Chat is not available right now.Try again");
     expect(screen.queryByText(emptyText)).toBeNull();
     expect(await sendDisabled()).toBe(true);
 
     failing = false;
-    fireEvent.click(within(alert).getByRole("button", { name: "Retry" }));
+    fireEvent.click(within(alert).getByRole("button", { name: "Try again" }));
     expect(await screen.findByRole("heading", { level: 2, name: "Roadmap priorities" })).toBeTruthy();
     await waitFor(() => expect(within(messageLog()).queryByRole("alert")).toBeNull());
+  });
+
+  const firstLine = "Summarize the launch notes and highlight anything that needs a decision.";
+
+  /** A read that fails with this error until hold, then waits for release. */
+  function failingRead(error: BrainError) {
+    const read = vi.fn<() => Promise<void>>(async () => {
+      throw error;
+    });
+    const hold = () => {
+      let release!: () => void;
+      const held = new Promise<void>((resolve) => {
+        release = resolve;
+      });
+      read.mockImplementation(() => held);
+      return release;
+    };
+    return { read, hold };
+  }
+
+  /** The chat page where the first chat opened cannot be read. */
+  async function failedThread() {
+    const base = quick();
+    const failing = failingRead(new BrainError(404, "not found"));
+    let first: string | undefined;
+    const get: ApiClient["chats"]["get"] = async (id) => {
+      first ??= id;
+      if (id === first) await failing.read();
+      return base.chats.get(id);
+    };
+    renderChat("/chat", { ...base, chats: { ...base.chats, get } });
+    await screen.findByText("This chat could not be loaded.");
+    return failing;
+  }
+
+  function threadAlert() {
+    return within(messageLog()).getByRole("alert");
+  }
+
+  function tryAgain() {
+    return within(threadAlert()).getByRole<HTMLButtonElement>("button", { name: "Try again" });
+  }
+
+  it("UPM-598 keeps the chat error and blocks Send while Try again reads", async () => {
+    const { read, hold } = await failedThread();
+    const release = hold();
+    const before = read.mock.calls.length;
+    fireEvent.click(tryAgain());
+    await waitFor(() => expect(read).toHaveBeenCalledTimes(before + 1));
+    await waitFor(() => expect(tryAgain().disabled).toBe(true));
+    expect(threadAlert().textContent).toBe("This chat could not be loaded.Try again");
+    expect(screen.queryByText("Loading chat")).toBeNull();
+    expect(await sendDisabled()).toBe(true);
+    fireEvent.click(tryAgain());
+    expect(read).toHaveBeenCalledTimes(before + 1);
+
+    release();
+    expect(await within(messageLog()).findByText(firstLine)).toBeTruthy();
+    expect(within(messageLog()).queryByRole("alert")).toBeNull();
+    expect(await sendDisabled()).toBe(false);
+  });
+
+  it("UPM-598 keeps the chat list error and blocks Send while Try again reads", async () => {
+    const base = quick();
+    const { read, hold } = failingRead(new BrainError(403, "forbidden"));
+    const list: ApiClient["chats"]["list"] = async (query) => {
+      await read();
+      return base.chats.list(query);
+    };
+    renderChat("/chat", { ...base, chats: { ...base.chats, list } });
+    await screen.findByText("Chat is not available right now.");
+
+    const release = hold();
+    const before = read.mock.calls.length;
+    fireEvent.click(tryAgain());
+    await waitFor(() => expect(read).toHaveBeenCalledTimes(before + 1));
+    await waitFor(() => expect(tryAgain().disabled).toBe(true));
+    expect(threadAlert().textContent).toBe("Chat is not available right now.Try again");
+    expect(screen.queryByText("Loading chat")).toBeNull();
+    expect(await sendDisabled()).toBe(true);
+    fireEvent.click(tryAgain());
+    expect(read).toHaveBeenCalledTimes(before + 1);
+
+    release();
+    expect(await screen.findByRole("heading", { level: 2, name: "Roadmap priorities" })).toBeTruthy();
+    expect(await within(messageLog()).findByText(firstLine)).toBeTruthy();
+    expect(within(messageLog()).queryByRole("alert")).toBeNull();
+  });
+
+  it("UPM-598 keeps the chat error when Try again fails again", async () => {
+    const { read } = await failedThread();
+    const alert = threadAlert();
+    const before = read.mock.calls.length;
+    fireEvent.click(tryAgain());
+    await waitFor(() => expect(read).toHaveBeenCalledTimes(before + 1));
+    await waitFor(() => expect(tryAgain().disabled).toBe(false));
+    expect(threadAlert()).toBe(alert);
+    expect(alert.textContent).toBe("This chat could not be loaded.Try again");
+    expect(await sendDisabled()).toBe(true);
+  });
+
+  it("UPM-598 opens another chat while Try again is held", async () => {
+    const { read, hold } = await failedThread();
+    hold();
+    const before = read.mock.calls.length;
+    fireEvent.click(tryAgain());
+    await waitFor(() => expect(read).toHaveBeenCalledTimes(before + 1));
+
+    fireEvent.click(within(await findChatList()).getByRole("button", { name: /Research summary/ }));
+    expect(await within(messageLog()).findByText(/What did the interviews tell us/)).toBeTruthy();
+    expect(within(messageLog()).queryByRole("alert")).toBeNull();
+    expect(await sendDisabled()).toBe(false);
   });
 
   it("leaves no null in the shared lists when they fail, so Models still opens", async () => {

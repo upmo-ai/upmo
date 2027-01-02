@@ -4,7 +4,7 @@ import { IconCheck, IconGitBranch, IconInfoCircle, IconLayoutSidebar, IconPencil
 import { useQuery, useQueryClient, type QueryClient } from "@tanstack/react-query";
 import { Link } from "@tanstack/react-router";
 import { Fragment, useCallback, useEffect, useLayoutEffect, useRef, useState, type ChangeEvent } from "react";
-import { Button, ChatMessage, ChatThread, Composer, CopyButton, IconButton, Input, StatusAlert, Wordmark } from "@upmo-ai/components";
+import { Button, ChatMessage, ChatThread, Composer, CopyButton, IconButton, Input, LoadError, StatusAlert, Wordmark } from "@upmo-ai/components";
 import type { ComposerOption } from "@upmo-ai/components";
 
 import {
@@ -27,6 +27,7 @@ import {
   type ChatPicks,
   type ChatSummary,
 } from "../../app/api";
+import { readFailed } from "../../app/read-failed";
 import { adminRolesQuery, membersQuery, signedInRow } from "../../app/shell";
 import { choicesFor } from "../identity/members";
 import { canAccessAdminPath, sampleAdminPermissions } from "../identity/rules";
@@ -344,14 +345,6 @@ function ChatHeaderMeters({ lines, pin, pinUnread }: { lines: readonly ChatLine[
 // The guide a chat shows when nothing in the workspace can answer: a
 // provider first, then a route or an agent if one is still needed. The same
 // pieces as the providers page's empty state.
-function RetryButton({ onClick }: { onClick: () => void }) {
-  return (
-    <Button type="button" size="xs" variant="default" onClick={onClick}>
-      Retry
-    </Button>
-  );
-}
-
 function SetupGuide() {
   return (
     <div data-testid="chat-setup-guide">
@@ -629,14 +622,14 @@ export function ChatPage() {
   // A new chat has no thread yet and is always the person's own.
   const viewOnly = activeChat !== undefined && thread.data?.can_edit === false;
   const threadEmpty =
-    activeId !== undefined && thread.isError ? (
-      <StatusAlert tone="critical" actions={<RetryButton onClick={() => void thread.refetch()} />}>
+    activeId !== undefined && readFailed(thread) ? (
+      <LoadError onRetry={() => void thread.refetch()} retrying={thread.isFetching}>
         This chat could not be loaded.
-      </StatusAlert>
-    ) : activeId === undefined && chats.isError ? (
-      <StatusAlert tone="critical" actions={<RetryButton onClick={() => void chats.refetch()} />}>
+      </LoadError>
+    ) : activeId === undefined && readFailed(chats) ? (
+      <LoadError onRetry={() => void chats.refetch()} retrying={chats.isFetching}>
         Chat is not available right now.
-      </StatusAlert>
+      </LoadError>
     ) : !threadLoaded ? (
       <Text className="chat-thread-empty">Loading chat</Text>
     ) : nothingUsable ? (

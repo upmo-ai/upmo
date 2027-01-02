@@ -2078,14 +2078,14 @@ describe("the live shell", () => {
     expect(management()).toBeNull();
   });
 
-  it("shows the roles error and Retry, then Management after Retry", async () => {
+  it("shows the roles error and Try again, then Management after Try again", async () => {
     const answers = brain({ members: members("Owner", "owner"), workspace: northwind, roles: failed });
     await home();
     expect(await screen.findByText("Failed to load roles.", undefined, { timeout: 3000 })).toBeTruthy();
     expect(management()).toBeNull();
 
     answers.roles = roleList;
-    fireEvent.click(screen.getByRole("button", { name: "Retry" }));
+    fireEvent.click(screen.getByRole("button", { name: "Try again" }));
     await waitFor(() => {
       expect(management()).not.toBeNull();
     });
@@ -2102,7 +2102,7 @@ describe("the live shell", () => {
     expect(document.body.textContent).not.toContain("Kodeeo Limited");
   });
 
-  it("UPM-499 shows the members error and Retry, then the role after Retry", async () => {
+  it("UPM-499 shows the members error and Try again, then the role after Try again", async () => {
     const answers = brain({ members: failed, workspace: northwind });
     await home();
     expect(await screen.findByText("Failed to load members.")).toBeTruthy();
@@ -2110,33 +2110,33 @@ describe("the live shell", () => {
     expect(document.body.textContent).not.toContain("Admin");
 
     answers.members = members("Viewer", "viewer");
-    fireEvent.click(screen.getByRole("button", { name: "Retry" }));
+    fireEvent.click(screen.getByRole("button", { name: "Try again" }));
     await waitFor(() => {
       expect(summary()).toBe("Viewer · Northwind");
     });
     expect(screen.queryByText("Failed to load members.")).toBeNull();
-    expect(screen.queryByRole("button", { name: "Retry" })).toBeNull();
+    expect(screen.queryByRole("button", { name: "Try again" })).toBeNull();
   });
 
   it("UPM-499 shows the members error when the list has no row for the signed-in person", async () => {
     brain({ members: () => Response.json([row("Owner", "owner", "lin", "Lin Park")]), workspace: northwind });
     await home();
     expect(await screen.findByText("Failed to load members.")).toBeTruthy();
-    expect(screen.getByRole("button", { name: "Retry" })).toBeTruthy();
+    expect(screen.getByRole("button", { name: "Try again" })).toBeTruthy();
     expect(management()).toBeNull();
     expect(document.body.textContent).not.toContain("Admin");
   });
 
-  it("UPM-499 shows the workspace error and Retry, then the name after Retry", async () => {
+  it("UPM-499 shows the workspace error and Try again, then the name after Try again", async () => {
     const answers = brain({ members: members("Owner", "owner"), workspace: failed });
     await home();
     expect(await screen.findByText("Failed to load workspace.")).toBeTruthy();
-    expect(screen.getByRole("button", { name: "Retry" })).toBeTruthy();
+    expect(screen.getByRole("button", { name: "Try again" })).toBeTruthy();
     expect(management()).toBeNull();
     expect(document.body.textContent).not.toContain("Kodeeo Limited");
 
     answers.workspace = northwind;
-    fireEvent.click(screen.getByRole("button", { name: "Retry" }));
+    fireEvent.click(screen.getByRole("button", { name: "Try again" }));
     await waitFor(() => {
       expect(workspaceLabel()).toBe("Northwind");
     });
@@ -2149,17 +2149,112 @@ describe("the live shell", () => {
     brain({ members: members("Owner", "owner"), workspace: () => Response.json({ name: "   " }) });
     await home();
     expect(await screen.findByText("Failed to load workspace.")).toBeTruthy();
-    expect(screen.getByRole("button", { name: "Retry" })).toBeTruthy();
+    expect(screen.getByRole("button", { name: "Try again" })).toBeTruthy();
     expect(management()).toBeNull();
     expect(document.body.textContent).not.toContain("Kodeeo Limited");
   });
 
-  it("lets the user dismiss a read error alert", async () => {
-    brain({ members: failed, workspace: northwind });
+  /** The shell's load error with this message. */
+  function readError(message: string) {
+    return screen.getByText(message).closest<HTMLElement>('.shell-message[role="alert"]')!;
+  }
+
+  function tryAgain(message: string) {
+    return within(readError(message)).getByRole<HTMLButtonElement>("button", { name: "Try again" });
+  }
+
+  function reads(path: string) {
+    return vi.mocked(fetch).mock.calls.filter(([input]) => String(input) === path).length;
+  }
+
+  it("UPM-598 a members error has no Dismiss and stays until Try again succeeds", async () => {
+    const answers = brain({ members: failed, workspace: northwind });
     await home();
-    expect(await screen.findByText("Failed to load members.")).toBeTruthy();
-    fireEvent.click(screen.getByRole("button", { name: "Dismiss" }));
-    expect(screen.queryByText("Failed to load members.")).toBeNull();
+    await screen.findByText("Failed to load members.", undefined, { timeout: 3000 });
+    expect(within(readError("Failed to load members.")).queryByRole("button", { name: "Dismiss" })).toBeNull();
+
+    answers.members = members("Owner", "owner");
+    fireEvent.click(tryAgain("Failed to load members."));
+    await waitFor(() => {
+      expect(screen.queryByText("Failed to load members.")).toBeNull();
+    });
+    expect(management()).not.toBeNull();
+  });
+
+  const otherRow: Answer = () => Response.json([row("Owner", "owner", "lin", "Lin Park")]);
+  it.each([
+    ["members", "members", failed, "Failed to load members."],
+    ["missing member row", "members", otherRow, "Failed to load members."],
+    ["roles", "roles", failed, "Failed to load roles."],
+    ["workspace", "workspace", failed, "Failed to load workspace."],
+  ] as const)("UPM-598 keeps the %s error and hides Management while Try again reads", async (_, read, first, message) => {
+    const good = { members: members("Owner", "owner"), roles: roleList, workspace: northwind };
+    const answers = brain({ ...good, [read]: first });
+    await home();
+    await screen.findByText(message, undefined, { timeout: 3000 });
+
+    const pending = held();
+    answers[read] = pending.answer;
+    const before = reads(`/api/${read}`);
+    fireEvent.click(tryAgain(message));
+    await waitFor(() => expect(reads(`/api/${read}`)).toBe(before + 1));
+    await waitFor(() => expect(tryAgain(message).disabled).toBe(true));
+    expect(readError(message).textContent).toBe(`${message}Try again`);
+    expect(management()).toBeNull();
+    fireEvent.click(tryAgain(message));
+    expect(reads(`/api/${read}`)).toBe(before + 1);
+
+    pending.release(await good[read]());
+    await waitFor(() => expect(screen.queryByText(message)).toBeNull());
+    expect(management()).not.toBeNull();
+  });
+
+  it("UPM-598 keeps the workspace error when Try again fails again", async () => {
+    const message = "Failed to load workspace.";
+    const answers = brain({ members: members("Owner", "owner"), workspace: failed });
+    await home();
+    await screen.findByText(message, undefined, { timeout: 3000 });
+    const alert = readError(message);
+
+    const before = reads("/api/workspace");
+    fireEvent.click(tryAgain(message));
+    // A 5xx is tried three times before the read fails.
+    await waitFor(() => expect(reads("/api/workspace")).toBe(before + 3), { timeout: 3000 });
+    await waitFor(() => expect(tryAgain(message).disabled).toBe(false));
+    expect(readError(message)).toBe(alert);
+    expect(alert.textContent).toBe(`${message}Try again`);
+    expect(management()).toBeNull();
+    expect(workspaceLabel()).toBe("");
+
+    answers.workspace = northwind;
+    fireEvent.click(tryAgain(message));
+    await waitFor(() => expect(workspaceLabel()).toBe("Northwind"));
+    expect(management()).not.toBeNull();
+    expect(screen.queryByText(message)).toBeNull();
+  });
+
+  it("UPM-598 keeps a later workspace error while Try again reads", async () => {
+    const message = "Failed to load workspace.";
+    const answers = brain({ members: members("Owner", "owner"), workspace: northwind });
+    await home();
+    await waitFor(() => expect(workspaceLabel()).toBe("Northwind"));
+
+    answers.workspace = failed;
+    readAgainOnFocus();
+    await screen.findByText(message, undefined, { timeout: 3000 });
+
+    const pending = held();
+    answers.workspace = pending.answer;
+    fireEvent.click(tryAgain(message));
+    await waitFor(() => expect(tryAgain(message).disabled).toBe(true));
+    expect(readError(message).textContent).toBe(`${message}Try again`);
+    expect(workspaceLabel()).toBe("");
+    expect(management()).toBeNull();
+
+    pending.release(await northwind());
+    await waitFor(() => expect(workspaceLabel()).toBe("Northwind"));
+    expect(management()).not.toBeNull();
+    expect(screen.queryByText(message)).toBeNull();
   });
 
   it.each([
@@ -2192,6 +2287,7 @@ describe("the live shell", () => {
       expect(workspaceLabel()).toBe("Northwind");
     });
     expect(management()).toBeNull();
+    expect(screen.queryByText("Failed to load members.")).toBeNull();
     expect(document.body.textContent).not.toContain("Admin");
 
     pending.release(Response.json([row("Viewer", "viewer")]));
@@ -2209,6 +2305,7 @@ describe("the live shell", () => {
       expect(management()).not.toBeNull();
     });
     expect(workspaceLabel()).toBe("");
+    expect(screen.queryByText("Failed to load workspace.")).toBeNull();
     expect(document.body.textContent).not.toContain("Kodeeo Limited");
 
     pending.release(Response.json({ name: "Northwind" }));
@@ -2217,7 +2314,7 @@ describe("the live shell", () => {
     });
   });
 
-  it("UPM-499 drops a cached Owner and Management when a later members read fails, and Retry brings them back", async () => {
+  it("UPM-499 drops a cached Owner and Management when a later members read fails, and Try again brings them back", async () => {
     const answers = brain({ members: members("Owner", "owner"), workspace: northwind });
     await home();
     await waitFor(() => {
@@ -2231,7 +2328,7 @@ describe("the live shell", () => {
     expect(summary()).toBe("Northwind");
 
     answers.members = members("Owner", "owner");
-    fireEvent.click(screen.getByRole("button", { name: "Retry" }));
+    fireEvent.click(screen.getByRole("button", { name: "Try again" }));
     await waitFor(() => {
       expect(management()).not.toBeNull();
     });
@@ -2239,7 +2336,7 @@ describe("the live shell", () => {
     expect(screen.queryByText("Failed to load members.")).toBeNull();
   });
 
-  it("UPM-499 drops a cached workspace name when a later workspace read fails, and Retry brings it back", async () => {
+  it("UPM-499 drops a cached workspace name when a later workspace read fails, and Try again brings it back", async () => {
     const answers = brain({ members: members("Owner", "owner"), workspace: northwind });
     await home();
     await waitFor(() => {
@@ -2254,7 +2351,7 @@ describe("the live shell", () => {
     expect(document.body.textContent).not.toContain("Kodeeo Limited");
 
     answers.workspace = northwind;
-    fireEvent.click(screen.getByRole("button", { name: "Retry" }));
+    fireEvent.click(screen.getByRole("button", { name: "Try again" }));
     await waitFor(() => {
       expect(workspaceLabel()).toBe("Northwind");
     });
