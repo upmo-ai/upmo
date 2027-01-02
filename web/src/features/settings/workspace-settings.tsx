@@ -8,6 +8,7 @@ import {
   gatewayRoutesQueryKey,
   usageLimitsQueryKey,
   useApi,
+  useWrite,
   type EditableLimitKind,
   type UsageLimits,
 } from "../../app/api";
@@ -47,7 +48,6 @@ export function WorkspaceSettingsPage() {
   // A switch is set here only once the person moves it, so a save keeps a fresh value they never touched.
   const [switches, setSwitches] = useState<WorkspaceSwitches>({});
   const [error, setError] = useState("");
-  const [saved, setSaved] = useState(false);
   const [saving, setSaving] = useState(false);
 
   const form = typed ?? (settings.data ? { name: settings.data.name, agentId: settings.data.default_agent_id ?? "" } : null);
@@ -61,13 +61,17 @@ export function WorkspaceSettingsPage() {
       : []),
   ];
 
-  async function run(action: () => Promise<void>) {
+  // A mutation, so the shell says when it worked; the page shows its own error.
+  const write = useWrite((job: { action: () => Promise<void>; done: string | null }) => job.action(), [], {
+    shown: true,
+    done: (_data, job) => job.done,
+  });
+
+  async function run(action: () => Promise<void>, done: string | null) {
     setSaving(true);
-    setSaved(false);
     try {
-      await action();
+      await write.mutateAsync({ action, done });
       setError("");
-      setSaved(true);
     } catch (cause) {
       setError(message(cause));
     } finally {
@@ -105,7 +109,7 @@ export function WorkspaceSettingsPage() {
         <form
           onSubmit={(event) => {
             event.preventDefault();
-            void run(save(form.name, form.agentId, switches));
+            void run(save(form.name, form.agentId, switches), "Workspace saved.");
           }}
         >
           <Stack gap="sm">
@@ -138,7 +142,6 @@ export function WorkspaceSettingsPage() {
                 {error}
               </Text>
             ) : null}
-            {saved ? <Text role="status">Workspace saved.</Text> : null}
             <Group>
               <Button type="submit" disabled={saving || !agents.isSuccess || !settings.isSuccess}>
                 Save workspace
@@ -197,11 +200,15 @@ function LimitRow({ kind, label, amount }: { kind: EditableLimitKind; label: str
   const [busy, setBusy] = useState(false);
   const value = typed ?? (amount === null ? "" : microToUsdText(amount));
   const name = label.charAt(0).toLowerCase() + label.slice(1);
+  const write = useWrite((amountMicroUsd: number | null) => api.setUsageLimit(kind, amountMicroUsd), [], {
+    shown: true,
+    done: (_data, amountMicroUsd) => (amountMicroUsd === null ? "Usage limit cleared." : "Usage limit saved."),
+  });
 
   async function put(amountMicroUsd: number | null) {
     setBusy(true);
     try {
-      await api.setUsageLimit(kind, amountMicroUsd);
+      await write.mutateAsync(amountMicroUsd);
       setError("");
       setTyped(null);
       await queryClient.invalidateQueries({ queryKey: usageLimitsQueryKey() });

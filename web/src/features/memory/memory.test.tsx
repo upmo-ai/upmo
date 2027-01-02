@@ -19,6 +19,16 @@ function renderAt(path: string, client: ApiClient = createStubApi()) {
   );
 }
 
+function toaster(): HTMLElement {
+  const root = document.querySelector<HTMLElement>(".upmo-toaster");
+  if (!root) throw new Error("no .upmo-toaster");
+  return root;
+}
+
+async function toastSays(text: string) {
+  await waitFor(() => expect(toaster().textContent).toContain(text));
+}
+
 describe("Personalization page", () => {
   const calls: { method: string; url: string; body: string }[] = [];
   let page: { profile: string; facts: Row[] };
@@ -110,6 +120,7 @@ describe("Personalization page", () => {
     fireEvent.change(screen.getByLabelText("Add a fact"), { target: { value: "Prefers tables over prose." } });
     fireEvent.click(screen.getByRole("button", { name: "Add" }));
     expect(await screen.findByText("Prefers tables over prose.")).toBeTruthy();
+    await toastSays("Fact added.");
     expect(calls.some((call) => call.method === "POST" && call.body.includes("Prefers tables over prose."))).toBe(true);
 
     const first = screen.getByRole("row", { name: new RegExp(sampleFacts[0]!.text) });
@@ -121,6 +132,7 @@ describe("Personalization page", () => {
       screen.getByRole("button", { name: "Save" }).click();
     });
     expect(await screen.findByText("Prefers British spelling in every reply.")).toBeTruthy();
+    await toastSays("Fact saved.");
     expect(calls.some((call) => call.method === "PUT" && call.url.endsWith("/facts/fact-spelling"))).toBe(true);
     await waitFor(() => expect(screen.queryByLabelText("Fact")).toBeNull());
     expect(screen.queryByRole("button", { name: "Save" })).toBeNull();
@@ -139,6 +151,7 @@ describe("Personalization page", () => {
       within(screen.getByRole("dialog")).getByRole("button", { name: "Forget fact" }).click();
     });
     await waitFor(() => expect(screen.queryByText("Prefers British spelling in every reply.")).toBeNull());
+    await toastSays("Fact forgotten.");
     expect(screen.queryByRole("row", { name: /Prefers British spelling in every reply\./ })).toBeNull();
     expect(screen.getByText(sampleFacts[1]!.text)).toBeTruthy();
     expect(calls.some((call) => call.method === "DELETE" && call.url.endsWith("/facts/fact-edited"))).toBe(true);
@@ -215,6 +228,8 @@ describe("Personalization page", () => {
     });
     const alert = await screen.findByRole("alert");
     expect(alert.textContent).toContain("That fact is already remembered");
+    await act(() => new Promise((resolve) => setTimeout(resolve, 50)));
+    expect(within(toaster()).queryByRole("alert")).toBeNull();
     expect((screen.getByLabelText("Fact") as HTMLTextAreaElement).value).toBe(sampleFacts[1]!.text);
     expect(screen.getByRole("button", { name: "Save" })).toBeTruthy();
     expect(screen.getByRole("button", { name: "Cancel" })).toBeTruthy();
@@ -272,6 +287,7 @@ describe("Personalization page", () => {
       screen.getByRole("button", { name: "Save" }).click();
     });
     expect(await screen.findByText("Prefers short answers and tables.")).toBeTruthy();
+    await toastSays("Profile saved.");
     expect(calls.some((call) => call.method === "PUT" && call.url.endsWith("/profile"))).toBe(true);
   });
 
@@ -289,6 +305,7 @@ describe("Personalization page", () => {
     const preview = (await within(card).findByRole("img", { name: "Your avatar" })) as HTMLImageElement;
     expect(preview.getAttribute("src")).toContain("/api/users/sam/avatar?v=");
     expect(within(card).getByRole("button", { name: "Change photo" })).toBeTruthy();
+    await toastSays("Photo updated.");
     expect(within(card).getByRole("button", { name: "Remove photo" })).toBeTruthy();
 
     await waitFor(() => {
@@ -300,6 +317,7 @@ describe("Personalization page", () => {
     await waitFor(() => {
       expect(within(card).queryByRole("img", { name: "Your avatar" })).toBeNull();
     });
+    await toastSays("Photo removed.");
     expect(within(card).getByRole("button", { name: "Upload photo" })).toBeTruthy();
     expect(within(card).queryByRole("button", { name: "Remove photo" })).toBeNull();
     await waitFor(() => {

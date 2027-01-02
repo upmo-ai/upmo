@@ -42,6 +42,16 @@ function chooseOption(name: string, option: string) {
   });
 }
 
+function toastRoot(): HTMLElement {
+  const root = document.querySelector<HTMLElement>(".upmo-toaster");
+  if (!root) throw new Error("no .upmo-toaster");
+  return root;
+}
+
+async function toastSays(text: string) {
+  await waitFor(() => expect(toastRoot().textContent).toContain(text));
+}
+
 function viewAs(name: "Admin" | "Member" | "Viewer") {
   act(() => {
     within(screen.getByRole("group", { name: "View as" })).getByRole("button", { name }).click();
@@ -188,6 +198,22 @@ describe("members", () => {
     await waitFor(() => {
       expect(calls).toEqual([["lee", "admin"]]);
     });
+    await toastSays("Role changed.");
+  });
+
+  it("UPM-600 says when a stub member is removed", async () => {
+    renderAt("/admin");
+    await screen.findAllByLabelText("Role for Lee Chen");
+    fireEvent.change(screen.getByLabelText("Email"), { target: { value: "ned@aster.example" } });
+    fireEvent.click(screen.getByRole("button", { name: "Invite" }));
+    await toastSays("Member invited.");
+
+    const leeRow = screen.getByText("Lee Chen").closest("tr")!;
+    fireEvent.click(within(leeRow).getByRole("button", { name: "Remove" }));
+    const dialog = await screen.findByRole("dialog", { name: "Remove Lee Chen?" });
+    fireEvent.click(within(dialog).getByRole("button", { name: "Remove member" }));
+    await toastSays("Member removed.");
+    await waitFor(() => expect(screen.queryByText("Lee Chen")).toBeNull());
   });
 });
 
@@ -283,6 +309,8 @@ describe("live members", () => {
 
     const link = await screen.findByLabelText("Invite link");
     expect((link as HTMLInputElement).value).toBe(`${window.location.origin}/login/link#invite-token`);
+    await toastSays("Member invited.");
+    expect(toastRoot().textContent).not.toContain("invite-token");
     fireEvent.click(screen.getByRole("button", { name: "Copy" }));
     await waitFor(() => {
       expect(copied).toBe(`${window.location.origin}/login/link#invite-token`);
@@ -381,6 +409,44 @@ describe("live members", () => {
     await waitFor(() => {
       expect(writes).toEqual([{ method: "PUT", path: "/api/members/bob/role", body: { role_id: "role-admin" } }]);
     });
+    await toastSays("Role changed.");
+  });
+
+  it("UPM-600 says when a member is removed", async () => {
+    const { fetcher, writes } = team("cy");
+    globalThis.fetch = fetcher;
+    renderAt("/admin", createBrainApi());
+
+    const bobRow = (await screen.findByText("bob@example.com")).closest("tr")!;
+    fireEvent.click(within(bobRow).getByRole("button", { name: "Remove" }));
+    const dialog = await screen.findByRole("dialog", { name: "Remove Bob?" });
+    fireEvent.click(within(dialog).getByRole("button", { name: "Remove member" }));
+    await toastSays("Member removed.");
+    expect(writes).toEqual([{ method: "DELETE", path: "/api/members/bob", body: null }]);
+  });
+
+  it("UPM-600 says when a member joins or leaves a team", async () => {
+    const { fetcher, writes } = team("cy");
+    globalThis.fetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
+      const path = String(input);
+      if ((init?.method ?? "GET") !== "GET") return fetcher(input, init);
+      if (path === "/api/teams") return Response.json([{ id: "team-finance", name: "Finance" }]);
+      if (path === "/api/members") {
+        const people = (await (await fetcher(input, init)).json()) as { id: string; teams: string[] }[];
+        return Response.json(people.map((person) => (person.id === "bob" ? { ...person, teams: ["Finance"] } : person)));
+      }
+      return fetcher(input, init);
+    }) as typeof fetch;
+    renderAt("/admin", createBrainApi());
+
+    fireEvent.click(await screen.findByRole("checkbox", { name: "Finance for Alice" }));
+    await toastSays("Added to the team.");
+    fireEvent.click(screen.getByRole("checkbox", { name: "Finance for Bob" }));
+    await toastSays("Removed from the team.");
+    expect(writes).toEqual([
+      { method: "POST", path: "/api/teams/team-finance/members", body: { user_id: "alice" } },
+      { method: "DELETE", path: "/api/teams/team-finance/members/bob", body: null },
+    ]);
   });
 
   it("hides Owner from non-owners in the member row select", async () => {
@@ -622,6 +688,7 @@ describe("UPM-532 live members when the step-up is canceled or no link comes bac
 
     await waitFor(() => expect(screen.getByRole("alert").textContent).toBe("No link came back. Try again."));
     expectNoLink();
+    expect(toastRoot().textContent).not.toContain("Member invited.");
     if (button === "Invite") expectInviteKept();
   });
 
@@ -633,6 +700,9 @@ describe("UPM-532 live members when the step-up is canceled or no link comes bac
     expect(((await screen.findByLabelText("Invite link")) as HTMLInputElement).value).toBe(
       `${window.location.origin}/login/link#reset-token`,
     );
+    // A link write has no message: the link is on the page and never in the toaster.
+    await act(() => new Promise((resolve) => setTimeout(resolve, 50)));
+    expect(toastRoot().children).toHaveLength(0);
 
     fireEvent.click(screen.getByRole("button", { name: "Reset link" }));
     const dialog = await screen.findByRole("dialog", { name: "Confirm your password" });

@@ -61,6 +61,16 @@ function accessRow(dialog: HTMLElement, name: string) {
   return row;
 }
 
+function toaster(): HTMLElement {
+  const root = document.querySelector<HTMLElement>(".upmo-toaster");
+  if (!root) throw new Error("no .upmo-toaster");
+  return root;
+}
+
+async function toastSays(text: string) {
+  await waitFor(() => expect(toaster().textContent).toContain(text));
+}
+
 /** A client whose sharing writes or reads fail the way the backend would. */
 function failing(overrides: Partial<ApiClient["shares"]>): ApiClient {
   const client = createStubApi();
@@ -125,6 +135,7 @@ describe("sharing", () => {
     act(() => {
       within(dialog).getByRole("radio", { name: "Everyone" }).click();
     });
+    await toastSays("Sharing saved.");
     await waitFor(async () => {
       expect((await client.shares.get("aster-digest")).visibility).toBe("everyone");
     });
@@ -228,6 +239,8 @@ describe("sharing", () => {
     });
     const alert = await within(dialog).findByRole("alert");
     expect(alert.textContent).toContain("Only the owner can change sharing.");
+    await act(() => new Promise((resolve) => setTimeout(resolve, 50)));
+    expect(within(toaster()).queryByRole("alert", { hidden: true })).toBeNull();
     expect(history.location.pathname).toBe("/tasks/aster-digest");
     expect(within(dialog).getByRole("radio", { name: "Private" })).toHaveProperty("checked", true);
   });

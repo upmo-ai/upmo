@@ -119,6 +119,7 @@ function StubTokens() {
   const [revokeId, setRevokeId] = useState<string | null>(null);
 
   const revoke = useWrite((id: string) => api.tokens.revoke(id), [TOKENS_KEY], {
+    done: "Token revoked.",
     onSuccess: async () => {
       setRevokeId(null);
     },
@@ -360,6 +361,7 @@ function LiveTokens() {
   const offered = held.filter((name) => !name.endsWith(":delete") && !name.endsWith(":manage"));
 
   const revoke = useMutation({
+    meta: { done: "Token revoked." },
     mutationFn: async (id: string) => {
       const response = await fetch(`/api/tokens/${id}`, { method: "DELETE", credentials: "include" });
       if (!response.ok) throw new Error("Try again.");
@@ -446,6 +448,7 @@ function LiveCreate({
   const [scopes, setScopes] = useState<string[]>([]);
   const [error, setError] = useState("");
   const create = useMutation({
+    meta: { shown: true },
     mutationFn: () =>
       tokenWrite("/api/tokens", "POST", { name, scope: scopes, expires: expiry }) as Promise<{ secret?: string }>,
     onSuccess: async (created) => {

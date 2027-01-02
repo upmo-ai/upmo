@@ -18,6 +18,16 @@ function renderAt(path: string, client: ApiClient = createStubApi()) {
   );
 }
 
+function toaster(): HTMLElement {
+  const root = document.querySelector<HTMLElement>(".upmo-toaster");
+  if (!root) throw new Error("no .upmo-toaster");
+  return root;
+}
+
+async function toastSays(text: string) {
+  await waitFor(() => expect(toaster().textContent).toContain(text));
+}
+
 describe("API tokens", () => {
   beforeEach(() => {
     localStorage.clear();
@@ -48,6 +58,8 @@ describe("API tokens", () => {
     expect(secret.startsWith("upmo_pat_")).toBe(true);
     expect(within(dialog).getByText("You will not see this token again")).toBeTruthy();
     expect(within(dialog).getByRole("button", { name: "Copy" })).toBeTruthy();
+    expect(toaster().textContent).not.toContain("Token created.");
+    expect(toaster().textContent).not.toContain(secret);
 
     act(() => {
       within(dialog).getByRole("button", { name: "Close" }).click();
@@ -69,6 +81,11 @@ describe("API tokens", () => {
     });
     const revoke = await screen.findByRole("dialog");
     expect(within(revoke).getByText("Revoke the Ship token?")).toBeTruthy();
+    act(() => {
+      within(revoke).getByRole("button", { name: "Revoke token" }).click();
+    });
+    await toastSays("Token revoked.");
+    expect(toaster().textContent).not.toContain(secret);
   });
 
   it("keeps the secret out of the list returned by the stub", async () => {
@@ -123,6 +140,7 @@ describe("live tokens", () => {
         posted = String(init?.body ?? "");
         return Response.json({ id: "tok", secret: "upmo_pat_secret" }, { status: 201 });
       }
+      if (url.endsWith("/api/tokens/tok-1") && method === "DELETE") return new Response(null, { status: 204 });
       if (url.endsWith("/api/tokens")) {
         return Response.json([
           {
@@ -174,6 +192,21 @@ describe("live tokens", () => {
     expect(posted).toContain("2027-01-15");
     expect(posted).toContain("task:view");
     expect(posted).not.toContain("task:delete");
+    expect(toaster().textContent).not.toContain("Token created.");
+    expect(toaster().textContent).not.toContain("upmo_pat_secret");
+
+    act(() => {
+      within(dialog).getByRole("button", { name: "Close" }).click();
+    });
+    await waitFor(() => expect(screen.queryByRole("dialog")).toBeNull());
+    act(() => {
+      screen.getByRole("button", { name: "Revoke Ship" }).click();
+    });
+    const revoke = await screen.findByRole("dialog", { name: "Revoke the Ship?" });
+    act(() => {
+      within(revoke).getByRole("button", { name: "Revoke token" }).click();
+    });
+    await toastSays("Token revoked.");
   });
 
   it("offers artifact scopes and excludes delete and manage", async () => {
@@ -243,6 +276,8 @@ describe("live tokens", () => {
     fireEvent.click(within(password).getByRole("button", { name: "Cancel" }));
 
     expect(await within(dialog).findByText("Nothing was changed.")).toBeTruthy();
+    await act(() => new Promise((resolve) => setTimeout(resolve, 50)));
+    expect(within(toaster()).queryByRole("alert", { hidden: true })).toBeNull();
     expect(within(dialog).queryByTestId("token-secret")).toBeNull();
     expect((within(dialog).getByLabelText("Name") as HTMLInputElement).value).toBe("Nightly");
     expect(posts).toBe(1);

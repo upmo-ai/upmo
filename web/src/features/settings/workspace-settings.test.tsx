@@ -151,6 +151,22 @@ function workspaceLabel() {
   return document.querySelector(".shell-workspace")?.textContent ?? "";
 }
 
+function toaster(): HTMLElement {
+  const root = document.querySelector<HTMLElement>(".upmo-toaster");
+  if (!root) throw new Error("no .upmo-toaster");
+  return root;
+}
+
+async function toastSays(text: string) {
+  await waitFor(() => expect(toaster().textContent).toContain(text));
+}
+
+/** The save is said in the shell's toaster and nowhere on the page. */
+async function workspaceSaved() {
+  await toastSays("Workspace saved.");
+  expect(screen.getAllByText("Workspace saved.").filter((element) => !element.closest(".upmo-toaster"))).toEqual([]);
+}
+
 describe("workspace settings on a live brain", () => {
   beforeEach(() => {
     localStorage.clear();
@@ -174,7 +190,7 @@ describe("workspace settings on a live brain", () => {
     const clicked = state.log.length;
     fireEvent.click(screen.getByRole("button", { name: "Save workspace" }));
 
-    expect(await screen.findByText("Workspace saved.")).toBeTruthy();
+    await workspaceSaved();
     const put = state.log.indexOf("PUT /api/workspace");
     expect(state.log.slice(clicked, put)).toContain("GET /api/workspace");
     expect(state.bodies["PUT /api/workspace"]).toEqual([
@@ -222,7 +238,7 @@ describe("workspace settings on a live brain", () => {
     });
     fireEvent.click(screen.getByRole("button", { name: "Save workspace" }));
 
-    expect(await screen.findByText("Workspace saved.")).toBeTruthy();
+    await workspaceSaved();
     expect(state.bodies["PUT /api/workspace"]).toEqual([
       {
         name: "Northwind",
@@ -583,11 +599,13 @@ describe("workspace settings on a live brain", () => {
     await waitFor(() => {
       expect(state.bodies["PUT /api/usage/limits"]).toEqual([{ kind: "workspace", amount_micro_usd: 25_500_000 }]);
     });
+    await toastSays("Usage limit saved.");
 
     fireEvent.click(screen.getByRole("button", { name: "Clear workspace limit" }));
     await waitFor(() => {
       expect(state.bodies["PUT /api/usage/limits"]).toHaveLength(2);
     });
+    await toastSays("Usage limit cleared.");
     expect(state.bodies["PUT /api/usage/limits"]![1]).toEqual({ kind: "workspace", amount_micro_usd: null });
 
     type("Default per-person limit", "7");
