@@ -194,7 +194,7 @@ describe("UPM-241 home feed", () => {
     expect(region("Proposed for you").querySelector("b")).toBeNull();
   });
 
-  it("G.a failed approvals show their error and Retry, and the tasks still show", async () => {
+  it("G.a failed approvals show their error and Try again, and the tasks still show", async () => {
     const base = await sampleTask();
     const api = feedApi([task(base, "t1", "One task", "Working")], [], []);
     let fail = true;
@@ -209,15 +209,15 @@ describe("UPM-241 home feed", () => {
       },
     });
     const approvals = await screen.findByRole("region", { name: "Needs your approval" });
-    expect(within(approvals).getByRole("alert").textContent).toBe("Approvals could not be loaded.Retry");
+    expect(within(approvals).getByRole("alert").textContent).toBe("Approvals could not be loaded.Try again");
     expect(row("Underway", "One task")).toBeTruthy();
     fail = false;
-    fireEvent.click(within(approvals).getByRole("button", { name: "Retry" }));
+    fireEvent.click(within(approvals).getByRole("button", { name: "Try again" }));
     expect(await within(region("Needs your approval")).findByRole("link", { name: "Open task" })).toBeTruthy();
     await waitFor(() => expect(screen.queryByRole("region", { name: "Underway" })).toBeNull());
   });
 
-  it("G.b failed notifications show their error and Retry, and the tasks still show", async () => {
+  it("G.b failed notifications show their error and Try again, and the tasks still show", async () => {
     const base = await sampleTask();
     const api = feedApi([task(base, "t1", "One task", "Working")], [], []);
     let fail = true;
@@ -229,10 +229,10 @@ describe("UPM-241 home feed", () => {
       },
     });
     const proposals = await screen.findByRole("region", { name: "Proposed for you" });
-    expect(within(proposals).getByRole("alert").textContent).toBe("Proposals could not be loaded.Retry");
+    expect(within(proposals).getByRole("alert").textContent).toBe("Proposals could not be loaded.Try again");
     expect(row("Underway", "One task")).toBeTruthy();
     fail = false;
-    fireEvent.click(within(proposals).getByRole("button", { name: "Retry" }));
+    fireEvent.click(within(proposals).getByRole("button", { name: "Try again" }));
     expect(await within(region("Proposed for you")).findByText("First idea")).toBeTruthy();
   });
 
@@ -272,5 +272,96 @@ describe("UPM-241 home feed", () => {
     await new Promise((resolve) => setTimeout(resolve, 50));
     expect(screen.queryByText("Your first task")).toBeNull();
     expect(screen.queryByRole("heading", { level: 2 })).toBeNull();
+    expect(screen.queryByRole("alert")).toBeNull();
+  });
+
+  const parts = {
+    approvals: { title: "Needs your approval", message: "Approvals could not be loaded.", row: "Send the statements" },
+    proposals: { title: "Proposed for you", message: "Proposals could not be loaded.", row: "First idea" },
+  } as const;
+
+  /** Home with one task underway, where this part's read goes through `read` first and fails until told otherwise. */
+  async function failedPart(part: keyof typeof parts) {
+    const api = feedApi([task(await sampleTask(), "t1", "One task", "Working")], [], []);
+    const read = vi.fn<() => Promise<void>>(async () => {
+      throw new BrainError(503, "unavailable");
+    });
+    renderAt("/", {
+      ...api,
+      approvals: {
+        ...api.approvals,
+        list: async () => {
+          if (part === "approvals") await read();
+          return [approval("a0", "t9", "Send the statements")];
+        },
+      },
+      listNotifications: async () => {
+        if (part === "proposals") await read();
+        return [proposal("p1", "First idea")];
+      },
+    });
+    await screen.findByText(parts[part].message, undefined, { timeout: 3000 });
+    return read;
+  }
+
+  /** Holds the next read until release. */
+  function hold(read: Awaited<ReturnType<typeof failedPart>>) {
+    let release!: () => void;
+    const held = new Promise<void>((resolve) => {
+      release = resolve;
+    });
+    read.mockImplementation(() => held);
+    return release;
+  }
+
+  function partAlert(part: keyof typeof parts) {
+    return within(region(parts[part].title)).getByRole("alert");
+  }
+
+  function tryAgain(part: keyof typeof parts) {
+    return within(partAlert(part)).getByRole<HTMLButtonElement>("button", { name: "Try again" });
+  }
+
+  it.each(["approvals", "proposals"] as const)("UPM-598 keeps the %s error and the feed while Try again reads", async (part) => {
+    const read = await failedPart(part);
+    const release = hold(read);
+    const before = read.mock.calls.length;
+    fireEvent.click(tryAgain(part));
+    await waitFor(() => expect(read).toHaveBeenCalledTimes(before + 1));
+    await waitFor(() => expect(tryAgain(part).disabled).toBe(true));
+    expect(partAlert(part).textContent).toBe(`${parts[part].message}Try again`);
+    expect(row("Underway", "One task")).toBeTruthy();
+    fireEvent.click(tryAgain(part));
+    expect(read).toHaveBeenCalledTimes(before + 1);
+
+    release();
+    await waitFor(() => expect(region(parts[part].title).textContent).toContain(parts[part].row));
+    expect(screen.queryByText(parts[part].message)).toBeNull();
+  });
+
+  it("UPM-598 keeps the approvals error when Try again fails again", async () => {
+    const read = await failedPart("approvals");
+    const alert = partAlert("approvals");
+    const before = read.mock.calls.length;
+    fireEvent.click(tryAgain("approvals"));
+    // A 5xx is tried three times before the read fails.
+    await waitFor(() => expect(read).toHaveBeenCalledTimes(before + 3), { timeout: 3000 });
+    await waitFor(() => expect(tryAgain("approvals").disabled).toBe(false));
+    expect(partAlert("approvals")).toBe(alert);
+    expect(alert.textContent).toBe("Approvals could not be loaded.Try again");
+    expect(row("Underway", "One task")).toBeTruthy();
+  });
+
+  it("UPM-598 keeps the approvals error when the tab's focus reads it again", async () => {
+    const read = await failedPart("approvals");
+    hold(read);
+    const before = read.mock.calls.length;
+    act(() => {
+      window.dispatchEvent(new Event("visibilitychange"));
+    });
+    await waitFor(() => expect(read).toHaveBeenCalledTimes(before + 1));
+    await waitFor(() => expect(tryAgain("approvals").disabled).toBe(true));
+    expect(partAlert("approvals").textContent).toBe("Approvals could not be loaded.Try again");
+    expect(row("Underway", "One task")).toBeTruthy();
   });
 });

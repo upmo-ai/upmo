@@ -391,7 +391,7 @@ const adminRoute = createRoute({
   path: "/admin",
   // Each admin page opens by its own permission (ADMIN_PERMISSIONS). On a live
   // brain the person's role in GET /api/roles decides; a failed read or a missing row is sent Home
-  // without the notice, where the shell shows the error and Retry.
+  // without the notice, where the shell shows the error and Try again.
   beforeLoad: async ({ context, location }) => {
     const { api, queryClient } = context;
     const session = await queryClient.ensureQueryData({
