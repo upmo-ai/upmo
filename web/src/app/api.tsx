@@ -1126,6 +1126,8 @@ export function useWrite<TData, TVariables = void>(
   keys: readonly (readonly unknown[])[],
   options?: {
     shown?: boolean;
+    /** The success message the shell shows; null or none shows nothing. */
+    done?: string | ((data: TData, variables: TVariables) => string | null);
     onSuccess?: (data: TData, variables: TVariables) => void | Promise<void>;
     onError?: (error: Error, variables: TVariables) => void | Promise<void>;
   },
@@ -1135,6 +1137,7 @@ export function useWrite<TData, TVariables = void>(
     mutationFn: write,
     meta: {
       shown: options?.shown ?? false,
+      done: options?.done,
       keys,
     },
     onSuccess: async (data, variables) => {

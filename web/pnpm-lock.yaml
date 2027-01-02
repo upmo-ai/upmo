@@ -42,22 +42,22 @@ importers:
         version: 1.172.1(@types/react@19.3.4)(react-dom@19.3.1(react@19.3.1))(react@19.3.1)
       '@upmo-ai/brand':
         specifier: ^2.0.0
-        version: 2.3.0
+        version: 2.4.0
       '@upmo-ai/brands':
         specifier: ^2.0.0
-        version: 2.3.0
+        version: 2.4.0
       '@upmo-ai/components':
         specifier: ^2.0.0
-        version: 2.3.0(@mantine/core@9.7.4(@mantine/hooks@9.7.4(react@19.3.1))(@types/react@19.3.4)(react-dom@19.3.1(react@19.3.1))(react@19.3.1))(@mantine/dates@9.7.4(@mantine/core@9.7.4(@mantine/hooks@9.7.4(react@19.3.1))(@types/react@19.3.4)(react-dom@19.3.1(react@19.3.1))(react@19.3.1))(@mantine/hooks@9.7.4(react@19.3.1))(dayjs@1.11.23)(react-dom@19.3.1(react@19.3.1))(react@19.3.1))(@mantine/hooks@9.7.4(react@19.3.1))(@tabler/icons-react@3.61.0(react@19.3.1))(@upmo-ai/brands@2.3.0)(@upmo-ai/icons@2.3.0)(@upmo-ai/theme@2.3.0(@mantine/core@9.7.4(@mantine/hooks@9.7.4(react@19.3.1))(@types/react@19.3.4)(react-dom@19.3.1(react@19.3.1))(react@19.3.1)))(dayjs@1.11.23)(react-dom@19.3.1(react@19.3.1))(react@19.3.1)
+        version: 2.4.0(@mantine/core@9.7.4(@mantine/hooks@9.7.4(react@19.3.1))(@types/react@19.3.4)(react-dom@19.3.1(react@19.3.1))(react@19.3.1))(@mantine/dates@9.7.4(@mantine/core@9.7.4(@mantine/hooks@9.7.4(react@19.3.1))(@types/react@19.3.4)(react-dom@19.3.1(react@19.3.1))(react@19.3.1))(@mantine/hooks@9.7.4(react@19.3.1))(dayjs@1.11.23)(react-dom@19.3.1(react@19.3.1))(react@19.3.1))(@mantine/hooks@9.7.4(react@19.3.1))(@tabler/icons-react@3.61.0(react@19.3.1))(@upmo-ai/brands@2.4.0)(@upmo-ai/icons@2.4.0)(@upmo-ai/theme@2.4.0(@mantine/core@9.7.4(@mantine/hooks@9.7.4(react@19.3.1))(@types/react@19.3.4)(react-dom@19.3.1(react@19.3.1))(react@19.3.1)))(dayjs@1.11.23)(react-dom@19.3.1(react@19.3.1))(react@19.3.1)
       '@upmo-ai/icons':
         specifier: ^2.0.0
-        version: 2.3.0
+        version: 2.4.0
       '@upmo-ai/theme':
         specifier: ^2.0.0
-        version: 2.3.0(@mantine/core@9.7.4(@mantine/hooks@9.7.4(react@19.3.1))(@types/react@19.3.4)(react-dom@19.3.1(react@19.3.1))(react@19.3.1))
+        version: 2.4.0(@mantine/core@9.7.4(@mantine/hooks@9.7.4(react@19.3.1))(@types/react@19.3.4)(react-dom@19.3.1(react@19.3.1))(react@19.3.1))
       '@upmo-ai/tokens':
         specifier: ^2.0.0
-        version: 2.3.0
+        version: 2.4.0
       monaco-editor:
         specifier: 0.58.0
         version: 0.58.0
@@ -1034,22 +1034,22 @@ packages:
     cpu: [x64]
     os: [win32]
 
-  '@upmo-ai/brand@2.3.0':
-    resolution: {integrity: sha512-66gbxYwJ7xFkBWajycXJVLV1KiCkk2GTvOkzeLCEnNpj7xDyb+mrUqZQtuyFUbvJJwTxBo/1m1Oigl2NheGMlA==}
+  '@upmo-ai/brand@2.4.0':
+    resolution: {integrity: sha512-Cy8eFygH8KWe6Tfhewt7e2zC0/he6qFSKB2/9qyylw0aOXmqgPmHcVQpwLUO4WMIAt3G/0OPtDB3vPb7mcKUpw==}
 
-  '@upmo-ai/brands@2.3.0':
-    resolution: {integrity: sha512-OOqP2ZzUv5QP93qGm4JlMMK1C2ycEewjp9tq6qipIbIhItMPqqijAbJlfY4x91drCbsFDpU1RkXuq3hJUnQqfA==}
+  '@upmo-ai/brands@2.4.0':
+    resolution: {integrity: sha512-pWP5EYcv9s6AN5RVRAebgW2Q9LEJmsVpGuizwW9YT71dtI0SMdwd6LAvf8DqWu2IGhbs2z/TGpklHKzNk8iDgA==}
 
-  '@upmo-ai/components@2.3.0':
-    resolution: {integrity: sha512-lXU/kQ0bbm5kgkoOxnJIsH6EY5UwHzxt4zSLRoSYLFx7bIrBk8ZAImaLhcqqvvAs4Oy7GumIIx94YGTh+Aqmjw==}
+  '@upmo-ai/components@2.4.0':
+    resolution: {integrity: sha512-lpQ5E/aeRP6+QaaWcmyxmYGhm5QNRuXS1eg6FyKzQJtRfTvIEvkOl3bj5R9brfDDZscZEtO3aX5zljA1PPsgRA==}
     peerDependencies:
       '@mantine/core': ^9.7.4
       '@mantine/dates': ^9.7.4
       '@mantine/hooks': ^9.7.4
       '@tabler/icons-react': ^3.0.0
-      '@upmo-ai/brands': 2.3.0
-      '@upmo-ai/icons': 2.3.0
-      '@upmo-ai/theme': 2.3.0
+      '@upmo-ai/brands': 2.4.0
+      '@upmo-ai/icons': 2.4.0
+      '@upmo-ai/theme': 2.4.0
       dayjs: '>=1.11.0'
       react: ^19.0.0
       react-dom: ^19.0.0
@@ -1059,16 +1059,16 @@ packages:
       dayjs:
         optional: true
 
-  '@upmo-ai/icons@2.3.0':
-    resolution: {integrity: sha512-gJap3FsmfxuuLKuNx/usMH6Z7DauHzI/wd0KNfIn0o4cJfUsXJHVqSzYw8B3w/pz1ewvQcggS+Xk+H1Jt2PfNA==}
+  '@upmo-ai/icons@2.4.0':
+    resolution: {integrity: sha512-rv6j37r4Zt36dRl5fMNFvFX6hw9Bxuvdk/bDyxsH2phxBnu0vq2heqXck+4gQhHSYTuMCLqXHIs+zPlMBgsX3A==}
 
-  '@upmo-ai/theme@2.3.0':
-    resolution: {integrity: sha512-I8QxNhKMJXzdb/CD81OyiuJUEOrud9jZ189NEfCVcND3WUpitzpZSkpoWaeGSBVbilkKQf6OxC1VngoTJTbvyQ==}
+  '@upmo-ai/theme@2.4.0':
+    resolution: {integrity: sha512-1HZWErwrH5x4o4b8Tr6vQEti8Q4PqMXPaz3PBpxyDLWjSQJ+5dqxT/S1HKtZecTcv1Q5zsbdbSDo6zY5q5hN4Q==}
     peerDependencies:
       '@mantine/core': ^9.7.4
 
-  '@upmo-ai/tokens@2.3.0':
-    resolution: {integrity: sha512-p2qyZMkzTcWPqB4+9sN+KChB94ScKLKcYln1/6jfluvM4PGJvdfaUTnororY3e2J2XDL9bPqOnL9j7b+fn1QhQ==}
+  '@upmo-ai/tokens@2.4.0':
+    resolution: {integrity: sha512-G8VS6TyHOwuE8ArNRpGAMCKOvM2ONBzJgaWoCf5+NhoMSZIuTVQiEc7ToQt0dCRSD4UV4N8G+IZQfY+IRiW87g==}
 
   '@vitejs/plugin-react@6.3.1':
     resolution: {integrity: sha512-kYc/mQZ8hnpFXNJXdrbm6kUbLya+V+Q5o3V2j06tR+4lVSyY9Pgx0eBw+eYTVseNUiMY2hr/3PM/EHVOYNKuHw==}
@@ -2836,18 +2836,18 @@ snapshots:
   '@typescript/typescript-win32-x64@7.1.2':
     optional: true
 
-  '@upmo-ai/brand@2.3.0': {}
+  '@upmo-ai/brand@2.4.0': {}
 
-  '@upmo-ai/brands@2.3.0': {}
+  '@upmo-ai/brands@2.4.0': {}
 
-  '@upmo-ai/components@2.3.0(@mantine/core@9.7.4(@mantine/hooks@9.7.4(react@19.3.1))(@types/react@19.3.4)(react-dom@19.3.1(react@19.3.1))(react@19.3.1))(@mantine/dates@9.7.4(@mantine/core@9.7.4(@mantine/hooks@9.7.4(react@19.3.1))(@types/react@19.3.4)(react-dom@19.3.1(react@19.3.1))(react@19.3.1))(@mantine/hooks@9.7.4(react@19.3.1))(dayjs@1.11.23)(react-dom@19.3.1(react@19.3.1))(react@19.3.1))(@mantine/hooks@9.7.4(react@19.3.1))(@tabler/icons-react@3.61.0(react@19.3.1))(@upmo-ai/brands@2.3.0)(@upmo-ai/icons@2.3.0)(@upmo-ai/theme@2.3.0(@mantine/core@9.7.4(@mantine/hooks@9.7.4(react@19.3.1))(@types/react@19.3.4)(react-dom@19.3.1(react@19.3.1))(react@19.3.1)))(dayjs@1.11.23)(react-dom@19.3.1(react@19.3.1))(react@19.3.1)':
+  '@upmo-ai/components@2.4.0(@mantine/core@9.7.4(@mantine/hooks@9.7.4(react@19.3.1))(@types/react@19.3.4)(react-dom@19.3.1(react@19.3.1))(react@19.3.1))(@mantine/dates@9.7.4(@mantine/core@9.7.4(@mantine/hooks@9.7.4(react@19.3.1))(@types/react@19.3.4)(react-dom@19.3.1(react@19.3.1))(react@19.3.1))(@mantine/hooks@9.7.4(react@19.3.1))(dayjs@1.11.23)(react-dom@19.3.1(react@19.3.1))(react@19.3.1))(@mantine/hooks@9.7.4(react@19.3.1))(@tabler/icons-react@3.61.0(react@19.3.1))(@upmo-ai/brands@2.4.0)(@upmo-ai/icons@2.4.0)(@upmo-ai/theme@2.4.0(@mantine/core@9.7.4(@mantine/hooks@9.7.4(react@19.3.1))(@types/react@19.3.4)(react-dom@19.3.1(react@19.3.1))(react@19.3.1)))(dayjs@1.11.23)(react-dom@19.3.1(react@19.3.1))(react@19.3.1)':
     dependencies:
       '@mantine/core': 9.7.4(@mantine/hooks@9.7.4(react@19.3.1))(@types/react@19.3.4)(react-dom@19.3.1(react@19.3.1))(react@19.3.1)
       '@mantine/hooks': 9.7.4(react@19.3.1)
       '@tabler/icons-react': 3.61.0(react@19.3.1)
-      '@upmo-ai/brands': 2.3.0
-      '@upmo-ai/icons': 2.3.0
-      '@upmo-ai/theme': 2.3.0(@mantine/core@9.7.4(@mantine/hooks@9.7.4(react@19.3.1))(@types/react@19.3.4)(react-dom@19.3.1(react@19.3.1))(react@19.3.1))
+      '@upmo-ai/brands': 2.4.0
+      '@upmo-ai/icons': 2.4.0
+      '@upmo-ai/theme': 2.4.0(@mantine/core@9.7.4(@mantine/hooks@9.7.4(react@19.3.1))(@types/react@19.3.4)(react-dom@19.3.1(react@19.3.1))(react@19.3.1))
       clsx: 2.1.1
       echarts: 6.1.0
       prism-react-renderer: 2.4.1(react@19.3.1)
@@ -2857,14 +2857,14 @@ snapshots:
       '@mantine/dates': 9.7.4(@mantine/core@9.7.4(@mantine/hooks@9.7.4(react@19.3.1))(@types/react@19.3.4)(react-dom@19.3.1(react@19.3.1))(react@19.3.1))(@mantine/hooks@9.7.4(react@19.3.1))(dayjs@1.11.23)(react-dom@19.3.1(react@19.3.1))(react@19.3.1)
       dayjs: 1.11.23
 
-  '@upmo-ai/icons@2.3.0': {}
+  '@upmo-ai/icons@2.4.0': {}
 
-  '@upmo-ai/theme@2.3.0(@mantine/core@9.7.4(@mantine/hooks@9.7.4(react@19.3.1))(@types/react@19.3.4)(react-dom@19.3.1(react@19.3.1))(react@19.3.1))':
+  '@upmo-ai/theme@2.4.0(@mantine/core@9.7.4(@mantine/hooks@9.7.4(react@19.3.1))(@types/react@19.3.4)(react-dom@19.3.1(react@19.3.1))(react@19.3.1))':
     dependencies:
       '@mantine/core': 9.7.4(@mantine/hooks@9.7.4(react@19.3.1))(@types/react@19.3.4)(react-dom@19.3.1(react@19.3.1))(react@19.3.1)
-      '@upmo-ai/tokens': 2.3.0
+      '@upmo-ai/tokens': 2.4.0
 
-  '@upmo-ai/tokens@2.3.0': {}
+  '@upmo-ai/tokens@2.4.0': {}
 
   '@vitejs/plugin-react@6.3.1(vite@8.4.4)':
     dependencies:
