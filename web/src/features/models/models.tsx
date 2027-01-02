@@ -26,6 +26,7 @@ import {
   providersQueryKey,
   useApi,
   type ChatDefaultChoice,
+  type EmbeddingSetting,
   type GatewayRoute,
 } from "../../app/api";
 import { formatMicroUsd } from "../usage/format";
@@ -337,6 +338,24 @@ function CatalogTable({ rows }: { rows: CatalogRow[] }) {
   return <DataTable aria-label="Catalog models" caption="Catalog models and their effective prices." minWidth={1000} columns={columns} rows={rows} rowKey={(row) => row.key} />;
 }
 
+/** How the last embedding model change ended, read from the server so it survives a reload. */
+function ReindexOutcome({ setting: { reindex, model } }: { setting: EmbeddingSetting }) {
+  if (reindex?.state === "failed") {
+    return (
+      <div className="models-reindex">
+        <StatusAlert tone="critical" title="Embedding model not changed">
+          <div>{`${reindex.model}: ${reindex.error || "The reindex failed."}`}</div>
+          {model !== "" ? <div>{`Search still uses ${model}.`}</div> : null}
+        </StatusAlert>
+      </div>
+    );
+  }
+  if (reindex?.state === "done" && reindex.model === model) {
+    return <StatusAlert tone="positive">{`Embedding model changed to ${model}.`}</StatusAlert>;
+  }
+  return null;
+}
+
 export function ModelsPage() {
   const api = useApi();
   const queryClient = useQueryClient();
@@ -572,6 +591,7 @@ export function ModelsPage() {
             <Text>Document size: {estimate.data ? `${estimate.data.chunks} chunks, ${estimate.data.facts} facts` : "Unavailable"}. Estimated cost: {formatMicroUsd(estimate.data?.cost_micro_usd)}. Receiving provider: {estimate.data?.account.label ?? "Unavailable"}.</Text>
             {estimate.isError ? <StatusAlert tone="critical">Embedding estimate could not be loaded.</StatusAlert> : null}
             {embedding.data.reindex?.state === "running" ? <Text>Reindexing: progress {embedding.data.reindex.done} of {embedding.data.reindex.total}</Text> : null}
+            <ReindexOutcome setting={embedding.data} />
             {embedding.data.can_change ? <Button disabled={!embeddingRow || estimate.isPending || !estimate.data} onClick={() => setConfirmEmbedding(true)}>Change embedding model</Button> : null}
             <ConfirmDialog opened={confirmEmbedding} title="Change embedding model" body="This starts a full reindex." action="Confirm" busy={updateEmbedding.isPending} onClose={() => setConfirmEmbedding(false)} onConfirm={() => {
               if (embeddingRow) updateEmbedding.mutate({ account_id: embeddingRow.account_id, model: embeddingRow.model });
