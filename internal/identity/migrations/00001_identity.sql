@@ -692,6 +692,30 @@ $$;
 REVOKE ALL ON FUNCTION identity.challenge_take(bytea, timestamptz) FROM PUBLIC;
 GRANT EXECUTE ON FUNCTION identity.challenge_take(bytea, timestamptz) TO upmo_app;
 
+-- recheck_session refuses a session that ended or expired while the calling
+-- definer waited for a lock. now() is the transaction start, so it reads the
+-- clock. A definer calls it after its last statement that can wait. It runs as
+-- its caller, and upmo_app cannot call it.
+-- +goose StatementBegin
+CREATE FUNCTION identity.recheck_session(actor_token_hash bytea)
+RETURNS void
+LANGUAGE plpgsql
+VOLATILE
+SET search_path = pg_catalog
+AS $$
+BEGIN
+  PERFORM 1 FROM identity.sessions AS session
+  WHERE session.token_hash = actor_token_hash
+    AND session.expires_at > pg_catalog.clock_timestamp();
+  IF NOT FOUND THEN
+    RAISE EXCEPTION 'identity: invalid actor session' USING ERRCODE = '42501';
+  END IF;
+END;
+$$;
+-- +goose StatementEnd
+
+REVOKE ALL ON FUNCTION identity.recheck_session(bytea) FROM PUBLIC, upmo_app;
+
 -- +goose StatementBegin
 CREATE FUNCTION identity.passkey_add(
   actor_token_hash bytea,
@@ -727,12 +751,8 @@ BEGIN
   IF NOT FOUND THEN
     RAISE EXCEPTION 'identity: invalid actor session' USING ERRCODE = '42501';
   END IF;
-  -- The session may have ended while this call waited for the lock.
-  PERFORM 1 FROM identity.sessions AS session
-  WHERE session.token_hash = actor_token_hash;
-  IF NOT FOUND THEN
-    RAISE EXCEPTION 'identity: invalid actor session' USING ERRCODE = '42501';
-  END IF;
+  -- Recheck the session after the person lock wait.
+  PERFORM identity.recheck_session(actor_token_hash);
 
   INSERT INTO identity.passkeys AS passkey (
     user_id, credential_id, public_key, sign_count, aaguid, transports,
@@ -741,6 +761,7 @@ BEGIN
     v_user_id, p_credential_id, p_public_key, p_sign_count, p_aaguid, p_transports,
     p_backup_eligible, p_backup_state, p_attestation, p_name, p_created_at
   ) RETURNING passkey.id INTO v_id;
+  PERFORM identity.recheck_session(actor_token_hash);
   RETURN v_id;
 END;
 $$;
@@ -759,6 +780,7 @@ SET search_path = pg_catalog
 AS $$
 DECLARE
   v_user_id uuid;
+  v_renamed boolean;
 BEGIN
   SELECT person.id INTO v_user_id
   FROM identity.sessions AS session
@@ -771,17 +793,15 @@ BEGIN
   IF NOT FOUND THEN
     RAISE EXCEPTION 'identity: invalid actor session' USING ERRCODE = '42501';
   END IF;
-  -- The session may have ended while this call waited for the lock.
-  PERFORM 1 FROM identity.sessions AS session
-  WHERE session.token_hash = actor_token_hash;
-  IF NOT FOUND THEN
-    RAISE EXCEPTION 'identity: invalid actor session' USING ERRCODE = '42501';
-  END IF;
+  -- Recheck the session after the person lock wait.
+  PERFORM identity.recheck_session(actor_token_hash);
 
   UPDATE identity.passkeys AS passkey
   SET name = p_name
   WHERE passkey.id = p_id AND passkey.user_id = v_user_id;
-  RETURN FOUND;
+  v_renamed := FOUND;
+  PERFORM identity.recheck_session(actor_token_hash);
+  RETURN v_renamed;
 END;
 $$;
 -- +goose StatementEnd
@@ -812,12 +832,8 @@ BEGIN
   IF NOT FOUND THEN
     RAISE EXCEPTION 'identity: invalid actor session' USING ERRCODE = '42501';
   END IF;
-  -- The session may have ended while this call waited for the lock.
-  PERFORM 1 FROM identity.sessions AS session
-  WHERE session.token_hash = actor_token_hash;
-  IF NOT FOUND THEN
-    RAISE EXCEPTION 'identity: invalid actor session' USING ERRCODE = '42501';
-  END IF;
+  -- Recheck the session after the person lock wait.
+  PERFORM identity.recheck_session(actor_token_hash);
 
   SELECT passkey.credential_id INTO v_credential_id
   FROM identity.passkeys AS passkey
@@ -837,6 +853,7 @@ BEGIN
   END IF;
 
   DELETE FROM identity.passkeys AS passkey WHERE passkey.id = p_id;
+  PERFORM identity.recheck_session(actor_token_hash);
   RETURN v_credential_id;
 END;
 $$;
@@ -1282,6 +1299,7 @@ BEGIN
   UPDATE identity.users
   SET role_id = target_role_id
   WHERE id = target_user_id;
+  PERFORM identity.recheck_session(actor_token_hash);
 
   old_role_id := v_old_role_id;
   new_role_id := target_role_id;
@@ -1495,6 +1513,7 @@ BEGIN
   END IF;
 
   PERFORM identity.write_object_grants(v_actor_id, replace_object_grants.object_type, replace_object_grants.object_id, grants);
+  PERFORM identity.recheck_session(actor_token_hash);
 END;
 $$;
 -- +goose StatementEnd
@@ -1692,6 +1711,7 @@ BEGIN
   UPDATE knowledge.folders AS folder
   SET visibility = new_visibility, visibility_team_id = new_team_id
   WHERE folder.id = share_set.object_id;
+  PERFORM identity.recheck_session(actor_token_hash);
 END;
 $$;
 -- +goose StatementEnd
@@ -1718,6 +1738,7 @@ DECLARE
   v_actor_id uuid;
   v_actor_perms text[];
   v_joined boolean;
+  v_added boolean;
 BEGIN
   IF actor_token_hash IS NULL THEN
     RAISE EXCEPTION 'identity: invalid actor session' USING ERRCODE = '42501';
@@ -1763,7 +1784,9 @@ BEGIN
   INSERT INTO identity.team_members AS membership (team_id, user_id)
   VALUES (add_team_member.team_id, add_team_member.user_id)
   ON CONFLICT DO NOTHING;
-  RETURN FOUND;
+  v_added := FOUND;
+  PERFORM identity.recheck_session(actor_token_hash);
+  RETURN v_added;
 END;
 $$;
 -- +goose StatementEnd
@@ -1788,6 +1811,7 @@ SET search_path = pg_catalog
 AS $$
 DECLARE
   v_actor_perms text[];
+  v_removed boolean;
 BEGIN
   IF actor_token_hash IS NULL THEN
     RAISE EXCEPTION 'identity: invalid actor session' USING ERRCODE = '42501';
@@ -1819,7 +1843,9 @@ BEGIN
   DELETE FROM identity.team_members AS membership
   WHERE membership.team_id = remove_team_member.team_id
     AND membership.user_id = remove_team_member.user_id;
-  RETURN FOUND;
+  v_removed := FOUND;
+  PERFORM identity.recheck_session(actor_token_hash);
+  RETURN v_removed;
 END;
 $$;
 -- +goose StatementEnd
@@ -1869,6 +1895,7 @@ BEGIN
   END IF;
 
   INSERT INTO identity.teams AS team (name) VALUES (v_name) RETURNING team.id INTO v_id;
+  PERFORM identity.recheck_session(actor_token_hash);
   RETURN v_id;
 END;
 $$;
@@ -1952,6 +1979,7 @@ BEGIN
       password_hash = NULL,
       webauthn_handle = NULL
   WHERE id = target_user_id AND disabled_at IS NULL;
+  PERFORM identity.recheck_session(actor_token_hash);
 END;
 $$;
 -- +goose StatementEnd
@@ -1999,6 +2027,7 @@ BEGIN
   IF v_actor_id IS NULL THEN
     RAISE EXCEPTION 'identity: invalid actor session' USING ERRCODE = '42501';
   END IF;
+  PERFORM identity.recheck_session(actor_token_hash);
 
   UPDATE identity.users
   SET avatar_key = p_avatar_key
@@ -2141,6 +2170,7 @@ BEGIN
 
   INSERT INTO identity.sign_in_links (token_hash, user_id, purpose, expires_at)
   VALUES (p_link_hash, v_user_id, 'invite', p_expires);
+  PERFORM identity.recheck_session(actor_token_hash);
 
   RETURN v_user_id;
 END;
@@ -2224,6 +2254,7 @@ BEGIN
   INSERT INTO identity.api_tokens (user_id, name, token_hash, scope, created_at, expires_at)
   VALUES (v_actor_id, v_clean_name, p_token_hash, p_scope, p_created, p_expires)
   RETURNING id INTO v_token_id;
+  PERFORM identity.recheck_session(actor_token_hash);
 
   RETURN v_token_id;
 END;
@@ -2302,6 +2333,7 @@ BEGIN
   INSERT INTO identity.roles (name, permissions)
   VALUES (v_clean, p_permissions)
   RETURNING id INTO v_role_id;
+  PERFORM identity.recheck_session(actor_token_hash);
 
   RETURN v_role_id;
 END;
@@ -2400,6 +2432,7 @@ BEGIN
   UPDATE identity.roles
   SET name = v_clean, permissions = p_permissions
   WHERE id = p_role_id AND key IS NULL;
+  PERFORM identity.recheck_session(actor_token_hash);
 
   RETURN v_stored_perms;
 END;
@@ -2472,6 +2505,7 @@ BEGIN
   -- the transaction stays usable.
   SELECT count(*) INTO v_holders FROM identity.users WHERE role_id = p_role_id;
   IF v_holders > 0 THEN
+    PERFORM identity.recheck_session(actor_token_hash);
     RETURN v_holders;
   END IF;
 
@@ -2481,6 +2515,7 @@ BEGIN
   END IF;
 
   DELETE FROM identity.roles WHERE id = p_role_id AND key IS NULL;
+  PERFORM identity.recheck_session(actor_token_hash);
 
   RETURN 0;
 END;
@@ -2942,12 +2977,8 @@ BEGIN
   IF NOT FOUND THEN
     RAISE EXCEPTION 'identity: invalid actor session' USING ERRCODE = '42501';
   END IF;
-  -- The session may have ended while this call waited for the lock.
-  PERFORM 1 FROM identity.sessions AS session
-  WHERE session.token_hash = actor_token_hash;
-  IF NOT FOUND THEN
-    RAISE EXCEPTION 'identity: invalid actor session' USING ERRCODE = '42501';
-  END IF;
+  -- Recheck the session after the person lock wait.
+  PERFORM identity.recheck_session(actor_token_hash);
   IF NOT identity.member_connectors_allowed_for(v_user_id) THEN
     RAISE EXCEPTION 'identity: member connectors are off' USING ERRCODE = '42501';
   END IF;
@@ -3006,12 +3037,8 @@ BEGIN
   IF NOT FOUND THEN
     RAISE EXCEPTION 'identity: invalid actor session' USING ERRCODE = '42501';
   END IF;
-  -- The session may have ended while this call waited for the lock.
-  PERFORM 1 FROM identity.sessions AS session
-  WHERE session.token_hash = actor_token_hash;
-  IF NOT FOUND THEN
-    RAISE EXCEPTION 'identity: invalid actor session' USING ERRCODE = '42501';
-  END IF;
+  -- Recheck the session after the person lock wait.
+  PERFORM identity.recheck_session(actor_token_hash);
   IF NOT identity.member_connectors_allowed_for(v_user_id) THEN
     RAISE EXCEPTION 'identity: member connectors are off' USING ERRCODE = '42501';
   END IF;
@@ -3161,6 +3188,7 @@ DROP FUNCTION IF EXISTS identity.passkey_redeem(bytea, bytea, bytea, bigint, uui
 DROP FUNCTION IF EXISTS identity.passkey_remove(bytea, uuid);
 DROP FUNCTION IF EXISTS identity.passkey_rename(bytea, uuid, text);
 DROP FUNCTION IF EXISTS identity.passkey_add(bytea, bytea, bytea, bigint, uuid, text[], boolean, boolean, text, text, timestamptz);
+DROP FUNCTION IF EXISTS identity.recheck_session(bytea);
 DROP FUNCTION IF EXISTS identity.challenge_take(bytea, timestamptz);
 DROP FUNCTION IF EXISTS identity.link_spend(bytea, timestamptz);
 DROP FUNCTION IF EXISTS identity.link_find(bytea, timestamptz);
