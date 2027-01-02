@@ -584,7 +584,7 @@ export function ConnectorForm({ mode, existing, grants, live }: ConnectorFormPro
                 label="All resources in this tool"
                 description={
                   live
-                    ? "Agents can read and interact with all items in this tool."
+                    ? "Agents can work with all items in this tool."
                     : "Agents can read and interact with all items accessible to this token."
                 }
               />
@@ -639,7 +639,7 @@ export function ConnectorForm({ mode, existing, grants, live }: ConnectorFormPro
               <Radio
                 value="block"
                 label="Block"
-                description="Read-only mode. All write, update, or delete operations are rejected."
+                description="Agents cannot create or edit anything. Deleting always asks first."
               />
             </Stack>
           </Radio.Group>
@@ -820,6 +820,8 @@ export function ConnectorFormPage({ mode }: ConnectorFormPageProps) {
   const grantsQuery = useQuery({
     queryKey: live ? ["connectors-live"] : connectorsQueryKey(),
     queryFn: () => (live ? liveGrants() : api.connectors.list()),
+    // The form starts from the grant it reads, so a wizard opened later never starts from an old one.
+    gcTime: 0,
   });
 
   const grants = grantsQuery.data ?? [];

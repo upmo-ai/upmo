@@ -62,7 +62,7 @@ function stubLiveFetch(grants: unknown[] = [], probe?: Promise<void>, putAnswer?
         if (putAnswer) return putAnswer();
         return Response.json({ connector: "github", scope: "own", ...JSON.parse(body ?? "{}") });
       }
-      return shellRead(String(input)) ?? new Response(null, { status: 404 });
+      return rulesRead(url, method, grants) ?? shellRead(String(input)) ?? new Response(null, { status: 404 });
     }),
   );
   return calls;
@@ -568,6 +568,14 @@ describe("connectors", () => {
     ).rejects.toThrow("Choose allow, ask or block.");
     expect((await api.connectors.rules.get("slack")).read).toBe("allow");
 
+    // A rule that is not sent stays as stored; sending neither is refused.
+    expect(await api.connectors.rules.put("slack", { read: "ask" })).toEqual({ read: "ask", change: "allow", delete: "ask" });
+    await expect(api.connectors.rules.put("slack", {})).rejects.toMatchObject({
+      status: 400,
+      message: "Choose allow, ask or block.",
+    });
+    expect(await api.connectors.rules.get("slack")).toEqual({ read: "ask", change: "allow", delete: "ask" });
+
     await expect(api.connectors.rules.get("Not A Slug")).rejects.toMatchObject({ status: 400 });
 
     // Disconnecting a connector drops its rules: there is nothing to read, and
@@ -674,27 +682,21 @@ describe("connectors", () => {
     expect(screen.getByRole("link", { name: "Back to Connectors" })).toBeTruthy();
   });
 
-  it("UPM-103 reads rules from the API and not from fixtures when the live backend serves the grants", async () => {
-    vi.stubGlobal(
-      "fetch",
-      vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
-        if (String(input) === "/api/session") return Response.json({ user_id: "ada" });
-        if (String(input) === "/api/connector-grants" && !init?.method) {
-          return Response.json([{ connector: "github", resource_scope: "all", resource_ids: [], changes: "ask" }]);
-        }
-        return shellRead(String(input)) ?? new Response(null, { status: 404 });
-      }),
-    );
-    const brain = createBrainApi();
-    const get = vi.fn<ApiClient["connectors"]["rules"]["get"]>(brain.connectors.rules.get);
-    const client: ApiClient = { ...brain, connectors: { ...brain.connectors, rules: { get, put: brain.connectors.rules.put } } };
-    renderAt("/connectors", client);
+  it("UPM-219 shows the live rules from the brain", async () => {
+    const brain = rulesBrain();
+    renderAt("/connectors", createBrainApi());
 
-    expect(await screen.findByTestId("connector-card-github")).toBeTruthy();
-    expect(screen.getByText("Rules are not available.")).toBeTruthy();
-    expect(screen.queryByRole("group", { name: "GitHub rules" })).toBeNull();
-    expect(screen.queryByRole("button", { name: "Edit rules for GitHub" })).toBeNull();
-    expect(get).not.toHaveBeenCalled();
+    const rules = await screen.findByRole("group", { name: "GitHub rules" });
+    expect(within(rules).getByText("Read: Allow")).toBeTruthy();
+    expect(within(rules).getByText("Change: Ask first")).toBeTruthy();
+    expect(within(rules).getByText("Delete: Ask first")).toBeTruthy();
+    expect(within(rules).queryByText("Global")).toBeNull();
+    expect(screen.getByRole("button", { name: "Edit rules for GitHub" })).toBeTruthy();
+    expect(screen.queryByText("Rules are not available.")).toBeNull();
+    expect(screen.getAllByText(NOTICE)).toHaveLength(1);
+    expect(brain.calls.filter((call) => call.url === "/api/connectors/github/rules")).toEqual([
+      { url: "/api/connectors/github/rules", method: "GET", body: undefined, headers: undefined },
+    ]);
   });
 
   it("UPM-498 reads the grant list once on mount, with no probe first", async () => {
@@ -705,9 +707,9 @@ describe("connectors", () => {
         if (String(input) === "/api/session") return Response.json({ user_id: "ada" });
         if (String(input) === "/api/connector-grants" && !init?.method) {
           calls += 1;
-          return Response.json([{ connector: "github", resource_scope: "all", resource_ids: [], changes: "ask" }]);
+          return Response.json([githubGrant]);
         }
-        return shellRead(String(input)) ?? new Response(null, { status: 404 });
+        return rulesRead(String(input), init?.method ?? "GET", [githubGrant]) ?? shellRead(String(input)) ?? new Response(null, { status: 404 });
       }),
     );
     renderAt("/connectors", createBrainApi());
@@ -730,7 +732,7 @@ describe("connectors", () => {
           grants.push({ connector: "github", resource_scope: "all", resource_ids: [], changes: "ask" });
           return new Response(null, { status: 204 });
         }
-        return shellRead(String(input)) ?? new Response(null, { status: 404 });
+        return rulesRead(url, init?.method ?? "GET", grants) ?? shellRead(String(input)) ?? new Response(null, { status: 404 });
       }),
     );
     const history = renderAt("/connectors/new", createBrainApi());
@@ -787,7 +789,8 @@ describe("connectors", () => {
       screen.getByRole("button", { name: "Continue" }).click();
     });
     expect(await screen.findByText("Permissions & Scope")).toBeTruthy();
-    expect(screen.getByText("Agents can read and interact with all items in this tool.")).toBeTruthy();
+    expect(screen.getByText("Agents can work with all items in this tool.")).toBeTruthy();
+    expect(screen.getByText("Agents cannot create or edit anything. Deleting always asks first.")).toBeTruthy();
     expect(document.querySelector('input[type="password"]')).toBeNull();
     expect(screen.queryByLabelText(/Token|API Key|Endpoint/i)).toBeNull();
     act(() => {
@@ -1103,6 +1106,7 @@ describe("connectors", () => {
   });
 
   it("UPM-498 shows the error and Retry when the brain cannot list grants, never the sample connectors", async () => {
+    const notionGrant = { connector: "notion", resource_scope: "all", resource_ids: [], changes: "ask" };
     let reads = 0;
     let failing = true;
     vi.stubGlobal(
@@ -1113,9 +1117,9 @@ describe("connectors", () => {
         if (url === "/api/connector-grants" && !init?.method) {
           reads += 1;
           if (failing) return Response.json({ error: "internal" }, { status: 500 });
-          return Response.json([{ connector: "notion", resource_scope: "all", resource_ids: [], changes: "ask" }]);
+          return Response.json([notionGrant]);
         }
-        return shellRead(String(input)) ?? new Response(null, { status: 404 });
+        return rulesRead(url, init?.method ?? "GET", failing ? [] : [notionGrant]) ?? shellRead(String(input)) ?? new Response(null, { status: 404 });
       }),
     );
     renderAt("/connectors", createBrainApi());
@@ -1189,6 +1193,36 @@ function shellRead(path: string): Response | undefined {
   return undefined;
 }
 
+// GET /api/connectors/{id}/rules as the brain answers it for grants with no
+// stored read rule: read allow, the grant's change rule and delete ask, or 404
+// when the connector is not added.
+function rulesRead(url: string, method: string, grants: unknown[]): Response | undefined {
+  const id = /^\/api\/connectors\/([^/]+)\/rules$/.exec(url)?.[1];
+  if (id === undefined || method !== "GET") return undefined;
+  const grant = (grants as { connector: string; changes: string }[]).find((item) => item.connector === id);
+  if (!grant) return Response.json({ error: "connector not added" }, { status: 404 });
+  return Response.json({ change: grant.changes, delete: "ask", read: "allow" });
+}
+
+/** GET /api/workspace with the member connectors switch as given. */
+function workspaceBody(memberConnectors: boolean) {
+  return {
+    name: "Northwind",
+    logo_url: "",
+    time_zone: "UTC",
+    locale: "en-US",
+    default_route: "",
+    default_agent_id: null,
+    allow_member_providers: true,
+    allow_member_routes: true,
+    allow_member_connectors: memberConnectors,
+    allow_member_agents: true,
+    audit_client_details: true,
+    sso_required: false,
+    updated_at: "2026-12-01T00:00:00Z",
+  };
+}
+
 describe("UPM-540 empty connectors", () => {
   afterEach(() => {
     cleanup();
@@ -1216,36 +1250,20 @@ function stubSwitchFetch(memberConnectors: boolean, canShare: boolean, grants: u
   const calls: string[] = [];
   vi.stubGlobal(
     "fetch",
-    vi.fn(async (input: RequestInfo | URL) => {
+    vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
       const url = String(input);
       calls.push(url);
       if (url === "/api/session") return Response.json({ user_id: "ada", sign_in_method: "passkey", passkey_count: 1 });
       if (url === "/api/connector-grants") return Response.json(grants);
       if (url === "/api/providers/sharing") return Response.json({ can_share: canShare });
-      if (url === "/api/workspace") {
-        return Response.json({
-          name: "Northwind",
-          logo_url: "",
-          time_zone: "UTC",
-          locale: "en-US",
-          default_route: "",
-          default_agent_id: null,
-          allow_member_providers: true,
-          allow_member_routes: true,
-          allow_member_connectors: memberConnectors,
-          allow_member_agents: true,
-          audit_client_details: true,
-          sso_required: false,
-          updated_at: "2026-12-01T00:00:00Z",
-        });
-      }
-      return shellRead(url) ?? new Response(null, { status: 404 });
+      if (url === "/api/workspace") return Response.json(workspaceBody(memberConnectors));
+      return rulesRead(url, init?.method ?? "GET", grants) ?? shellRead(url) ?? new Response(null, { status: 404 });
     }),
   );
   return calls;
 }
 
-const githubGrant = { connector: "github", resource_scope: "all", resource_ids: [], changes: "ask" };
+const githubGrant = { connector: "github", scope: "own", resource_scope: "all", resource_ids: [], changes: "ask" };
 
 describe("UPM-560 member connectors switch", () => {
   beforeEach(() => localStorage.clear());
@@ -1305,5 +1323,375 @@ describe("UPM-560 member connectors switch", () => {
     expect(within(card).getByRole("button", { name: "Edit permissions" })).toBeTruthy();
     expect(within(card).getByRole("button", { name: "Disconnect" })).toBeTruthy();
     expect(screen.queryByText(memberConnectorsOff)).toBeNull();
+  });
+});
+
+type Policy = "allow" | "ask" | "block";
+
+// A live brain that keeps the GitHub grant and its rules as the Go routes do.
+// A rules GET answers the stored read rule and the grant's change rule; a
+// rules PUT saves only the rules it sends and answers 404 once the grant is
+// gone. `hold` keeps a read back until the test lets it go; `rulesGet` and
+// `rulesPut` replace an answer.
+function rulesBrain(options: { changes?: Policy; memberConnectors?: boolean } = {}) {
+  const brain = {
+    calls: [] as FetchCall[],
+    grants: [
+      { connector: "github", scope: "own", resource_scope: "all", resource_ids: [] as string[], changes: options.changes ?? "ask" },
+    ],
+    reads: { github: "allow" } as Record<string, Policy>,
+    memberConnectors: options.memberConnectors ?? true,
+    hold: {} as Partial<Record<"grants" | "rules" | "workspace", Promise<void>>>,
+    rulesGet: undefined as (() => Response) | undefined,
+    rulesPut: undefined as (() => Response) | undefined,
+  };
+  const rules = (id: string) => {
+    const grant = brain.grants.find((item) => item.connector === id);
+    if (!grant) return Response.json({ error: "connector not added" }, { status: 404 });
+    return Response.json({ change: grant.changes, delete: "ask", read: brain.reads[id] ?? "allow" });
+  };
+  vi.stubGlobal(
+    "fetch",
+    vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+      const url = String(input);
+      const method = init?.method ?? "GET";
+      const body = typeof init?.body === "string" ? init.body : undefined;
+      const headers = init?.headers ? Object.fromEntries(new Headers(init.headers)) : undefined;
+      brain.calls.push({ url, method, body, headers });
+      if (url === "/api/session") return Response.json({ user_id: "ada", sign_in_method: "passkey", passkey_count: 1 });
+      if (url === "/api/providers/sharing") return Response.json({ can_share: false });
+      if (url === "/api/workspace") {
+        await brain.hold.workspace;
+        return Response.json(workspaceBody(brain.memberConnectors));
+      }
+      if (url === "/api/connector-grants" && method === "GET") {
+        await brain.hold.grants;
+        return Response.json(brain.grants);
+      }
+      if (url === "/api/connector-grants/github" && method === "PUT") {
+        const grant = brain.grants.find((item) => item.connector === "github");
+        if (!grant) return Response.json({ error: "connector not added" }, { status: 412 });
+        Object.assign(grant, JSON.parse(body ?? "{}"));
+        return Response.json(grant);
+      }
+      const id = /^\/api\/connectors\/([^/]+)\/rules$/.exec(url)?.[1];
+      if (id !== undefined && method === "GET") {
+        await brain.hold.rules;
+        return brain.rulesGet ? brain.rulesGet() : rules(id);
+      }
+      if (id !== undefined && method === "PUT") {
+        if (brain.rulesPut) return brain.rulesPut();
+        const grant = brain.grants.find((item) => item.connector === id);
+        if (!grant) return rules(id);
+        const sent = JSON.parse(body ?? "{}") as { read?: Policy; change?: Policy };
+        if (sent.read) brain.reads[id] = sent.read;
+        if (sent.change) grant.changes = sent.change;
+        return rules(id);
+      }
+      if (url === "/api/passkeys/step-up/options" && method === "POST") return Response.json({ publicKey: {} });
+      return shellRead(url) ?? new Response(null, { status: 404 });
+    }),
+  );
+  return brain;
+}
+
+async function openRules() {
+  fireEvent.click(await screen.findByRole("button", { name: "Edit rules for GitHub" }));
+  return screen.findByRole("dialog", { name: "GitHub rules" });
+}
+
+function ruleChoice(dialog: HTMLElement, rule: "Read rule" | "Change rule", label: string) {
+  return within(within(dialog).getByRole("radiogroup", { name: rule })).getByRole("radio", { name: label }) as HTMLInputElement;
+}
+
+function choose(dialog: HTMLElement, rule: "Read rule" | "Change rule", label: string) {
+  act(() => {
+    ruleChoice(dialog, rule, label).click();
+  });
+}
+
+function saveRules(dialog: HTMLElement) {
+  act(() => {
+    within(dialog).getByRole("button", { name: "Save rules" }).click();
+  });
+}
+
+function count(calls: FetchCall[], method: string, url: string) {
+  return calls.filter((call) => call.method === method && call.url === url).length;
+}
+
+// Every query is older than the 30 s stale time, then the tab gains focus, so
+// the page reads again in the background.
+function readAgainInTheBackground() {
+  const realNow = Date.now.bind(Date);
+  const clock = vi.spyOn(Date, "now").mockImplementation(() => realNow() + 31_000);
+  act(() => {
+    document.dispatchEvent(new Event("visibilitychange", { bubbles: true }));
+  });
+  return () => clock.mockRestore();
+}
+
+const rulesPath = "/api/connectors/github/rules";
+
+describe("UPM-219 live connector rules", () => {
+  beforeEach(() => localStorage.clear());
+  afterEach(() => {
+    cleanup();
+    vi.restoreAllMocks();
+    vi.unstubAllGlobals();
+  });
+
+  it("UPM-219 says Loading rules while the live read is pending", async () => {
+    const brain = rulesBrain();
+    let release = () => {};
+    brain.hold.rules = new Promise<void>((resolve) => {
+      release = resolve;
+    });
+    renderAt("/connectors", createBrainApi());
+
+    const loading = await screen.findByText("Loading rules");
+    expect(loading.getAttribute("role")).toBe("status");
+    expect(screen.queryByRole("group", { name: "GitHub rules" })).toBeNull();
+    expect(screen.queryByRole("button", { name: "Edit rules for GitHub" })).toBeNull();
+
+    await act(async () => {
+      release();
+    });
+    expect(await screen.findByRole("group", { name: "GitHub rules" })).toBeTruthy();
+    expect(screen.queryByText("Loading rules")).toBeNull();
+  });
+
+  it("UPM-219 keeps Rules are not available. when the live read fails", async () => {
+    const brain = rulesBrain();
+    // writeGrantError answers any other failure 500 with plain text.
+    brain.rulesGet = () => new Response("connector grants\n", { status: 500 });
+    renderAt("/connectors", createBrainApi());
+
+    expect(await screen.findByText("Rules are not available.", undefined, { timeout: 3000 })).toBeTruthy();
+    // The first read and two retries on a 500.
+    expect(count(brain.calls, "GET", rulesPath)).toBe(3);
+    expect(screen.queryByRole("group", { name: "GitHub rules" })).toBeNull();
+    expect(screen.queryByRole("button", { name: "Edit rules for GitHub" })).toBeNull();
+    expect(screen.queryByText(/Read: /)).toBeNull();
+  });
+
+  it("UPM-219 explains a refused rules save", async () => {
+    const brain = rulesBrain();
+    brain.rulesPut = () => Response.json({ error: "connector grant refused" }, { status: 403 });
+    renderAt("/connectors", createBrainApi());
+
+    const dialog = await openRules();
+    choose(dialog, "Change rule", "Block");
+    saveRules(dialog);
+
+    expect((await within(dialog).findByRole("alert")).textContent).toBe(
+      "You are not allowed to change these rules. Nothing was saved.",
+    );
+    expect(count(brain.calls, "PUT", rulesPath)).toBe(1);
+    expect(ruleChoice(dialog, "Change rule", "Block").checked).toBe(true);
+    expect(within(screen.getByRole("group", { name: "GitHub rules" })).getByText("Change: Ask first")).toBeTruthy();
+  });
+
+  it("UPM-219 says Nothing was changed. when the step-up is canceled", async () => {
+    const brain = rulesBrain();
+    brain.rulesPut = () => Response.json({ error: "sign in again" }, { status: 403 });
+    vi.stubGlobal("PublicKeyCredential", { parseRequestOptionsFromJSON: (value: unknown) => value });
+    const { platform, userAgent } = navigator;
+    vi.stubGlobal("navigator", {
+      platform,
+      userAgent,
+      credentials: { get: async () => Promise.reject(new DOMException("dismissed", "NotAllowedError")) },
+    });
+    renderAt("/connectors", createBrainApi());
+
+    const dialog = await openRules();
+    choose(dialog, "Read rule", "Block");
+    saveRules(dialog);
+
+    expect((await within(dialog).findByRole("alert")).textContent).toBe("Nothing was changed.");
+    expect(count(brain.calls, "POST", "/api/passkeys/step-up/options")).toBe(1);
+    expect(count(brain.calls, "PUT", rulesPath)).toBe(1);
+    expect(within(screen.getByRole("group", { name: "GitHub rules" })).getByText("Read: Allow")).toBeTruthy();
+  });
+
+  it("UPM-219 explains a rules save after the connector was removed", async () => {
+    const ways: ((dialog: HTMLElement) => void)[] = [
+      (dialog) => fireEvent.click(within(dialog).getByRole("button", { name: "Cancel" })),
+      (dialog) => fireEvent.keyDown(within(dialog).getByRole("button", { name: "Save rules" }), { key: "Escape" }),
+      (dialog) => fireEvent.click(within(dialog).getByRole("button", { name: "Close" })),
+    ];
+    for (const close of ways) {
+      const brain = rulesBrain();
+      renderAt("/connectors", createBrainApi());
+
+      const dialog = await openRules();
+      choose(dialog, "Change rule", "Block");
+      // Another tab disconnects GitHub before the save.
+      brain.grants = [];
+      const reads = count(brain.calls, "GET", "/api/connector-grants");
+      saveRules(dialog);
+
+      expect((await within(dialog).findByRole("alert")).textContent).toBe(
+        "Rules could not be saved. Nothing changed. Try again.",
+      );
+      // The alert stays while the dialog is open: nothing is read again yet.
+      await new Promise((resolve) => setTimeout(resolve, 100));
+      expect(within(dialog).getByRole("alert").textContent).toBe("Rules could not be saved. Nothing changed. Try again.");
+      expect(screen.getByTestId("connector-card-github")).toBeTruthy();
+      expect(count(brain.calls, "GET", "/api/connector-grants")).toBe(reads);
+
+      close(dialog);
+      await waitFor(() => {
+        expect(screen.queryByTestId("connector-card-github")).toBeNull();
+      });
+      expect(screen.queryByRole("dialog", { name: "GitHub rules" })).toBeNull();
+      expect(count(brain.calls, "GET", "/api/connector-grants")).toBeGreaterThan(reads);
+      expect(await screen.findByRole("heading", { level: 3, name: "Connect your tools" })).toBeTruthy();
+      cleanup();
+      vi.unstubAllGlobals();
+    }
+  });
+
+  it("UPM-219 shows the rules without an edit button or Global marker while member connectors are off", async () => {
+    stubSwitchFetch(false, false, [githubGrant]);
+    renderAt("/connectors", createBrainApi());
+
+    expect(await screen.findByText(memberConnectorsOff)).toBeTruthy();
+    const rules = await screen.findByRole("group", { name: "GitHub rules" });
+    expect(within(rules).getByText("Read: Allow")).toBeTruthy();
+    expect(within(rules).getByText("Change: Ask first")).toBeTruthy();
+    expect(within(rules).getByText("Delete: Ask first")).toBeTruthy();
+    expect(screen.queryByRole("button", { name: "Edit rules for GitHub" })).toBeNull();
+    expect(screen.queryByText("Global")).toBeNull();
+    expect(screen.queryByText("Global connector. The workspace manages its rules, so they are read only.")).toBeNull();
+  });
+
+  it("UPM-219 a saved change rule refreshes the live card and the wizard", async () => {
+    const brain = rulesBrain({ changes: "allow" });
+    const history = renderAt("/connectors/github/edit", createBrainApi());
+
+    // The wizard is opened first and left.
+    expect(await screen.findByRole("heading", { level: 1, name: "Edit GitHub permissions" })).toBeTruthy();
+    expect((screen.getByRole("radio", { name: "Allow" }) as HTMLInputElement).checked).toBe(true);
+    act(() => {
+      history.push("/connectors");
+    });
+
+    const dialog = await openRules();
+    choose(dialog, "Change rule", "Block");
+    const reads = count(brain.calls, "GET", "/api/connector-grants");
+    saveRules(dialog);
+
+    await waitFor(() => {
+      expect(screen.queryByRole("dialog", { name: "GitHub rules" })).toBeNull();
+    });
+    expect(brain.calls.filter((call) => call.method === "PUT")).toEqual([
+      { url: rulesPath, method: "PUT", body: '{"change":"block"}', headers: { "content-type": "application/json" } },
+    ]);
+    await waitFor(() => {
+      expect(within(screen.getByTestId("connector-card-github")).getByText("Block")).toBeTruthy();
+    });
+    expect(count(brain.calls, "GET", "/api/connector-grants")).toBeGreaterThan(reads);
+    expect(within(screen.getByRole("group", { name: "GitHub rules" })).getByText("Change: Block")).toBeTruthy();
+
+    // The wizard opened again waits for the grants; it never starts from the old Allow.
+    let release = () => {};
+    brain.hold.grants = new Promise<void>((resolve) => {
+      release = resolve;
+    });
+    act(() => {
+      history.push("/connectors/github/edit");
+    });
+    expect(await screen.findByRole("heading", { level: 1, name: "Loading connector..." })).toBeTruthy();
+    expect(screen.queryByRole("radio", { name: "Allow" })).toBeNull();
+    await act(async () => {
+      release();
+    });
+    expect(await screen.findByRole("heading", { level: 1, name: "Edit GitHub permissions" })).toBeTruthy();
+    expect((screen.getByRole("radio", { name: "Block" }) as HTMLInputElement).checked).toBe(true);
+    expect((screen.getByRole("radio", { name: "Allow" }) as HTMLInputElement).checked).toBe(false);
+  });
+
+  it("UPM-219 a wizard save refreshes the live rules row", async () => {
+    const brain = rulesBrain();
+    renderAt("/connectors", createBrainApi());
+
+    const rules = await screen.findByRole("group", { name: "GitHub rules" });
+    expect(within(rules).getByText("Change: Ask first")).toBeTruthy();
+    const reads = count(brain.calls, "GET", rulesPath);
+
+    fireEvent.click(within(screen.getByTestId("connector-card-github")).getByRole("button", { name: "Edit permissions" }));
+    expect(await screen.findByRole("heading", { level: 1, name: "Edit GitHub permissions" })).toBeTruthy();
+    act(() => {
+      screen.getByRole("radio", { name: "Block" }).click();
+    });
+    act(() => {
+      screen.getByRole("button", { name: "Continue" }).click();
+    });
+    fireEvent.click(await screen.findByRole("button", { name: "Save permissions" }));
+
+    const refreshed = await screen.findByRole("group", { name: "GitHub rules" });
+    expect(await within(refreshed).findByText("Change: Block")).toBeTruthy();
+    expect(count(brain.calls, "GET", rulesPath)).toBeGreaterThan(reads);
+  });
+
+  it("UPM-219 sends only the rule the person changed", async () => {
+    const brain = rulesBrain({ changes: "allow" });
+    renderAt("/connectors", createBrainApi());
+
+    const dialog = await openRules();
+    expect(ruleChoice(dialog, "Read rule", "Allow").checked).toBe(true);
+    expect(ruleChoice(dialog, "Change rule", "Allow").checked).toBe(true);
+
+    // Another tab blocks changes, and the rules are read again while the dialog is open.
+    brain.grants[0]!.changes = "block";
+    const reads = count(brain.calls, "GET", rulesPath);
+    const restore = readAgainInTheBackground();
+    await waitFor(() => {
+      expect(ruleChoice(dialog, "Change rule", "Block").checked).toBe(true);
+    });
+    restore();
+    expect(count(brain.calls, "GET", rulesPath)).toBeGreaterThan(reads);
+
+    choose(dialog, "Read rule", "Ask first");
+    expect(ruleChoice(dialog, "Change rule", "Block").checked).toBe(true);
+    saveRules(dialog);
+
+    await waitFor(() => {
+      expect(screen.queryByRole("dialog", { name: "GitHub rules" })).toBeNull();
+    });
+    expect(brain.calls.filter((call) => call.method === "PUT")).toEqual([
+      { url: rulesPath, method: "PUT", body: '{"read":"ask"}', headers: { "content-type": "application/json" } },
+    ]);
+  });
+
+  it("UPM-219 closes the rules editor when member connectors turn out to be off", async () => {
+    const brain = rulesBrain({ memberConnectors: false });
+    let release = () => {};
+    brain.hold.workspace = new Promise<void>((resolve) => {
+      release = resolve;
+    });
+    renderAt("/connectors", createBrainApi());
+
+    const dialog = await openRules();
+    choose(dialog, "Change rule", "Block");
+    await act(async () => {
+      release();
+    });
+
+    expect(await screen.findByText(memberConnectorsOff)).toBeTruthy();
+    await waitFor(() => {
+      expect(screen.queryByRole("dialog", { name: "GitHub rules" })).toBeNull();
+    });
+    expect(screen.queryByRole("button", { name: "Edit rules for GitHub" })).toBeNull();
+
+    // The switch comes back on: the rules can be edited again, but the editor stays closed.
+    brain.memberConnectors = true;
+    const restore = readAgainInTheBackground();
+    expect(await screen.findByRole("button", { name: "Edit rules for GitHub" })).toBeTruthy();
+    restore();
+    expect(screen.queryByText(memberConnectorsOff)).toBeNull();
+    expect(screen.queryByRole("dialog", { name: "GitHub rules" })).toBeNull();
+    expect(brain.calls.filter((call) => call.method === "PUT")).toEqual([]);
   });
 });

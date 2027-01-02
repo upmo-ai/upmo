@@ -64,3 +64,17 @@ func TestConnectorDecide(t *testing.T) {
 		}
 	}
 }
+
+// UPM-219 3.d: a rules policy is exactly allow, ask or block.
+func TestParsePolicyIsStrict(t *testing.T) {
+	for text, want := range map[string]ChangePolicy{"allow": ChangesAllow, "ask": ChangesAsk, "block": ChangesBlock} {
+		if got, err := ParsePolicy(text); err != nil || got != want {
+			t.Fatalf("ParsePolicy(%q) = %q %v, want %q", text, got, err, want)
+		}
+	}
+	for _, text := range []string{"", " ask", "Allow", "deny"} {
+		if got, err := ParsePolicy(text); !errors.Is(err, ErrChanges) || got != "" {
+			t.Fatalf("ParsePolicy(%q) = %q %v, want ErrChanges", text, got, err)
+		}
+	}
+}

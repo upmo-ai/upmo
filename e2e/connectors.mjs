@@ -54,6 +54,14 @@ try {
     page.waitForResponse(
       (response) => response.request().method() === "PUT" && new URL(response.url()).pathname === "/api/connector-grants/github" && response.ok(),
     );
+  const rulesPut = () =>
+    page.waitForResponse(
+      (response) => response.request().method() === "PUT" && new URL(response.url()).pathname === "/api/connectors/github/rules",
+    );
+  const githubRules = page.getByRole("group", { name: "GitHub rules" });
+  const showsRules = async (...badges) => {
+    for (const badge of badges) await githubRules.getByText(badge, { exact: true }).waitFor();
+  };
 
   // The live list says the permissions are saved but not applied yet.
   await page.goto(new URL("/connectors", url).href, { waitUntil: "domcontentloaded", timeout: 30_000 });
@@ -64,9 +72,8 @@ try {
     .waitFor();
 
   // Connect GitHub through the wizard. The live brain has no connection test and
-  // takes no credentials, so the wizard is Tool, Permissions and Review. Against
-  // the live brain the rules routes do not exist yet, so the page must say so
-  // instead of inventing rules.
+  // takes no credentials, so the wizard is Tool, Permissions and Review. The
+  // rules row then shows the rules the brain stores for the new grant.
   await page.goto(new URL("/connectors/new", url).href, { waitUntil: "domcontentloaded", timeout: 30_000 });
   await page.getByRole("heading", { level: 1, name: "Connect a tool" }).waitFor();
   // The live stepper, not the stub wizard painted before the probe answers.
@@ -101,6 +108,28 @@ try {
   await description.waitFor();
   await page.getByTestId("connector-card-github").getByText("Allow", { exact: true }).waitFor();
   await page.getByText("Loading rules").waitFor({ state: "detached", timeout: 20000 });
+  await showsRules("Read: Allow", "Change: Allow", "Delete: Ask first");
+
+  // Save the read rule, then read it back from the brain after a reload.
+  await page.getByRole("button", { name: "Edit rules for GitHub" }).click();
+  const rulesDialog = page.getByRole("dialog", { name: "GitHub rules" });
+  await rulesDialog.getByRole("radiogroup", { name: "Read rule" }).getByText("Ask first", { exact: true }).click();
+  const rulesSaved = rulesPut();
+  await rulesDialog.getByRole("button", { name: "Save rules" }).click();
+  const rulesResponse = await rulesSaved;
+  if (rulesResponse.status() !== 200) {
+    throw new Error(`Save rules answered ${rulesResponse.status()}, want 200`);
+  }
+  if (rulesResponse.request().postData() !== JSON.stringify({ read: "ask" })) {
+    throw new Error(`Save rules sent ${rulesResponse.request().postData()}, want only the read rule`);
+  }
+  await rulesDialog.waitFor({ state: "hidden" });
+  await page.reload({ waitUntil: "domcontentloaded", timeout: 30_000 });
+  await showsRules("Read: Ask first", "Change: Allow", "Delete: Ask first");
+  if (stepUps.length !== 1) {
+    throw new Error(`Save rules ran the step-up prompt again: ${stepUps.length} step-ups, want 1`);
+  }
+  await keptPasskeyPath("Save rules");
 
   await page.setViewportSize({ width: 360, height: 800 });
   await page.getByRole("heading", { level: 1, name: "Connectors" }).waitFor();
@@ -133,6 +162,8 @@ try {
     throw new Error(`Save permissions sent If-Match ${editResponse.request().headers()["if-match"]}, want *`);
   }
   await page.getByTestId("connector-card-github").getByText("Block", { exact: true }).waitFor();
+  // A grant edit keeps the read rule; the change rule is the grant's.
+  await showsRules("Read: Ask first", "Change: Block");
   if (stepUps.length !== 1) {
     throw new Error(`Save permissions ran the step-up prompt again: ${stepUps.length} step-ups, want 1`);
   }
@@ -154,7 +185,8 @@ try {
   }
   await keptPasskeyPath("Disconnect");
 
-  // Re-add: GitHub is no longer marked and starts from the wizard defaults, All plus Ask.
+  // Re-add: GitHub is no longer marked, starts from the wizard defaults, All
+  // plus Ask, and its read rule starts at Allow again.
   await page.getByRole("link", { name: "Add connector" }).click();
   await page.getByRole("heading", { level: 1, name: "Connect a tool" }).waitFor();
   await added.waitFor({ state: "detached" });
@@ -164,9 +196,23 @@ try {
       throw new Error(`re-added GitHub does not start with "${name}" checked`);
     }
   }
-  await page.getByRole("button", { name: "Back" }).click();
-  await page.getByRole("link", { name: "Cancel" }).click();
+  await page.getByRole("button", { name: "Continue" }).click();
+  const readded = grantPut();
+  await page.getByRole("button", { name: "Connect tool" }).click();
+  await readded;
+  await showsRules("Read: Allow", "Change: Ask first", "Delete: Ask first");
+  if (connectionTests.length !== 0) {
+    throw new Error(`live connector wizard called the connection test: ${connectionTests.join(", ")}`);
+  }
+
+  await page.getByTestId("connector-card-github").getByRole("button", { name: "Disconnect" }).click();
+  await page.getByRole("dialog").getByRole("button", { name: "Disconnect connector" }).click();
+  await page.getByRole("dialog").waitFor({ state: "hidden" });
   await page.getByRole("heading", { level: 3, name: "Connect your tools" }).waitFor();
+  if (stepUps.length !== 1 || stepUps[0] !== 204) {
+    throw new Error(`the connectors check ran the step-up prompt ${stepUps.length} time(s) (${stepUps.join(", ")}), want once with 204`);
+  }
+  await keptPasskeyPath("Disconnect again");
 
   console.log("connectors check passed");
 } finally {

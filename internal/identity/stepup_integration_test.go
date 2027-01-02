@@ -196,6 +196,43 @@ func TestStepUpConnectorGrantPut(t *testing.T) {
 	}
 }
 
+// UPM-219 5.b: a rules PUT needs a fresh step-up; a read does not.
+func TestStepUpConnectorRulesPut(t *testing.T) {
+	r := newStepUpRig(t)
+	at := r.when
+	r.stepUp(t)
+	if saved := call(r.mux, http.MethodPut, "/api/connector-grants/github", r.cookie, []byte(grantBody)); saved.Code != http.StatusOK {
+		t.Fatalf("grant PUT = %d %s", saved.Code, saved.Body.String())
+	}
+	const rules = `{"read":"ask","change":"block"}`
+	reads := func(label string) {
+		t.Helper()
+		var got string
+		if err := r.owner.QueryRow(r.ctx, `SELECT reads || ' ' || changes FROM identity.connector_grants WHERE user_id = $1 AND connector = 'github'`, r.ada).Scan(&got); err != nil || got != "allow allow" {
+			t.Fatalf("rules after %s = %q %v, want allow allow", label, got, err)
+		}
+	}
+
+	r.at(t, r.ada, "password", at(0, 10))
+	refused(t, "password session on a passkey account", call(r.mux, http.MethodPut, "/api/connectors/github/rules", r.cookie, []byte(rules)))
+	reads("password PUT")
+	if got := call(r.mux, http.MethodGet, "/api/connectors/github/rules", r.cookie, nil); got.Code != http.StatusOK {
+		t.Fatalf("GET on a password session = %d %s, want 200", got.Code, got.Body.String())
+	}
+
+	r.at(t, r.ada, "passkey", at(0, 0))
+	refused(t, "passkey 11 minutes ago", call(r.mux, http.MethodPut, "/api/connectors/github/rules", r.cookie, []byte(rules)))
+	reads("stale PUT")
+
+	*r.clock = at(0, 10)
+	r.stepUp(t)
+	*r.clock = at(0, 11)
+	saved := call(r.mux, http.MethodPut, "/api/connectors/github/rules", r.cookie, []byte(rules))
+	if want := "{\"change\":\"block\",\"delete\":\"ask\",\"read\":\"ask\"}\n"; saved.Code != http.StatusOK || saved.Body.String() != want {
+		t.Fatalf("fresh passkey PUT = %d %q, want 200 %q", saved.Code, saved.Body.String(), want)
+	}
+}
+
 func TestStepUpConnectorGrantDelete(t *testing.T) {
 	r := newStepUpRig(t)
 	if saved := call(r.mux, http.MethodPut, "/api/connector-grants/github", r.cookie, []byte(grantBody)); saved.Code != http.StatusForbidden {

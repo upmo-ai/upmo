@@ -1221,6 +1221,92 @@ func TestConnectorGrantRefusalsAndRepeatsSealNothing(t *testing.T) {
 	}
 }
 
+// UPM-219 8.a: a rules save that changes a rule seals one connector_grant.set
+// with the read and change rule; a repeat, a missing grant and a bad policy
+// seal nothing; a save the switch refuses seals one Denied event only.
+func TestConnectorRulesSealEvents(t *testing.T) {
+	k := newKit(t)
+	cookie := k.signInOwner(t, "ada@example.com")
+	k.passkeySessions(t)
+	ctx := context.Background()
+	if rec := k.sessionCall(http.MethodPut, "/api/connector-grants/github", cookie, map[string]any{
+		"resource_scope": "these", "resource_ids": []string{"upmo-ai/upmo"}, "changes": "allow",
+	}); rec.Code != http.StatusOK {
+		t.Fatalf("grant = %d %s", rec.Code, rec.Body.String())
+	}
+	rules := map[string]string{"read": "ask", "change": "block"}
+	if rec := k.sessionCall(http.MethodPut, "/api/connectors/github/rules", cookie, rules); rec.Code != http.StatusOK {
+		t.Fatalf("rules = %d %s", rec.Code, rec.Body.String())
+	}
+	row, position := lastEvent(t, k.owner)
+	if row.Action != audit.ConnectorGrantSet || row.Outcome != audit.Success {
+		t.Fatalf("event = %s %s, want connector_grant.set success", row.Action, row.Outcome)
+	}
+	if row.TargetType != "connector_grant" || row.TargetID != "github" {
+		t.Fatalf("target = %s %s, want connector_grant github", row.TargetType, row.TargetID)
+	}
+	if reads := row.Changes.Values["reads"].To; reads != "ask" {
+		t.Fatalf("reads = %v, want ask", reads)
+	}
+	if changes := row.Changes.Values["changes"].To; changes != "block" {
+		t.Fatalf("changes = %v, want block", changes)
+	}
+
+	if rec := k.sessionCall(http.MethodPut, "/api/connectors/github/rules", cookie, rules); rec.Code != http.StatusOK {
+		t.Fatalf("repeat = %d %s", rec.Code, rec.Body.String())
+	}
+	noNewEvent(t, k.owner, position)
+	if rec := k.sessionCall(http.MethodPut, "/api/connectors/slack/rules", cookie, rules); rec.Code != http.StatusNotFound {
+		t.Fatalf("missing grant = %d %s, want 404", rec.Code, rec.Body.String())
+	}
+	noNewEvent(t, k.owner, position)
+	if rec := k.sessionCall(http.MethodPut, "/api/connectors/github/rules", cookie, map[string]string{"read": "deny"}); rec.Code != http.StatusBadRequest {
+		t.Fatalf("bad policy = %d %s, want 400", rec.Code, rec.Body.String())
+	}
+	noNewEvent(t, k.owner, position)
+
+	memberID := seedJoinedMember(t, k.owner, "lee@example.com", "Lee")
+	memberUID, err := identity.ParseUserID(memberID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	memberCookie, _, err := identity.Sessions(k.owner, identity.IdleTimeout, identity.MaxAge).Start(ctx, memberUID, "passkey", "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := k.owner.Exec(ctx, `
+		INSERT INTO identity.connector_grants (user_id, connector, resource_scope, resource_ids, changes)
+		VALUES ($1, 'github', 'all', '{}', 'ask')`, memberID); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := k.owner.Exec(ctx, `UPDATE identity.workspace SET allow_member_connectors = false WHERE id`); err != nil {
+		t.Fatal(err)
+	}
+	_, position = lastEvent(t, k.owner)
+	successes := func() int {
+		t.Helper()
+		var n int
+		if err := k.owner.QueryRow(ctx, `SELECT count(*) FROM audit.events WHERE action = 'connector_grant.set' AND outcome = 'success'`).Scan(&n); err != nil {
+			t.Fatal(err)
+		}
+		return n
+	}
+	before := successes()
+	if rec := k.sessionCall(http.MethodPut, "/api/connectors/github/rules", memberCookie, rules); rec.Code != http.StatusForbidden {
+		t.Fatalf("switch off = %d %s, want 403", rec.Code, rec.Body.String())
+	}
+	row, after := lastEvent(t, k.owner)
+	if after != position+1 {
+		t.Fatalf("head moved from %d to %d, want exactly one new event", position, after)
+	}
+	if row.Action != audit.ConnectorGrantSet || row.Outcome != audit.Denied || row.ActorID != memberID {
+		t.Fatalf("event = %s %s by %s, want connector_grant.set denied by the member", row.Action, row.Outcome, row.ActorID)
+	}
+	if got := successes(); got != before {
+		t.Fatalf("connector_grant.set successes = %d, want %d", got, before)
+	}
+}
+
 func TestTeamActionsSealEvents(t *testing.T) {
 	k := newKit(t)
 	cookie := k.signInOwner(t, "ada@example.com")

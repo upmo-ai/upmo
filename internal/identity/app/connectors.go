@@ -20,6 +20,10 @@ type ConnectorGrantStore interface {
 	EditConnectorGrant(ctx context.Context, actorTokenHash []byte, grant domain.ConnectorGrant) error
 	DeleteConnectorGrant(ctx context.Context, actorTokenHash []byte, connector string) error
 	LoadConnectorGrant(ctx context.Context, user domain.UserID, connector string) (domain.ConnectorGrant, bool, error)
+	// SaveConnectorRules sets the read and change rule of a saved grant; a
+	// nil rule keeps the stored one. It answers the stored reads and changes,
+	// or domain.ErrGrantMissing when no grant is saved.
+	SaveConnectorRules(ctx context.Context, actorTokenHash []byte, connector string, reads, changes *domain.ChangePolicy) (domain.ChangePolicy, domain.ChangePolicy, error)
 }
 
 // ConnectorGrants is listing, saving and deciding a person's connector grants.
@@ -59,6 +63,57 @@ func (g ConnectorGrants) Remove(ctx context.Context, actorTokenHash []byte, conn
 	return g.Store.DeleteConnectorGrant(ctx, actorTokenHash, name)
 }
 
+// Rules returns the person's saved grant for connector, or
+// domain.ErrGrantMissing when none is saved.
+func (g ConnectorGrants) Rules(ctx context.Context, user domain.UserID, connector string) (domain.ConnectorGrant, error) {
+	name, err := domain.ParseConnector(connector)
+	if err != nil {
+		return domain.ConnectorGrant{}, err
+	}
+	grant, ok, err := g.Store.LoadConnectorGrant(ctx, user, name)
+	if err != nil {
+		return domain.ConnectorGrant{}, err
+	}
+	if !ok {
+		return domain.ConnectorGrant{}, domain.ErrGrantMissing
+	}
+	return grant, nil
+}
+
+// SaveRules sets the rules the person sent on their saved grant; a rule not
+// sent stays as stored. Sending neither, or any policy but exactly allow, ask
+// or block, is domain.ErrChanges. It answers the stored reads and changes.
+func (g ConnectorGrants) SaveRules(ctx context.Context, actorTokenHash []byte, connector string, read, change *string) (domain.ChangePolicy, domain.ChangePolicy, error) {
+	name, err := domain.ParseConnector(connector)
+	if err != nil {
+		return "", "", err
+	}
+	if read == nil && change == nil {
+		return "", "", domain.ErrChanges
+	}
+	reads, err := parseSent(read)
+	if err != nil {
+		return "", "", err
+	}
+	changes, err := parseSent(change)
+	if err != nil {
+		return "", "", err
+	}
+	return g.Store.SaveConnectorRules(ctx, actorTokenHash, name, reads, changes)
+}
+
+// parseSent parses a policy the person sent; nil was not sent.
+func parseSent(text *string) (*domain.ChangePolicy, error) {
+	if text == nil {
+		return nil, nil
+	}
+	policy, err := domain.ParsePolicy(*text)
+	if err != nil {
+		return nil, err
+	}
+	return &policy, nil
+}
+
 var errNoGrantStore = errors.New("identity: no connector grant store")
 
 // Decide loads the saved grant and returns allow, ask or block. A missing
@@ -78,7 +133,7 @@ func (g ConnectorGrants) Decide(ctx context.Context, user domain.UserID, connect
 	if !ok {
 		return domain.ConnectorBlock, nil
 	}
-	return domain.ConnectorDecide(grant, action, resource), nil
+	return domain.DecideAction(grant, domain.ActionRules{Read: grant.Reads}, action, resource), nil
 }
 
 // RunTokens mints and verifies the per-run JWT.

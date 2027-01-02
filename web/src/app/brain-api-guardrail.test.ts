@@ -8,8 +8,6 @@ const notAvailable = [
   "connectors.list",
   "connectors.put",
   "connectors.remove",
-  "connectors.rules.get",
-  "connectors.rules.put",
   "connectors.test",
   "me.viewAs",
   "members.invite",

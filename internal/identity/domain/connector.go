@@ -68,6 +68,8 @@ type ConnectorGrant struct {
 	Scope     ResourceScope
 	Resources []string
 	Changes   ChangePolicy
+	// Reads is the stored read rule; a new grant starts at allow.
+	Reads ChangePolicy
 }
 
 // ParseConnector accepts a lowercase slug.
@@ -88,6 +90,17 @@ func ParseChanges(text string) (ChangePolicy, error) {
 		return ChangesAllow, nil
 	case string(ChangesBlock):
 		return ChangesBlock, nil
+	default:
+		return "", ErrChanges
+	}
+}
+
+// ParsePolicy accepts exactly allow, ask or block: no empty default, no
+// trimming, no case folding, so a bad value never lands as a looser rule.
+func ParsePolicy(text string) (ChangePolicy, error) {
+	switch policy := ChangePolicy(text); policy {
+	case ChangesAllow, ChangesAsk, ChangesBlock:
+		return policy, nil
 	default:
 		return "", ErrChanges
 	}

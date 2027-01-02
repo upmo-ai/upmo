@@ -104,6 +104,6 @@ func init() {
 	register(TeamCreate, "team", classUserAccessManagement, activityUnknown)
 	register(TeamMemberAdd, "team", classUserAccessManagement, activityUnknown, "user_id")
 	register(TeamMemberRemove, "team", classUserAccessManagement, activityUnknown, "user_id")
-	register(ConnectorGrantSet, "connector_grant", classUserAccessManagement, activityUnknown, "resource_scope", "changes")
+	register(ConnectorGrantSet, "connector_grant", classUserAccessManagement, activityUnknown, "resource_scope", "changes", "reads")
 	register(ConnectorGrantRemove, "connector_grant", classUserAccessManagement, activityUnknown)
 }

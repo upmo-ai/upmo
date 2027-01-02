@@ -19,6 +19,7 @@ func identityRoutes() []entry {
 		{pattern: "DELETE /api/teams/{id}/members/{user}", route: Route{Action: TeamMemberRemove}},
 		{pattern: "PUT /api/connector-grants/{connector}", route: Route{Action: ConnectorGrantSet}},
 		{pattern: "DELETE /api/connector-grants/{connector}", route: Route{Action: ConnectorGrantRemove}},
+		{pattern: "PUT /api/connectors/{connector}/rules", route: Route{Action: ConnectorGrantSet}},
 		{pattern: "POST /api/tokens", route: Route{Action: TokenCreate}},
 		{pattern: "DELETE /api/tokens/{id}", route: Route{Action: TokenRevoke}},
 		{pattern: "POST /api/passkeys/sign-in/options", route: exempt},

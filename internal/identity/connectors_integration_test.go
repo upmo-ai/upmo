@@ -59,13 +59,13 @@ func TestConnectorGrants(t *testing.T) {
 	}
 
 	saved := call(mux, http.MethodPut, "/api/connector-grants/github", cookie, []byte(`{"resource_scope":"these","resource_ids":["upmo-ai/upmo"],"changes":"allow"}`))
-	if want := "{\"changes\":\"allow\",\"connector\":\"github\",\"resource_ids\":[\"upmo-ai/upmo\"],\"resource_scope\":\"these\"}\n"; saved.Code != http.StatusOK || saved.Body.String() != want {
+	if want := "{\"changes\":\"allow\",\"connector\":\"github\",\"resource_ids\":[\"upmo-ai/upmo\"],\"resource_scope\":\"these\",\"scope\":\"own\"}\n"; saved.Code != http.StatusOK || saved.Body.String() != want {
 		t.Fatalf("put = %d %q, want 200 %q", saved.Code, saved.Body.String(), want)
 	}
 
 	again := call(mux, http.MethodGet, "/api/connector-grants", cookie, nil)
-	if again.Code != http.StatusOK || !strings.Contains(again.Body.String(), "github") {
-		t.Fatalf("list = %d %s", again.Code, again.Body.String())
+	if want := "[{\"changes\":\"allow\",\"connector\":\"github\",\"resource_ids\":[\"upmo-ai/upmo\"],\"resource_scope\":\"these\",\"scope\":\"own\"}]\n"; again.Code != http.StatusOK || again.Body.String() != want {
+		t.Fatalf("list = %d %q, want 200 %q", again.Code, again.Body.String(), want)
 	}
 
 	grants := identity.ConnectorGrants(pool)
@@ -164,6 +164,39 @@ func TestConnectorGrantDisconnectBlocks(t *testing.T) {
 	}
 }
 
+// UPM-219 7.a: Decide answers the stored read rule; change follows the
+// grant, delete asks, and out of scope blocks.
+func TestConnectorGrantDecideHonorsReads(t *testing.T) {
+	r := newStepUpRig(t)
+	r.stepUp(t)
+	if saved := call(r.mux, http.MethodPut, "/api/connector-grants/github", r.cookie, []byte(grantBody)); saved.Code != http.StatusOK {
+		t.Fatalf("put = %d %s", saved.Code, saved.Body.String())
+	}
+	grants := identity.ConnectorGrants(r.pool)
+	decide := func(step string, action domain.ConnectorAction, resource string, want domain.ConnectorVerdict) {
+		t.Helper()
+		verdict, err := grants.Decide(r.ctx, r.ada, "github", action, resource)
+		if err != nil || verdict != want {
+			t.Fatalf("%s: %s %q = %s %v, want %s", step, action, resource, verdict, err, want)
+		}
+	}
+	rules := func(body string) {
+		t.Helper()
+		if saved := call(r.mux, http.MethodPut, "/api/connectors/github/rules", r.cookie, []byte(body)); saved.Code != http.StatusOK {
+			t.Fatalf("rules PUT %s = %d %s", body, saved.Code, saved.Body.String())
+		}
+	}
+	rules(`{"read":"ask","change":"block"}`)
+	decide("reads ask", domain.ConnectorRead, "upmo-ai/upmo", domain.ConnectorAsk)
+	decide("reads ask", domain.ConnectorChange, "upmo-ai/upmo", domain.ConnectorBlock)
+	decide("reads ask", domain.ConnectorDelete, "upmo-ai/upmo", domain.ConnectorAsk)
+	rules(`{"read":"block"}`)
+	decide("reads block", domain.ConnectorRead, "upmo-ai/upmo", domain.ConnectorBlock)
+	rules(`{"read":"allow"}`)
+	decide("reads allow", domain.ConnectorRead, "upmo-ai/upmo", domain.ConnectorAllow)
+	decide("out of scope", domain.ConnectorRead, "other", domain.ConnectorBlock)
+}
+
 func TestConnectorGrantDecideCanceledCtxBlocks(t *testing.T) {
 	_, pool, _ := upBoth(t)
 	user, err := domain.ParseUserID("11111111-1111-1111-1111-111111111111")
@@ -204,7 +237,7 @@ func TestConnectorGrantEdit(t *testing.T) {
 	}
 
 	edited := put("github", `{"resource_scope":"all","resource_ids":[],"changes":"block"}`, "*")
-	if want := "{\"changes\":\"block\",\"connector\":\"github\",\"resource_ids\":[],\"resource_scope\":\"all\"}\n"; edited.Code != http.StatusOK || edited.Body.String() != want {
+	if want := "{\"changes\":\"block\",\"connector\":\"github\",\"resource_ids\":[],\"resource_scope\":\"all\",\"scope\":\"own\"}\n"; edited.Code != http.StatusOK || edited.Body.String() != want {
 		t.Fatalf("edit = %d %q, want 200 %q", edited.Code, edited.Body.String(), want)
 	}
 	if got := storedGrant(t, r.ctx, r.owner, r.ada, "github"); got != "all  block" {

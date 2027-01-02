@@ -6,6 +6,7 @@ import {
   type AgentProfile,
   type ApiClient,
   type CatalogModel,
+  type ConnectorRules,
   type EmbeddingAccount,
   type EmbeddingEstimate,
   type EmbeddingReindex,
@@ -26,6 +27,7 @@ import {
   type ProviderUses,
   type ProviderVendor,
   type ProviderVisibility,
+  type RulePolicy,
   type SeenModel,
   type TestResult,
   type Usage,
@@ -1684,6 +1686,21 @@ function oneOf<T extends string>(source: Json, key: string, values: readonly T[]
   return value as T;
 }
 
+function connectorRulesPath(connector: string) {
+  return `/api/connectors/${encodeURIComponent(connector)}/rules`;
+}
+
+const rulePolicies: readonly RulePolicy[] = ["allow", "ask", "block"];
+
+export function toConnectorRules(value: unknown): ConnectorRules {
+  const body = record(value, "rules");
+  return {
+    read: oneOf(body, "read", rulePolicies),
+    change: oneOf(body, "change", rulePolicies),
+    delete: oneOf(body, "delete", ["ask"] as const),
+  };
+}
+
 export function toKnowledgeFolder(value: unknown): KnowledgeFolder {
   const body = record(value, "folder");
   return {
@@ -1903,7 +1920,19 @@ export function createBrainApi(): ApiClient {
       put: notAvailable,
       remove: notAvailable,
       test: notAvailable,
-      rules: { get: notAvailable, put: notAvailable },
+      rules: {
+        async get(connector) {
+          return toConnectorRules(await call(connectorRulesPath(connector)));
+        },
+        async put(connector, rules) {
+          // Only the rules given: an unsent rule stays as stored.
+          const body = {
+            ...(rules.read !== undefined ? { read: rules.read } : {}),
+            ...(rules.change !== undefined ? { change: rules.change } : {}),
+          };
+          return toConnectorRules(await call(connectorRulesPath(connector), { method: "PUT", body }));
+        },
+      },
     },
     shares: {
       async teams() {
