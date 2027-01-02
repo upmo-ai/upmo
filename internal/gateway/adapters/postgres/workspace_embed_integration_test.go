@@ -228,7 +228,7 @@ func TestEmbedTestCall(t *testing.T) {
 		t.Fatalf("ledger = %+v, want %+v", got, want)
 	}
 	wrong := newWSWorld(t)
-	wrong.adapter.badDimensions = map[string]int{"m1": 768}
+	wrong.adapter.badDimensions = map[string]int{"m1": 1536}
 	status, body, _ = wrong.embed(t, good)
 	if status != http.StatusUnprocessableEntity || body != domain.ErrTestEmbedding.Error() || len(wrong.ledger(t)) != 1 {
 		t.Fatalf("wrong vector = %d %q ledger=%+v, want 422 %q and one row", status, body, wrong.ledger(t), domain.ErrTestEmbedding)

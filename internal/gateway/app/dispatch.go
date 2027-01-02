@@ -1704,6 +1704,10 @@ func (d Dispatch) TestEmbedCall(ctx context.Context, who domain.Principal, accou
 	ctx, cancel := context.WithTimeout(ctx, 10*time.Second)
 	defer cancel()
 	model, vectors, err := d.embedLinks(ctx, domain.TestEmbeddingRoute, []domain.Link{link}, "", KeyPerson, who, input)
+	var wide domain.EmbedTooWide
+	if errors.As(err, &wide) {
+		return "", nil, fmt.Errorf("%w: %w", domain.ErrTestEmbedding, wide)
+	}
 	if errors.Is(err, domain.ErrEmbedVector) {
 		return "", nil, domain.ErrTestEmbedding
 	}
@@ -1825,6 +1829,11 @@ func (d Dispatch) embedLinks(ctx context.Context, routeName string, links []doma
 				started := time.Now()
 				vectors, usage, class, err = embedder.Embed(ctx, attempt, inputs)
 				if class == domain.ClassOK && err == nil {
+					for i, v := range vectors {
+						if len(v) > 0 && len(v) < domain.EmbedDim {
+							vectors[i] = append(v, make([]float32, domain.EmbedDim-len(v))...)
+						}
+					}
 					if verr := domain.CheckEmbeddings(len(inputs), vectors); verr != nil {
 						class = domain.ClassModelAccess
 						err = verr

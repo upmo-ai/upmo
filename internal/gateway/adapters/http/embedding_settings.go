@@ -3,6 +3,7 @@ package httpapi
 import (
 	"encoding/json"
 	"errors"
+	"fmt"
 	"io"
 	"log/slog"
 	"net/http"
@@ -10,6 +11,9 @@ import (
 	"github.com/upmo-ai/upmo/internal/gateway/app"
 	"github.com/upmo-ai/upmo/internal/gateway/domain"
 )
+
+// EmbedSizeHeader carries the refused vector size on a test RPC.
+const EmbedSizeHeader = "Upmo-Embed-Size"
 
 const embeddingSettingBody = 64 << 10
 
@@ -125,6 +129,7 @@ func (h EmbeddingSettingsHandler) refuse(w http.ResponseWriter, err error) {
 	var invalid domain.Invalid
 	var statusError interface{ StatusCode() int }
 	var testErr app.EmbeddingTestError
+	var sizeError interface{ EmbedSize() int }
 	switch {
 	case errors.As(err, &invalid):
 		writeRouteError(w, http.StatusUnprocessableEntity, string(invalid))
@@ -139,7 +144,11 @@ func (h EmbeddingSettingsHandler) refuse(w http.ResponseWriter, err error) {
 	case errors.As(err, &testErr) && errors.As(testErr.Err, &statusError) && statusError.StatusCode() == http.StatusTooManyRequests:
 		writeRouteError(w, http.StatusTooManyRequests, "The workspace has reached its spending limit.")
 	case errors.As(err, &testErr) && errors.As(testErr.Err, &statusError) && statusError.StatusCode() == http.StatusUnprocessableEntity:
-		writeRouteError(w, http.StatusUnprocessableEntity, "This model does not return vectors of 1024 numbers.")
+		message := domain.ErrTestEmbedding.Error()
+		if errors.As(testErr.Err, &sizeError) && sizeError.EmbedSize() > domain.EmbedDim {
+			message = fmt.Sprintf("This model returns %d numbers per vector. Upmo needs %d or fewer.", sizeError.EmbedSize(), domain.EmbedDim)
+		}
+		writeRouteError(w, http.StatusUnprocessableEntity, message)
 	case errors.As(err, &testErr):
 		writeRouteError(w, http.StatusUnprocessableEntity, "The test call to this model failed.")
 	default:

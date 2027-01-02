@@ -71,6 +71,9 @@ func (p *embProvider) Embed(ctx context.Context, attempt gatewayapp.Attempt, inp
 	vectors := make([][]float32, len(inputs))
 	for i, text := range inputs {
 		vectors[i] = make([]float32, p.size)
+		if p.size == 0 {
+			continue
+		}
 		if p.axis != nil {
 			vectors[i][p.axis(attempt.Model, text)] = 1
 		} else {
@@ -341,8 +344,11 @@ func TestEmbeddingSettingAccess(t *testing.T) {
 // UPM-366 2.a and 2.b.
 func TestEmbeddingSettingWrongSize(t *testing.T) {
 	r := newEmbRig(t)
-	r.provider.size = 768
-	r.want(t, r.manager, http.MethodPut, "", embNext, "next", http.StatusUnprocessableEntity, `{"error":"This model does not return vectors of 1024 numbers."}`)
+	r.provider.size = 1536
+	r.want(t, r.manager, http.MethodPut, "", embNext, "next", http.StatusUnprocessableEntity, `{"error":"This model returns 1536 numbers per vector. Upmo needs 1024 or fewer."}`)
+	r.untouched(t)
+	r.provider.size = 0
+	r.want(t, r.manager, http.MethodPut, "", embNext, "next", http.StatusUnprocessableEntity, `{"error":"The test embedding is not usable."}`)
 	r.untouched(t)
 	r.provider.size = 1024
 	for _, class := range []domain.FailureClass{domain.ClassCredential, domain.ClassTransient} {
@@ -369,6 +375,7 @@ func TestEmbeddingSettingWrongSize(t *testing.T) {
 // UPM-366 3.a and 3.b.
 func TestEmbeddingSettingStarts(t *testing.T) {
 	r := newEmbRig(t)
+	r.provider.size = 768
 	status, body := r.call(t, r.manager, http.MethodPut, "", embNext, " next ")
 	got := readEmbSetting(t, body)
 	if status != http.StatusAccepted || got.Model != "old" || got.Account == nil || got.Account.ID != embOld ||
