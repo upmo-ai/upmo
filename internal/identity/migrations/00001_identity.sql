@@ -290,9 +290,11 @@ CREATE TABLE identity.connector_grants (
   resource_scope text NOT NULL,
   resource_ids text[] NOT NULL DEFAULT '{}',
   changes text NOT NULL,
+  reads text NOT NULL DEFAULT 'allow',
   PRIMARY KEY (user_id, connector),
   CONSTRAINT connector_grants_scope_check CHECK (resource_scope IN ('all', 'these')),
   CONSTRAINT connector_grants_changes_check CHECK (changes IN ('allow', 'ask', 'block')),
+  CONSTRAINT connector_grants_reads_check CHECK (reads IN ('allow', 'ask', 'block')),
   CONSTRAINT connector_grants_ids_check CHECK (
     (resource_scope = 'all' AND resource_ids = '{}')
     OR (resource_scope = 'these' AND resource_ids <> '{}')
@@ -395,7 +397,8 @@ GRANT UPDATE (password_hash, webauthn_handle, joined_at, passkey_offered_at) ON 
 GRANT SELECT ON identity.teams TO upmo_app;
 GRANT SELECT ON identity.passkeys TO upmo_app;
 -- upmo_app only reads grants. It writes them only through
--- connector_grant_save and connector_grant_delete, bound to the session.
+-- connector_grant_save, connector_grant_delete and connector_rules_save,
+-- bound to the session.
 GRANT SELECT ON identity.connector_grants TO upmo_app;
 -- upmo_app only reads shares and team members. It writes them only through
 -- a definer that checks the actor's session.
@@ -3026,6 +3029,69 @@ $$;
 REVOKE ALL ON FUNCTION identity.connector_grant_delete(bytea, text) FROM PUBLIC;
 GRANT EXECUTE ON FUNCTION identity.connector_grant_delete(bytea, text) TO upmo_app;
 
+-- connector_rules_save writes the read and change rule of the session's own
+-- saved grant. It never adds a grant: with none saved it answers written
+-- false. A NULL policy keeps the stored one. It answers the rules before and
+-- after, so the caller audits only a change.
+-- +goose StatementBegin
+CREATE FUNCTION identity.connector_rules_save(actor_token_hash bytea, p_connector text,
+  p_reads text, p_changes text)
+RETURNS TABLE (written boolean, old_reads text, old_changes text, new_reads text, new_changes text)
+LANGUAGE plpgsql
+VOLATILE
+SECURITY DEFINER
+SET search_path = pg_catalog
+AS $$
+DECLARE
+  v_user_id uuid;
+  v_prev text := pg_catalog.current_setting('upmo.user_id', true);
+BEGIN
+  IF actor_token_hash IS NULL THEN
+    RAISE EXCEPTION 'identity: invalid actor session' USING ERRCODE = '42501';
+  END IF;
+  -- The same person lock as connector_grant_save puts one person's saves in order.
+  SELECT person.id INTO v_user_id
+  FROM identity.sessions AS session
+  JOIN identity.users AS person ON person.id = session.user_id
+  WHERE session.token_hash = actor_token_hash
+    AND session.expires_at > pg_catalog.now()
+    AND person.disabled_at IS NULL
+    AND person.joined_at IS NOT NULL
+  FOR NO KEY UPDATE OF person;
+  IF NOT FOUND THEN
+    RAISE EXCEPTION 'identity: invalid actor session' USING ERRCODE = '42501';
+  END IF;
+  -- The session may have ended or expired while this call waited for the
+  -- lock. now() is the transaction start, so read the clock again.
+  PERFORM 1 FROM identity.sessions AS session
+  WHERE session.token_hash = actor_token_hash
+    AND session.expires_at > pg_catalog.clock_timestamp();
+  IF NOT FOUND THEN
+    RAISE EXCEPTION 'identity: invalid actor session' USING ERRCODE = '42501';
+  END IF;
+  IF NOT identity.member_connectors_allowed_for(v_user_id) THEN
+    RAISE EXCEPTION 'identity: member connectors are off' USING ERRCODE = '42501';
+  END IF;
+
+  -- An owner held to FORCE row security needs the policy to see this person;
+  -- the WHERE fences the person whatever the owner.
+  PERFORM pg_catalog.set_config('upmo.user_id', v_user_id::text, true);
+  UPDATE identity.connector_grants AS grant_row
+  SET reads = COALESCE(p_reads, grant_row.reads), changes = COALESCE(p_changes, grant_row.changes)
+  WHERE grant_row.user_id = v_user_id AND grant_row.connector = p_connector
+  RETURNING old.reads, old.changes, new.reads, new.changes
+  INTO old_reads, old_changes, new_reads, new_changes;
+  written := FOUND;
+  -- The policy reads '' and unset the same.
+  PERFORM pg_catalog.set_config('upmo.user_id', COALESCE(v_prev, ''), true);
+  RETURN NEXT;
+END;
+$$;
+-- +goose StatementEnd
+
+REVOKE ALL ON FUNCTION identity.connector_rules_save(bytea, text, text, text) FROM PUBLIC;
+GRANT EXECUTE ON FUNCTION identity.connector_rules_save(bytea, text, text, text) TO upmo_app;
+
 REVOKE EXECUTE ON ALL FUNCTIONS IN SCHEMA identity FROM PUBLIC;
 
 -- +goose StatementBegin
@@ -3040,6 +3106,7 @@ $$;
 
 -- +goose Down
 
+DROP FUNCTION IF EXISTS identity.connector_rules_save(bytea, text, text, text);
 DROP FUNCTION IF EXISTS identity.connector_grant_delete(bytea, text);
 DROP FUNCTION IF EXISTS identity.connector_grant_save(bytea, text, text, text[], text, boolean);
 DROP FUNCTION IF EXISTS identity.has_password_of(uuid);

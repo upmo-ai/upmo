@@ -22,6 +22,8 @@ func (h ConnectorGrants) Mount(mux *http.ServeMux) {
 	mux.HandleFunc("GET /api/connector-grants", h.list)
 	mux.HandleFunc("PUT /api/connector-grants/{connector}", h.put)
 	mux.HandleFunc("DELETE /api/connector-grants/{connector}", h.remove)
+	mux.HandleFunc("GET /api/connectors/{connector}/rules", h.rules)
+	mux.HandleFunc("PUT /api/connectors/{connector}/rules", h.saveRules)
 }
 
 func (h ConnectorGrants) list(w http.ResponseWriter, r *http.Request) {
@@ -49,6 +51,7 @@ func (h ConnectorGrants) list(w http.ResponseWriter, r *http.Request) {
 			"resource_scope": string(row.Scope),
 			"resource_ids":   ids,
 			"changes":        string(row.Changes),
+			"scope":          "own",
 		})
 	}
 	writeJSON(w, http.StatusOK, out)
@@ -93,7 +96,62 @@ func (h ConnectorGrants) put(w http.ResponseWriter, r *http.Request) {
 		"resource_scope": string(grant.Scope),
 		"resource_ids":   ids,
 		"changes":        string(grant.Changes),
+		"scope":          "own",
 	})
+}
+
+func (h ConnectorGrants) rules(w http.ResponseWriter, r *http.Request) {
+	session, ok := h.session(w, r)
+	if !ok {
+		return
+	}
+	grant, err := h.Grants.Rules(r.Context(), session.UserID, r.PathValue("connector"))
+	if err != nil {
+		writeRulesError(w, err)
+		return
+	}
+	writeRules(w, grant.Reads, grant.Changes)
+}
+
+func (h ConnectorGrants) saveRules(w http.ResponseWriter, r *http.Request) {
+	session, ok := h.session(w, r)
+	if !ok || !allowStepUp(w, r, h.Pass, session) {
+		return
+	}
+	// Pointers tell a rule not sent, which stays as stored, from an empty one.
+	var body struct {
+		Read   *string `json:"read"`
+		Change *string `json:"change"`
+	}
+	if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
+		writeRulesError(w, domain.ErrChanges)
+		return
+	}
+	reads, changes, err := h.Grants.SaveRules(r.Context(), session.TokenHash, r.PathValue("connector"), body.Read, body.Change)
+	if err != nil {
+		writeRulesError(w, err)
+		return
+	}
+	writeRules(w, reads, changes)
+}
+
+// writeRules answers a grant's rules. Delete is never stored: it always asks.
+func writeRules(w http.ResponseWriter, reads, changes domain.ChangePolicy) {
+	writeJSON(w, http.StatusOK, map[string]string{
+		"read":   string(reads),
+		"change": string(changes),
+		"delete": string(domain.ChangesAsk),
+	})
+}
+
+// writeRulesError is writeGrantError, except that a missing grant is 404 on
+// the rules routes.
+func writeRulesError(w http.ResponseWriter, err error) {
+	if errors.Is(err, domain.ErrGrantMissing) {
+		writeRaw(w, http.StatusNotFound, memberError("connector not added"))
+		return
+	}
+	writeGrantError(w, err)
 }
 
 // ifMatchStar reads the PUT mode: no If-Match is a create, exactly one

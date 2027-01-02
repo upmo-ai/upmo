@@ -5,10 +5,12 @@ package identity_test
 import (
 	"context"
 	"encoding/json"
+	"fmt"
 	"net/http"
 	"net/http/httptest"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgxpool"
@@ -182,7 +184,7 @@ func TestConnectorGrantsOwnerOnlyPerRole(t *testing.T) {
 	}
 	for _, p := range people {
 		listed := call(r.mux, http.MethodGet, "/api/connector-grants", p.cookie, nil)
-		if body := `[{"changes":"` + p.create + `","connector":"github","resource_ids":[],"resource_scope":"all"}]` + "\n"; listed.Code != http.StatusOK || listed.Body.String() != body {
+		if body := `[{"changes":"` + p.create + `","connector":"github","resource_ids":[],"resource_scope":"all","scope":"own"}]` + "\n"; listed.Code != http.StatusOK || listed.Body.String() != body {
 			t.Fatalf("%s list = %d %q, want 200 %q", p.role, listed.Code, listed.Body.String(), body)
 		}
 	}
@@ -191,7 +193,7 @@ func TestConnectorGrantsOwnerOnlyPerRole(t *testing.T) {
 		t.Run(p.role, func(t *testing.T) {
 			body := `{"resource_scope":"these","resource_ids":["` + p.role + `/r"],"changes":"` + p.edit + `"}`
 			edited := grantCall(r.mux, http.MethodPut, "/api/connector-grants/github", p.cookie, []byte(body), "*")
-			if out := `{"changes":"` + p.edit + `","connector":"github","resource_ids":["` + p.role + `/r"],"resource_scope":"these"}` + "\n"; edited.Code != http.StatusOK || edited.Body.String() != out {
+			if out := `{"changes":"` + p.edit + `","connector":"github","resource_ids":["` + p.role + `/r"],"resource_scope":"these","scope":"own"}` + "\n"; edited.Code != http.StatusOK || edited.Body.String() != out {
 				t.Fatalf("edit = %d %q, want 200 %q", edited.Code, edited.Body.String(), out)
 			}
 			want[p.user] = "these " + p.role + "/r " + p.edit
@@ -304,6 +306,8 @@ func TestConnectorGrantsRefusedRoleIs403(t *testing.T) {
 		{http.MethodGet, "/api/connector-grants", nil},
 		{http.MethodPut, "/api/connector-grants/github", []byte(grantBody)},
 		{http.MethodDelete, "/api/connector-grants/github", nil},
+		{http.MethodGet, "/api/connectors/github/rules", nil},
+		{http.MethodPut, "/api/connectors/github/rules", []byte(`{"read":"ask","change":"block"}`)},
 	} {
 		if rec := call(refusedMux, step.method, step.path, r.cookie, step.body); rec.Code != http.StatusForbidden || rec.Body.String() != grantRefused {
 			t.Fatalf("%s %s as upmo_gateway = %d %q, want 403 %q", step.method, step.path, rec.Code, rec.Body.String(), grantRefused)
@@ -350,6 +354,7 @@ func TestConnectorGrantsDownUp(t *testing.T) {
 	for _, fn := range []string{
 		"identity.connector_grant_save(bytea, text, text, text[], text, boolean)",
 		"identity.connector_grant_delete(bytea, text)",
+		"identity.connector_rules_save(bytea, text, text, text)",
 		"identity.member_connectors_allowed_for(uuid)",
 		"identity.member_connectors_allowed()",
 		"identity.member_agents_allowed()",
@@ -363,6 +368,10 @@ func TestConnectorGrantsDownUp(t *testing.T) {
 	if _, err := provider.Up(ctx); err != nil {
 		t.Fatalf("re-up: %v", err)
 	}
+	var rulesSave *string
+	if err := owner.QueryRow(ctx, `SELECT to_regprocedure('identity.connector_rules_save(bytea, text, text, text)')::text`).Scan(&rulesSave); err != nil || rulesSave == nil {
+		t.Fatalf("connector_rules_save after re-up = %v %v, want present", rulesSave, err)
+	}
 	var forced bool
 	if err := owner.QueryRow(ctx, `SELECT relforcerowsecurity FROM pg_class WHERE oid = 'identity.connector_grants'::regclass`).Scan(&forced); err != nil || !forced {
 		t.Fatalf("relforcerowsecurity after re-up = %v, %v, want true", forced, err)
@@ -372,6 +381,7 @@ func TestConnectorGrantsDownUp(t *testing.T) {
 const (
 	grantSaveSQL   = `SELECT * FROM identity.connector_grant_save($1, $2, $3, $4::text[], $5, $6)`
 	grantDeleteSQL = `SELECT identity.connector_grant_delete($1, $2)`
+	rulesSaveSQL   = `SELECT * FROM identity.connector_rules_save($1, $2, $3, $4)`
 	readUserID     = `SELECT COALESCE(current_setting('upmo.user_id', true), '')`
 	adaGithubGrant = `INSERT INTO identity.connector_grants (user_id, connector, resource_scope, resource_ids, changes) VALUES ($1, 'github', 'all', '{}', 'ask')`
 )
@@ -467,6 +477,7 @@ func grantOwnerHeldToForce(t *testing.T, r *passkeyRig) {
 		`ALTER TABLE identity.connector_grants OWNER TO ` + role,
 		`ALTER FUNCTION identity.connector_grant_save(bytea, text, text, text[], text, boolean) OWNER TO ` + role,
 		`ALTER FUNCTION identity.connector_grant_delete(bytea, text) OWNER TO ` + role,
+		`ALTER FUNCTION identity.connector_rules_save(bytea, text, text, text) OWNER TO ` + role,
 		`GRANT USAGE ON SCHEMA identity TO ` + role,
 		`GRANT SELECT ON identity.sessions TO ` + role,
 		`GRANT SELECT, UPDATE ON identity.users TO ` + role,
@@ -629,6 +640,10 @@ func TestConnectorGrantDefinersRecheckTheSession(t *testing.T) {
 			_, err := r.app.Exec(r.ctx, grantDeleteSQL, r.adaSess, "github")
 			return err
 		},
+		"rules": func(r *passkeyRig) error {
+			_, err := r.app.Exec(r.ctx, rulesSaveSQL, r.adaSess, "github", "block", "block")
+			return err
+		},
 	} {
 		t.Run(name, func(t *testing.T) {
 			r := newPasskeyRig(t)
@@ -647,6 +662,9 @@ func TestConnectorGrantDefinersRecheckTheSession(t *testing.T) {
 			assertDenied(t, name+" by a session that ended", err)
 			if got := storedGrant(t, r.ctx, r.owner, r.ada, "github"); got != "all  ask" {
 				t.Fatalf("github = %q, want all  ask", got)
+			}
+			if got := storedRules(t, r.ctx, r.owner, r.ada, "github"); got != "allow ask" {
+				t.Fatalf("github rules = %q, want allow ask", got)
 			}
 			if got := storedGrant(t, r.ctx, r.owner, r.ada, "slack"); got != "" {
 				t.Fatalf("slack = %q, want none", got)
@@ -687,6 +705,199 @@ func TestConnectorGrantConcurrentEditAudit(t *testing.T) {
 	}
 }
 
+// savedRules is one connector_rules_save answer: whether a row was written,
+// and the rules before and after as storedRules writes them.
+type savedRules struct {
+	written    bool
+	old, saved string
+}
+
+func (r *passkeyRig) saveRules(t *testing.T, prev *string, hash []byte, connector string, reads, changes any) (savedRules, string, error) {
+	t.Helper()
+	var got savedRules
+	after, err := r.grantDefiner(t, prev, func(q pgx.Tx) error {
+		var oldReads, oldChanges, newReads, newChanges *string
+		if err := q.QueryRow(r.ctx, rulesSaveSQL, hash, connector, reads, changes).Scan(&got.written, &oldReads, &oldChanges, &newReads, &newChanges); err != nil {
+			return err
+		}
+		if oldReads != nil && oldChanges != nil {
+			got.old = *oldReads + " " + *oldChanges
+		}
+		if newReads != nil && newChanges != nil {
+			got.saved = *newReads + " " + *newChanges
+		}
+		return nil
+	})
+	return got, after, err
+}
+
+// UPM-219 1.d: Bob's session writes Bob's rules only, whatever upmo.user_id
+// says, and puts upmo.user_id back, with the owner skipping row security or
+// held to it.
+func TestConnectorRulesSaveOwnRowOnly(t *testing.T) {
+	for name, force := range map[string]bool{"superuser owner": false, "owner held to FORCE": true} {
+		t.Run(name, func(t *testing.T) {
+			r := newPasskeyRig(t)
+			if force {
+				grantOwnerHeldToForce(t, r)
+			}
+			for _, user := range []domain.UserID{r.ada, r.bob} {
+				if _, err := r.owner.Exec(r.ctx, adaGithubGrant, user); err != nil {
+					t.Fatal(err)
+				}
+			}
+			ada := r.ada.String()
+			check := func(step string, got savedRules, after string, err error, want savedRules, wantAfter, bob string) {
+				t.Helper()
+				if err != nil || got != want || after != wantAfter {
+					t.Fatalf("%s = %+v, upmo.user_id %q, %v; want %+v, %q", step, got, after, err, want, wantAfter)
+				}
+				if got := storedRules(t, r.ctx, r.owner, r.bob, "github"); got != bob {
+					t.Fatalf("%s: Bob's rules = %q, want %q", step, got, bob)
+				}
+				if got := storedRules(t, r.ctx, r.owner, r.ada, "github"); got != "allow ask" {
+					t.Fatalf("%s: Ada's rules = %q, want allow ask", step, got)
+				}
+			}
+
+			got, after, err := r.saveRules(t, &ada, r.bobSess, "github", "ask", "block")
+			check("save", got, after, err, savedRules{true, "allow ask", "ask block"}, ada, "ask block")
+
+			got, after, err = r.saveRules(t, &ada, r.bobSess, "github", nil, "allow")
+			check("save of the change rule only", got, after, err, savedRules{true, "ask block", "ask allow"}, ada, "ask allow")
+
+			got, after, err = r.saveRules(t, &ada, r.bobSess, "github", "block", nil)
+			check("save of the read rule only", got, after, err, savedRules{true, "ask allow", "block allow"}, ada, "block allow")
+
+			got, after, err = r.saveRules(t, &ada, r.bobSess, "slack", "ask", "ask")
+			check("save of a missing grant", got, after, err, savedRules{}, ada, "block allow")
+			if got := storedRules(t, r.ctx, r.owner, r.bob, "slack"); got != "" {
+				t.Fatalf("Bob's slack = %q, want none", got)
+			}
+
+			empty := ""
+			for label, prev := range map[string]*string{"never set": nil, "empty": &empty} {
+				got, after, err := r.saveRules(t, prev, r.bobSess, "github", "allow", "ask")
+				check(label, got, after, err, savedRules{true, "block allow", "allow ask"}, "", "allow ask")
+				if _, _, err := r.saveRules(t, prev, r.bobSess, "github", "block", "allow"); err != nil {
+					t.Fatal(err)
+				}
+			}
+		})
+	}
+}
+
+// UPM-219 1.h: a session that expires while the rules save waits for the
+// person lock changes nothing. The expiry is read on the database clock.
+// Without the expiry the same wait saves.
+func TestConnectorRulesSaveRefusesExpiryDuringWait(t *testing.T) {
+	for name, expires := range map[string]bool{"expires during the wait": true, "no expiry": false} {
+		t.Run(name, func(t *testing.T) {
+			r := newPasskeyRig(t)
+			if _, err := r.owner.Exec(r.ctx, adaGithubGrant, r.ada); err != nil {
+				t.Fatal(err)
+			}
+			if expires {
+				if _, err := r.owner.Exec(r.ctx, `UPDATE identity.sessions SET expires_at = clock_timestamp() + interval '2 seconds' WHERE token_hash = $1`, r.adaSess); err != nil {
+					t.Fatal(err)
+				}
+			}
+			tx, err := r.owner.Begin(r.ctx)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer func() { _ = tx.Rollback(r.ctx) }()
+			var pid int32
+			if err := tx.QueryRow(r.ctx, `SELECT pg_backend_pid() FROM identity.users WHERE id = $1 FOR NO KEY UPDATE`, r.ada).Scan(&pid); err != nil {
+				t.Fatal(err)
+			}
+			done := make(chan error, 1)
+			go func() {
+				_, err := r.app.Exec(r.ctx, rulesSaveSQL, r.adaSess, "github", "ask", "block")
+				done <- err
+			}()
+			waitFor := func(what, query string, args ...any) {
+				t.Helper()
+				for deadline := time.Now().Add(10 * time.Second); ; time.Sleep(20 * time.Millisecond) {
+					select {
+					case err := <-done:
+						t.Fatalf("the save finished before %s: %v", what, err)
+					default:
+					}
+					var ok bool
+					if err := r.owner.QueryRow(r.ctx, query, args...).Scan(&ok); err != nil {
+						t.Fatal(err)
+					}
+					if ok {
+						return
+					}
+					if time.Now().After(deadline) {
+						t.Fatalf("never %s", what)
+					}
+				}
+			}
+			waitFor("waited on the lock", `
+				SELECT EXISTS (SELECT 1 FROM pg_stat_activity
+				WHERE datname = current_database() AND $1 = ANY(pg_blocking_pids(pid)))`, pid)
+			if expires {
+				waitFor("passed the expiry", `SELECT clock_timestamp() > expires_at FROM identity.sessions WHERE token_hash = $1`, r.adaSess)
+			}
+			if err := tx.Commit(r.ctx); err != nil {
+				t.Fatal(err)
+			}
+			err = <-done
+			if !expires {
+				if err != nil {
+					t.Fatalf("save after the wait = %v, want saved", err)
+				}
+				if got := storedRules(t, r.ctx, r.owner, r.ada, "github"); got != "ask block" {
+					t.Fatalf("rules = %q, want ask block", got)
+				}
+				return
+			}
+			assertDenied(t, "save by a session that expired during the wait", err)
+			if got := storedRules(t, r.ctx, r.owner, r.ada, "github"); got != "allow ask" {
+				t.Fatalf("rules = %q, want allow ask", got)
+			}
+		})
+	}
+}
+
+// UPM-219 8.b: two equal rules PUTs wait on the person lock in turn: the
+// second sees what the first wrote, so one connector_grant.set is recorded.
+func TestConnectorRulesConcurrentSaveAudit(t *testing.T) {
+	r := newPasskeyRig(t)
+	if _, err := r.owner.Exec(r.ctx, adaGithubGrant, r.ada); err != nil {
+		t.Fatal(err)
+	}
+	mux := http.NewServeMux()
+	identity.MountConnectorGrants(mux, identity.ConnectorGrants(r.app), r.pass)
+	const events = `SELECT count(*) FROM audit.pending WHERE action = 'connector_grant.set'`
+	before := r.count(t, events)
+	put := func() error {
+		rec := call(mux, http.MethodPut, "/api/connectors/github/rules", r.adaCookie, []byte(`{"read":"ask","change":"block"}`))
+		if rec.Code != http.StatusOK {
+			return fmt.Errorf("PUT = %d %s", rec.Code, rec.Body.String())
+		}
+		return nil
+	}
+	err := holdAndRace(t, r,
+		func(tx pgx.Tx) error {
+			_, err := tx.Exec(r.ctx, `SELECT true FROM identity.users WHERE id = $1 FOR NO KEY UPDATE`, r.ada)
+			return err
+		},
+		func() error { return atOnce(put, put) })
+	if err != nil {
+		t.Fatalf("two PUTs at once = %v, want both 200", err)
+	}
+	if got := r.count(t, events) - before; got != 1 {
+		t.Fatalf("connector_grant.set events from two equal PUTs = %d, want 1", got)
+	}
+	if got := storedRules(t, r.ctx, r.owner, r.ada, "github"); got != "ask block" {
+		t.Fatalf("rules = %q, want ask block", got)
+	}
+}
+
 // UPM-560 1.a and 2.a: with allow_member_connectors off, only a person who
 // manages settings may save or remove their own grant. The refused member
 // holds connectors:manage, so only the switch refuses them. Reads stay open.
@@ -724,7 +935,7 @@ func TestMemberConnectorsSwitch(t *testing.T) {
 		setSwitch(false)
 		for _, p := range people {
 			listed := call(r.mux, http.MethodGet, "/api/connector-grants", p.cookie, nil)
-			if body := `[{"changes":"ask","connector":"github","resource_ids":[],"resource_scope":"all"}]` + "\n"; listed.Code != http.StatusOK || listed.Body.String() != body {
+			if body := `[{"changes":"ask","connector":"github","resource_ids":[],"resource_scope":"all","scope":"own"}]` + "\n"; listed.Code != http.StatusOK || listed.Body.String() != body {
 				t.Fatalf("off, %s list = %d %q, want 200 %q", p.role, listed.Code, listed.Body.String(), body)
 			}
 			created := call(r.mux, http.MethodPut, "/api/connector-grants/slack", p.cookie, []byte(grantBody))

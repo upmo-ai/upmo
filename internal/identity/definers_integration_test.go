@@ -42,6 +42,7 @@ var actorDefiners = []string{
 	"identity.passkey_remove(bytea, uuid)",
 	"identity.connector_grant_save(bytea, text, text, text[], text, boolean)",
 	"identity.connector_grant_delete(bytea, text)",
+	"identity.connector_rules_save(bytea, text, text, text)",
 }
 
 // definerWorld is the cast the actor definer tests share: a joined owner
@@ -175,6 +176,7 @@ func TestActorDefinersRefuseABadHash(t *testing.T) {
 		"connector_grant_save create": {`SELECT * FROM identity.connector_grant_save($1, 'slack', 'all', '{}', 'allow', false)`, nil},
 		"connector_grant_save edit":   {`SELECT * FROM identity.connector_grant_save($1, 'github', 'all', '{}', 'allow', true)`, nil},
 		"connector_grant_delete":      {`SELECT identity.connector_grant_delete($1, 'github')`, nil},
+		"connector_rules_save":        {`SELECT * FROM identity.connector_rules_save($1, 'github', 'block', 'block')`, nil},
 	}
 	covered := map[string]bool{}
 	for fn := range calls {
@@ -212,7 +214,7 @@ func TestActorDefinersRefuseABadHash(t *testing.T) {
 	if got := w.count(t, "identity.passkeys WHERE name = 'Passkey'"); got != 1 {
 		t.Fatalf("passkeys = %d, want the one seeded, unchanged", got)
 	}
-	if got := w.count(t, "identity.connector_grants WHERE connector = 'github' AND changes = 'ask'"); got != 1 {
+	if got := w.count(t, "identity.connector_grants WHERE connector = 'github' AND changes = 'ask' AND reads = 'allow'"); got != 1 {
 		t.Fatalf("connector grants = %d, want the one seeded, unchanged", got)
 	}
 	if got := w.count(t, "identity.connector_grants"); got != 1 {
