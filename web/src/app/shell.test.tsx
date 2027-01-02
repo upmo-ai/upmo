@@ -1,3 +1,4 @@
+import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import { createMemoryHistory } from "@tanstack/react-router";
 import { act, cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
@@ -15,7 +16,9 @@ import {
   type Passkey,
   type TaskShare,
   type Team,
+  useWrite,
 } from "./api";
+import { ActionMessages } from "./shell";
 import { createStubApi } from "../test/stub-api";
 import { createBrainApi } from "./brain-api";
 import { isSigningOut } from "../features/knowledge/clip";
@@ -2359,5 +2362,109 @@ describe("the live shell", () => {
     fireEvent.change(screen.getByLabelText("Password"), { target: { value: "correct horse battery" } });
     fireEvent.click(screen.getByRole("button", { name: /^Log in$/ }));
     expect(await screen.findByRole("heading", { level: 1, name: "Home" })).toBeTruthy();
+  });
+});
+
+describe("UPM-597 action messages", () => {
+  beforeEach(() => {
+    localStorage.clear();
+  });
+
+  afterEach(() => {
+    cleanup();
+    vi.useRealTimers();
+  });
+
+  function toaster(): HTMLElement {
+    const root = document.querySelector<HTMLElement>(".upmo-toaster");
+    if (!root) throw new Error("no .upmo-toaster");
+    return root;
+  }
+
+  it("keeps a failed action in a toast until dismissed", async () => {
+    vi.useFakeTimers({ shouldAdvanceTime: true });
+    const stub = createStubApi();
+    renderAt("/", {
+      ...stub,
+      async dismissNotification() {
+        throw new Error("Could not dismiss the notification.");
+      },
+    });
+    const bell = await screen.findByRole("button", { name: "Notifications, 5 unread" });
+    act(() => {
+      bell.click();
+    });
+    const dialog = await screen.findByRole("dialog", { name: /^Notifications/ });
+    const row = within(dialog)
+      .getAllByRole("listitem", { hidden: true })
+      .find((item) => item.textContent?.includes("Archive the filed receipts"));
+    act(() => {
+      within(row!).getByRole("button", { name: "Dismiss", hidden: true }).click();
+    });
+    const toast = await waitFor(() => within(toaster()).getByRole("alert"));
+    expect(toast.textContent).toContain("Could not dismiss the notification.");
+    expect(document.querySelector(".shell-message")).toBeNull();
+
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(60_000);
+    });
+    expect(within(toaster()).getByRole("alert").textContent).toContain("Could not dismiss the notification.");
+
+    act(() => {
+      within(toaster()).getByRole("button", { name: "Dismiss" }).click();
+    });
+    await waitFor(() => expect(toaster().children).toHaveLength(0));
+    expect(screen.queryByText("Could not dismiss the notification.")).toBeNull();
+  });
+
+  it("does not bring a closed message back", async () => {
+    vi.useFakeTimers({ shouldAdvanceTime: true });
+    const history = renderAt("/settings/models");
+    const table = await screen.findByRole("table", { name: "Models" });
+    const [setDefault] = await within(table).findAllByRole("button", { name: /^Set .* as default$/ });
+    act(() => {
+      setDefault!.click();
+    });
+    await waitFor(() => expect(within(toaster()).getByText("Chat default saved.")).toBeTruthy());
+
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(5_000);
+    });
+    await waitFor(() => expect(toaster().children).toHaveLength(0));
+
+    act(() => {
+      history.push("/");
+    });
+    expect(await screen.findByRole("heading", { level: 1, name: "Home" })).toBeTruthy();
+    act(() => {
+      history.push("/settings/models");
+    });
+    await screen.findByRole("table", { name: "Models" });
+    expect(toaster().children).toHaveLength(0);
+    expect(screen.queryByText("Chat default saved.")).toBeNull();
+  });
+
+  it("shows the message a useWrite names", async () => {
+    function Save() {
+      const save = useWrite(async (name: string) => ({ name }), [], {
+        done: (data, name) => (data.name === name ? `${name} saved.` : null),
+      });
+      return (
+        <button type="button" onClick={() => save.mutate("Plan")}>
+          Save
+        </button>
+      );
+    }
+    render(
+      <AppProviders>
+        <QueryClientProvider client={new QueryClient()}>
+          <ActionMessages />
+          <Save />
+        </QueryClientProvider>
+      </AppProviders>,
+    );
+    fireEvent.click(screen.getByRole("button", { name: "Save" }));
+    await waitFor(() => expect(within(toaster()).getByText("Plan saved.")).toBeTruthy());
+    expect(within(toaster()).getByRole("status").textContent).toContain("Plan saved.");
   });
 });

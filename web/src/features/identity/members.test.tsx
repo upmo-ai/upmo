@@ -135,7 +135,12 @@ describe("members", () => {
     const dialog = await screen.findByRole("dialog", { name: "Change Lee Chen's role?" });
     fireEvent.click(within(dialog).getByRole("button", { name: "Change role" }));
 
-    const alert = await screen.findByRole("alert");
+    const toaster = await waitFor(() => {
+      const root = document.querySelector<HTMLElement>(".upmo-toaster");
+      expect(root?.textContent).toContain("Role change refused.");
+      return root!;
+    });
+    const alert = within(toaster).getByRole("alert");
     expect(alert.textContent).toContain("Role change refused.");
 
     const closeBtn = within(alert).getByRole("button", { name: "Dismiss" });

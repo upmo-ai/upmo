@@ -47,10 +47,10 @@ describe("styles", () => {
     }
   });
 
-  it("TestWebDesignSystem230Version", () => {
+  it("TestWebDesignSystem240Version", () => {
     for (const name of ["brand", "brands", "components", "icons", "theme", "tokens"]) {
       const pkg = JSON.parse(readFileSync(join("node_modules", "@upmo-ai", name, "package.json"), "utf8"));
-      expect(`${name} ${pkg.version}`).toBe(`${name} 2.3.0`);
+      expect(`${name} ${pkg.version}`).toBe(`${name} 2.4.0`);
     }
   });
 

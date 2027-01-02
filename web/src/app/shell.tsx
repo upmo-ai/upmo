@@ -26,10 +26,12 @@ import {
   NavSection,
   SideNav,
   StatusAlert,
+  Toaster,
   Wordmark,
   useAppFrame,
   useUpmoTheme,
   type BreadcrumbItem,
+  type Toast,
 } from "@upmo-ai/components";
 
 import { AccountStreamProvider } from "./account-stream";
@@ -482,6 +484,37 @@ function ShellFooter({ user, workspace, onLogout }: { user: ShellUser; workspace
   );
 }
 
+type WriteMeta = { shown?: boolean; done?: string | ((data: unknown, variables: unknown) => string | null) };
+
+/**
+ * The result of each write: a positive toast for a success that names a message
+ * in meta.done, a critical one for a failure the page does not show itself
+ * (meta.shown). A closed toast takes its mutation out of the cache, so it never comes back.
+ */
+export function ActionMessages() {
+  const queryClient = useQueryClient();
+  const toasts = useMutationState({
+    filters: { predicate: (mutation) => mutation.state.status === "success" || mutation.state.status === "error" },
+    select: (mutation): Toast | null => {
+      const meta = mutation.options.meta as WriteMeta | undefined;
+      const { status, error, data, variables } = mutation.state;
+      const id = String(mutation.mutationId);
+      if (status === "error") {
+        if (meta?.shown || !error) return null;
+        return { id, tone: "critical", message: error instanceof Error ? error.message : String(error) };
+      }
+      const done = typeof meta?.done === "function" ? meta.done(data, variables) : meta?.done;
+      return done ? { id, tone: "positive", message: done } : null;
+    },
+  }).filter((toast) => toast !== null);
+  const dismiss = (id: string) => {
+    const cache = queryClient.getMutationCache();
+    const mutation = cache.getAll().find((item) => String(item.mutationId) === id);
+    if (mutation) cache.remove(mutation);
+  };
+  return <Toaster toasts={toasts} onDismiss={dismiss} />;
+}
+
 export function Shell() {
   const api = useApi();
   const queryClient = useQueryClient();
@@ -489,7 +522,6 @@ export function Shell() {
   const pathname = useRouterState({ select: (state) => state.location.pathname });
   const [collapsed, setCollapsed] = useState(false);
   const [drawerOpened, setDrawerOpened] = useState(false);
-  const [dismissedAt, setDismissedAt] = useState<number>(0);
   const [loggingOut, setLoggingOut] = useState(false);
   const [logoutError, setLogoutError] = useState(false);
 
@@ -579,25 +611,6 @@ export function Shell() {
     avatarUrl: session.data?.avatarUrl ?? currentMember?.avatarUrl ?? null,
   };
 
-  const failedMutations = useMutationState({
-    filters: { status: "error" },
-    select: (mutation) => ({
-      error: mutation.state.error,
-      meta: mutation.options.meta as { shown?: boolean } | undefined,
-      submittedAt: mutation.state.submittedAt,
-    }),
-  });
-
-  const unshownErrors = failedMutations.filter(
-    (m) => !m.meta?.shown && m.error && m.submittedAt > dismissedAt,
-  );
-  const latestMutation = unshownErrors[unshownErrors.length - 1];
-  const errorMessage = latestMutation?.error
-    ? latestMutation.error instanceof Error
-      ? latestMutation.error.message
-      : String(latestMutation.error)
-    : null;
-
   useEffect(() => {
     const handleKeyDown = (event: KeyboardEvent) => {
       if ((event.metaKey || event.ctrlKey) && event.key.toLowerCase() === "b") {
@@ -641,15 +654,6 @@ export function Shell() {
         topBar={<ShellTopBar pathname={pathname} adminPaths={user.adminPaths} />}
         footer={<ShellFooter user={user} workspace={workspaceLabel} onLogout={() => void logOut()} />}
       >
-        {errorMessage ? (
-          <StatusAlert
-            tone="critical"
-            className="shell-message"
-            onDismiss={() => setDismissedAt(latestMutation.submittedAt)}
-          >
-            {errorMessage}
-          </StatusAlert>
-        ) : null}
         {denied ? (
           <StatusAlert tone="attention" className="shell-message" onDismiss={dismissDenied}>
             {redirectNotice}
@@ -666,6 +670,7 @@ export function Shell() {
         <PasswordConfirm />
         <Outlet />
       </AppFrame>
+      <ActionMessages />
     </AccountStreamProvider>
   );
 }

@@ -230,10 +230,11 @@ export function RouteForm({
   const [name, setName] = useState(route?.name ?? "");
   const [rows, setRows] = useState<StepRow[]>(() => (route ? rowsOf(route) : []));
   const [problem, setProblem] = useState("");
-  const [saved, setSaved] = useState(false);
   const [gone, setGone] = useState(false);
 
   const save = useMutation<SaveResult, Error>({
+    // Only a save that wrote the route says so; a gone or stale route was not saved.
+    meta: { shown: true, done: (result: SaveResult) => (result.kind === "saved" ? "Route saved." : null) },
     mutationFn: async () => {
       const hops = buildRouteHops(rows);
       if (loaded === null) {
@@ -247,10 +248,7 @@ export function RouteForm({
       if (!sameRoute(fresh, loaded)) return { kind: "stale", route: fresh };
       return { kind: "saved", route: await api.gateway.updateRoute(loaded.id, { name: name.trim(), hops }) };
     },
-    onMutate: () => {
-      setProblem("");
-      setSaved(false);
-    },
+    onMutate: () => setProblem(""),
     onSuccess: async (result) => {
       if (result.kind === "gone") {
         setGone(true);
@@ -272,7 +270,6 @@ export function RouteForm({
       setLoaded({ ...result.route, id: loaded.id });
       setName(result.route.name);
       setRows(rowsOf(result.route));
-      setSaved(true);
     },
     onError: (error: Error) => setProblem(problemOf(error, "Could not save the route.")),
   });
@@ -297,7 +294,6 @@ export function RouteForm({
         description="Name the route and choose the models it tries, in order."
       />
       {problem !== "" ? <StatusAlert tone="critical">{problem}</StatusAlert> : null}
-      {saved ? <StatusAlert tone="positive">Route saved.</StatusAlert> : null}
       {onRetryChoices ? (
         <StatusAlert
           tone="critical"
@@ -340,19 +336,15 @@ function ShareBlock({ route }: { route: GatewayRoute & { id: string } }) {
   const [visibility, setVisibility] = useState<RouteVisibility>(route.visibility);
   const [teamIds, setTeamIds] = useState<string[]>(route.team_ids);
   const [problem, setProblem] = useState("");
-  const [shared, setShared] = useState(false);
 
   const share = useMutation({
+    meta: { shown: true, done: "Sharing saved." },
     mutationFn: () =>
       api.gateway.shareRoute(route.id, { visibility, team_ids: visibility === "team" ? teamIds : [] }),
-    onMutate: () => {
-      setProblem("");
-      setShared(false);
-    },
+    onMutate: () => setProblem(""),
     onSuccess: async (fresh) => {
       setVisibility(fresh.visibility);
       setTeamIds(fresh.team_ids);
-      setShared(true);
       await queryClient.invalidateQueries({ queryKey: GATEWAY_ROUTES_KEY });
     },
     onError: (error: Error) => setProblem(problemOf(error, "Could not share the route.")),
@@ -368,7 +360,6 @@ function ShareBlock({ route }: { route: GatewayRoute & { id: string } }) {
         Who can use this route
       </Title>
       {problem !== "" ? <StatusAlert tone="critical">{problem}</StatusAlert> : null}
-      {shared ? <StatusAlert tone="positive">Sharing saved.</StatusAlert> : null}
       <Radio.Group value={visibility} onChange={(value) => setVisibility(value as RouteVisibility)}>
         <Stack gap="xs">
           {route.is_owner ? <Radio value="private" label="Only me" /> : null}
