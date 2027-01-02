@@ -1,5 +1,5 @@
-import { Text } from "@mantine/core";
-import type { QueryClient } from "@tanstack/react-query";
+import { useState } from "react";
+import { useQueryClient, type QueryClient } from "@tanstack/react-query";
 import {
   Outlet,
   createBrowserHistory,
@@ -10,9 +10,9 @@ import {
   useRouter,
   type RouterHistory,
 } from "@tanstack/react-router";
-import { Button } from "@upmo-ai/components";
+import { LoadError } from "@upmo-ai/components";
 
-import { BrainError, sessionQueryKey, type ApiClient } from "./api";
+import { BrainError, sessionQueryKey, useApi, type ApiClient } from "./api";
 import { canAccessAdminPath, firstAdminPath, sampleAdminPermissions } from "../features/identity/rules";
 import { MembersPage, choicesFor } from "../features/identity/members";
 import { RolesPage } from "../features/identity/roles";
@@ -78,16 +78,31 @@ const privacyRoute = createRoute({
   component: PrivacyPage,
 });
 
-/** The session read failed for a reason other than a sign-out. Retry reads it again. */
+/** The session read failed for a reason other than a sign-out. Try again reads it again. */
 function SessionErrorPage() {
   const router = useRouter();
+  const queryClient = useQueryClient();
+  const api = useApi();
+  const [retrying, setRetrying] = useState(false);
+  const retry = async () => {
+    if (retrying) return;
+    setRetrying(true);
+    try {
+      // Read first: invalidate alone sets the match pending and unmounts this page for the network wait.
+      await queryClient.fetchQuery({ queryKey: sessionQueryKey(), queryFn: () => api.session.get() });
+      await router.invalidate();
+    } catch {
+      // A failed read stays on this page; a 401 goes to /login through the QueryCache onError.
+    } finally {
+      setRetrying(false);
+    }
+  };
   return (
     <main id="content" className="sign-in">
       <div className="sign-in-actions">
-        <Text role="alert">Upmo can't reach the server.</Text>
-        <Button type="button" onClick={() => void router.invalidate()}>
-          Retry
-        </Button>
+        <LoadError onRetry={() => void retry()} retrying={retrying}>
+          Upmo can't reach the server.
+        </LoadError>
       </div>
     </main>
   );
