@@ -207,6 +207,13 @@ try {
   await embeddingConfirm.getByText(/Document size/).waitFor();
   await embeddingConfirm.getByRole("button", { name: "Confirm", exact: true }).click();
   await embeddings.getByText(/Reindexing/).waitFor();
+  // The worker only writes a running row, so failing it here holds whatever it did first.
+  await db.query(
+    "UPDATE gateway.embedding_reindex SET state = 'failed', error = 'e2e stopped this change.', finished_at = now() WHERE account_id = $1",
+    [accountId],
+  );
+  await openModels();
+  await embeddings.getByText("text-embedding-3-small: e2e stopped this change.", { exact: true }).waitFor();
   await models.getByRole("button", { name: "Set fake-ok on e2e-house as default", exact: true }).click();
   await chatLine.getByText("Chat: fake-ok on e2e-house", { exact: true }).waitFor();
   await openModels();

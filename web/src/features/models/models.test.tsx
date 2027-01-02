@@ -3,7 +3,7 @@ import { act, cleanup, fireEvent, render, screen, waitFor, within } from "@testi
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
 import { App } from "../../App";
-import { BrainError, type ApiClient, type GatewayRoute, type ModelRole } from "../../app/api";
+import { BrainError, type ApiClient, type EmbeddingSetting, type GatewayRoute, type ModelRole } from "../../app/api";
 import { createStubApi } from "../../test/stub-api";
 import { StepUpRefused } from "../../app/passkeys";
 import { AppProviders } from "../../theme";
@@ -813,5 +813,89 @@ describe("member routes switch on the Models page", () => {
     await new Promise((resolve) => setTimeout(resolve, 50));
     expect(screen.getByRole("link", { name: "New route" })).toBeTruthy();
     expect(within(table).queryByText("Turned off by your workspace")).toBeNull();
+  });
+});
+
+describe("UPM-595 embedding change status", () => {
+  const workerError = "The worker needs UPMO_GATEWAY_URL and UPMO_GATEWAY_KEY.";
+  type Reindex = NonNullable<EmbeddingSetting["reindex"]>;
+  const failed: Reindex = { state: "failed", account_id: "provider-anthropic", model: "gemini-embedding-2", total: 4, done: 0, error: workerError };
+
+  beforeEach(() => {
+    localStorage.clear();
+  });
+
+  afterEach(() => {
+    cleanup();
+  });
+
+  /** The Embeddings region, once the setting the reads answer in turn (the last one repeats) is on it. */
+  async function embeddings(model: string, ...reads: (Reindex | null)[]) {
+    const stub = createStubApi();
+    let at = 0;
+    const client: ApiClient = {
+      ...stub,
+      embedding: {
+        ...stub.embedding,
+        async get() {
+          return { ...(await stub.embedding.get()), model, reindex: reads[Math.min(at++, reads.length - 1)] ?? null };
+        },
+      },
+    };
+    renderAt("/settings/models", client);
+    const section = await screen.findByRole("region", { name: "Embeddings" });
+    await within(section).findByRole("combobox", { name: "Embedding model" });
+    return section;
+  }
+
+  const alerts = (section: HTMLElement) => Array.from(section.querySelectorAll<HTMLElement>("[data-tone]"));
+
+  function onlyAlert(section: HTMLElement, tone: string): HTMLElement {
+    const found = alerts(section);
+    expect(found.map((alert) => alert.getAttribute("data-tone"))).toEqual([tone]);
+    return found[0]!;
+  }
+
+  it("says a failed change did not happen, with the model and the reason", async () => {
+    const alert = onlyAlert(await embeddings("", failed), "critical");
+    expect(within(alert).getByText("Embedding model not changed")).toBeTruthy();
+    expect(within(alert).getByText(`gemini-embedding-2: ${workerError}`)).toBeTruthy();
+    expect(within(alert).queryByText(/Search still uses/)).toBeNull();
+  });
+
+  it("says which model search still uses after a failed change", async () => {
+    const alert = onlyAlert(await embeddings("old-embed", failed), "critical");
+    expect(within(alert).getByText(`gemini-embedding-2: ${workerError}`)).toBeTruthy();
+    expect(within(alert).getByText("Search still uses old-embed.")).toBeTruthy();
+  });
+
+  it("says the reindex failed when the error is empty", async () => {
+    const alert = onlyAlert(await embeddings("", { ...failed, error: "" }), "critical");
+    expect(within(alert).getByText("gemini-embedding-2: The reindex failed.")).toBeTruthy();
+  });
+
+  it("says a done change succeeded", async () => {
+    const alert = onlyAlert(await embeddings("gemini-embedding-2", { ...failed, state: "done", error: "" }), "positive");
+    expect(within(alert).getByText("Embedding model changed to gemini-embedding-2.")).toBeTruthy();
+  });
+
+  it.each([
+    ["a done change the setting has moved on from", { ...failed, state: "done", error: "" }],
+    ["no reindex", null],
+  ])("shows no alert for %s", async (_, reindex) => {
+    expect(alerts(await embeddings("old-embed", reindex))).toEqual([]);
+  });
+
+  it("keeps the progress text and shows no alert while running", async () => {
+    const section = await embeddings("old-embed", { ...failed, state: "running", done: 1, error: "" });
+    expect(within(section).getByText("Reindexing: progress 1 of 4")).toBeTruthy();
+    expect(alerts(section)).toEqual([]);
+  });
+
+  it("shows the failure when a poll goes from running to failed", async () => {
+    const section = await embeddings("", { ...failed, state: "running", error: "" }, failed);
+    expect(within(section).getByText("Reindexing: progress 0 of 4")).toBeTruthy();
+    expect(await within(section).findByText("Embedding model not changed", {}, { timeout: 3000 })).toBeTruthy();
+    expect(within(onlyAlert(section, "critical")).getByText(`gemini-embedding-2: ${workerError}`)).toBeTruthy();
   });
 });
